@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -26,7 +27,7 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
-import { cn, formatRelativeTime, getAgentMonogram } from "../lib/utils";
+import { cn, formatRelativeTime, getAgentMonogram, getAgentTone } from "../lib/utils";
 
 interface SidebarProps {
   workspaces: Workspace[];
@@ -87,6 +88,8 @@ export function Sidebar({
   const lowerQuery = query.trim().toLowerCase();
   const runningSet = new Set(activeRunThreadIds);
   const readyCount = AGENT_ORDER.filter((id) => detections[id].status === "ready").length;
+  const quickWorkspaceId =
+    threads.find((thread) => thread.id === activeThreadId)?.workspaceId ?? workspaces[0]?.id ?? null;
 
   useEffect(() => {
     if (!menuWorkspaceId) return;
@@ -116,32 +119,49 @@ export function Sidebar({
   };
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-200/80 bg-[#f6f6f7]">
-      {/* Unified h-11 macOS Traffic-Light Drag Bar */}
-      <div className="drag-region flex h-11 shrink-0 items-center justify-between pr-2.5 pl-[76px]">
-        <div className="no-drag flex items-center gap-1.5">
+    <aside className="flex h-full w-[264px] shrink-0 flex-col bg-transparent">
+      {/* macOS Traffic-Light Drag Bar (aligned with the floating main panel header) */}
+      <div className="drag-region flex h-[52px] shrink-0 items-center justify-between pt-2 pr-2 pl-[80px]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="brand-gradient flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[6px] text-white shadow-[0_2px_6px_-2px_rgba(74,116,242,0.6)]">
+            <Sparkles className="h-2.5 w-2.5" />
+          </span>
+          <span className="truncate text-[13px] font-semibold tracking-tight text-zinc-900">Orchestrator</span>
+        </div>
+        <div className="no-drag flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={onAddWorkspace}
+            title="添加本地项目目录"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/60 hover:text-zinc-900"
+          >
+            <FolderPlus className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={onCollapse}
             title="收起侧边栏 (⌘B)"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/75 hover:text-zinc-950"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/60 hover:text-zinc-900"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
-          <span className="text-[13px] font-semibold tracking-tight text-zinc-900">Orchestrator</span>
         </div>
-        <button
-          type="button"
-          onClick={onAddWorkspace}
-          title="添加本地项目目录"
-          className="no-drag rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/75 hover:text-zinc-950"
-        >
-          <FolderPlus className="h-4 w-4" />
-        </button>
       </div>
 
-      {/* Search Bar */}
-      <div className="px-2.5 pt-1 pb-2.5">
+      {/* New Thread + Search */}
+      <div className="space-y-1.5 px-2.5 pt-1.5 pb-3">
+        {quickWorkspaceId && (
+          <button
+            type="button"
+            onClick={() => onCreateThread(quickWorkspaceId)}
+            title="在当前项目新建会话 (⌘N)"
+            className="group flex w-full items-center gap-2 rounded-[10px] border border-zinc-200/70 bg-white px-2.5 py-[7px] text-left text-[12.5px] font-medium text-zinc-800 shadow-card transition hover:border-zinc-300"
+          >
+            <MessageCirclePlus className="h-3.5 w-3.5 text-brand-600" />
+            <span className="flex-1">新建会话</span>
+            <span className="kbd opacity-70 transition group-hover:opacity-100">⌘N</span>
+          </button>
+        )}
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
           <input
@@ -149,7 +169,7 @@ export function Sidebar({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="搜索会话…"
-            className="w-full rounded-lg border border-zinc-200/90 bg-white py-1.5 pr-7 pl-8 text-xs text-zinc-800 placeholder:text-zinc-400 transition focus:border-zinc-400 focus:outline-none"
+            className="w-full rounded-[10px] border border-transparent bg-zinc-200/45 py-1.5 pr-7 pl-8 text-xs text-zinc-800 transition placeholder:text-zinc-400 hover:bg-zinc-200/70 focus:border-brand-300 focus:bg-white focus:shadow-glow focus:outline-none"
           />
           {query && (
             <button
@@ -165,10 +185,10 @@ export function Sidebar({
       </div>
 
       {/* Project & Thread Tree */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto px-2 pb-3">
+      <div className="flex-1 space-y-3 overflow-y-auto px-2 pb-3">
         {workspaces.length === 0 ? (
-          <div className="mx-1 rounded-2xl border border-dashed border-zinc-300/80 bg-white p-5 text-center">
-            <div className="mx-auto mb-2 flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-100 text-zinc-500">
+          <div className="mx-1 rounded-2xl border border-dashed border-zinc-300/80 bg-white/60 p-5 text-center">
+            <div className="mx-auto mb-2 flex h-9 w-9 items-center justify-center rounded-xl bg-brand-50 text-brand-600">
               <FolderPlus className="h-4 w-4" />
             </div>
             <p className="text-xs font-medium text-zinc-700">尚未添加项目目录</p>
@@ -176,7 +196,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={onAddWorkspace}
-              className="mt-3 inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-700"
+              className="mt-3 inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>选择目录</span>
@@ -210,8 +230,8 @@ export function Sidebar({
               <div key={workspace.id} className="space-y-0.5">
                 <div
                   className={cn(
-                    "group relative flex items-center justify-between gap-1 rounded-xl px-2 py-1.5 transition",
-                    menuOpen ? "bg-zinc-200/75" : "hover:bg-zinc-200/55",
+                    "group relative flex items-center justify-between gap-1 rounded-lg px-2 py-1 transition",
+                    menuOpen ? "bg-zinc-200/60" : "hover:bg-zinc-200/45",
                   )}
                 >
                   <button
@@ -228,11 +248,11 @@ export function Sidebar({
                       )}
                     </span>
                     {isCollapsed ? (
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                      <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                     ) : (
-                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-600" />
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                     )}
-                    <span className="truncate text-[12.5px] font-semibold text-zinc-700">
+                    <span className="truncate text-[12px] font-semibold text-zinc-600">
                       {workspace.name}
                     </span>
                     {sortedThreads.length > 0 && (
@@ -250,7 +270,7 @@ export function Sidebar({
                         setMenuWorkspaceId((prev) => (prev === workspace.id ? null : workspace.id));
                       }}
                       title="更多操作"
-                      className="rounded-md p-1 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-300/60 hover:text-zinc-900"
+                      className="rounded-md p-1 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-200/80 hover:text-zinc-900"
                     >
                       <MoreHorizontal className="h-3.5 w-3.5" />
                     </button>
@@ -262,7 +282,7 @@ export function Sidebar({
                       }}
                       title={sortByName[workspace.id] ? "按最近更新排序" : "按名称排序"}
                       className={cn(
-                        "rounded-md p-1 transition hover:bg-zinc-300/60 hover:text-zinc-900",
+                        "rounded-md p-1 transition hover:bg-zinc-200/80 hover:text-zinc-900",
                         sortByName[workspace.id]
                           ? "text-zinc-800 opacity-100"
                           : "opacity-0 group-hover:opacity-100",
@@ -278,7 +298,7 @@ export function Sidebar({
                         onCreateThread(workspace.id);
                       }}
                       title="在此目录新建会话 (⌘N)"
-                      className="rounded-md p-1 text-zinc-500 transition hover:bg-zinc-300/60 hover:text-zinc-900"
+                      className="rounded-md p-1 text-zinc-500 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-200/80 hover:text-zinc-900"
                     >
                       <MessageCirclePlus className="h-3.5 w-3.5" />
                     </button>
@@ -287,7 +307,7 @@ export function Sidebar({
                   {menuOpen && (
                     <div
                       ref={menuRef}
-                      className="absolute top-full right-2 z-30 mt-1 w-48 rounded-xl border border-zinc-200/90 bg-white p-1 shadow-[0_10px_30px_rgba(0,0,0,0.09)]"
+                      className="animate-pop-in absolute top-full right-2 z-30 mt-1 w-48 rounded-xl border border-zinc-200/70 bg-white p-1 shadow-pop"
                     >
                       <button
                         type="button"
@@ -298,7 +318,7 @@ export function Sidebar({
                         }}
                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-800 transition hover:bg-zinc-100"
                       >
-                        <GitBranch className="h-3.5 w-3.5 text-zinc-600" />
+                        <GitBranch className="h-3.5 w-3.5 text-violet-500" />
                         <span>新建隔离分支会话</span>
                       </button>
                       <div className="my-1 border-t border-zinc-100" />
@@ -331,9 +351,9 @@ export function Sidebar({
                           setMenuWorkspaceId(null);
                           onRemoveWorkspace(workspace.id);
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900"
+                        className="group/del flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-600 transition hover:bg-rose-50 hover:text-rose-600"
                       >
-                        <Trash2 className="h-3.5 w-3.5 text-zinc-400" />
+                        <Trash2 className="h-3.5 w-3.5 text-zinc-400 group-hover/del:text-rose-500" />
                         <span>移除项目</span>
                       </button>
                     </div>
@@ -346,7 +366,7 @@ export function Sidebar({
                       <button
                         type="button"
                         onClick={() => onCreateThread(workspace.id)}
-                        className="w-full rounded-xl py-1.5 pr-2.5 pl-6 text-left text-xs text-zinc-400 transition hover:bg-zinc-200/45 hover:text-zinc-700"
+                        className="w-full rounded-lg py-1.5 pr-2.5 pl-6 text-left text-xs text-zinc-400 transition hover:bg-zinc-200/45 hover:text-zinc-700"
                       >
                         + 新建会话
                       </button>
@@ -365,15 +385,18 @@ export function Sidebar({
                               setEditingTitle(thread.title);
                             }}
                             className={cn(
-                              "group flex cursor-pointer items-center justify-between gap-2 rounded-xl py-2 pr-2 pl-5 text-[12.5px] transition",
+                              "group flex cursor-pointer items-center justify-between gap-2 rounded-[10px] py-[7px] pr-2 pl-5 text-[12.5px] transition",
                               active
-                                ? "bg-white font-medium text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-zinc-200/85"
-                                : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-950",
+                                ? "bg-white font-medium text-zinc-950 shadow-card ring-1 ring-zinc-200/60"
+                                : "text-zinc-600 hover:bg-zinc-200/45 hover:text-zinc-950",
                             )}
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-1.5">
                               {running && (
-                                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-zinc-900" />
+                                <span className="relative flex h-1.5 w-1.5 shrink-0">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-60" />
+                                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
+                                </span>
                               )}
                               {editingThreadId === thread.id ? (
                                 <input
@@ -386,7 +409,7 @@ export function Sidebar({
                                     if (event.key === "Enter") commitRename(thread.id);
                                     if (event.key === "Escape") setEditingThreadId(null);
                                   }}
-                                  className="w-full rounded-md border border-zinc-300 bg-white px-1.5 py-0.5 text-xs text-zinc-900 focus:border-zinc-500 focus:outline-none"
+                                  className="field w-full px-1.5 py-0.5 text-xs text-zinc-900"
                                 />
                               ) : (
                                 <span className="truncate">{thread.title}</span>
@@ -399,17 +422,17 @@ export function Sidebar({
                                   {thread.worktreeBranch && (
                                     <span
                                       title={`Worktree: ${thread.worktreeBranch}`}
-                                      className="inline-flex items-center rounded bg-zinc-900 px-1 py-0 font-mono text-[9px] font-semibold text-white"
+                                      className="inline-flex items-center rounded bg-violet-50 px-1 py-0 font-mono text-[9px] font-semibold text-violet-600 ring-1 ring-violet-100 ring-inset"
                                     >
                                       WT
                                     </span>
                                   )}
                                   {modelCount >= 2 && (
-                                    <span className="rounded bg-zinc-100 px-1 py-0 font-mono text-[9.5px] font-medium text-zinc-500">
+                                    <span className="rounded bg-zinc-200/60 px-1 py-0 font-mono text-[9.5px] font-medium text-zinc-500">
                                       {modelCount}模型
                                     </span>
                                   )}
-                                  <span className="text-[11px] text-zinc-400 tabular-nums">
+                                  <span className={cn("text-[11px] tabular-nums", running ? "font-medium text-brand-600" : "text-zinc-400")}>
                                     {running ? "运行中" : formatRelativeTime(thread.updatedAt)}
                                   </span>
                                 </div>
@@ -434,7 +457,7 @@ export function Sidebar({
                                       onDeleteThread(thread.id);
                                     }}
                                     title="删除会话"
-                                    className="rounded p-0.5 text-zinc-400 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+                                    className="rounded p-0.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
                                   >
                                     <Trash2 className="h-3 w-3" />
                                   </button>
@@ -454,14 +477,14 @@ export function Sidebar({
       </div>
 
       {/* Bottom Agent Status Strip */}
-      <div className="flex items-center justify-between border-t border-zinc-200/80 bg-[#f7f7f8] px-3 py-2.5">
+      <div className="flex items-center justify-between px-2.5 pt-1.5 pb-2.5">
         <button
           type="button"
           onClick={onOpenSettings}
           title="管理本机智能体 (⌘,)"
-          className="flex min-w-0 items-center gap-2 rounded-xl px-2 py-1 text-xs text-zinc-600 transition hover:bg-zinc-200/65 hover:text-zinc-950"
+          className="flex min-w-0 items-center gap-2 rounded-[10px] px-2 py-1.5 text-xs text-zinc-600 transition hover:bg-zinc-200/50 hover:text-zinc-950"
         >
-          <div className="flex items-center -space-x-1">
+          <div className="flex items-center gap-[3px]">
             {AGENT_ORDER.map((id) => {
               const ready = detections[id].status === "ready";
               return (
@@ -469,10 +492,8 @@ export function Sidebar({
                   key={id}
                   title={`${AGENT_DESCRIPTORS[id].name}：${ready ? "已就绪" : "未就绪"}`}
                   className={cn(
-                    "flex h-5 w-5 items-center justify-center rounded-md border font-mono text-[8.5px] font-bold ring-1 ring-[#f7f7f8]",
-                    ready
-                      ? "border-zinc-900 bg-zinc-900 text-white"
-                      : "border-zinc-300 bg-white text-zinc-400",
+                    "flex h-[18px] w-[18px] items-center justify-center rounded-[6px] font-mono text-[7.5px] font-bold",
+                    ready ? getAgentTone(id).avatar : "bg-zinc-200 text-zinc-400",
                   )}
                 >
                   {getAgentMonogram(id)}
@@ -489,7 +510,7 @@ export function Sidebar({
           type="button"
           onClick={onRescanAgents}
           title="重新检测本机智能体"
-          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/65 hover:text-zinc-900"
+          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/50 hover:text-zinc-900"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
         </button>

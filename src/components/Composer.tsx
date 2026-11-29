@@ -46,7 +46,7 @@ import {
   type SlashCommand,
   type Thread,
 } from "../../shared/types";
-import { cn, formatCompactTokens, getAgentMonogram } from "../lib/utils";
+import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
 import { ModelPicker, resolveActiveModelOption } from "./ModelPicker";
 
@@ -237,14 +237,14 @@ function PermissionModePicker({
         type="button"
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium whitespace-nowrap text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
       >
         <span>{PERMISSION_MODE_LABELS[value].label}</span>
         <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 z-40 mb-2 w-60 rounded-2xl border border-zinc-200/90 bg-white p-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
+        <div className="animate-pop-in absolute bottom-full left-0 z-40 mb-2 w-60 rounded-xl border border-zinc-200/70 bg-white p-1 shadow-pop">
           <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] font-medium text-zinc-400">权限模式</div>
           <div className="space-y-0.5">
             {modes.map((mode) => {
@@ -259,15 +259,15 @@ function PermissionModePicker({
                     void onChange(mode);
                   }}
                   className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                    selected ? "bg-zinc-100/90" : "hover:bg-zinc-100/75",
+                    "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                    selected ? "bg-brand-50/70" : "hover:bg-zinc-100",
                   )}
                 >
                   <div className="min-w-0">
                     <div className="text-[13px] font-medium text-zinc-900">{meta.label}</div>
                     <div className="text-[11px] text-zinc-400">{meta.description}</div>
                   </div>
-                  {selected && <Check className="h-4 w-4 shrink-0 text-zinc-900" />}
+                  {selected && <Check className="h-4 w-4 shrink-0 text-brand-600" />}
                 </button>
               );
             })}
@@ -949,17 +949,17 @@ export function Composer({
     attachments.length > 0 && !hasExplicitMention && activeModel.supportsImage === false;
 
   return (
-    <div className="relative z-30 bg-gradient-to-t from-white via-white to-white/85 px-5 pt-2 pb-3">
+    <div className="relative z-30 bg-gradient-to-t from-white via-white to-white/0 px-5 pt-3 pb-3">
       <div className="relative mx-auto max-w-[760px]">
         {!hasExplicitMention && detection.status !== "ready" && (
-          <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-[#fafafa] px-3.5 py-2 text-xs text-zinc-600">
+          <div className="animate-fade-in mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
             <span>
               {descriptor.name} 未就绪：{detection.detail}
             </span>
             <button
               type="button"
               onClick={onOpenSettings}
-              className="shrink-0 rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 transition hover:bg-zinc-100"
+              className="shrink-0 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 shadow-card transition hover:bg-zinc-50"
             >
               配置
             </button>
@@ -967,7 +967,7 @@ export function Composer({
         )}
 
         {(showVisionWarning || attachmentError) && (
-          <div className="mb-2 rounded-xl border border-zinc-200 bg-[#fafafa] px-3.5 py-2 text-xs text-zinc-500">
+          <div className="animate-fade-in mb-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
             {attachmentError ??
               `${activeModel.name} 当前可能不支持图片识别，建议切换或 @ 支持视觉的模型。`}
           </div>
@@ -977,7 +977,7 @@ export function Composer({
         {slashQuery !== null && slashCandidates.length > 0 && (
           <div
             ref={slashMenuRef}
-            className="absolute bottom-full left-0 z-40 mb-2 w-96 overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]"
+            className="animate-pop-in absolute bottom-full left-0 z-40 mb-2 w-96 overflow-hidden rounded-xl border border-zinc-200/70 bg-white shadow-pop"
           >
             <div className="border-b border-zinc-100 px-3 py-2 text-[11px] font-medium text-zinc-400">
               快捷指令配方
@@ -993,13 +993,13 @@ export function Composer({
                     applySlashCommand(cmd);
                   }}
                   className={cn(
-                    "flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                    idx === slashIndex ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                    "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                    idx === slashIndex ? "bg-brand-50/70" : "hover:bg-zinc-100",
                   )}
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[12px] font-semibold text-zinc-900">
+                      <span className="font-mono text-[12px] font-semibold text-brand-700">
                         /{cmd.trigger}
                       </span>
                       <span className="text-xs font-medium text-zinc-700">{cmd.label}</span>
@@ -1013,7 +1013,7 @@ export function Composer({
                 </button>
               ))}
             </div>
-            <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+            <div className="flex items-center justify-between border-t border-zinc-100 bg-zinc-50 px-3 py-1.5 text-[10.5px] text-zinc-400">
               <span>↑↓ 选择 · Enter 展开模板</span>
               <span>可在设置中自定义</span>
             </div>
@@ -1024,7 +1024,7 @@ export function Composer({
         {fileQuery && (
           <div
             ref={fileMenuRef}
-            className="absolute bottom-full left-0 z-40 mb-2 w-[420px] max-w-full overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]"
+            className="animate-pop-in absolute bottom-full left-0 z-40 mb-2 w-[420px] max-w-full overflow-hidden rounded-xl border border-zinc-200/70 bg-white shadow-pop"
           >
             <div className="flex items-center justify-between border-b border-zinc-100 px-3 py-2 text-[11px] font-medium text-zinc-400">
               <span>引用项目文件</span>
@@ -1048,8 +1048,8 @@ export function Composer({
                         insertFileMention(filePath);
                       }}
                       className={cn(
-                        "flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
-                        idx === fileIndex ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                        "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition",
+                        idx === fileIndex ? "bg-brand-50/70" : "hover:bg-zinc-100",
                       )}
                     >
                       <FileText className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
@@ -1066,7 +1066,7 @@ export function Composer({
                 })
               )}
             </div>
-            <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+            <div className="flex items-center justify-between border-t border-zinc-100 bg-zinc-50 px-3 py-1.5 text-[10.5px] text-zinc-400">
               <span>↑↓ 选择 · Enter / Tab 插入文件路径</span>
               <span>Esc 取消</span>
             </div>
@@ -1079,7 +1079,7 @@ export function Composer({
             ref={mentionMenuRef}
             className="absolute bottom-full left-0 z-40 mb-2 flex items-end"
           >
-            <div className="w-96 overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]">
+            <div className="animate-pop-in w-96 overflow-hidden rounded-xl border border-zinc-200/70 bg-white shadow-pop">
               <div className="max-h-72 overflow-y-auto p-1.5">
                 {groupedMentionCandidates.map((group, groupIdx) => (
                   <div
@@ -1087,7 +1087,7 @@ export function Composer({
                     className={cn(groupIdx > 0 && "mt-1 border-t border-zinc-100 pt-1")}
                   >
                     <div className="flex items-center gap-1.5 px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-zinc-400">
-                      <span className="flex h-4 w-4 items-center justify-center rounded bg-zinc-100 font-mono text-[9px] font-bold text-zinc-600">
+                      <span className={cn("flex h-4 w-4 items-center justify-center rounded-[5px] font-mono text-[7.5px] font-bold", getAgentTone(group.agentId).avatar)}>
                         {getAgentMonogram(group.agentId)}
                       </span>
                       <span>{AGENT_DESCRIPTORS[group.agentId].name}</span>
@@ -1109,8 +1109,8 @@ export function Composer({
                               insertMention(item);
                             }}
                             className={cn(
-                              "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                              active ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                              "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                              active ? "bg-brand-50/70" : "hover:bg-zinc-100",
                               !item.ready && "opacity-50",
                             )}
                           >
@@ -1156,7 +1156,7 @@ export function Composer({
                   </div>
                 ))}
               </div>
-              <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+              <div className="flex items-center justify-between border-t border-zinc-100 bg-zinc-50 px-3 py-1.5 text-[10.5px] text-zinc-400">
                 <span>↑↓ 选择 · → 调思考强度 · Enter 插入</span>
                 <span>Esc 取消</span>
               </div>
@@ -1165,7 +1165,7 @@ export function Composer({
             {/* Level 2: Thinking Effort Submenu for Focused @Model */}
             {focusedMentionCandidate && focusedMentionCandidate.supportedEfforts.length > 0 && (
               <div className="pl-1.5">
-                <div className="w-52 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_14px_44px_rgba(0,0,0,0.1)]">
+                <div className="animate-pop-in w-52 rounded-xl border border-zinc-200/70 bg-white p-1 shadow-pop">
                   <div className="flex items-center justify-between px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-zinc-400">
                     <span>思考强度</span>
                     <span className="max-w-24 truncate font-mono text-[10px]">
@@ -1192,10 +1192,10 @@ export function Composer({
                             insertMention(focusedMentionCandidate, effort);
                           }}
                           className={cn(
-                            "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                            "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
                             isKeyboardFocused || isCurrent
-                              ? "bg-zinc-100/95"
-                              : "hover:bg-zinc-100/75",
+                              ? "bg-brand-50/70"
+                              : "hover:bg-zinc-100",
                           )}
                         >
                           <div className="min-w-0">
@@ -1204,7 +1204,7 @@ export function Composer({
                             </div>
                             <div className="text-[10.5px] text-zinc-400">{meta.description}</div>
                           </div>
-                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />}
+                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />}
                         </button>
                       );
                     })}
@@ -1221,17 +1221,17 @@ export function Composer({
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           className={cn(
-            "rounded-[20px] border bg-white transition",
+            "rounded-[22px] border bg-white transition duration-200",
             dragging
-              ? "border-zinc-900 bg-zinc-50/70 shadow-[0_6px_28px_rgba(0,0,0,0.08)]"
-              : "border-zinc-200/95 shadow-[0_4px_20px_rgba(0,0,0,0.045),0_1px_2px_rgba(0,0,0,0.025)] focus-within:border-zinc-400 focus-within:shadow-[0_6px_28px_rgba(0,0,0,0.07)]",
+              ? "border-brand-400 bg-brand-50/40 shadow-composer ring-4 ring-brand-500/10"
+              : "border-zinc-200/80 shadow-composer focus-within:border-brand-300 focus-within:ring-4 focus-within:ring-brand-500/[0.08]",
           )}
         >
           {/* Live Mention Pipeline Preview with Inline Effort Switcher & Parallel/Relay Toggle */}
           {draftMentions.length > 0 && (
             <div
               ref={pipelineBarRef}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-[#fafafa] px-4 py-2 text-[11px]"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-t-[22px] border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[11px]"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium text-zinc-400">
@@ -1248,15 +1248,13 @@ export function Composer({
                     <div key={item.participantKey} className="relative inline-flex items-center gap-1.5">
                       {idx > 0 &&
                         (dispatchMode === "parallel" ? (
-                          <span className="font-mono text-[11px] font-semibold text-zinc-400">∥</span>
+                          <span className="font-mono text-[11px] font-semibold text-brand-400">∥</span>
                         ) : (
-                          <ArrowRight className="h-3 w-3 text-zinc-400" />
+                          <ArrowRight className="h-3 w-3 text-brand-400" />
                         ))}
-                      <div className="inline-flex items-center rounded-lg border border-zinc-200/90 bg-white shadow-2xs">
+                      <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-white shadow-card">
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-900">
-                          <span className="text-[9px] text-zinc-400">
-                            {getAgentMonogram(item.agentId)}
-                          </span>
+                          <span className={cn("h-1.5 w-1.5 rounded-full", getAgentTone(item.agentId).dot)} />
                           <span>@{item.handle}</span>
                         </span>
 
@@ -1272,8 +1270,8 @@ export function Composer({
                             className={cn(
                               "inline-flex items-center gap-0.5 rounded-r-lg border-l border-zinc-200/80 px-1.5 py-0.5 text-[10.5px] font-medium transition",
                               effortMenuOpen
-                                ? "bg-zinc-900 text-white"
-                                : "bg-[#fafafa] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950",
+                                ? "bg-brand-50 text-brand-700"
+                                : "bg-zinc-50 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950",
                             )}
                           >
                             <span>{REASONING_EFFORT_LABELS[eff].shortLabel}</span>
@@ -1283,7 +1281,7 @@ export function Composer({
                       </div>
 
                       {effortMenuOpen && item.supportedEfforts.length > 0 && (
-                        <div className="absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.1)]">
+                        <div className="animate-pop-in absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-xl border border-zinc-200/70 bg-white p-1 shadow-pop">
                           <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-400">
                             思考强度 · @{item.handle}
                           </div>
@@ -1303,8 +1301,8 @@ export function Composer({
                                     setOpenPipelineEffortKey(null);
                                   }}
                                   className={cn(
-                                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
-                                    selected ? "bg-zinc-100" : "hover:bg-zinc-100/75",
+                                    "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition",
+                                    selected ? "bg-brand-50/70" : "hover:bg-zinc-100",
                                   )}
                                 >
                                   <div className="min-w-0">
@@ -1316,7 +1314,7 @@ export function Composer({
                                     </div>
                                   </div>
                                   {selected && (
-                                    <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />
                                   )}
                                 </button>
                               );
@@ -1330,7 +1328,7 @@ export function Composer({
               </div>
 
               {draftMentions.length >= 2 && (
-                <div className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200/90 bg-white p-0.5">
+                <div className="inline-flex shrink-0 items-center rounded-lg bg-zinc-200/60 p-0.5">
                   <button
                     type="button"
                     onClick={() => setDispatchMode("relay")}
@@ -1338,7 +1336,7 @@ export function Composer({
                     className={cn(
                       "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
                       dispatchMode === "relay"
-                        ? "bg-zinc-900 text-white"
+                        ? "bg-white text-zinc-900 shadow-card"
                         : "text-zinc-500 hover:text-zinc-900",
                     )}
                   >
@@ -1352,7 +1350,7 @@ export function Composer({
                     className={cn(
                       "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
                       dispatchMode === "parallel"
-                        ? "bg-zinc-900 text-white"
+                        ? "bg-white text-zinc-900 shadow-card"
                         : "text-zinc-500 hover:text-zinc-900",
                     )}
                   >
@@ -1369,7 +1367,7 @@ export function Composer({
               {attachments.map((image) => (
                 <div
                   key={image.id}
-                  className="group relative h-14 w-14 overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 shadow-2xs"
+                  className="group relative h-14 w-14 overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-50 shadow-card"
                 >
                   {image.previewDataUrl ? (
                     <img
@@ -1412,11 +1410,11 @@ export function Composer({
             onKeyDown={handleKeyDown}
             placeholder="输入任务，@ 呼唤模型，# 引用文件，/ 快捷配方（支持粘贴图片）…"
             disabled={isRunning}
-            className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60"
+            className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus-visible:outline-none disabled:opacity-60"
           />
 
           <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1">
               <button
                 type="button"
                 disabled={isRunning}
@@ -1442,7 +1440,7 @@ export function Composer({
                 disabled={isRunning}
                 onClick={triggerHashButton}
                 title="输入 # 快速搜索并引用项目文件"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+                className="hidden h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50 @[600px]:inline-flex"
               >
                 <Hash className="h-3.5 w-3.5" />
               </button>
@@ -1463,7 +1461,7 @@ export function Composer({
                   });
                 }}
                 title="输入 / 展开快捷协作指令配方"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+                className="hidden h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50 @[600px]:inline-flex"
               >
                 <Slash className="h-3.5 w-3.5" />
               </button>
@@ -1478,20 +1476,21 @@ export function Composer({
                 onOpenSettings={onOpenSettings}
               />
 
-              <span className="h-3.5 w-px bg-zinc-200" />
-
-              <PermissionModePicker
-                modes={descriptor.supportedModes}
-                value={thread.permissionMode}
-                disabled={isRunning}
-                onChange={onChangePermissionMode}
-              />
+              <div className="hidden items-center gap-1 @[540px]:flex">
+                <span className="h-3.5 w-px bg-zinc-200" />
+                <PermissionModePicker
+                  modes={descriptor.supportedModes}
+                  value={thread.permissionMode}
+                  disabled={isRunning}
+                  onChange={onChangePermissionMode}
+                />
+              </div>
             </div>
 
             <div className="flex items-center gap-1.5">
               {isRunning && runningAssistantTurn?.memberHandle && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-[#fafafa] px-2.5 py-0.5 font-mono text-[11px] font-medium text-zinc-700">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-900" />
+                <span className="hidden items-center gap-1.5 rounded-full bg-brand-50 px-2.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-brand-700 ring-1 ring-brand-100 ring-inset @[720px]:inline-flex">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
                   <span>@{runningAssistantTurn.memberHandle}</span>
                 </span>
               )}
@@ -1509,7 +1508,7 @@ export function Composer({
                   type="button"
                   onClick={() => void onAbort()}
                   title="停止当前执行与后续接力"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white shadow-xs transition hover:bg-zinc-700"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white shadow-card transition hover:bg-zinc-700"
                 >
                   <Square className="h-3 w-3 fill-current" />
                 </button>
@@ -1523,7 +1522,7 @@ export function Composer({
                     (!hasExplicitMention && detection.status !== "ready")
                   }
                   title="发送（Enter）"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white shadow-xs transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white shadow-[0_4px_12px_-4px_rgba(52,89,230,0.7)] transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                 >
                   <ArrowUp className="h-4 w-4" />
                 </button>
@@ -1551,7 +1550,7 @@ export function Composer({
                 </>
               )}
               {gitChangeCount > 0 && (
-                <span className="rounded-full bg-zinc-200/80 px-1.5 py-0 font-mono text-[10px] font-semibold text-zinc-800 tabular-nums">
+                <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0 font-mono text-[10px] font-semibold whitespace-nowrap text-zinc-600 tabular-nums">
                   {gitChangeCount} 变更
                 </span>
               )}
@@ -1580,9 +1579,9 @@ export function Composer({
                 className={cn(
                   "h-1.5 w-1.5 rounded-full",
                   relayMode === "auto"
-                    ? "bg-zinc-900"
+                    ? "bg-brand-500"
                     : relayMode === "confirm"
-                      ? "border border-zinc-900 bg-white"
+                      ? "border border-amber-500 bg-white"
                       : "bg-zinc-300",
                 )}
               />
@@ -1608,9 +1607,9 @@ export function Composer({
               title="打开内置终端 (⌘⇧T)"
               className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
             >
-              {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-zinc-900" />}
+              {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
               <Terminal className="h-3 w-3" />
-              <span>终端</span>
+              <span className="hidden @[640px]:inline">终端</span>
             </button>
 
             <span className="text-zinc-200">·</span>
@@ -1622,10 +1621,10 @@ export function Composer({
               className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
             >
               {previewRunning && (
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-900" />
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
               )}
               <Globe className="h-3 w-3" />
-              <span>{previewRunning ? "预览运行中" : "预览"}</span>
+              <span className="hidden @[640px]:inline">{previewRunning ? "预览运行中" : "预览"}</span>
             </button>
           </div>
         </div>

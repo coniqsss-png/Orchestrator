@@ -443,14 +443,14 @@ export function PreviewPanel({
   const content = (
     <>
       {/* Row 1: Browser Chrome & Navigation Bar */}
-      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-zinc-200/80 bg-[#fafafa] px-2.5">
+      <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-zinc-100 bg-zinc-50/60 px-2.5">
         <div className="flex items-center gap-0.5">
           <button
             type="button"
             disabled={!canGoBack || !activeUrl}
             onClick={() => webviewRef.current?.goBack()}
             title="后退"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-30"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
           </button>
@@ -459,7 +459,7 @@ export function PreviewPanel({
             disabled={!canGoForward || !activeUrl}
             onClick={() => webviewRef.current?.goForward()}
             title="前进"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-30"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
@@ -472,7 +472,7 @@ export function PreviewPanel({
               else webviewRef.current.reload();
             }}
             title={isLoading ? "停止加载" : "刷新页面"}
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-30"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
             {isLoading ? (
               <X className="h-3.5 w-3.5" />
@@ -496,12 +496,12 @@ export function PreviewPanel({
             value={addressInput}
             onChange={(event) => setAddressInput(event.target.value)}
             placeholder="输入预览地址，如 http://localhost:5173"
-            className="w-full rounded-lg border border-zinc-200/90 bg-white py-1 pr-2.5 pl-8 font-mono text-[11.5px] text-zinc-800 placeholder:text-zinc-400 transition focus:border-zinc-400 focus:outline-none"
+            className="field w-full py-1 pr-2.5 pl-8 font-mono text-[11.5px] text-zinc-800 placeholder:text-zinc-400"
           />
         </form>
 
         {/* Viewport Switcher */}
-        <div className="hidden items-center rounded-lg border border-zinc-200/90 bg-white p-0.5 sm:flex">
+        <div className="hidden items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5 sm:flex">
           {(
             [
               { id: "desktop", icon: Monitor, label: "桌面视图 (100%)" },
@@ -520,8 +520,8 @@ export function PreviewPanel({
                 className={cn(
                   "rounded-md p-1 transition",
                   active
-                    ? "bg-zinc-900 text-white"
-                    : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800",
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-400 hover:text-zinc-800",
                 )}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -540,8 +540,8 @@ export function PreviewPanel({
             className={cn(
               "inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition disabled:opacity-35",
               captureFlash
-                ? "bg-zinc-900 text-white"
-                : "text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-950",
+                ? "bg-emerald-50 text-emerald-700"
+                : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
             )}
           >
             {captureFlash ? (
@@ -557,7 +557,7 @@ export function PreviewPanel({
             disabled={!activeUrl || !webviewReady}
             onClick={handleToggleDevTools}
             title="打开/关闭页面 DevTools"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-30"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
             <Code2 className="h-3.5 w-3.5" />
           </button>
@@ -567,7 +567,7 @@ export function PreviewPanel({
             disabled={!activeUrl}
             onClick={() => activeUrl && void api?.openExternalUrl(activeUrl)}
             title="在系统默认浏览器中打开"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-30"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
             <ExternalLink className="h-3.5 w-3.5" />
           </button>
@@ -577,7 +577,7 @@ export function PreviewPanel({
               type="button"
               onClick={onClose}
               title="关闭预览面板"
-              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+              className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -586,7 +586,7 @@ export function PreviewPanel({
       </div>
 
       {/* Row 2: Compile & Dev Server Controls */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white px-3 py-2 text-xs">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-100 bg-white px-3 py-2 text-xs">
         <div className="flex min-w-0 items-center gap-1.5">
           {targets.length > 1 ? (
             <select
@@ -600,7 +600,7 @@ export function PreviewPanel({
                   setCustomCwd(found.cwd);
                 }
               }}
-              className="max-w-36 truncate rounded-lg border border-zinc-200 bg-[#fafafa] px-2 py-1 text-[11.5px] font-medium text-zinc-800 focus:border-zinc-400 focus:outline-none"
+              className="field max-w-36 truncate px-2 py-1 text-[11.5px] font-medium text-zinc-800"
             >
               {targets.map((target) => (
                 <option key={target.id} value={target.id}>
@@ -611,7 +611,7 @@ export function PreviewPanel({
           ) : activeTarget ? (
             <span
               title={`${activeTarget.relativeCwd} · ${activeTarget.devCommand}`}
-              className="inline-flex max-w-44 items-center gap-1.5 truncate rounded-lg border border-zinc-200/85 bg-[#fafafa] px-2 py-1 text-[11px] font-medium text-zinc-700"
+              className="inline-flex max-w-44 items-center gap-1.5 truncate rounded-lg bg-zinc-100 px-2 py-1 text-[11px] font-medium text-zinc-700"
             >
               <span className="truncate">{activeTarget.label}</span>
               <span className="shrink-0 text-zinc-400">{activeTarget.framework}</span>
@@ -624,12 +624,12 @@ export function PreviewPanel({
             <button
               type="button"
               onClick={() => void handleStopServer()}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-800 transition hover:bg-zinc-100"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
             >
               {previewState?.devStatus === "starting" ? (
-                <Loader2 className="h-3 w-3 animate-spin text-zinc-900" />
+                <Loader2 className="h-3 w-3 animate-spin text-brand-600" />
               ) : (
-                <Square className="h-2.5 w-2.5 fill-current text-zinc-900" />
+                <Square className="h-2.5 w-2.5 fill-current text-rose-500" />
               )}
               <span>{previewState?.devStatus === "starting" ? "启动中…" : "停止"}</span>
             </button>
@@ -638,7 +638,7 @@ export function PreviewPanel({
               type="button"
               onClick={() => void handleStartServer()}
               disabled={!customCommand.trim() && !activeTarget?.devCommand}
-              className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-zinc-700 disabled:bg-zinc-200 disabled:text-zinc-400"
+              className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
             >
               <Play className="h-3 w-3 fill-current" />
               <span>启动预览</span>
@@ -654,14 +654,14 @@ export function PreviewPanel({
               className={cn(
                 "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-60",
                 previewState?.buildStatus === "error"
-                  ? "border-zinc-900 bg-zinc-900 text-white"
-                  : "border-zinc-200/90 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50",
+                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                  : "border-zinc-200 bg-white text-zinc-700 shadow-card hover:border-zinc-300 hover:bg-zinc-50",
               )}
             >
               {isBuilding ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
               ) : previewState?.buildStatus === "success" ? (
-                <Check className="h-3 w-3 text-zinc-900" />
+                <Check className="h-3 w-3 text-emerald-600" />
               ) : (
                 <Hammer className="h-3 w-3" />
               )}
@@ -686,7 +686,7 @@ export function PreviewPanel({
             className={cn(
               "rounded-lg p-1.5 transition",
               showCommandEditor
-                ? "bg-zinc-900 text-white"
+                ? "bg-brand-50 text-brand-700"
                 : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800",
             )}
           >
@@ -700,8 +700,8 @@ export function PreviewPanel({
             className={cn(
               "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition",
               showLogs
-                ? "border-zinc-900 bg-zinc-900 text-white"
-                : "border-zinc-200/85 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
+                ? "border-brand-200 bg-brand-50 text-brand-700"
+                : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
             )}
           >
             <Terminal className="h-3 w-3" />
@@ -710,7 +710,7 @@ export function PreviewPanel({
               <span
                 className={cn(
                   "rounded-full px-1.5 font-mono text-[10px] font-semibold tabular-nums",
-                  showLogs ? "bg-white/20 text-white" : "bg-zinc-900 text-white",
+                  showLogs ? "bg-rose-100 text-rose-700" : "bg-rose-50 text-rose-600",
                 )}
               >
                 {consoleErrorCount}
@@ -722,7 +722,7 @@ export function PreviewPanel({
 
       {/* Optional Custom Command Drawer */}
       {showCommandEditor && (
-        <div className="space-y-2 border-b border-zinc-200/80 bg-[#fafafa] px-3 py-2.5 text-xs">
+        <div className="space-y-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-2.5 text-xs">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-[10.5px] font-medium text-zinc-500">
@@ -733,7 +733,7 @@ export function PreviewPanel({
                 value={customCommand}
                 onChange={(event) => setCustomCommand(event.target.value)}
                 placeholder="例如 npm run dev"
-                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-zinc-400 focus:outline-none"
+                className="field w-full px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900"
               />
             </div>
             <div>
@@ -745,7 +745,7 @@ export function PreviewPanel({
                 value={customCwd}
                 onChange={(event) => setCustomCwd(event.target.value)}
                 placeholder={workspace.path}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-zinc-400 focus:outline-none"
+                className="field w-full px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900"
               />
             </div>
           </div>
@@ -753,7 +753,7 @@ export function PreviewPanel({
             <button
               type="button"
               onClick={() => setShowCommandEditor(false)}
-              className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900"
+              className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
             >
               收起
             </button>
@@ -763,7 +763,7 @@ export function PreviewPanel({
                 setShowCommandEditor(false);
                 void handleStartServer();
               }}
-              className="rounded-lg bg-zinc-900 px-3 py-1 text-[11px] font-medium text-white hover:bg-zinc-700"
+              className="rounded-lg bg-brand-600 px-3 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
             >
               用此命令启动
             </button>
@@ -772,10 +772,10 @@ export function PreviewPanel({
       )}
 
       {/* Main Browser Viewport Area */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[#f4f4f5]">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-zinc-50">
         {isLoading && (
-          <div className="absolute top-0 right-0 left-0 z-20 h-0.5 overflow-hidden bg-zinc-200">
-            <div className="h-full w-1/3 animate-pulse bg-zinc-900" />
+          <div className="absolute top-0 right-0 left-0 z-20 h-0.5 overflow-hidden bg-brand-100">
+            <div className="h-full w-1/3 animate-pulse bg-brand-500" />
           </div>
         )}
 
@@ -786,7 +786,7 @@ export function PreviewPanel({
           <div
             className={cn(
               "relative flex min-h-0 flex-1 justify-center overflow-auto",
-              viewport === "desktop" ? "bg-white p-0" : "p-4",
+              viewport === "desktop" ? "bg-white p-0" : "bg-zinc-100/70 p-4",
             )}
           >
             <div
@@ -800,11 +800,11 @@ export function PreviewPanel({
               className={cn(
                 "relative flex h-full max-w-full flex-col overflow-hidden bg-white",
                 viewport !== "desktop" &&
-                  "rounded-2xl border border-zinc-300/90 shadow-[0_10px_34px_rgba(0,0,0,0.08)]",
+                  "rounded-2xl shadow-pop",
               )}
             >
               {viewport !== "desktop" && (
-                <div className="flex shrink-0 items-center justify-between border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1 font-mono text-[10.5px] text-zinc-500">
+                <div className="flex shrink-0 items-center justify-between border-b border-zinc-100 bg-zinc-50 px-3 py-1 font-mono text-[10.5px] text-zinc-500">
                   <span className="truncate">{pageTitle || activeUrl}</span>
                   <span className="shrink-0">{viewport === "mobile" ? "390px" : "768px"}</span>
                 </div>
@@ -820,9 +820,9 @@ export function PreviewPanel({
               />
 
               {loadError && (
-                <div className="absolute inset-x-4 bottom-4 z-20 flex items-center justify-between gap-3 rounded-xl border border-zinc-300 bg-white/95 px-3.5 py-2.5 text-xs shadow-lg backdrop-blur-md">
+                <div className="absolute inset-x-4 bottom-4 z-20 flex animate-pop-in items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white/95 px-3.5 py-2.5 text-xs shadow-pop backdrop-blur-md">
                   <div className="flex min-w-0 items-center gap-2 text-zinc-700">
-                    <AlertCircle className="h-4 w-4 shrink-0 text-zinc-900" />
+                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
                     <span className="truncate">{loadError}</span>
                   </div>
                   <button
@@ -831,7 +831,7 @@ export function PreviewPanel({
                       setLoadError(null);
                       webviewRef.current?.reload();
                     }}
-                    className="shrink-0 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-zinc-700"
+                    className="shrink-0 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
                   >
                     重试
                   </button>
@@ -842,12 +842,12 @@ export function PreviewPanel({
         ) : (
           <div className="flex flex-1 items-center justify-center bg-white p-6">
             <div className="w-full max-w-sm space-y-5 text-center">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-zinc-200/90 bg-[#fafafa] text-zinc-900 shadow-2xs">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 shadow-card ring-1 ring-brand-100 ring-inset">
                 <Globe className="h-5 w-5" />
               </div>
 
               <div className="space-y-1.5">
-                <h3 className="text-[15px] font-semibold tracking-tight text-zinc-950">
+                <h3 className="text-[15px] font-semibold tracking-tight text-zinc-900">
                   内置实时预览浏览器
                 </h3>
                 <p className="text-xs leading-relaxed text-zinc-500">
@@ -856,10 +856,10 @@ export function PreviewPanel({
               </div>
 
               {activeTarget && (
-                <div className="rounded-xl border border-zinc-200/90 bg-[#fafafa] px-3.5 py-3 text-left text-xs">
+                <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-3 text-left text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-zinc-900">{activeTarget.label}</span>
-                    <span className="rounded-md border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-600">
+                    <span className="rounded-md bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-600 shadow-card ring-1 ring-zinc-200/70 ring-inset">
                       {activeTarget.framework}
                     </span>
                   </div>
@@ -877,7 +877,7 @@ export function PreviewPanel({
                     type="button"
                     onClick={() => void handleStartServer()}
                     disabled={devRunning}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-zinc-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-60"
                   >
                     {devRunning ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -893,7 +893,7 @@ export function PreviewPanel({
                     type="button"
                     onClick={() => void handleRunBuild()}
                     disabled={isBuilding}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-50"
                   >
                     <Hammer className="h-3.5 w-3.5" />
                     <span>{isBuilding ? "编译中…" : "编译检查"}</span>
@@ -914,11 +914,11 @@ export function PreviewPanel({
                     value={addressInput}
                     onChange={(event) => setAddressInput(event.target.value)}
                     placeholder="或直接打开已有地址，如 http://localhost:5173"
-                    className="min-w-0 flex-1 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 font-mono text-[11.5px] text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                    className="field min-w-0 flex-1 px-3 py-1.5 font-mono text-[11.5px] text-zinc-800 placeholder:text-zinc-400"
                   />
                   <button
                     type="submit"
-                    className="shrink-0 rounded-xl border border-zinc-200 bg-[#fafafa] px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-950"
+                    className="shrink-0 rounded-[10px] border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
                   >
                     打开
                   </button>
@@ -931,17 +931,17 @@ export function PreviewPanel({
 
       {/* Collapsible Server / Build / Console Drawer */}
       {showLogs && (
-        <div className="flex h-52 shrink-0 flex-col border-t border-zinc-200/90 bg-[#fafafa]">
-          <div className="flex items-center justify-between border-b border-zinc-200/80 px-3 py-1.5 text-xs">
-            <div className="flex items-center gap-1">
+        <div className="flex h-52 shrink-0 flex-col border-t border-zinc-200/70 bg-zinc-50/70">
+          <div className="flex items-center justify-between border-b border-zinc-100 px-3 py-1.5 text-xs">
+            <div className="flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
               <button
                 type="button"
                 onClick={() => setLogTab("server")}
                 className={cn(
                   "rounded-md px-2 py-0.5 text-[11.5px] font-medium transition",
                   logTab === "server"
-                    ? "bg-zinc-900 text-white"
-                    : "text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900",
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-500 hover:text-zinc-900",
                 )}
               >
                 服务与编译 ({previewState?.logs.length ?? 0})
@@ -952,8 +952,8 @@ export function PreviewPanel({
                 className={cn(
                   "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition",
                   logTab === "console"
-                    ? "bg-zinc-900 text-white"
-                    : "text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900",
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-500 hover:text-zinc-900",
                 )}
               >
                 <span>页面 Console</span>
@@ -968,7 +968,7 @@ export function PreviewPanel({
                 <button
                   type="button"
                   onClick={handleSendErrorsToModel}
-                  className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-zinc-700"
+                  className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
                 >
                   <Sparkles className="h-3 w-3" />
                   <span>发给模型修复</span>
@@ -984,7 +984,7 @@ export function PreviewPanel({
                   }
                 }}
                 title="清空日志"
-                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
+                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
               >
                 <Trash2 className="h-3 w-3" />
               </button>
@@ -992,7 +992,7 @@ export function PreviewPanel({
                 type="button"
                 onClick={() => setShowLogs(false)}
                 title="收起日志"
-                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
+                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
               >
                 <ChevronDown className="h-3.5 w-3.5" />
               </button>
@@ -1008,7 +1008,7 @@ export function PreviewPanel({
                     className={cn(
                       "break-all whitespace-pre-wrap",
                       entry.stream === "stderr"
-                        ? "font-medium text-zinc-900"
+                        ? "text-rose-600"
                         : entry.stream === "system"
                           ? "text-zinc-500"
                           : "text-zinc-700",
@@ -1030,14 +1030,14 @@ export function PreviewPanel({
                   className={cn(
                     "flex items-start gap-2 border-b border-zinc-100 py-1",
                     entry.level === "error"
-                      ? "bg-zinc-100/80 px-1.5 font-medium text-zinc-950"
+                      ? "bg-rose-50/70 px-1.5 text-rose-700"
                       : entry.level === "warn"
-                        ? "text-zinc-700"
+                        ? "text-amber-700"
                         : "text-zinc-600",
                   )}
                 >
                   <span className="shrink-0 text-[10px] text-zinc-400">{entry.timestamp}</span>
-                  <span className="shrink-0 rounded bg-zinc-200/70 px-1 text-[9.5px] font-semibold uppercase text-zinc-700">
+                  <span className="shrink-0 rounded bg-zinc-100 px-1 text-[9.5px] font-semibold uppercase text-zinc-600">
                     {entry.level}
                   </span>
                   <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">
@@ -1065,13 +1065,13 @@ export function PreviewPanel({
   return (
     <aside
       style={{ width: `${panelWidth}px` }}
-      className="relative flex h-full shrink-0 flex-col border-l border-zinc-200/85 bg-white"
+      className="relative flex h-full shrink-0 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel"
     >
       {/* Draggable Left Resize Splitter */}
       <div
         onMouseDown={handleStartResize}
         title="拖动调整预览宽度"
-        className="absolute top-0 bottom-0 -left-1 z-30 w-2 cursor-col-resize transition hover:bg-zinc-900/15"
+        className="absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition hover:bg-brand-500/25"
       />
       {content}
     </aside>

@@ -100,6 +100,13 @@ export function ContextWindowIndicator({
     };
   }, [open]);
 
+  const usageTone =
+    ratio >= 0.9 ? "rose" : ratio >= 0.75 ? "amber" : "brand";
+  const usageStrokeClass =
+    usageTone === "rose" ? "text-rose-500" : usageTone === "amber" ? "text-amber-500" : "text-brand-500";
+  const usageBarClass =
+    usageTone === "rose" ? "bg-rose-500" : usageTone === "amber" ? "bg-amber-500" : "bg-brand-500";
+
   const radius = 5.5;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - ratio);
@@ -132,14 +139,14 @@ export function ContextWindowIndicator({
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={strokeDashoffset}
-            className="text-zinc-900 transition-[stroke-dashoffset] duration-300"
+            className={`${usageStrokeClass} transition-[stroke-dashoffset] duration-300`}
           />
         </svg>
         <span className="tabular-nums">{percentText}</span>
       </button>
 
       {open && (
-        <div className="absolute right-0 bottom-full z-40 mb-2 w-64 rounded-2xl border border-zinc-200/90 bg-white p-3.5 shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
+        <div className="absolute right-0 bottom-full z-40 mb-2 w-64 animate-pop-in rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-zinc-900">上下文窗口</span>
             <span className="font-mono text-zinc-500 tabular-nums">{detailPercentText}</span>
@@ -147,7 +154,7 @@ export function ContextWindowIndicator({
 
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
             <div
-              className="h-full rounded-full bg-zinc-900 transition-[width] duration-300"
+              className={`h-full rounded-full ${usageBarClass} transition-[width] duration-300`}
               style={{ width: `${Math.max(usedTokens > 0 ? 2 : 0, Math.min(100, percent))}%` }}
             />
           </div>
@@ -213,7 +220,7 @@ export function ContextWindowIndicator({
                   setOpen(false);
                   void onClearSession();
                 }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>重置当前上下文</span>

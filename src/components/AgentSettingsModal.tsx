@@ -11,7 +11,7 @@ import {
   type PermissionMode,
   type SlashCommand,
 } from "../../shared/types";
-import { cn, formatCompactTokens, getAgentMonogram } from "../lib/utils";
+import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "../lib/utils";
 
 interface AgentSettingsModalProps {
   open: boolean;
@@ -159,15 +159,15 @@ export function AgentSettingsModal({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6 backdrop-blur-[3px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]"
     >
       <div
         onClick={(event) => event.stopPropagation()}
-        className="animate-fade-in flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_24px_64px_rgba(0,0,0,0.14)]"
+        className="animate-pop-in flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-modal"
       >
-        <div className="flex items-center justify-between border-b border-zinc-200/80 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-3.5">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-950">工作台设置</h2>
+            <h2 className="text-sm font-semibold text-zinc-900">工作台设置</h2>
             <p className="mt-0.5 text-xs text-zinc-500">
               管理本机智能体 CLI、快捷协作指令（`/`）与系统通知偏好。
             </p>
@@ -176,7 +176,7 @@ export function AgentSettingsModal({
             <button
               type="button"
               onClick={() => void onRescan()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
             >
               <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
               <span>重新检测</span>
@@ -193,7 +193,7 @@ export function AgentSettingsModal({
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-12">
-          <div className="col-span-4 space-y-1.5 border-r border-zinc-200/80 bg-[#f7f7f8] p-3">
+          <div className="col-span-4 space-y-1 border-r border-zinc-100 bg-zinc-50/70 p-3">
             <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-zinc-400">本机智能体</div>
             {AGENT_ORDER.map((id) => {
               const desc = AGENT_DESCRIPTORS[id];
@@ -206,10 +206,10 @@ export function AgentSettingsModal({
                   type="button"
                   onClick={() => setSection(id)}
                   className={cn(
-                    "w-full rounded-xl border px-3 py-2.5 text-left transition",
+                    "w-full rounded-lg border px-3 py-2.5 text-left transition",
                     active
-                      ? "border-zinc-200/90 bg-white text-zinc-950 shadow-[0_1px_3px_rgba(0,0,0,0.05)]"
-                      : "border-transparent text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900",
+                      ? "border-zinc-200/70 bg-white text-zinc-900 shadow-card"
+                      : "border-transparent text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -217,7 +217,7 @@ export function AgentSettingsModal({
                       <span
                         className={cn(
                           "flex h-5 w-5 items-center justify-center rounded-md font-mono text-[9.5px] font-bold",
-                          ready ? "bg-zinc-900 text-white" : "bg-zinc-200 text-zinc-500",
+                          ready ? getAgentTone(id).avatar : "border border-zinc-200 bg-zinc-50 text-zinc-400",
                         )}
                       >
                         {getAgentMonogram(id)}
@@ -227,7 +227,7 @@ export function AgentSettingsModal({
                     <span
                       className={cn(
                         "h-1.5 w-1.5 rounded-full",
-                        ready ? "bg-zinc-900" : "bg-zinc-300",
+                        ready ? "bg-emerald-500" : "bg-zinc-300",
                       )}
                     />
                   </div>
@@ -241,17 +241,17 @@ export function AgentSettingsModal({
               );
             })}
 
-            <div className="my-2 border-t border-zinc-200/80" />
+            <div className="mx-2 my-2 border-t border-zinc-200/70" />
             <div className="px-2 pb-0.5 text-[10.5px] font-medium text-zinc-400">工作台偏好</div>
 
             <button
               type="button"
               onClick={() => setSection("commands")}
               className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition",
+                "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition",
                 section === "commands"
-                  ? "border-zinc-200/90 bg-white font-semibold text-zinc-950 shadow-[0_1px_3px_rgba(0,0,0,0.05)]"
-                  : "border-transparent font-medium text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900",
+                  ? "border-zinc-200/70 bg-white font-semibold text-zinc-900 shadow-card"
+                  : "border-transparent font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
               )}
             >
               <span className="inline-flex items-center gap-2">
@@ -265,10 +265,10 @@ export function AgentSettingsModal({
               type="button"
               onClick={() => setSection("general")}
               className={cn(
-                "flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs transition",
+                "flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition",
                 section === "general"
-                  ? "border-zinc-200/90 bg-white font-semibold text-zinc-950 shadow-[0_1px_3px_rgba(0,0,0,0.05)]"
-                  : "border-transparent font-medium text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900",
+                  ? "border-zinc-200/70 bg-white font-semibold text-zinc-900 shadow-card"
+                  : "border-transparent font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
               )}
             >
               <Bell className="h-3.5 w-3.5 text-zinc-500" />
@@ -279,19 +279,33 @@ export function AgentSettingsModal({
           <div className="col-span-8 space-y-4 overflow-y-auto bg-white p-5">
             {isAgentSection ? (
               <>
-                <div className="rounded-xl border border-zinc-200/90 bg-[#fafafa] p-3.5">
+                <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-zinc-900 font-mono text-[10px] font-bold text-white">
+                      <span
+                        className={cn(
+                          "flex h-6 w-6 items-center justify-center rounded-lg font-mono text-[10px] font-bold",
+                          detection.status === "ready"
+                            ? cn(getAgentTone(selectedAgent).avatar, "shadow-card")
+                            : "border border-zinc-200 bg-zinc-50 text-zinc-400",
+                        )}
+                      >
                         {getAgentMonogram(selectedAgent)}
                       </span>
-                      <span className="text-sm font-semibold text-zinc-950">{descriptor.name}</span>
+                      <span className="text-sm font-semibold text-zinc-900">{descriptor.name}</span>
                     </div>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-zinc-700">
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                        detection.status === "ready"
+                          ? "bg-emerald-50 text-emerald-700"
+                          : "bg-zinc-100 text-zinc-500",
+                      )}
+                    >
                       <span
                         className={cn(
                           "h-1.5 w-1.5 rounded-full",
-                          detection.status === "ready" ? "bg-zinc-900" : "bg-zinc-300",
+                          detection.status === "ready" ? "bg-emerald-500" : "bg-zinc-300",
                         )}
                       />
                       {detection.status === "ready" ? "已就绪" : "未就绪"}
@@ -307,7 +321,7 @@ export function AgentSettingsModal({
                   </div>
 
                   {detectedModels.length > 0 && (
-                    <div className="mt-3 border-t border-zinc-200/80 pt-2.5">
+                    <div className="mt-3 border-t border-zinc-200/70 pt-2.5">
                       <div className="mb-1.5 text-[10.5px] font-medium text-zinc-400">
                         已发现模型 ({detectedModels.length})
                       </div>
@@ -315,7 +329,7 @@ export function AgentSettingsModal({
                         {detectedModels.map((model) => (
                           <span
                             key={model.id || model.name}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2 py-0.5 font-mono text-[11px] text-zinc-700"
+                            className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-zinc-700 shadow-card ring-1 ring-zinc-200/70 ring-inset"
                           >
                             <span>{model.name}</span>
                             {model.contextWindow && (
@@ -336,7 +350,7 @@ export function AgentSettingsModal({
                     <label className="mb-1.5 block text-xs font-medium text-zinc-700">
                       默认权限模式
                     </label>
-                    <div className="grid grid-cols-4 gap-1 rounded-xl border border-zinc-200/90 bg-[#fafafa] p-1">
+                    <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-100 p-0.5">
                       {descriptor.supportedModes.map((mode) => {
                         const selected = draft.defaultMode === mode;
                         return (
@@ -345,9 +359,9 @@ export function AgentSettingsModal({
                             type="button"
                             onClick={() => updateDraft({ defaultMode: mode })}
                             className={cn(
-                              "rounded-lg px-2 py-1.5 text-xs font-medium transition",
+                              "rounded-md px-2 py-1.5 text-xs font-medium transition",
                               selected
-                                ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-zinc-200/90"
+                                ? "bg-white text-zinc-900 shadow-card"
                                 : "text-zinc-500 hover:text-zinc-900",
                             )}
                           >
@@ -367,7 +381,7 @@ export function AgentSettingsModal({
                       value={draft.binaryPath}
                       onChange={(event) => updateDraft({ binaryPath: event.target.value })}
                       placeholder={descriptor.defaultBinaryHint}
-                      className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                      className="field w-full px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400"
                     />
                   </div>
 
@@ -379,7 +393,7 @@ export function AgentSettingsModal({
                         value={draft.model}
                         onChange={(event) => updateDraft({ model: event.target.value })}
                         placeholder="留空使用默认"
-                        className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                        className="field w-full px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400"
                       />
                     </div>
                   )}
@@ -391,7 +405,7 @@ export function AgentSettingsModal({
                       value={draft.extraArgs}
                       onChange={(event) => updateDraft({ extraArgs: event.target.value })}
                       placeholder="例如 --verbose"
-                      className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                      className="field w-full px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400"
                     />
                   </div>
 
@@ -404,15 +418,15 @@ export function AgentSettingsModal({
                       value={draft.envText}
                       onChange={(event) => updateDraft({ envText: event.target.value })}
                       placeholder="KEY=VALUE"
-                      className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                      className="field w-full px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400"
                     />
                   </div>
                 </div>
 
                 <div className="flex items-center justify-end gap-3 pt-2">
                   {savedTip && (
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-600">
-                      <Check className="h-3.5 w-3.5 text-zinc-900" />
+                    <span className="inline-flex animate-fade-in items-center gap-1 text-xs font-medium text-emerald-700">
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
                       已保存
                     </span>
                   )}
@@ -420,7 +434,7 @@ export function AgentSettingsModal({
                     type="button"
                     disabled={saving}
                     onClick={() => void handleSaveAgent()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-zinc-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                   >
                     <Save className="h-3.5 w-3.5" />
                     <span>{saving ? "保存中…" : "保存配置"}</span>
@@ -431,12 +445,12 @@ export function AgentSettingsModal({
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-semibold text-zinc-950">自定义快捷指令（`/`）</h3>
+                    <h3 className="text-sm font-semibold text-zinc-900">自定义快捷指令（`/`）</h3>
                     <p className="mt-0.5 text-xs text-zinc-500">
-                      在输入框开头输入 <code className="rounded bg-zinc-100 px-1">/指令名</code>{" "}
+                      在输入框开头输入 <code className="rounded bg-zinc-100 px-1 text-zinc-700">/指令名</code>{" "}
                       快速展开模板；支持{" "}
-                      <code className="rounded bg-zinc-100 px-1">{"{{first}}"}</code> /{" "}
-                      <code className="rounded bg-zinc-100 px-1">{"{{second}}"}</code>{" "}
+                      <code className="rounded bg-zinc-100 px-1 text-zinc-700">{"{{first}}"}</code> /{" "}
+                      <code className="rounded bg-zinc-100 px-1 text-zinc-700">{"{{second}}"}</code>{" "}
                       自动替换为本机就绪模型。
                     </p>
                   </div>
@@ -454,7 +468,7 @@ export function AgentSettingsModal({
                         },
                       ])
                     }
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:border-zinc-400 hover:text-zinc-950"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>新增</span>
@@ -465,10 +479,10 @@ export function AgentSettingsModal({
                   {commandsDraft.map((cmd, idx) => (
                     <div
                       key={cmd.id}
-                      className="space-y-2 rounded-xl border border-zinc-200/90 bg-[#fafafa] p-3"
+                      className="space-y-2 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3"
                     >
                       <div className="flex items-center gap-2">
-                        <div className="flex items-center rounded-lg border border-zinc-200 bg-white px-2 py-1">
+                        <div className="field flex items-center px-2 py-1">
                           <span className="font-mono text-xs text-zinc-400">/</span>
                           <input
                             type="text"
@@ -494,7 +508,7 @@ export function AgentSettingsModal({
                             )
                           }
                           placeholder="名称"
-                          className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none"
+                          className="field min-w-0 flex-1 px-2.5 py-1 text-xs text-zinc-900"
                         />
                         <button
                           type="button"
@@ -502,7 +516,7 @@ export function AgentSettingsModal({
                             setCommandsDraft((prev) => prev.filter((_, i) => i !== idx))
                           }
                           title="删除指令"
-                          className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-900"
+                          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -518,7 +532,7 @@ export function AgentSettingsModal({
                           )
                         }
                         placeholder="一句话说明（选填）"
-                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] text-zinc-600 focus:border-zinc-400 focus:outline-none"
+                        className="field w-full px-2.5 py-1 text-[11.5px] text-zinc-600"
                       />
                       <textarea
                         rows={3}
@@ -530,7 +544,7 @@ export function AgentSettingsModal({
                             ),
                           )
                         }
-                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-zinc-800 focus:border-zinc-400 focus:outline-none"
+                        className="field w-full px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-zinc-800"
                       />
                     </div>
                   ))}
@@ -538,8 +552,8 @@ export function AgentSettingsModal({
 
                 <div className="flex items-center justify-end gap-3 pt-1">
                   {savedTip && (
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-600">
-                      <Check className="h-3.5 w-3.5 text-zinc-900" />
+                    <span className="inline-flex animate-fade-in items-center gap-1 text-xs font-medium text-emerald-700">
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
                       已保存
                     </span>
                   )}
@@ -547,7 +561,7 @@ export function AgentSettingsModal({
                     type="button"
                     disabled={saving}
                     onClick={() => void handleSaveCommands()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-zinc-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                   >
                     <Save className="h-3.5 w-3.5" />
                     <span>{saving ? "保存中…" : "保存指令"}</span>
@@ -557,13 +571,13 @@ export function AgentSettingsModal({
             ) : (
               <div className="space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-950">通知与常规偏好</h3>
+                  <h3 className="text-sm font-semibold text-zinc-900">通知与常规偏好</h3>
                   <p className="mt-0.5 text-xs text-zinc-500">
                     管理任务结束提醒与桌面端体验开关。
                   </p>
                 </div>
 
-                <div className="flex items-center justify-between gap-4 rounded-2xl border border-zinc-200/90 bg-[#fafafa] p-4">
+                <div className="flex items-center justify-between gap-4 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4">
                   <div>
                     <div className="text-xs font-semibold text-zinc-900">macOS 系统完成通知</div>
                     <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
@@ -579,19 +593,19 @@ export function AgentSettingsModal({
                     }
                     className={cn(
                       "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
-                      preferences.desktopNotifications ? "bg-zinc-900" : "bg-zinc-300",
+                      preferences.desktopNotifications ? "bg-brand-600" : "bg-zinc-300",
                     )}
                   >
                     <span
                       className={cn(
-                        "inline-block h-4 w-4 transform rounded-full bg-white shadow transition",
+                        "inline-block h-4 w-4 transform rounded-full bg-white shadow-card transition",
                         preferences.desktopNotifications ? "translate-x-6" : "translate-x-1",
                       )}
                     />
                   </button>
                 </div>
 
-                <div className="rounded-2xl border border-zinc-200/90 bg-white p-4 text-xs text-zinc-500 space-y-1.5">
+                <div className="space-y-1.5 rounded-xl border border-zinc-200/80 bg-white p-4 text-xs text-zinc-500">
                   <div className="font-semibold text-zinc-900">常用快捷键</div>
                   <div className="grid grid-cols-2 gap-y-1.5 pt-1 font-mono text-[11px]">
                     <span>⌘B · 折叠/展开侧边栏</span>

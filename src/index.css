@@ -1,5 +1,60 @@
 @import "tailwindcss";
 
+/*
+ * Design tokens — "Antigravity-like" light theme.
+ * - Cool, slightly blue-tinted neutrals replace the stock zinc scale so every
+ *   existing zinc-* utility picks up the softer palette automatically.
+ * - A single brand blue is used sparingly: primary actions, focus, live state.
+ * - Surfaces are layered: a tinted window canvas + floating white panels.
+ */
+@theme {
+  --color-zinc-50: #f7f8fa;
+  --color-zinc-100: #f0f2f5;
+  --color-zinc-200: #e3e6eb;
+  --color-zinc-300: #cfd4db;
+  --color-zinc-400: #9ba2ad;
+  --color-zinc-500: #6c7380;
+  --color-zinc-600: #4f5663;
+  --color-zinc-700: #3a404b;
+  --color-zinc-800: #282d36;
+  --color-zinc-900: #1b1f26;
+  --color-zinc-950: #111418;
+
+  --color-brand-50: #f0f4ff;
+  --color-brand-100: #e2e9fe;
+  --color-brand-200: #c8d6fd;
+  --color-brand-300: #a1b9fb;
+  --color-brand-400: #7095f7;
+  --color-brand-500: #4a74f2;
+  --color-brand-600: #3459e6;
+  --color-brand-700: #2a47c9;
+  --color-brand-800: #263ea3;
+  --color-brand-900: #243881;
+
+  --color-canvas: #eef0f4;
+
+  --shadow-panel:
+    0 0 0 1px rgb(17 20 24 / 0.05), 0 1px 2px rgb(17 20 24 / 0.04),
+    0 6px 20px -8px rgb(17 20 24 / 0.08);
+  --shadow-card: 0 1px 2px rgb(17 20 24 / 0.04), 0 2px 8px -2px rgb(17 20 24 / 0.05);
+  --shadow-pop:
+    0 0 0 1px rgb(17 20 24 / 0.04), 0 4px 10px -4px rgb(17 20 24 / 0.08),
+    0 16px 40px -12px rgb(17 20 24 / 0.18);
+  --shadow-modal:
+    0 0 0 1px rgb(17 20 24 / 0.05), 0 24px 64px -16px rgb(17 20 24 / 0.28);
+  --shadow-composer:
+    0 1px 2px rgb(17 20 24 / 0.04), 0 8px 28px -10px rgb(17 20 24 / 0.12);
+  --shadow-glow: 0 0 0 4px rgb(74 116 242 / 0.12);
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
+    system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --animate-fade-in: fadeInUp 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-pop-in: popIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
 @layer base {
   html,
   body,
@@ -8,25 +63,107 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    background-color: #ffffff;
-    color: #18181b;
+    background-color: var(--color-canvas);
+    color: var(--color-zinc-900);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
-    font-family:
-      -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
-      "Inter", system-ui, sans-serif;
+    font-family: var(--font-sans);
+    font-feature-settings: "kern", "liga", "calt";
   }
 
   code,
   pre,
   kbd {
-    font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono);
   }
 
   ::selection {
-    background-color: #18181b;
-    color: #ffffff;
+    background-color: rgb(74 116 242 / 0.2);
+    color: inherit;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(74 116 242 / 0.55);
+    outline-offset: 1px;
+    border-radius: 6px;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+  }
+
+  input,
+  textarea,
+  select {
+    caret-color: var(--color-brand-600);
+  }
+}
+
+@layer components {
+  /* Floating white surface that sits on the tinted window canvas. */
+  .panel-surface {
+    background-color: #ffffff;
+    border-radius: 14px;
+    box-shadow: var(--shadow-panel);
+  }
+
+  /* Subtle brand gradient used for the logo mark and hero accents. */
+  .brand-gradient {
+    background-image: linear-gradient(135deg, #4a74f2 0%, #7c5cf5 52%, #22b8cf 100%);
+  }
+
+  .brand-gradient-text {
+    background-image: linear-gradient(100deg, #1b1f26 0%, #2f4fd8 62%, #7c5cf5 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* Shared form field style. */
+  .field {
+    border-radius: 10px;
+    border: 1px solid var(--color-zinc-200);
+    background-color: #ffffff;
+    transition:
+      border-color 0.15s ease,
+      box-shadow 0.15s ease;
+  }
+
+  .field:hover {
+    border-color: var(--color-zinc-300);
+  }
+
+  .field:focus,
+  .field:focus-within {
+    border-color: var(--color-brand-400);
+    box-shadow: var(--shadow-glow);
+    outline: none;
+  }
+
+  /* Keyboard hint chip. */
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 5px;
+    border: 1px solid var(--color-zinc-200);
+    background: var(--color-zinc-50);
+    padding: 0 4px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 16px;
+    color: var(--color-zinc-500);
   }
 }
 
@@ -41,11 +178,22 @@
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
@@ -62,8 +210,13 @@
   }
 }
 
-.animate-fade-in {
-  animation: fadeInUp 0.18s ease-out both;
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
 }
 
 .typing-dot {
@@ -78,9 +231,26 @@
   animation-delay: 0.32s;
 }
 
+/* Animated gradient text for "thinking / working" status labels. */
+.shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    var(--color-zinc-500) 0%,
+    var(--color-zinc-500) 35%,
+    var(--color-brand-500) 50%,
+    var(--color-zinc-500) 65%,
+    var(--color-zinc-500) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 2.4s linear infinite;
+}
+
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 
 ::-webkit-scrollbar-track {
@@ -88,10 +258,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(24, 24, 27, 0.1);
+  background: rgb(17 20 24 / 0.1);
   border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(24, 24, 27, 0.24);
+  background: rgb(17 20 24 / 0.22);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }

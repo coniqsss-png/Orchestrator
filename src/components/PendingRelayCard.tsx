@@ -55,16 +55,16 @@ export function PendingRelayCard({
   };
 
   return (
-    <div className="animate-fade-in overflow-hidden rounded-2xl border border-zinc-300 border-l-[3px] border-l-zinc-900 bg-white shadow-[0_4px_20px_rgba(0,0,0,0.05)]">
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 bg-[#fafafa] px-4 py-2.5 text-xs">
+    <div className="animate-fade-in overflow-hidden rounded-2xl border border-brand-200/70 bg-white shadow-composer ring-4 ring-brand-500/5">
+      <div className="flex items-center justify-between gap-2 border-b border-brand-100/70 bg-brand-50/60 px-4 py-2.5 text-xs">
         <div className="flex items-center gap-2 font-semibold text-zinc-900">
-          <ShieldAlert className="h-3.5 w-3.5 text-zinc-900" />
+          <ShieldAlert className="h-3.5 w-3.5 text-brand-600" />
           <span>交接确认 · 等待你放行</span>
         </div>
         <div className="flex items-center gap-1.5 font-mono text-[11px] text-zinc-500">
           <span>@{pending.fromHandle}</span>
-          <ArrowRight className="h-3 w-3 text-zinc-900" />
-          <span className="font-semibold text-zinc-950">
+          <ArrowRight className="h-3 w-3 text-brand-500" />
+          <span className="font-semibold text-brand-700">
             @{selectedModel?.handle ?? pending.toHandle}
           </span>
         </div>
@@ -72,7 +72,7 @@ export function PendingRelayCard({
 
       <div className="space-y-3 p-4 text-xs">
         {pending.note && (
-          <div className="rounded-xl border border-zinc-200/80 bg-[#fafafa] px-3 py-2 text-[12.5px] leading-relaxed text-zinc-700">
+          <div className="rounded-xl bg-zinc-50 px-3 py-2 text-[12.5px] leading-relaxed text-zinc-700 ring-1 ring-zinc-200/60 ring-inset">
             {pending.note}
           </div>
         )}
@@ -87,7 +87,7 @@ export function PendingRelayCard({
               const nextModel = catalog.find((item) => item.participantKey === nextKey);
               setEffort(nextModel?.reasoningEffort ?? nextModel?.supportedEfforts[0]);
             }}
-            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 font-mono text-[11.5px] font-medium text-zinc-900 focus:border-zinc-400 focus:outline-none"
+            className="field px-2.5 py-1 font-mono text-[11.5px] font-medium text-zinc-900"
           >
             {catalog.map((item) => (
               <option key={item.participantKey} value={item.participantKey}>
@@ -102,7 +102,7 @@ export function PendingRelayCard({
               <select
                 value={effort ?? supportedEfforts[0]}
                 onChange={(event) => setEffort(event.target.value as ReasoningEffort)}
-                className="rounded-lg border border-zinc-200 bg-white px-2 py-1 text-[11.5px] font-medium text-zinc-800 focus:border-zinc-400 focus:outline-none"
+                className="field px-2 py-1 text-[11.5px] font-medium text-zinc-800"
               >
                 {supportedEfforts.map((eff) => (
                   <option key={eff} value={eff}>
@@ -125,7 +125,7 @@ export function PendingRelayCard({
             }
           }}
           placeholder="可选：补充一句提醒给下一棒模型（留空直接按原交接内容放行）…"
-          className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+          className="field w-full px-3 py-2 text-xs text-zinc-900 placeholder:text-zinc-400"
         />
 
         <div className="flex items-center justify-end gap-2">
@@ -133,7 +133,7 @@ export function PendingRelayCard({
             type="button"
             disabled={submitting}
             onClick={() => void onCancel()}
-            className="inline-flex items-center gap-1 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
           >
             <X className="h-3.5 w-3.5" />
             <span>取消交接</span>
@@ -142,7 +142,7 @@ export function PendingRelayCard({
             type="button"
             disabled={submitting}
             onClick={() => void handleConfirm()}
-            className="inline-flex items-center gap-1 rounded-xl bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-zinc-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
           >
             <Check className="h-3.5 w-3.5" />
             <span>{submitting ? "正在唤醒…" : "确认放行"}</span>

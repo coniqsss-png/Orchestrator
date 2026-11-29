@@ -51,6 +51,46 @@ export function getAgentMonogram(agentId?: AgentId): string {
   return "AI";
 }
 
+/**
+ * Per-agent visual tone. Kept deliberately subtle: a soft gradient avatar plus a
+ * matching dot color, so multi-model conversations stay scannable without noise.
+ */
+export interface AgentTone {
+  /** Solid gradient avatar (white monogram on top). */
+  avatar: string;
+  /** Soft tinted chip (colored monogram on light tint). */
+  soft: string;
+  /** Small status / identity dot. */
+  dot: string;
+}
+
+const AGENT_TONES: Record<AgentId | "default", AgentTone> = {
+  "deepseek-harness": {
+    avatar: "bg-gradient-to-br from-[#6b8cff] to-[#3f5ef0] text-white",
+    soft: "bg-[#eef2ff] text-[#3f5ef0] ring-1 ring-inset ring-[#dfe6ff]",
+    dot: "bg-[#4d6bfe]",
+  },
+  zcode: {
+    avatar: "bg-gradient-to-br from-[#34d1bf] to-[#0f9f8f] text-white",
+    soft: "bg-[#e9faf7] text-[#0f8f81] ring-1 ring-inset ring-[#cdf3ec]",
+    dot: "bg-[#14b8a6]",
+  },
+  codex: {
+    avatar: "bg-gradient-to-br from-[#4a505c] to-[#1b1f26] text-white",
+    soft: "bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-200",
+    dot: "bg-zinc-700",
+  },
+  default: {
+    avatar: "brand-gradient text-white",
+    soft: "bg-brand-50 text-brand-700 ring-1 ring-inset ring-brand-100",
+    dot: "bg-brand-500",
+  },
+};
+
+export function getAgentTone(agentId?: AgentId): AgentTone {
+  return (agentId && AGENT_TONES[agentId]) || AGENT_TONES.default;
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

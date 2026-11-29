@@ -30,6 +30,7 @@ import {
   formatCompactTokens,
   formatDuration,
   getAgentMonogram,
+  getAgentTone,
 } from "../lib/utils";
 import { MarkdownBlock, renderTextWithMentions } from "./MarkdownBlock";
 
@@ -88,7 +89,7 @@ function ToolCallRow({ item }: { item: ToolCallItem }) {
         onClick={() => hasOutput && setExpanded((prev) => !prev)}
         className={cn(
           "flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left transition",
-          hasOutput ? "cursor-pointer hover:bg-zinc-100/80" : "cursor-default",
+          hasOutput ? "cursor-pointer hover:bg-zinc-100" : "cursor-default",
         )}
       >
         <Icon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
@@ -112,7 +113,7 @@ function ToolCallRow({ item }: { item: ToolCallItem }) {
       </button>
 
       {expanded && item.output && (
-        <pre className="mt-1.5 ml-6 max-h-44 overflow-auto rounded-lg border border-zinc-200/80 bg-[#fafafa] p-2.5 font-mono text-[11px] leading-relaxed text-zinc-600">
+        <pre className="mt-1.5 ml-6 max-h-44 overflow-auto rounded-lg border border-zinc-200/70 bg-zinc-50 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-600">
           {item.output}
         </pre>
       )}
@@ -177,15 +178,15 @@ export function MessageTurn({
     };
 
     return (
-      <div className="group animate-fade-in space-y-2">
+      <div className="group animate-fade-in flex flex-col items-end space-y-2 pl-[12%]">
         {turn.attachments && turn.attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             {turn.attachments.map((img) => (
               <button
                 key={img.id}
                 type="button"
                 onClick={() => img.previewDataUrl && setPreviewImage(img)}
-                className="overflow-hidden rounded-xl border border-zinc-200/90 bg-zinc-50 shadow-2xs transition hover:opacity-90"
+                className="overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50 shadow-card transition hover:opacity-90"
               >
                 {img.previewDataUrl ? (
                   <img
@@ -202,33 +203,33 @@ export function MessageTurn({
         )}
 
         {turn.content.trim().length > 0 && (
-          <div className="relative rounded-2xl border border-zinc-200/65 bg-[#f4f5f6] px-4 py-3 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
-            <div className="pr-7">
-              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user")}
-            </div>
+          <div className="flex max-w-full items-start gap-1.5">
             <button
               type="button"
               onClick={() => void handleCopyUser()}
               title="复制消息"
-              className="absolute top-2.5 right-2.5 rounded-lg p-1 text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-200/70 hover:text-zinc-900"
+              className="mt-1.5 shrink-0 rounded-lg p-1 text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-100 hover:text-zinc-900"
             >
               {copied ? (
-                <Check className="h-3.5 w-3.5 text-zinc-900" />
+                <Check className="h-3.5 w-3.5 text-brand-600" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
             </button>
+            <div className="min-w-0 rounded-[18px] rounded-br-md bg-zinc-100 px-4 py-2.5 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
+              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user")}
+            </div>
           </div>
         )}
 
         {previewImage?.previewDataUrl && (
           <div
             onClick={() => setPreviewImage(null)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-8 backdrop-blur-[2px]"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/40 p-8 backdrop-blur-sm"
           >
             <div
               onClick={(event) => event.stopPropagation()}
-              className="relative max-h-[88vh] max-w-[88vw] overflow-hidden rounded-2xl bg-white p-2 shadow-2xl"
+              className="animate-pop-in relative max-h-[88vh] max-w-[88vw] overflow-hidden rounded-2xl bg-white p-2 shadow-modal"
             >
               <button
                 type="button"
@@ -326,29 +327,27 @@ export function MessageTurn({
       <div className="flex min-w-0 items-center gap-2">
         <span
           className={cn(
-            "flex h-5 w-5 shrink-0 items-center justify-center rounded-md font-mono text-[9.5px] font-bold tracking-wider",
-            useRelayCard
-              ? "bg-zinc-900 text-white"
-              : "border border-zinc-200/90 bg-[#fafafa] text-zinc-700",
+            "flex h-6 w-6 shrink-0 items-center justify-center rounded-lg font-mono text-[9px] font-bold tracking-wide shadow-card",
+            getAgentTone(turn.agentId).avatar,
           )}
         >
           {monogram}
         </span>
-        <span className="inline-flex max-w-full items-center truncate rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11.5px] font-semibold tracking-tight text-white">
+        <span className="max-w-[14rem] shrink-0 truncate text-[13px] font-semibold tracking-tight text-zinc-900">
           {primaryBadge}
         </span>
         {turn.reasoningEffort && (
-          <span className="shrink-0 rounded-md border border-zinc-200/90 bg-[#fafafa] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600">
+          <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
             {REASONING_EFFORT_LABELS[turn.reasoningEffort].shortLabel}
           </span>
         )}
         {showSecondaryAgent && descriptor && (
-          <span className="shrink-0 text-[11.5px] font-medium text-zinc-400">
+          <span className="hidden shrink-0 text-[11.5px] font-medium text-zinc-400 @[600px]:inline">
             {descriptor.shortName}
           </span>
         )}
         {isRelayTurn && (
-          <span className="hidden shrink-0 rounded-full border border-zinc-200 bg-white px-2 py-0 text-[10.5px] font-medium text-zinc-500 sm:inline">
+          <span className="hidden shrink-0 rounded-full bg-brand-50 px-2 py-0 text-[10.5px] font-medium text-brand-700 @[600px]:inline">
             接力回复
           </span>
         )}
@@ -357,8 +356,8 @@ export function MessageTurn({
       <div className="flex shrink-0 items-center gap-2">
         {isRunning ? (
           <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
-            <Loader2 className="h-3 w-3 animate-spin text-zinc-900" />
-            <span>处理中</span>
+            <Loader2 className="h-3 w-3 animate-spin text-brand-500" />
+            <span className="shimmer-text">处理中</span>
             {durationText && (
               <span className="font-mono text-zinc-400 tabular-nums">{durationText}</span>
             )}
@@ -387,13 +386,13 @@ export function MessageTurn({
                 type="button"
                 onClick={() => setShowThinking((prev) => !prev)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
+                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition ring-inset",
                   showThinking
-                    ? "bg-zinc-100 text-zinc-900"
-                    : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                    ? "bg-brand-50/70 text-zinc-900 ring-brand-100"
+                    : "bg-white text-zinc-500 ring-zinc-200/80 hover:bg-zinc-50 hover:text-zinc-900",
                 )}
               >
-                <Sparkles className="h-3 w-3 text-zinc-400" />
+                <Sparkles className="h-3 w-3 text-brand-500" />
                 <span>思考过程</span>
                 <span className="font-mono text-[10.5px] text-zinc-400 tabular-nums">
                   {turn.thinking!.trim().length} 字
@@ -411,10 +410,10 @@ export function MessageTurn({
                 type="button"
                 onClick={() => setShowTools((prev) => !prev)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
+                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition ring-inset",
                   showTools
-                    ? "bg-zinc-100 text-zinc-900"
-                    : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                    ? "bg-zinc-100 text-zinc-900 ring-zinc-200"
+                    : "bg-white text-zinc-500 ring-zinc-200/80 hover:bg-zinc-50 hover:text-zinc-900",
                 )}
               >
                 <Terminal className="h-3 w-3 text-zinc-400" />
@@ -429,13 +428,13 @@ export function MessageTurn({
           </div>
 
           {showThinking && turn.thinking && (
-            <div className="max-h-60 overflow-y-auto border-l-2 border-zinc-200 pl-3.5 font-mono text-[12px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
+            <div className="max-h-60 overflow-y-auto rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-2 pr-3 pl-3.5 text-[12.5px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
               {turn.thinking.trim()}
             </div>
           )}
 
           {showTools && turn.toolCalls && turn.toolCalls.length > 0 && (
-            <div className="max-h-72 overflow-y-auto border-l-2 border-zinc-200 pl-2">
+            <div className="max-h-72 overflow-y-auto border-l-2 border-zinc-200/80 pl-2">
               {turn.toolCalls.map((item) => (
                 <ToolCallRow key={item.id} item={item} />
               ))}
@@ -449,9 +448,9 @@ export function MessageTurn({
       ) : isRunning ? (
         <div className="flex items-center gap-2.5 py-1 text-sm text-zinc-500">
           <div className="flex items-center gap-1">
-            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
-            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
-            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
           </div>
           <span>
             {isRelayTurn
@@ -462,7 +461,7 @@ export function MessageTurn({
       ) : null}
 
       {turn.error && (
-        <div className="mt-3 rounded-xl border border-zinc-300/90 bg-zinc-50 px-3.5 py-2.5 font-mono text-xs leading-relaxed text-zinc-700 whitespace-pre-wrap">
+        <div className="mt-3 rounded-xl border border-rose-200/70 bg-rose-50/70 px-3.5 py-2.5 font-mono text-xs leading-relaxed text-rose-700 whitespace-pre-wrap">
           {turn.error}
         </div>
       )}
@@ -470,16 +469,17 @@ export function MessageTurn({
       {/* Per-Turn Checkpoint Diff & One-Click Rollback */}
       {!isRunning && turn.checkpoint && turn.checkpoint.changedFiles > 0 && (
         <div className="mt-3 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-[#fafafa] px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/70 bg-zinc-50/70 px-3 py-2 text-xs">
             <button
               type="button"
               onClick={() => void handleToggleCheckpointDiff()}
               className="inline-flex items-center gap-1.5 font-medium text-zinc-700 transition hover:text-zinc-950"
             >
-              <FileDiff className="h-3.5 w-3.5 text-zinc-500" />
+              <FileDiff className="h-3.5 w-3.5 text-brand-500" />
               <span>本轮改动 {turn.checkpoint.changedFiles} 个文件</span>
-              <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-                +{turn.checkpoint.insertions} -{turn.checkpoint.deletions}
+              <span className="font-mono text-[11px] tabular-nums">
+                <span className="text-emerald-600">+{turn.checkpoint.insertions}</span>{" "}
+                <span className="text-rose-500">-{turn.checkpoint.deletions}</span>
               </span>
               {showCheckpointDiff ? (
                 <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
@@ -490,7 +490,7 @@ export function MessageTurn({
 
             <div className="flex items-center gap-1.5">
               {turn.checkpoint.rolledBackAt ? (
-                <span className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[11px] text-zinc-400">
+                <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-400">
                   已回滚
                 </span>
               ) : onRollbackCheckpoint ? (
@@ -501,7 +501,7 @@ export function MessageTurn({
                       type="button"
                       disabled={rollingBack}
                       onClick={() => void handleConfirmRollback()}
-                      className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50"
+                      className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
                     >
                       {rollingBack ? "回滚中…" : "确认回滚"}
                     </button>
@@ -518,7 +518,7 @@ export function MessageTurn({
                     type="button"
                     onClick={() => setConfirmingRollback(true)}
                     title="一键将工作区恢复到本轮模型修改之前的状态"
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition hover:border-zinc-400 hover:text-zinc-950"
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:text-zinc-950"
                   >
                     <Undo2 className="h-3 w-3" />
                     <span>回滚到此轮前</span>
@@ -529,8 +529,8 @@ export function MessageTurn({
           </div>
 
           {showCheckpointDiff && (
-            <div className="overflow-hidden rounded-xl border border-zinc-200/90 bg-white">
-              <div className="flex items-center justify-between border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1.5 text-[11px] text-zinc-500">
+            <div className="overflow-hidden rounded-xl border border-zinc-200/70 bg-white">
+              <div className="flex items-center justify-between border-b border-zinc-100 bg-zinc-50/70 px-3 py-1.5 text-[11px] text-zinc-500">
                 <span className="font-mono">Checkpoint Diff</span>
                 {onQuoteText && checkpointDiffText && (
                   <button
@@ -553,11 +553,11 @@ export function MessageTurn({
                   checkpointDiffText.split(/\r?\n/).map((line, idx) => {
                     let cls = "border-l-2 border-l-transparent text-zinc-600";
                     if (line.startsWith("+") && !line.startsWith("+++")) {
-                      cls = "border-l-2 border-l-zinc-900 bg-zinc-100/90 font-medium text-zinc-950";
+                      cls = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
                     } else if (line.startsWith("-") && !line.startsWith("---")) {
-                      cls = "border-l-2 border-l-zinc-300 bg-zinc-50 text-zinc-400";
+                      cls = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
                     } else if (line.startsWith("@@") || line.startsWith("diff --git")) {
-                      cls = "border-l-2 border-l-zinc-400 bg-zinc-100/60 font-medium text-zinc-600";
+                      cls = "border-l-2 border-l-brand-300 bg-brand-50/60 font-medium text-brand-700";
                     }
                     return (
                       <div key={idx} className={cn("px-2.5 whitespace-pre", cls)}>
@@ -584,7 +584,7 @@ export function MessageTurn({
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
               >
                 {copied ? (
-                  <Check className="h-3 w-3 text-zinc-900" />
+                  <Check className="h-3 w-3 text-brand-600" />
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
@@ -607,7 +607,7 @@ export function MessageTurn({
               <button
                 type="button"
                 onClick={() => onAdoptParallel(mentionHandle)}
-                className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-zinc-700"
+                className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700"
               >
                 <Check className="h-3 w-3" />
                 <span>采纳此方案</span>
@@ -632,26 +632,24 @@ export function MessageTurn({
     <div className="animate-fade-in">
       {isRelayTurn && turn.triggeredByHandle && (
         <div className="my-3 flex flex-col items-center">
-          <div className="h-2.5 w-px bg-zinc-200" />
           <div className="flex w-full items-center gap-3">
-            <div className="h-px flex-1 bg-zinc-200/80" />
-            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-300/90 bg-white px-3.5 py-1 text-[11.5px] font-medium text-zinc-700 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+            <div className="h-px flex-1 bg-gradient-to-r from-transparent to-zinc-200" />
+            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200/80 bg-white py-1 pr-1.5 pl-3 text-[11.5px] font-medium text-zinc-700 shadow-card">
               <span className="font-mono text-zinc-500">@{turn.triggeredByHandle}</span>
-              <ArrowRight className="h-3.5 w-3.5 text-zinc-900" />
-              <span className="font-mono font-semibold text-zinc-950">{primaryBadge}</span>
-              <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">
+              <ArrowRight className="h-3.5 w-3.5 text-brand-500" />
+              <span className="font-mono font-semibold text-zinc-900">{primaryBadge}</span>
+              <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-medium text-brand-700">
                 自动接力
               </span>
             </div>
-            <div className="h-px flex-1 bg-zinc-200/80" />
+            <div className="h-px flex-1 bg-gradient-to-l from-transparent to-zinc-200" />
           </div>
-          <div className="h-2.5 w-px bg-zinc-200" />
         </div>
       )}
 
       {useRelayCard ? (
-        <article className="group/turn overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_2px_10px_rgba(0,0,0,0.035)]">
-          <div className="border-b border-zinc-200/75 bg-[#fafafa] px-4 py-2.5">
+        <article className="group/turn overflow-hidden rounded-2xl border border-zinc-200/70 bg-white shadow-card">
+          <div className="border-b border-zinc-100 bg-zinc-50/60 px-4 py-2.5">
             {speakerHeader}
           </div>
           <div className="px-5 py-4">{traceAndBody}</div>

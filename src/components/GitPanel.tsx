@@ -23,6 +23,14 @@ import {
 } from "../../shared/types";
 import { cn } from "../lib/utils";
 
+/** Small semantic tint for a git status code (presentation only). */
+function statusCodeClass(code: string): string {
+  if (code.includes("D")) return "bg-rose-50 text-rose-600";
+  if (code.includes("U") || code.includes("A") || code.includes("?")) return "bg-emerald-50 text-emerald-600";
+  if (code.includes("M") || code.includes("R")) return "bg-amber-50 text-amber-600";
+  return "bg-zinc-100 text-zinc-600";
+}
+
 interface GitPanelProps {
   workspace: Workspace;
   thread: Thread;
@@ -153,9 +161,9 @@ export function GitPanel({
   const hasStagedFiles = Boolean(status?.files.some((file) => file.staged));
 
   const body = (
-    <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+    <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
       {!embedded && (
-        <div className="rounded-xl border border-zinc-200/90 bg-white p-3">
+        <div className="rounded-xl border border-zinc-200/80 bg-white p-3 shadow-card">
           <div className="mb-2 text-[11px] font-medium text-zinc-400">独立会话上下文</div>
           <div className="space-y-1.5">
             {thread.memberSessionIds && Object.keys(thread.memberSessionIds).length > 0
@@ -182,7 +190,7 @@ export function GitPanel({
                           type="button"
                           onClick={() => void onClearSession(agentPart, participantKey)}
                           title="重置此模型上下文"
-                          className="rounded p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                         >
                           <RotateCcw className="h-3 w-3" />
                         </button>
@@ -205,7 +213,7 @@ export function GitPanel({
                             type="button"
                             onClick={() => void onClearSession(agentId)}
                             title="重置上下文"
-                            className="rounded p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                            className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                           >
                             <RotateCcw className="h-3 w-3" />
                           </button>
@@ -221,15 +229,15 @@ export function GitPanel({
       )}
 
       {thread.worktreeBranch && (
-        <div className="rounded-xl border border-zinc-300/90 bg-white p-3">
+        <div className="rounded-xl border border-brand-100 bg-brand-50/40 p-3 shadow-card">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
-              <GitMerge className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
-              <span className="truncate font-mono text-xs font-semibold text-zinc-950">
+              <GitMerge className="h-3.5 w-3.5 shrink-0 text-brand-600" />
+              <span className="truncate font-mono text-xs font-semibold text-zinc-900">
                 Worktree: {thread.worktreeBranch}
               </span>
             </div>
-            <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600">
+            <span className="shrink-0 rounded-full bg-brand-100/70 px-2 py-0.5 text-[10px] font-medium text-brand-700">
               隔离分支
             </span>
           </div>
@@ -249,7 +257,7 @@ export function GitPanel({
                     setWorktreeBusy(false);
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-700 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
               >
                 <GitMerge className="h-3 w-3" />
                 <span>合并回主分支</span>
@@ -267,7 +275,7 @@ export function GitPanel({
                     setWorktreeBusy(false);
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 transition hover:border-zinc-400 hover:text-zinc-950 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
               >
                 <Trash2 className="h-3 w-3" />
                 <span>清理 Worktree</span>
@@ -278,12 +286,12 @@ export function GitPanel({
       )}
 
       {!status || !status.isGitRepo ? (
-        <div className="rounded-xl border border-zinc-200/90 bg-white p-4 text-xs text-zinc-500">
+        <div className="rounded-xl border border-zinc-200/80 bg-white p-4 text-xs text-zinc-500 shadow-card">
           当前目录不是 Git 仓库。
         </div>
       ) : (
         <>
-          <div className="rounded-xl border border-zinc-200/90 bg-white p-3">
+          <div className="rounded-xl border border-zinc-200/80 bg-white p-3 shadow-card">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <GitBranch className="h-3.5 w-3.5 text-zinc-500" />
@@ -296,7 +304,7 @@ export function GitPanel({
                     type="button"
                     onClick={() => void loadStatus()}
                     title="刷新 Git 状态"
-                    className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                    className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
                   </button>
@@ -317,7 +325,7 @@ export function GitPanel({
                 <button
                   type="button"
                   onClick={() => void handleStageAll()}
-                  className="text-[11px] font-medium text-zinc-600 transition hover:text-zinc-950"
+                  className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-600 transition hover:bg-brand-50 hover:text-brand-700"
                 >
                   全部暂存
                 </button>
@@ -325,7 +333,7 @@ export function GitPanel({
             </div>
 
             {status.files.length === 0 ? (
-              <div className="rounded-xl border border-zinc-200/80 bg-white px-3.5 py-3 text-xs text-zinc-400">
+              <div className="rounded-xl border border-dashed border-zinc-200 bg-white/70 px-3.5 py-3 text-xs text-zinc-400">
                 工作区干净，暂无未提交改动。
               </div>
             ) : (
@@ -337,17 +345,24 @@ export function GitPanel({
                       key={file.path}
                       onClick={() => void handleSelectFile(file)}
                       className={cn(
-                        "flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-xs transition",
+                        "flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition",
                         selected
-                          ? "border-zinc-900 bg-white text-zinc-950 shadow-2xs"
-                          : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                          ? "border-brand-200 bg-brand-50/70 text-zinc-900 shadow-card"
+                          : "border-zinc-200/70 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50/60 hover:text-zinc-900",
                       )}
                     >
                       <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" title={file.path}>
                         {file.path}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
-                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-600">
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold",
+                            statusCodeClass(
+                              file.untracked ? "U" : `${file.indexStatus}${file.worktreeStatus}`.trim(),
+                            ),
+                          )}
+                        >
                           {file.untracked ? "U" : `${file.indexStatus}${file.worktreeStatus}`.trim()}
                         </span>
                         <button
@@ -357,7 +372,7 @@ export function GitPanel({
                             void handleToggleStage(file);
                           }}
                           title={file.staged && !file.unstaged ? "取消暂存" : "暂存"}
-                          className="rounded p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                         >
                           {file.staged && !file.unstaged ? (
                             <Minus className="h-3.5 w-3.5" />
@@ -374,8 +389,8 @@ export function GitPanel({
           </div>
 
           {selectedFile && (
-            <div className="overflow-hidden rounded-xl border border-zinc-200/90 bg-white">
-              <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1.5 text-[11px] text-zinc-700">
+            <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white shadow-card">
+              <div className="flex items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-1.5 text-[11px] text-zinc-700">
                 <span className="min-w-0 truncate font-mono">{selectedFile.path}</span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {onQuoteDiff && diffText && (
@@ -383,7 +398,7 @@ export function GitPanel({
                       type="button"
                       onClick={handleQuoteCurrentDiff}
                       title="点击或 Shift+点击选中 Diff 行，发送到输入框提问"
-                      className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-white transition hover:bg-zinc-700"
+                      className="inline-flex items-center gap-1 rounded-md bg-brand-50 px-2 py-0.5 text-[10.5px] font-medium text-brand-700 ring-1 ring-inset ring-brand-100 transition hover:bg-brand-100"
                     >
                       <Sparkles className="h-2.5 w-2.5" />
                       <span>
@@ -407,13 +422,12 @@ export function GitPanel({
                       index <= selectedRange.end;
                     let styleClass = "border-l-2 border-l-transparent text-zinc-600";
                     if (line.startsWith("+") && !line.startsWith("+++")) {
-                      styleClass =
-                        "border-l-2 border-l-zinc-900 bg-zinc-100/90 font-medium text-zinc-950";
+                      styleClass = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
                     } else if (line.startsWith("-") && !line.startsWith("---")) {
-                      styleClass = "border-l-2 border-l-zinc-300 bg-zinc-50 text-zinc-400";
+                      styleClass = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
                     } else if (line.startsWith("@@")) {
                       styleClass =
-                        "border-l-2 border-l-zinc-400 bg-zinc-100/60 font-medium text-zinc-500";
+                        "border-l-2 border-l-brand-200 bg-brand-50/60 font-medium text-brand-700";
                     }
                     return (
                       <div
@@ -421,8 +435,9 @@ export function GitPanel({
                         onClick={(event) => handleLineClick(index, event.shiftKey)}
                         className={cn(
                           "cursor-pointer px-2.5 font-mono text-[11px] leading-[1.6] whitespace-pre transition select-none",
-                          styleClass,
-                          isSelected && "bg-zinc-900 text-white border-l-zinc-950",
+                          isSelected
+                            ? "border-l-2 border-l-brand-500 bg-brand-100/80 text-brand-900"
+                            : styleClass,
                         )}
                       >
                         {line || " "}
@@ -436,13 +451,13 @@ export function GitPanel({
             </div>
           )}
 
-          <div className="space-y-2 rounded-xl border border-zinc-200/90 bg-white p-3">
+          <div className="space-y-2 rounded-xl border border-zinc-200/80 bg-white p-3 shadow-card">
             <input
               type="text"
               value={commitMessage}
               onChange={(event) => setCommitMessage(event.target.value)}
               placeholder="输入提交信息…"
-              className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+              className="field w-full px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400"
             />
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-[11px] text-zinc-500">{commitFeedback ?? ""}</span>
@@ -450,7 +465,7 @@ export function GitPanel({
                 type="button"
                 disabled={!hasStagedFiles || !commitMessage.trim()}
                 onClick={() => void handleCommit()}
-                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400"
+                className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
               >
                 <Check className="h-3.5 w-3.5" />
                 <span>提交</span>
@@ -463,12 +478,12 @@ export function GitPanel({
   );
 
   if (embedded) {
-    return <div className="flex min-h-0 flex-1 flex-col bg-[#fafafa]">{body}</div>;
+    return <div className="flex min-h-0 flex-1 flex-col bg-zinc-50/60">{body}</div>;
   }
 
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col border-l border-zinc-200/80 bg-[#fafafa]">
-      <div className="flex h-11 items-center justify-between border-b border-zinc-200/80 px-3.5">
+    <aside className="flex h-full w-88 shrink-0 flex-col overflow-hidden rounded-[14px] bg-zinc-50/60 shadow-panel">
+      <div className="flex h-11 items-center justify-between border-b border-zinc-100 bg-white px-3.5">
         <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-700">
           <GitBranch className="h-3.5 w-3.5 text-zinc-500" />
           <span>工作区与 Git</span>
@@ -478,7 +493,7 @@ export function GitPanel({
             type="button"
             onClick={() => void api?.openInFinder(workspace.path)}
             title="在访达中打开"
-            className="rounded-md p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
             <FolderOpen className="h-3.5 w-3.5" />
           </button>
@@ -486,7 +501,7 @@ export function GitPanel({
             type="button"
             onClick={() => void api?.openInTerminal(workspace.path)}
             title="在终端中打开"
-            className="rounded-md p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
             <Terminal className="h-3.5 w-3.5" />
           </button>
@@ -494,7 +509,7 @@ export function GitPanel({
             type="button"
             onClick={() => void loadStatus()}
             title="刷新"
-            className="rounded-md p-1.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
           </button>

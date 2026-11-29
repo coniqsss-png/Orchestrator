@@ -2,16 +2,17 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Notification, shell, webContents } from "electron";
-import type {
-  AgentConfig,
-  AgentId,
-  AppPreferences,
-  AppStateSnapshot,
-  ReasoningEffort,
-  SendMessageInput,
-  SlashCommand,
-  StreamEvent,
-  Thread,
+import {
+  AGENT_ORDER,
+  type AgentConfig,
+  type AgentId,
+  type AppPreferences,
+  type AppStateSnapshot,
+  type ReasoningEffort,
+  type SendMessageInput,
+  type SlashCommand,
+  type StreamEvent,
+  type Thread,
 } from "../shared/types";
 import { AgentOrchestrator } from "./agents/registry";
 import { AttachmentStore } from "./attachments/AttachmentStore";
@@ -97,10 +98,10 @@ function createMainWindow(): BrowserWindow {
     height: 880,
     minWidth: 960,
     minHeight: 620,
-    backgroundColor: "#ffffff",
+    backgroundColor: "#eef0f4",
     title: "Orchestrator",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: process.platform === "darwin" ? { x: 15, y: 15 } : undefined,
+    trafficLightPosition: process.platform === "darwin" ? { x: 18, y: 23 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -216,9 +217,7 @@ function registerIpcHandlers(): void {
       const detections = orchestrator.getDetections();
       const chosenAgent =
         agentId ??
-        (["deepseek-harness", "zcode", "codex"] as AgentId[]).find(
-          (id) => detections[id].status === "ready",
-        ) ??
+        AGENT_ORDER.find((id) => detections[id].status === "ready") ??
         "deepseek-harness";
       const thread = store.createThread(workspaceId, chosenAgent);
       return { state: buildStateSnapshot(), thread };
@@ -238,9 +237,7 @@ function registerIpcHandlers(): void {
       }
       const detections = orchestrator.getDetections();
       const chosenAgent =
-        (["deepseek-harness", "zcode", "codex"] as AgentId[]).find(
-          (id) => detections[id].status === "ready",
-        ) ?? "deepseek-harness";
+        AGENT_ORDER.find((id) => detections[id].status === "ready") ?? "deepseek-harness";
       const thread = store.createThread(workspaceId, chosenAgent, {
         path: created.worktreePath,
         branch: created.branch,

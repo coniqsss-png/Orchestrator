@@ -10,7 +10,7 @@ import {
   type ReasoningEffort,
   type Thread,
 } from "../../shared/types";
-import { cn, formatCompactTokens } from "../lib/utils";
+import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "../lib/utils";
 
 interface ModelPickerProps {
   thread: Thread;
@@ -146,10 +146,13 @@ export function ModelPicker({
             return next;
           });
         }}
-        className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition hover:bg-zinc-100 disabled:opacity-50"
+        className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs whitespace-nowrap transition hover:bg-zinc-100 disabled:opacity-50 disabled:hover:bg-transparent"
       >
-        <span className="text-zinc-400">{activeAgentDescriptor.shortName}</span>
-        <span className="text-zinc-300">/</span>
+        <span
+          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", getAgentTone(thread.agentId).dot)}
+        />
+        <span className="hidden text-zinc-500 @[720px]:inline">{activeAgentDescriptor.shortName}</span>
+        <span className="hidden text-zinc-300 @[720px]:inline">/</span>
         <span className="font-medium text-zinc-800">{activeOption.name}</span>
         {activeEffort && (
           <span className="text-zinc-400">
@@ -160,11 +163,11 @@ export function ModelPicker({
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 z-40 mb-2 flex items-end">
+        <div className="absolute bottom-full left-0 z-40 mb-2 flex animate-pop-in items-end">
           {/* Level 1: Agents */}
-          <div className="w-56 rounded-2xl border border-zinc-200/90 bg-white shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
-            <div className="px-3.5 pt-3 pb-1.5 text-[11.5px] font-medium text-zinc-400">智能体</div>
-            <div className="space-y-0.5 px-1.5 pb-1.5">
+          <div className="w-56 rounded-xl border border-zinc-200/70 bg-white shadow-pop">
+            <div className="px-3.5 pt-2.5 pb-1.5 text-[11.5px] font-medium text-zinc-400">智能体</div>
+            <div className="space-y-0.5 px-1 pb-1">
               {AGENT_ORDER.map((agentId) => {
                 const desc = AGENT_DESCRIPTORS[agentId];
                 const det = detections[agentId];
@@ -186,22 +189,34 @@ export function ModelPicker({
                       setHoveredModelKey(null);
                     }}
                     className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                      isFocused ? "bg-zinc-100/90" : "hover:bg-zinc-100/70",
+                      "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                      isFocused ? "bg-zinc-100" : "hover:bg-zinc-100",
                       !ready && "opacity-50",
                     )}
                   >
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] font-medium text-zinc-900">
-                        {desc.name}
-                      </div>
-                      <div className="text-[11px] text-zinc-400">
-                        {ready ? `${modelsCount} 个模型` : "未就绪"}
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={cn(
+                          "flex h-6 w-6 shrink-0 items-center justify-center rounded-md font-mono text-[9.5px] font-bold",
+                          ready
+                            ? cn(getAgentTone(agentId).avatar, "shadow-card")
+                            : "border border-zinc-200 bg-zinc-50 text-zinc-400",
+                        )}
+                      >
+                        {getAgentMonogram(agentId)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-medium text-zinc-900">
+                          {desc.name}
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          {ready ? `${modelsCount} 个模型` : "未就绪"}
+                        </div>
                       </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1 text-zinc-400">
-                      {isCurrentAgent && <Check className="h-3.5 w-3.5 text-zinc-900" />}
+                      {isCurrentAgent && <Check className="h-3.5 w-3.5 text-brand-600" />}
                       <ChevronRight className="h-3.5 w-3.5" />
                     </div>
                   </button>
@@ -209,14 +224,14 @@ export function ModelPicker({
               })}
             </div>
 
-            <div className="border-t border-zinc-100 p-1.5">
+            <div className="border-t border-zinc-100 p-1">
               <button
                 type="button"
                 onClick={() => {
                   setOpen(false);
                   onOpenSettings();
                 }}
-                className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs text-zinc-600 transition hover:bg-zinc-100/80 hover:text-zinc-900"
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900"
               >
                 <span className="inline-flex items-center gap-2">
                   <Settings className="h-3.5 w-3.5 text-zinc-400" />
@@ -229,13 +244,13 @@ export function ModelPicker({
 
           {/* Level 2: Models inside focused Agent */}
           <div className="pl-1.5">
-            <div className="w-72 rounded-2xl border border-zinc-200/90 bg-white shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
-              <div className="flex items-center justify-between px-3.5 pt-3 pb-1.5 text-[11.5px] font-medium text-zinc-400">
+            <div className="w-72 rounded-xl border border-zinc-200/70 bg-white shadow-pop">
+              <div className="flex items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11.5px] font-medium text-zinc-400">
                 <span>{AGENT_DESCRIPTORS[focusedAgent].name}</span>
                 <span>{agentModels.length} 个模型</span>
               </div>
 
-              <div className="max-h-80 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
+              <div className="max-h-80 space-y-0.5 overflow-y-auto px-1 pb-1">
                 {agentModels.map((item) => {
                   const key = modelKey(item);
                   const isSelected =
@@ -254,8 +269,12 @@ export function ModelPicker({
                       }
                       onClick={() => void handleChooseModel(item)}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                        isHovered || isSelected ? "bg-zinc-100/90" : "hover:bg-zinc-100/70",
+                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                        isSelected
+                          ? "bg-brand-50/70"
+                          : isHovered
+                            ? "bg-zinc-100"
+                            : "hover:bg-zinc-100",
                       )}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -268,7 +287,7 @@ export function ModelPicker({
                           </span>
                         )}
                         {item.badge && (
-                          <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                          <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500">
                             {item.badge}
                           </span>
                         )}
@@ -285,7 +304,7 @@ export function ModelPicker({
                             {formatCompactTokens(item.contextWindow)}
                           </span>
                         )}
-                        {isSelected && <Check className="h-3.5 w-3.5 text-zinc-900" />}
+                        {isSelected && <Check className="h-3.5 w-3.5 text-brand-600" />}
                         {item.supportedEfforts.length > 0 && (
                           <ChevronRight className="h-3.5 w-3.5" />
                         )}
@@ -300,7 +319,7 @@ export function ModelPicker({
           {/* Level 3: Thinking Effort for hovered model */}
           {hoveredModel && hoveredModel.supportedEfforts.length > 0 && (
             <div className="pl-1.5">
-              <div className="w-52 rounded-2xl border border-zinc-200/90 bg-white p-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
+              <div className="w-52 animate-pop-in rounded-xl border border-zinc-200/70 bg-white p-1 shadow-pop">
                 <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] font-medium text-zinc-400">
                   思考强度
                 </div>
@@ -318,15 +337,15 @@ export function ModelPicker({
                         type="button"
                         onClick={() => void handleChooseModel(hoveredModel, effort)}
                         className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                          isActiveEffort ? "bg-zinc-100/90" : "hover:bg-zinc-100/75",
+                          "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                          isActiveEffort ? "bg-brand-50/70" : "hover:bg-zinc-100",
                         )}
                       >
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-zinc-900">{meta.label}</div>
                           <div className="text-[11px] text-zinc-400">{meta.description}</div>
                         </div>
-                        {isActiveEffort && <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />}
+                        {isActiveEffort && <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />}
                       </button>
                     );
                   })}

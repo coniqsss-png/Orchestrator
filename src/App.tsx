@@ -8,6 +8,7 @@ import {
   FolderPlus,
   GitBranch,
   Globe,
+  Info,
   Layers,
   MessageSquarePlus,
   PanelLeft,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  X,
 } from "lucide-react";
 import { buildMentionCatalog, makeParticipantKey } from "../shared/catalog";
 import {
@@ -45,7 +47,7 @@ import { MessageTurn } from "./components/MessageTurn";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
-import { cn, formatCompactTokens, getAgentMonogram } from "./lib/utils";
+import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "./lib/utils";
 
 const TERMINAL_BUFFER_MAX = 80_000;
 
@@ -442,7 +444,7 @@ export function App() {
 
   if (!api) {
     return (
-      <div className="flex h-full items-center justify-center bg-white p-8 text-center">
+      <div className="flex h-full items-center justify-center bg-canvas p-8 text-center">
         <div className="max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm">
           <h1 className="text-base font-semibold text-zinc-900">请在 Electron 桌面端运行 Orchestrator</h1>
           <p className="mt-2 text-xs leading-relaxed text-zinc-500">
@@ -455,7 +457,7 @@ export function App() {
 
   if (!state) {
     return (
-      <div className="flex h-full items-center justify-center bg-white text-xs text-zinc-400">
+      <div className="flex h-full items-center justify-center bg-canvas text-xs text-zinc-400">
         正在初始化工作台…
       </div>
     );
@@ -724,7 +726,7 @@ export function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-white text-zinc-900">
+    <div className="flex h-full w-full overflow-hidden bg-canvas text-zinc-900">
       {/* Pane 1: Collapsible Antigravity Left Sidebar */}
       {sidebarOpen && (
         <Sidebar
@@ -747,14 +749,19 @@ export function App() {
         />
       )}
 
-      {/* Pane 2: Center Antigravity Agent Conversation Column */}
-      <main className="relative flex min-w-0 flex-1 flex-col bg-white">
+      {/* Pane 2: Center Antigravity Agent Conversation Column (floating panel on canvas) */}
+      <main
+        className={cn(
+          "@container relative my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel",
+          !sidebarOpen && "ml-2",
+        )}
+      >
         {activeThread && activeWorkspace ? (
           <>
             {/* Unified h-11 Minimal Top Bar */}
             <header
               className={cn(
-                "drag-region flex h-11 shrink-0 items-center justify-between gap-3 border-b border-zinc-200/75 bg-white/95 pr-3.5 backdrop-blur-md",
+                "drag-region flex h-11 shrink-0 items-center justify-between gap-3 border-b border-zinc-100 bg-white/90 pr-2.5 backdrop-blur-md",
                 sidebarOpen ? "pl-4" : "pl-[76px]",
               )}
             >
@@ -790,7 +797,7 @@ export function App() {
                       if (event.key === "Enter") commitHeaderTitle();
                       if (event.key === "Escape") setEditingHeaderTitle(false);
                     }}
-                    className="w-64 rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-[13px] font-medium text-zinc-900 focus:border-zinc-500 focus:outline-none"
+                    className="field w-64 px-2 py-0.5 text-[13px] font-medium text-zinc-900"
                   />
                 ) : (
                   <button
@@ -811,15 +818,15 @@ export function App() {
                     type="button"
                     onClick={() => openOrToggleWorkbenchTab("changes")}
                     title={`Git Worktree 隔离分支：${activeThread.worktreeBranch}`}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-zinc-300 bg-[#fafafa] px-2 py-0.5 font-mono text-[10.5px] font-medium text-zinc-800 transition hover:border-zinc-500"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-violet-700 ring-1 ring-violet-100 transition ring-inset hover:ring-violet-200"
                   >
-                    <GitBranch className="h-3 w-3 text-zinc-600" />
+                    <GitBranch className="h-3 w-3 text-violet-500" />
                     <span className="max-w-28 truncate">{activeThread.worktreeBranch}</span>
                   </button>
                 )}
 
                 {participantHandles.length > 0 && (
-                  <div className="ml-1 hidden items-center gap-1 xl:flex">
+                  <div className="ml-1 hidden items-center gap-1 @[920px]:flex">
                     {participantHandles.slice(0, 3).map((item) => (
                       <button
                         key={item.handle}
@@ -827,16 +834,16 @@ export function App() {
                         onClick={() => dispatchMentionInsert(item.handle)}
                         title={`点击在输入框插入 @${item.handle}`}
                         className={cn(
-                          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10.5px] transition",
+                          "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10.5px] ring-1 transition ring-inset",
                           item.running
-                            ? "border-zinc-900 bg-zinc-900 text-white"
-                            : "border-zinc-200/90 bg-white text-zinc-500 hover:border-zinc-400 hover:text-zinc-950",
+                            ? "bg-brand-50 text-brand-700 ring-brand-100"
+                            : "bg-white text-zinc-500 ring-zinc-200 hover:text-zinc-900 hover:ring-zinc-300",
                         )}
                       >
                         <span
                           className={cn(
                             "h-1.5 w-1.5 rounded-full",
-                            item.running ? "animate-pulse bg-white" : "bg-zinc-300",
+                            item.running ? "animate-pulse bg-brand-500" : getAgentTone(item.agentId).dot,
                           )}
                         />
                         <span className="max-w-32 truncate">@{item.handle}</span>
@@ -847,81 +854,62 @@ export function App() {
               </div>
 
               {/* Right Workbench Controls */}
-              <div className="no-drag flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => openOrToggleWorkbenchTab("preview")}
-                  title="内置浏览器与编译预览 (⌘⇧P)"
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
-                    workbenchOpen && workbenchTab === "preview"
-                      ? "bg-zinc-900 text-white"
-                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950",
-                  )}
-                >
-                  {previewRunning && (
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 animate-pulse rounded-full",
-                        workbenchOpen && workbenchTab === "preview" ? "bg-white" : "bg-zinc-900",
-                      )}
-                    />
-                  )}
-                  <Globe className="h-3.5 w-3.5" />
-                  <span>预览</span>
-                </button>
+              <div className="no-drag flex shrink-0 items-center gap-1.5">
+                <div className="flex items-center gap-0.5 rounded-[10px] bg-zinc-100/80 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => openOrToggleWorkbenchTab("preview")}
+                    title="内置浏览器与编译预览 (⌘⇧P)"
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
+                      workbenchOpen && workbenchTab === "preview"
+                        ? "bg-white text-zinc-900 shadow-card"
+                        : "text-zinc-500 hover:text-zinc-900",
+                    )}
+                  >
+                    {previewRunning && (
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    )}
+                    <Globe className="h-3.5 w-3.5" />
+                    <span className="hidden @[560px]:inline">预览</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => openOrToggleWorkbenchTab("changes")}
-                  title="代码变更与 Git Diff (⌘⇧G)"
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
-                    workbenchOpen && workbenchTab === "changes"
-                      ? "bg-zinc-900 text-white"
-                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950",
-                  )}
-                >
-                  <GitBranch className="h-3.5 w-3.5" />
-                  <span>变更</span>
-                  {gitChangeCount > 0 && (
-                    <span
-                      className={cn(
-                        "rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums",
-                        workbenchOpen && workbenchTab === "changes"
-                          ? "bg-white/20 text-white"
-                          : "bg-zinc-200 text-zinc-800",
-                      )}
-                    >
-                      {gitChangeCount}
-                    </span>
-                  )}
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => openOrToggleWorkbenchTab("changes")}
+                    title="代码变更与 Git Diff (⌘⇧G)"
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
+                      workbenchOpen && workbenchTab === "changes"
+                        ? "bg-white text-zinc-900 shadow-card"
+                        : "text-zinc-500 hover:text-zinc-900",
+                    )}
+                  >
+                    <GitBranch className="h-3.5 w-3.5" />
+                    <span className="hidden @[560px]:inline">变更</span>
+                    {gitChangeCount > 0 && (
+                      <span className="min-w-4 rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] leading-4 font-semibold text-white tabular-nums">
+                        {gitChangeCount}
+                      </span>
+                    )}
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => openOrToggleWorkbenchTab("terminal")}
-                  title="内置交互终端 (⌘⇧T)"
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
-                    workbenchOpen && workbenchTab === "terminal"
-                      ? "bg-zinc-900 text-white"
-                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950",
-                  )}
-                >
-                  {terminalRunning && (
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 rounded-full",
-                        workbenchOpen && workbenchTab === "terminal" ? "bg-white" : "bg-zinc-900",
-                      )}
-                    />
-                  )}
-                  <Terminal className="h-3.5 w-3.5" />
-                  <span>终端</span>
-                </button>
-
-                <span className="mx-0.5 h-3.5 w-px bg-zinc-200" />
+                  <button
+                    type="button"
+                    onClick={() => openOrToggleWorkbenchTab("terminal")}
+                    title="内置交互终端 (⌘⇧T)"
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
+                      workbenchOpen && workbenchTab === "terminal"
+                        ? "bg-white text-zinc-900 shadow-card"
+                        : "text-zinc-500 hover:text-zinc-900",
+                    )}
+                  >
+                    {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
+                    <Terminal className="h-3.5 w-3.5" />
+                    <span className="hidden @[560px]:inline">终端</span>
+                  </button>
+                </div>
 
                 <button
                   type="button"
@@ -930,8 +918,8 @@ export function App() {
                   className={cn(
                     "rounded-lg p-1.5 transition",
                     workbenchOpen
-                      ? "bg-zinc-100 text-zinc-950"
-                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950",
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
                   )}
                 >
                   <PanelRight className="h-4 w-4" />
@@ -941,7 +929,7 @@ export function App() {
                   type="button"
                   onClick={() => setShowSettings(true)}
                   title="智能体设置 (⌘,)"
-                  className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
+                  className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
                 >
                   <Settings className="h-4 w-4" />
                 </button>
@@ -949,14 +937,18 @@ export function App() {
             </header>
 
             {bannerMessage && (
-              <div className="flex items-center justify-between border-b border-zinc-200 bg-[#fafafa] px-5 py-2 text-xs text-zinc-700">
-                <span>{bannerMessage}</span>
+              <div className="animate-fade-in mx-auto mt-3 flex w-[calc(100%-2.5rem)] max-w-[760px] items-center justify-between gap-3 rounded-xl border border-brand-100 bg-brand-50/60 px-3.5 py-2 text-xs text-zinc-700">
+                <span className="flex min-w-0 items-center gap-2">
+                  <Info className="h-3.5 w-3.5 shrink-0 text-brand-500" />
+                  <span className="min-w-0">{bannerMessage}</span>
+                </span>
                 <button
                   type="button"
                   onClick={() => setBannerMessage(null)}
-                  className="text-zinc-400 hover:text-zinc-900"
+                  title="关闭"
+                  className="shrink-0 rounded-md p-0.5 text-zinc-400 transition hover:bg-white hover:text-zinc-900"
                 >
-                  关闭
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             )}
@@ -968,11 +960,11 @@ export function App() {
               className="relative flex-1 overflow-y-auto px-5 py-6"
             >
               {activeThread.turns.length === 0 ? (
-                <div className="mx-auto flex min-h-full max-w-[760px] flex-col justify-center py-6">
-                  <div className="mb-7 space-y-2.5">
-                    <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200/90 bg-[#fafafa] px-3 py-1 text-xs text-zinc-600">
+                <div className="animate-fade-in mx-auto flex min-h-full max-w-[760px] flex-col justify-center py-6">
+                  <div className="mb-8 space-y-3">
+                    <div className="inline-flex items-center gap-2 rounded-full bg-zinc-50 px-3 py-1 text-xs text-zinc-600 ring-1 ring-zinc-200/80 ring-inset">
                       <Folder className="h-3.5 w-3.5 text-zinc-400" />
-                      <span className="font-medium text-zinc-900">{activeWorkspace.name}</span>
+                      <span className="font-medium text-zinc-800">{activeWorkspace.name}</span>
                       {gitBranch && (
                         <>
                           <span className="text-zinc-300">·</span>
@@ -983,26 +975,26 @@ export function App() {
                         </>
                       )}
                       {activeThread.worktreeBranch && (
-                        <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-white">
+                        <span className="rounded-full bg-violet-50 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-violet-700 ring-1 ring-violet-100 ring-inset">
                           WORKTREE
                         </span>
                       )}
                     </div>
 
-                    <h2 className="text-[22px] font-semibold tracking-tight text-zinc-950">
+                    <h2 className="brand-gradient-text pb-0.5 text-[28px] leading-tight font-semibold tracking-tight">
                       需要我帮你处理什么？
                     </h2>
                     <p className="text-[13px] leading-relaxed text-zinc-500">
                       直接输入需求，或使用{" "}
-                      <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
+                      <code className="rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[11.5px] text-brand-700">
                         @模型
                       </code>{" "}
                       接力 / 并行对比、
-                      <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
+                      <code className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-700">
                         #文件
                       </code>{" "}
                       精准引用路径、
-                      <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
+                      <code className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-700">
                         /指令
                       </code>{" "}
                       调用快捷配方。
@@ -1011,7 +1003,7 @@ export function App() {
 
                   {readyCatalog.length > 0 && (
                     <div className="mb-6">
-                      <div className="mb-2 text-[11px] font-medium text-zinc-400">
+                      <div className="mb-2 text-[11px] font-medium tracking-wide text-zinc-400">
                         点击快速 @ 呼唤模型
                       </div>
                       <div className="flex flex-wrap gap-1.5">
@@ -1020,12 +1012,17 @@ export function App() {
                             key={item.participantKey}
                             type="button"
                             onClick={() => dispatchMentionInsert(item.handle)}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-1.5 text-xs transition hover:border-zinc-400 hover:bg-[#fafafa]"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white py-1 pr-2.5 pl-1 text-xs shadow-card transition hover:-translate-y-px hover:border-zinc-300"
                           >
-                            <span className="flex h-4 w-4 items-center justify-center rounded bg-zinc-900 font-mono text-[9px] font-bold text-white">
+                            <span
+                              className={cn(
+                                "flex h-5 w-5 items-center justify-center rounded-full font-mono text-[8.5px] font-bold",
+                                getAgentTone(item.agentId).avatar,
+                              )}
+                            >
                               {getAgentMonogram(item.agentId)}
                             </span>
-                            <span className="font-mono text-[12px] font-medium text-zinc-900">
+                            <span className="font-mono text-[12px] font-medium text-zinc-800">
                               @{item.handle}
                             </span>
                             {item.contextWindow && (
@@ -1051,13 +1048,13 @@ export function App() {
                           dispatchDraftReplace("帮我完成本次代码改动，并给出自检与验证结论。");
                         }
                       }}
-                      className="group rounded-2xl border border-zinc-200/85 bg-white p-4 text-left transition hover:border-zinc-400 hover:bg-[#fafafa]"
+                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200/90 bg-[#fafafa] text-zinc-700 transition group-hover:border-zinc-900 group-hover:bg-zinc-900 group-hover:text-white">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
                           <ShieldCheck className="h-3.5 w-3.5" />
                         </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-zinc-900" />
+                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
                       </div>
                       <div className="mt-3 text-[13px] font-semibold text-zinc-900">
                         修改 + 自动接力审查
@@ -1076,13 +1073,13 @@ export function App() {
                           "先梳理一下当前项目的目录结构、核心入口、技术栈和关键数据流，用简洁表格总结。",
                         )
                       }
-                      className="group rounded-2xl border border-zinc-200/85 bg-white p-4 text-left transition hover:border-zinc-400 hover:bg-[#fafafa]"
+                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200/90 bg-[#fafafa] text-zinc-700 transition group-hover:border-zinc-900 group-hover:bg-zinc-900 group-hover:text-white">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
                           <Layers className="h-3.5 w-3.5" />
                         </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-zinc-900" />
+                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
                       </div>
                       <div className="mt-3 text-[13px] font-semibold text-zinc-900">
                         项目架构快速摸底
@@ -1099,13 +1096,13 @@ export function App() {
                           "帮我排查当前项目中的潜在 Bug、类型问题和性能瓶颈，按严重程度列出位置与修复建议。",
                         )
                       }
-                      className="group rounded-2xl border border-zinc-200/85 bg-white p-4 text-left transition hover:border-zinc-400 hover:bg-[#fafafa]"
+                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200/90 bg-[#fafafa] text-zinc-700 transition group-hover:border-zinc-900 group-hover:bg-zinc-900 group-hover:text-white">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
                           <Bug className="h-3.5 w-3.5" />
                         </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-zinc-900" />
+                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
                       </div>
                       <div className="mt-3 text-[13px] font-semibold text-zinc-900">
                         定位问题与质量巡检
@@ -1122,13 +1119,13 @@ export function App() {
                           "查看当前工作区的 git diff，总结所有未提交改动并检查是否存在遗漏或回归风险。",
                         )
                       }
-                      className="group rounded-2xl border border-zinc-200/85 bg-white p-4 text-left transition hover:border-zinc-400 hover:bg-[#fafafa]"
+                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-200/90 bg-[#fafafa] text-zinc-700 transition group-hover:border-zinc-900 group-hover:bg-zinc-900 group-hover:text-white">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
                           <Sparkles className="h-3.5 w-3.5" />
                         </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-zinc-900" />
+                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
                       </div>
                       <div className="mt-3 text-[13px] font-semibold text-zinc-900">
                         审查未提交的 Git 改动
@@ -1145,11 +1142,11 @@ export function App() {
                     block.kind === "parallel" ? (
                       <div key={block.groupId} className="space-y-2.5">
                         <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-500">
-                          <span className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-[#fafafa] px-2.5 py-0.5 font-medium text-zinc-700">
-                            <Columns2 className="h-3 w-3 text-zinc-900" />
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-2.5 py-0.5 font-medium text-brand-700 ring-1 ring-brand-100 ring-inset">
+                            <Columns2 className="h-3 w-3 text-brand-500" />
                             <span>并行方案对比 · {block.turns.length} 个模型同时回答</span>
                           </span>
-                          <span className="h-px flex-1 bg-zinc-200/70" />
+                          <span className="h-px flex-1 bg-gradient-to-r from-zinc-200/80 to-transparent" />
                         </div>
                         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                           {block.turns.map((turn) => (
@@ -1206,7 +1203,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={scrollToBottom}
-                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-zinc-200/95 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-[0_4px_16px_rgba(0,0,0,0.08)] backdrop-blur-md transition hover:border-zinc-400 hover:text-zinc-950"
+                  className="animate-pop-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-zinc-200/70 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-pop backdrop-blur-md transition hover:text-zinc-950"
                 >
                   <ArrowDown className="h-3.5 w-3.5" />
                   <span>回到底部</span>
@@ -1244,7 +1241,7 @@ export function App() {
           <div className="flex h-full flex-col bg-white">
             <div
               className={cn(
-                "drag-region flex h-11 shrink-0 items-center border-b border-zinc-200/70 pr-4",
+                "drag-region flex h-11 shrink-0 items-center pr-4",
                 sidebarOpen ? "pl-4" : "pl-[76px]",
               )}
             >
@@ -1260,38 +1257,41 @@ export function App() {
               )}
             </div>
             <div className="flex flex-1 items-center justify-center p-8">
-              <div className="w-full max-w-xl space-y-6">
-                <div className="space-y-2">
-                  <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-zinc-900 font-mono text-sm font-bold text-white shadow-sm">
-                    OR
+              <div className="animate-fade-in w-full max-w-xl space-y-7">
+                <div className="space-y-3">
+                  <div className="brand-gradient inline-flex h-11 w-11 items-center justify-center rounded-[14px] text-white shadow-[0_8px_24px_-8px_rgba(74,116,242,0.6)]">
+                    <Sparkles className="h-5 w-5" />
                   </div>
-                  <h1 className="text-2xl font-semibold tracking-tight text-zinc-950">Orchestrator</h1>
+                  <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">Orchestrator</h1>
                   <p className="text-sm leading-relaxed text-zinc-500">
                     纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode 与 Codex，随时 @ 任意模型自动接力或并行对比协作。
                   </p>
                 </div>
 
-                <div className="divide-y divide-zinc-200/80 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+                <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-zinc-50/60 p-1">
                   {AGENT_ORDER.map((id) => {
                     const desc = AGENT_DESCRIPTORS[id];
                     const det = state.agentDetections[id];
                     const ready = det.status === "ready";
                     const modelCount = det.models?.length ?? 0;
                     return (
-                      <div key={id} className="flex items-center justify-between px-4 py-3.5 text-xs">
+                      <div
+                        key={id}
+                        className="flex items-center justify-between rounded-xl px-3.5 py-3 text-xs transition hover:bg-white hover:shadow-card"
+                      >
                         <div className="flex items-center gap-3">
                           <span
                             className={cn(
-                              "flex h-7 w-7 items-center justify-center rounded-lg font-mono text-[10.5px] font-bold",
+                              "flex h-8 w-8 items-center justify-center rounded-[10px] font-mono text-[10.5px] font-bold",
                               ready
-                                ? "bg-zinc-900 text-white"
+                                ? getAgentTone(id).avatar
                                 : "border border-zinc-200 bg-zinc-50 text-zinc-400",
                             )}
                           >
                             {getAgentMonogram(id)}
                           </span>
                           <div>
-                            <div className="font-semibold text-zinc-900">{desc.name}</div>
+                            <div className="text-[13px] font-semibold text-zinc-900">{desc.name}</div>
                             <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
                               {det.version ?? det.detail}
                             </div>
@@ -1299,22 +1299,20 @@ export function App() {
                         </div>
                         <div className="flex items-center gap-2">
                           {ready && modelCount > 0 && (
-                            <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600">
+                            <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-zinc-500 ring-1 ring-zinc-200/80 ring-inset">
                               {modelCount} 模型
                             </span>
                           )}
                           <span
                             className={cn(
-                              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium",
-                              ready
-                                ? "border-zinc-200 bg-[#fafafa] text-zinc-800"
-                                : "border-zinc-200/70 bg-white text-zinc-400",
+                              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                              ready ? "bg-emerald-50 text-emerald-700" : "bg-zinc-100 text-zinc-400",
                             )}
                           >
                             <span
                               className={cn(
                                 "h-1.5 w-1.5 rounded-full",
-                                ready ? "bg-zinc-900" : "bg-zinc-300",
+                                ready ? "bg-emerald-500" : "bg-zinc-300",
                               )}
                             />
                             {ready ? "已就绪" : "未就绪"}
@@ -1329,7 +1327,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => void handleAddWorkspace()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-zinc-900 px-4 py-2.5 text-xs font-medium text-white shadow-xs transition hover:bg-zinc-700"
+                    className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-xs font-medium text-white shadow-[0_6px_16px_-6px_rgba(52,89,230,0.6)] transition hover:bg-brand-700"
                   >
                     <FolderPlus className="h-4 w-4" />
                     <span>选择本地项目</span>
@@ -1338,7 +1336,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => void handleCreateThread(state.workspaces[0].id)}
-                      className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50"
+                      className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
                     >
                       <MessageSquarePlus className="h-4 w-4" />
                       <span>新建会话</span>
@@ -1347,7 +1345,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setShowSettings(true)}
-                    className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50"
+                    className="inline-flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     <Settings className="h-4 w-4" />
                     <span>智能体设置</span>
@@ -1361,7 +1359,8 @@ export function App() {
 
       {/* Pane 3: Unified Resizable Antigravity Right Workbench (Preview / Changes / Terminal / Context) */}
       {activeThread && activeWorkspace && workbenchOpen && (
-        <WorkbenchPanel
+        <div className="my-2 mr-2 flex min-h-0 shrink-0">
+          <WorkbenchPanel
           activeTab={workbenchTab}
           workspace={activeWorkspace}
           effectiveCwd={effectiveCwd}
@@ -1392,7 +1391,8 @@ export function App() {
           onMergeWorktree={handleMergeWorktree}
           onRemoveWorktree={handleRemoveWorktree}
           onClose={() => setWorkbenchOpen(false)}
-        />
+          />
+        </div>
       )}
 
       <AgentSettingsModal

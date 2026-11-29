@@ -66,7 +66,7 @@ export function renderTextWithMentions(
       return (
         <span
           key={`${keyPrefix}-${idx}`}
-          className="mx-0.5 inline-flex items-center rounded-md border border-zinc-200/90 bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-zinc-700"
+          className="mx-0.5 inline-flex items-center rounded-md bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-zinc-700 ring-1 ring-zinc-200/80 ring-inset"
         >
           {part}
         </span>
@@ -87,10 +87,10 @@ export function renderTextWithMentions(
 
       const badgeClass =
         variant === "handoff"
-          ? "mr-1.5 inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[12px] font-semibold text-white shadow-2xs"
+          ? "mr-1.5 inline-flex items-center gap-1 rounded-md bg-brand-600 px-2 py-0.5 font-mono text-[12px] font-semibold text-white shadow-card"
           : variant === "user"
-            ? "mx-0.5 inline-flex items-center gap-1 rounded-md border border-zinc-300/90 bg-white px-1.5 py-0.5 font-mono text-[12px] font-semibold text-zinc-950 shadow-2xs"
-            : "mx-0.5 inline-flex items-center gap-1 rounded-md border border-zinc-200/95 bg-zinc-100 px-1.5 py-0.5 font-mono text-[12px] font-semibold text-zinc-900";
+            ? "mx-0.5 inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 font-mono text-[12px] font-semibold text-brand-700 shadow-card ring-1 ring-brand-100 ring-inset"
+            : "mx-0.5 inline-flex items-center gap-1 rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[12px] font-semibold text-brand-700 ring-1 ring-brand-100 ring-inset";
       return (
         <span key={`${keyPrefix}-${idx}`} className={badgeClass}>
           <span>{handleText}</span>
@@ -98,8 +98,8 @@ export function renderTextWithMentions(
             <span
               className={
                 variant === "handoff"
-                  ? "rounded bg-white/20 px-1 py-0 font-sans text-[10px] font-medium text-zinc-100"
-                  : "rounded bg-zinc-100 px-1 py-0 font-sans text-[10px] font-medium text-zinc-500"
+                  ? "rounded bg-white/20 px-1 py-0 font-sans text-[10px] font-medium text-white/90"
+                  : "rounded bg-brand-100/70 px-1 py-0 font-sans text-[10px] font-medium text-brand-600"
               }
             >
               {REASONING_EFFORT_LABELS[effort].shortLabel}
@@ -124,7 +124,7 @@ function renderInline(text: string, mentionVariant: "inline" | "handoff" = "inli
       return (
         <code
           key={idx}
-          className="rounded-md border border-zinc-200/80 bg-zinc-100/80 px-1.5 py-0.5 text-[12.5px] text-zinc-900"
+          className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[12.5px] text-zinc-800 ring-1 ring-zinc-200/60 ring-inset"
         >
           {token.slice(1, -1)}
         </code>
@@ -156,7 +156,7 @@ function renderInline(text: string, mentionVariant: "inline" | "handoff" = "inli
             href={linkMatch[2]}
             target="_blank"
             rel="noreferrer"
-            className="font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-3 transition hover:decoration-zinc-900"
+            className="font-medium text-brand-600 underline decoration-brand-200 underline-offset-3 transition hover:text-brand-700 hover:decoration-brand-500"
           >
             {linkMatch[1]}
           </a>
@@ -225,10 +225,10 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-zinc-200/90 bg-[#f8f8f9] shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
-      <div className="flex items-center justify-between border-b border-zinc-200/80 bg-[#f4f4f6] px-3.5 py-1.5 text-[11px] text-zinc-500">
+    <div className="group/code my-3 overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50/80">
+      <div className="flex items-center justify-between border-b border-zinc-200/60 bg-zinc-100/60 px-3.5 py-1.5 text-[11px] text-zinc-500">
         <div className="flex items-center gap-2">
-          <span className="font-mono font-medium text-zinc-700">{lang || "code"}</span>
+          <span className="font-mono font-medium text-zinc-600">{lang || "code"}</span>
           {lineCount > 1 && (
             <span className="text-[10.5px] text-zinc-400 tabular-nums">{lineCount} 行</span>
           )}
@@ -236,9 +236,9 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-500 transition hover:bg-white hover:text-zinc-900 hover:shadow-card"
         >
-          {copied ? <Check className="h-3 w-3 text-zinc-900" /> : <Copy className="h-3 w-3" />}
+          {copied ? <Check className="h-3 w-3 text-brand-600" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? "已复制" : "复制"}</span>
         </button>
       </div>
@@ -287,15 +287,15 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <div
           key={`${sectionKey}-tbl-${i}`}
-          className="my-3 overflow-x-auto rounded-xl border border-zinc-200/90 bg-white"
+          className="my-3 overflow-x-auto rounded-xl border border-zinc-200/70 bg-white"
         >
           <table className="w-full border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-zinc-200/90 bg-[#fafafa]">
+              <tr className="border-b border-zinc-200/70 bg-zinc-50/80">
                 {headers.map((header, cellIdx) => (
                   <th
                     key={cellIdx}
-                    className={`px-3.5 py-2 font-semibold text-zinc-900 ${alignClass(cellIdx)}`}
+                    className={`px-3.5 py-2 text-[12.5px] font-semibold text-zinc-700 ${alignClass(cellIdx)}`}
                   >
                     {renderInline(header)}
                   </th>
@@ -325,7 +325,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
 
     if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
       elements.push(
-        <hr key={`${sectionKey}-hr-${i}`} className="my-3 border-t border-zinc-200/80" />,
+        <hr key={`${sectionKey}-hr-${i}`} className="my-4 border-t border-zinc-200/70" />,
       );
       continue;
     }
@@ -379,7 +379,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <blockquote
           key={`${sectionKey}-bq-${i}`}
-          className="rounded-r-lg border-l-2 border-zinc-300 bg-zinc-50/70 py-1 pr-3 pl-3.5 text-zinc-600"
+          className="rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-1.5 pr-3 pl-3.5 text-zinc-600"
         >
           {renderInline(trimmed.slice(2))}
         </blockquote>,
@@ -401,7 +401,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
           <span
             className={`mt-1.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
               checked
-                ? "border-zinc-900 bg-zinc-900 text-white"
+                ? "border-brand-600 bg-brand-600 text-white"
                 : "border-zinc-300 bg-white text-transparent"
             }`}
           >
@@ -427,7 +427,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
         >
           <span
             className={`mt-[10px] shrink-0 rounded-full ${
-              indentLevel === 0 ? "h-1.5 w-1.5 bg-zinc-400" : "h-1 w-1 border border-zinc-400"
+              indentLevel === 0 ? "h-1.5 w-1.5 bg-zinc-300" : "h-1 w-1 border border-zinc-400"
             }`}
           />
           <span className="flex-1 break-words">{renderInline(ulMatch[2])}</span>
@@ -459,13 +459,13 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <div
           key={`${sectionKey}-ho-${i}`}
-          className="mt-4 overflow-hidden rounded-xl border border-zinc-300/95 border-l-[3px] border-l-zinc-900 bg-[#fafafa] shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
+          className="mt-4 overflow-hidden rounded-xl border border-brand-200/70 bg-brand-50/30 shadow-card"
         >
-          <div className="flex items-center gap-1.5 border-b border-zinc-200/80 bg-zinc-100/70 px-3.5 py-1.5 text-[11px] font-semibold tracking-wide text-zinc-600">
-            <CornerDownRight className="h-3.5 w-3.5 text-zinc-900" />
+          <div className="flex items-center gap-1.5 border-b border-brand-100 bg-brand-50/70 px-3.5 py-1.5 text-[11px] font-semibold tracking-wide text-brand-700">
+            <CornerDownRight className="h-3.5 w-3.5 text-brand-500" />
             <span>交接指令</span>
           </div>
-          <div className="px-4 py-3 text-[14px] font-semibold leading-[1.68] text-zinc-950 whitespace-pre-wrap break-words">
+          <div className="px-4 py-3 text-[14px] font-medium leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
             {renderInline(trimmed, "handoff")}
           </div>
         </div>,
