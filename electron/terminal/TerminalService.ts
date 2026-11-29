@@ -1,10 +1,77 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { buildAugmentedPath } from "../agents/types";
+import { buildAugmentedPath, findInPath, isExecutableFile } from "../agents/types";
 import { stripAnsi } from "../preview/PreviewService";
 
 const MAX_BUFFER_CHARS = 80_000;
+
+/**
+ * Lightweight kernel PTY bridge using Python stdlib `pty`.
+ * Unlike macOS `/usr/bin/script`, this never calls `tcgetattr(0)` on parent stdin,
+ * so it works reliably when spawned from Electron with piped stdio (Unix sockets).
+ */
+const PYTHON_PTY_BRIDGE = [
+  "import errno, os, pty, select, signal, sys",
+  "shell = sys.argv[1] if len(sys.argv) > 1 else '/bin/zsh'",
+  "shell_args = sys.argv[2:] if len(sys.argv) > 2 else ['-f', '-i']",
+  "pid, master_fd = pty.fork()",
+  "if pid == 0:",
+  "    os.execvp(shell, [shell, *shell_args])",
+  "def _forward_term(signum, _frame):",
+  "    try:",
+  "        os.killpg(pid, signum)",
+  "    except OSError:",
+  "        try:",
+  "            os.kill(pid, signum)",
+  "        except OSError:",
+  "            pass",
+  "signal.signal(signal.SIGTERM, _forward_term)",
+  "signal.signal(signal.SIGHUP, _forward_term)",
+  "stdin_fd = sys.stdin.fileno()",
+  "stdout_fd = sys.stdout.fileno()",
+  "stdin_open = True",
+  "while True:",
+  "    read_fds = [master_fd] + ([stdin_fd] if stdin_open else [])",
+  "    try:",
+  "        ready, _, _ = select.select(read_fds, [], [], 0.25)",
+  "    except InterruptedError:",
+  "        continue",
+  "    if master_fd in ready:",
+  "        try:",
+  "            data = os.read(master_fd, 4096)",
+  "        except OSError as exc:",
+  "            if exc.errno == errno.EIO:",
+  "                break",
+  "            raise",
+  "        if not data:",
+  "            break",
+  "        os.write(stdout_fd, data)",
+  "    if stdin_open and stdin_fd in ready:",
+  "        data = os.read(stdin_fd, 4096)",
+  "        if not data:",
+  "            stdin_open = False",
+  "            try:",
+  "                os.write(master_fd, b'\\x04')",
+  "            except OSError:",
+  "                pass",
+  "        else:",
+  "            try:",
+  "                os.write(master_fd, data)",
+  "            except OSError:",
+  "                break",
+  "    try:",
+  "        done_pid, status = os.waitpid(pid, os.WNOHANG)",
+  "        if done_pid == pid:",
+  "            sys.exit(os.waitstatus_to_exitcode(status))",
+  "    except ChildProcessError:",
+  "        break",
+  "try:",
+  "    _, status = os.waitpid(pid, 0)",
+  "    sys.exit(os.waitstatus_to_exitcode(status))",
+  "except ChildProcessError:",
+  "    sys.exit(0)",
+].join("\n");
 
 export type TerminalEvent =
   | { type: "terminal-output"; workspacePath: string; data: string }
@@ -14,6 +81,32 @@ interface TerminalSession {
   workspacePath: string;
   child: ChildProcess | null;
   buffer: string;
+  usesPty: boolean;
+}
+
+function resolvePython3Binary(): string | null {
+  const fromPath = findInPath("python3");
+  const candidates = [
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Developer/CommandLineTools/usr/bin/python3",
+    fromPath && fromPath !== "/usr/bin/python3" ? fromPath : null,
+  ].filter((item): item is string => Boolean(item));
+
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  // Only fall back to /usr/bin/python3 if Xcode CLT is actually installed (avoids Apple stub prompt)
+  if (
+    isExecutableFile("/usr/bin/python3") &&
+    (fs.existsSync("/Library/Developer/CommandLineTools/usr/bin/python3") ||
+      fs.existsSync("/Applications/Xcode.app/Contents/Developer/usr/bin/python3"))
+  ) {
+    return "/usr/bin/python3";
+  }
+  return null;
 }
 
 function cleanTerminalOutput(raw: string): string {
@@ -78,6 +171,7 @@ export class TerminalService {
       workspacePath: key,
       child: null,
       buffer: "",
+      usesPty: false,
     };
     this.sessions.set(key, created);
     return created;
@@ -99,18 +193,26 @@ export class TerminalService {
       SHELL_SESSIONS_DISABLE: "1",
       PROMPT_EOL_MARK: "",
       PS1: "$ ",
+      PYTHONUNBUFFERED: "1",
     };
 
+    const shellBin = fs.existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/sh";
+    const shellArgs = shellBin.endsWith("zsh") ? ["-f", "-i"] : ["-i"];
+    const python3Bin = process.platform !== "win32" ? resolvePython3Binary() : null;
+
     let child: ChildProcess;
-    if (process.platform === "darwin" && fs.existsSync("/usr/bin/script")) {
-      child = spawn("/usr/bin/script", ["-q", "/dev/null", "/bin/zsh", "-f", "-i"], {
+    if (python3Bin) {
+      session.usesPty = true;
+      child = spawn(python3Bin, ["-u", "-c", PYTHON_PTY_BRIDGE, shellBin, ...shellArgs], {
         cwd,
         env,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
     } else {
-      child = spawn("/bin/sh", ["-i"], {
+      session.usesPty = false;
+      const pipeArgs = shellBin.endsWith("zsh") ? ["-f"] : [];
+      child = spawn(shellBin, pipeArgs, {
         cwd,
         env,
         detached: true,
@@ -160,7 +262,29 @@ export class TerminalService {
     if (!session.child || session.child.killed) {
       this.start(workspacePath);
     }
-    if (session.child?.stdin && !session.child.stdin.destroyed) {
+    if (!session.child) return;
+
+    // In pipe-fallback mode (no PTY), translate Ctrl+C into SIGINT and echo commands cleanly
+    if (!session.usesPty) {
+      if (data === "\x03") {
+        if (session.child.pid) {
+          try {
+            process.kill(-session.child.pid, "SIGINT");
+          } catch {
+            // ignore
+          }
+        }
+        const caret = "^C\n";
+        session.buffer = `${session.buffer}${caret}`.slice(-MAX_BUFFER_CHARS);
+        this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: caret });
+        return;
+      }
+      const echo = `$ ${data}`;
+      session.buffer = `${session.buffer}${echo}`.slice(-MAX_BUFFER_CHARS);
+      this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: echo });
+    }
+
+    if (session.child.stdin && !session.child.stdin.destroyed) {
       session.child.stdin.write(data);
     }
   }
