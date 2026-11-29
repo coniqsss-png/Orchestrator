@@ -1,0 +1,500 @@
+import { useEffect, useState } from "react";
+import {
+  ArrowRight,
+  AtSign,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  FileText,
+  Loader2,
+  Search,
+  Sparkles,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import {
+  AGENT_DESCRIPTORS,
+  REASONING_EFFORT_LABELS,
+  type ImageAttachment,
+  type ToolCallItem,
+  type Turn,
+} from "../../shared/types";
+import {
+  cn,
+  copyToClipboard,
+  formatCompactTokens,
+  formatDuration,
+  getAgentMonogram,
+} from "../lib/utils";
+import { MarkdownBlock, renderTextWithMentions } from "./MarkdownBlock";
+
+function extractCleanDisplayContent(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return raw;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    for (const key of ["response", "finalMessage", "answer", "result", "text", "output"]) {
+      const value = parsed[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        return value.trim();
+      }
+    }
+  } catch {
+    // Keep original text when not a JSON envelope
+  }
+  return raw;
+}
+
+function getToolIcon(name: string) {
+  const lower = name.toLowerCase();
+  if (
+    lower.includes("bash") ||
+    lower.includes("shell") ||
+    lower.includes("exec") ||
+    lower.includes("cmd") ||
+    lower.includes("run")
+  ) {
+    return Terminal;
+  }
+  if (lower.includes("edit") || lower.includes("write") || lower.includes("patch") || lower.includes("create")) {
+    return FileCode2;
+  }
+  if (lower.includes("grep") || lower.includes("search") || lower.includes("find") || lower.includes("glob")) {
+    return Search;
+  }
+  if (lower.includes("read") || lower.includes("view") || lower.includes("cat") || lower.includes("file") || lower.includes("list")) {
+    return FileText;
+  }
+  return Wrench;
+}
+
+function ToolCallRow({ item }: { item: ToolCallItem }) {
+  const [expanded, setExpanded] = useState(false);
+  const Icon = getToolIcon(item.name);
+  const hasOutput = Boolean(item.output && item.output.trim().length > 0);
+
+  return (
+    <div className="py-1.5 text-xs">
+      <button
+        type="button"
+        disabled={!hasOutput}
+        onClick={() => hasOutput && setExpanded((prev) => !prev)}
+        className={cn(
+          "flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left transition",
+          hasOutput ? "cursor-pointer hover:bg-zinc-100/80" : "cursor-default",
+        )}
+      >
+        <Icon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+        <span className="shrink-0 font-mono text-[11.5px] font-medium text-zinc-800">
+          {item.name}
+        </span>
+        {item.summary && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500">
+            {item.summary}
+          </span>
+        )}
+        {hasOutput && (
+          <span className="shrink-0 text-zinc-400">
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </span>
+        )}
+      </button>
+
+      {expanded && item.output && (
+        <pre className="mt-1.5 ml-6 max-h-44 overflow-auto rounded-lg border border-zinc-200/80 bg-[#fafafa] p-2.5 font-mono text-[11px] leading-relaxed text-zinc-600">
+          {item.output}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function useElapsedMs(startedAt: string, active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, startedAt]);
+
+  const startMs = new Date(startedAt).getTime();
+  if (!Number.isFinite(startMs)) return 0;
+  return Math.max(0, now - startMs);
+}
+
+export function MessageTurn({
+  turn,
+  previousTurnRole,
+  onMentionHandle,
+}: {
+  turn: Turn;
+  previousTurnRole?: Turn["role"];
+  onMentionHandle?: (handle: string) => void;
+}) {
+  const [showThinking, setShowThinking] = useState(false);
+  const [showTools, setShowTools] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
+
+  const isRunning = turn.status === "running";
+  const liveElapsedMs = useElapsedMs(turn.startedAt, isRunning);
+
+  if (turn.role === "user") {
+    const handleCopyUser = async () => {
+      const ok = await copyToClipboard(turn.content);
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }
+    };
+
+    return (
+      <div className="group animate-fade-in space-y-2">
+        {turn.attachments && turn.attachments.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {turn.attachments.map((img) => (
+              <button
+                key={img.id}
+                type="button"
+                onClick={() => img.previewDataUrl && setPreviewImage(img)}
+                className="overflow-hidden rounded-xl border border-zinc-200/90 bg-zinc-50 shadow-2xs transition hover:opacity-90"
+              >
+                {img.previewDataUrl ? (
+                  <img
+                    src={img.previewDataUrl}
+                    alt={img.name}
+                    className="h-24 max-w-40 object-cover"
+                  />
+                ) : (
+                  <div className="px-3 py-2 text-xs text-zinc-500">{img.name}</div>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {turn.content.trim().length > 0 && (
+          <div className="relative rounded-2xl border border-zinc-200/65 bg-[#f4f5f6] px-4 py-3 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
+            <div className="pr-7">
+              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user")}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCopyUser()}
+              title="复制消息"
+              className="absolute top-2.5 right-2.5 rounded-lg p-1 text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-200/70 hover:text-zinc-900"
+            >
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-zinc-900" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        )}
+
+        {previewImage?.previewDataUrl && (
+          <div
+            onClick={() => setPreviewImage(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-8 backdrop-blur-[2px]"
+          >
+            <div
+              onClick={(event) => event.stopPropagation()}
+              className="relative max-h-[88vh] max-w-[88vw] overflow-hidden rounded-2xl bg-white p-2 shadow-2xl"
+            >
+              <button
+                type="button"
+                onClick={() => setPreviewImage(null)}
+                className="absolute top-3 right-3 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-900/80 text-white hover:bg-zinc-900"
+              >
+                <X className="h-4 w-4" />
+              </button>
+              <img
+                src={previewImage.previewDataUrl}
+                alt={previewImage.name}
+                className="max-h-[82vh] max-w-[84vw] rounded-xl object-contain"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const descriptor = turn.agentId ? AGENT_DESCRIPTORS[turn.agentId] : null;
+  const displayContent = extractCleanDisplayContent(turn.content);
+  const cleanModel = turn.model?.includes("::")
+    ? turn.model.split("::").slice(1).join("::")
+    : turn.model;
+
+  const mentionHandle = turn.memberHandle || cleanModel || descriptor?.shortName;
+  const primaryBadge = turn.memberHandle
+    ? `@${turn.memberHandle}`
+    : cleanModel || descriptor?.name || "助手";
+
+  const showSecondaryAgent =
+    descriptor &&
+    !primaryBadge.toLowerCase().includes(descriptor.shortName.toLowerCase());
+
+  const isRelayTurn = Boolean(turn.triggeredByHandle);
+  const isConsecutiveAssistant = previousTurnRole === "assistant";
+  const useRelayCard = isRelayTurn || isConsecutiveAssistant;
+  const monogram = getAgentMonogram(turn.agentId);
+
+  const totalTokens =
+    turn.usage?.totalTokens ??
+    ((turn.usage?.inputTokens ?? 0) + (turn.usage?.outputTokens ?? 0) || undefined);
+
+  const durationText = isRunning
+    ? formatDuration(liveElapsedMs)
+    : formatDuration(turn.durationMs);
+
+  const hasThinking = Boolean(turn.thinking && turn.thinking.trim().length > 0);
+  const toolCount = turn.toolCalls?.length ?? 0;
+
+  const handleCopyReply = async () => {
+    if (!displayContent.trim()) return;
+    const ok = await copyToClipboard(displayContent);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }
+  };
+
+  const speakerHeader = (
+    <div className="flex items-center justify-between gap-3">
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          className={cn(
+            "flex h-5 w-5 shrink-0 items-center justify-center rounded-md font-mono text-[9.5px] font-bold tracking-wider",
+            useRelayCard
+              ? "bg-zinc-900 text-white"
+              : "border border-zinc-200/90 bg-[#fafafa] text-zinc-700",
+          )}
+        >
+          {monogram}
+        </span>
+        <span className="inline-flex max-w-full items-center truncate rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11.5px] font-semibold tracking-tight text-white">
+          {primaryBadge}
+        </span>
+        {turn.reasoningEffort && (
+          <span className="shrink-0 rounded-md border border-zinc-200/90 bg-[#fafafa] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600">
+            {REASONING_EFFORT_LABELS[turn.reasoningEffort].shortLabel}
+          </span>
+        )}
+        {showSecondaryAgent && descriptor && (
+          <span className="shrink-0 text-[11.5px] font-medium text-zinc-400">
+            {descriptor.shortName}
+          </span>
+        )}
+        {isRelayTurn && (
+          <span className="hidden shrink-0 rounded-full border border-zinc-200 bg-white px-2 py-0 text-[10.5px] font-medium text-zinc-500 sm:inline">
+            接力回复
+          </span>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        {isRunning ? (
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+            <Loader2 className="h-3 w-3 animate-spin text-zinc-900" />
+            <span>处理中</span>
+            {durationText && (
+              <span className="font-mono text-zinc-400 tabular-nums">{durationText}</span>
+            )}
+          </span>
+        ) : turn.status === "aborted" ? (
+          <span className="text-[11px] text-zinc-400">已停止</span>
+        ) : (
+          <div className="flex items-center gap-2 text-[11px] text-zinc-400 tabular-nums">
+            {durationText && <span>{durationText}</span>}
+            {totalTokens !== undefined && totalTokens > 0 && (
+              <span>{formatCompactTokens(totalTokens)} tok</span>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const traceAndBody = (
+    <>
+      {(hasThinking || toolCount > 0) && (
+        <div className="mb-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {hasThinking && (
+              <button
+                type="button"
+                onClick={() => setShowThinking((prev) => !prev)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
+                  showThinking
+                    ? "bg-zinc-100 text-zinc-900"
+                    : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                )}
+              >
+                <Sparkles className="h-3 w-3 text-zinc-400" />
+                <span>思考过程</span>
+                <span className="font-mono text-[10.5px] text-zinc-400 tabular-nums">
+                  {turn.thinking!.trim().length} 字
+                </span>
+                {showThinking ? (
+                  <ChevronDown className="h-3 w-3 text-zinc-400" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 text-zinc-400" />
+                )}
+              </button>
+            )}
+
+            {toolCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowTools((prev) => !prev)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
+                  showTools
+                    ? "bg-zinc-100 text-zinc-900"
+                    : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                )}
+              >
+                <Terminal className="h-3 w-3 text-zinc-400" />
+                <span>执行了 {toolCount} 项操作</span>
+                {showTools ? (
+                  <ChevronDown className="h-3 w-3 text-zinc-400" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 text-zinc-400" />
+                )}
+              </button>
+            )}
+          </div>
+
+          {showThinking && turn.thinking && (
+            <div className="max-h-60 overflow-y-auto border-l-2 border-zinc-200 pl-3.5 font-mono text-[12px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
+              {turn.thinking.trim()}
+            </div>
+          )}
+
+          {showTools && turn.toolCalls && turn.toolCalls.length > 0 && (
+            <div className="max-h-72 overflow-y-auto border-l-2 border-zinc-200 pl-2">
+              {turn.toolCalls.map((item) => (
+                <ToolCallRow key={item.id} item={item} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {displayContent.trim().length > 0 ? (
+        <MarkdownBlock content={displayContent} />
+      ) : isRunning ? (
+        <div className="flex items-center gap-2.5 py-1 text-sm text-zinc-500">
+          <div className="flex items-center gap-1">
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
+            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-zinc-800" />
+          </div>
+          <span>
+            {isRelayTurn
+              ? `正在等待 ${primaryBadge} 接力回复…`
+              : `正在等待 ${primaryBadge} 生成回复…`}
+          </span>
+        </div>
+      ) : null}
+
+      {turn.error && (
+        <div className="mt-3 rounded-xl border border-zinc-300/90 bg-zinc-50 px-3.5 py-2.5 font-mono text-xs leading-relaxed text-zinc-700 whitespace-pre-wrap">
+          {turn.error}
+        </div>
+      )}
+
+      {!isRunning && (displayContent.trim().length > 0 || mentionHandle) && (
+        <div className="mt-3 flex items-center justify-between opacity-75 transition group-hover/turn:opacity-100">
+          <div className="flex items-center gap-1">
+            {displayContent.trim().length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleCopyReply()}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+              >
+                {copied ? (
+                  <Check className="h-3 w-3 text-zinc-900" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                <span>{copied ? "已复制" : "复制"}</span>
+              </button>
+            )}
+
+            {onMentionHandle && mentionHandle && (
+              <button
+                type="button"
+                onClick={() => onMentionHandle(mentionHandle)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+              >
+                <AtSign className="h-3 w-3" />
+                <span>继续追问</span>
+              </button>
+            )}
+          </div>
+
+          {turn.finishedAt && (
+            <span className="font-mono text-[10.5px] text-zinc-300 tabular-nums">
+              {new Date(turn.finishedAt).toLocaleTimeString("zh-CN", {
+                hour: "2-digit",
+                minute: "2-digit",
+              })}
+            </span>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  return (
+    <div className="animate-fade-in">
+      {isRelayTurn && turn.triggeredByHandle && (
+        <div className="my-3 flex flex-col items-center">
+          <div className="h-2.5 w-px bg-zinc-200" />
+          <div className="flex w-full items-center gap-3">
+            <div className="h-px flex-1 bg-zinc-200/80" />
+            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-300/90 bg-white px-3.5 py-1 text-[11.5px] font-medium text-zinc-700 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+              <span className="font-mono text-zinc-500">@{turn.triggeredByHandle}</span>
+              <ArrowRight className="h-3.5 w-3.5 text-zinc-900" />
+              <span className="font-mono font-semibold text-zinc-950">{primaryBadge}</span>
+              <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">
+                自动接力
+              </span>
+            </div>
+            <div className="h-px flex-1 bg-zinc-200/80" />
+          </div>
+          <div className="h-2.5 w-px bg-zinc-200" />
+        </div>
+      )}
+
+      {useRelayCard ? (
+        <article className="group/turn overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_2px_10px_rgba(0,0,0,0.035)]">
+          <div className="border-b border-zinc-200/75 bg-[#fafafa] px-4 py-2.5">
+            {speakerHeader}
+          </div>
+          <div className="px-5 py-4">{traceAndBody}</div>
+        </article>
+      ) : (
+        <article className="group/turn py-1">
+          <div className="mb-3">{speakerHeader}</div>
+          <div>{traceAndBody}</div>
+        </article>
+      )}
+    </div>
+  );
+}

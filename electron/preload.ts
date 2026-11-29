@@ -1,0 +1,64 @@
+import { contextBridge, ipcRenderer } from "electron";
+import type { OrchestratorApi, StreamEvent } from "../shared/types";
+
+const api: OrchestratorApi = {
+  getState: () => ipcRenderer.invoke("orchestrator:get-state"),
+  rescanAgents: () => ipcRenderer.invoke("orchestrator:rescan-agents"),
+  updateAgentConfig: (agentId, patch) =>
+    ipcRenderer.invoke("orchestrator:update-agent-config", agentId, patch),
+
+  pickWorkspaceFolder: () => ipcRenderer.invoke("orchestrator:pick-workspace-folder"),
+  addWorkspace: (folderPath) => ipcRenderer.invoke("orchestrator:add-workspace", folderPath),
+  removeWorkspace: (workspaceId) => ipcRenderer.invoke("orchestrator:remove-workspace", workspaceId),
+
+  pickImages: () => ipcRenderer.invoke("orchestrator:pick-images"),
+  importImagePaths: (filePaths) => ipcRenderer.invoke("orchestrator:import-image-paths", filePaths),
+  saveClipboardImage: (dataUrl, name) =>
+    ipcRenderer.invoke("orchestrator:save-clipboard-image", dataUrl, name),
+
+  createThread: (workspaceId, agentId) =>
+    ipcRenderer.invoke("orchestrator:create-thread", workspaceId, agentId),
+  renameThread: (threadId, title) => ipcRenderer.invoke("orchestrator:rename-thread", threadId, title),
+  updateThreadSettings: (threadId, patch) =>
+    ipcRenderer.invoke("orchestrator:update-thread-settings", threadId, patch),
+  deleteThread: (threadId) => ipcRenderer.invoke("orchestrator:delete-thread", threadId),
+  clearThreadSession: (threadId, agentId, memberId) =>
+    ipcRenderer.invoke("orchestrator:clear-thread-session", threadId, agentId, memberId),
+
+  sendMessage: (input) => ipcRenderer.invoke("orchestrator:send-message", input),
+  abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
+
+  getGitStatus: (cwd) => ipcRenderer.invoke("orchestrator:git-status", cwd),
+  getGitDiff: (cwd, filePath, staged) =>
+    ipcRenderer.invoke("orchestrator:git-diff", cwd, filePath, staged),
+  stageFile: (cwd, filePath) => ipcRenderer.invoke("orchestrator:git-stage-file", cwd, filePath),
+  unstageFile: (cwd, filePath) => ipcRenderer.invoke("orchestrator:git-unstage-file", cwd, filePath),
+  stageAll: (cwd) => ipcRenderer.invoke("orchestrator:git-stage-all", cwd),
+  commitGit: (cwd, message) => ipcRenderer.invoke("orchestrator:git-commit", cwd, message),
+
+  openInFinder: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-finder", targetPath),
+  openInTerminal: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-terminal", targetPath),
+  openExternalUrl: (url) => ipcRenderer.invoke("orchestrator:open-external-url", url),
+
+  getPreviewState: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:preview-get-state", workspacePath),
+  startPreviewServer: (input) => ipcRenderer.invoke("orchestrator:preview-start", input),
+  stopPreviewServer: (workspacePath) => ipcRenderer.invoke("orchestrator:preview-stop", workspacePath),
+  runPreviewBuild: (input) => ipcRenderer.invoke("orchestrator:preview-build", input),
+  clearPreviewLogs: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:preview-clear-logs", workspacePath),
+  captureWebviewScreenshot: (webContentsId, name) =>
+    ipcRenderer.invoke("orchestrator:capture-webview", webContentsId, name),
+
+  onStreamEvent: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: StreamEvent) => {
+      listener(payload);
+    };
+    ipcRenderer.on("orchestrator:stream-event", wrapped);
+    return () => {
+      ipcRenderer.removeListener("orchestrator:stream-event", wrapped);
+    };
+  },
+};
+
+contextBridge.exposeInMainWorld("orchestrator", api);

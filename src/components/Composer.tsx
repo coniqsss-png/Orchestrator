@@ -1,0 +1,1168 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  ArrowRight,
+  ArrowUp,
+  AtSign,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Folder,
+  GitBranch,
+  Globe,
+  ImagePlus,
+  Repeat2,
+  Square,
+  X,
+} from "lucide-react";
+import { buildMentionCatalog, makeParticipantKey, type MentionableModel } from "../../shared/catalog";
+import {
+  AGENT_DESCRIPTORS,
+  AGENT_ORDER,
+  parseReasoningEffortToken,
+  PERMISSION_MODE_LABELS,
+  REASONING_EFFORT_LABELS,
+  type AgentDetection,
+  type AgentId,
+  type ImageAttachment,
+  type PermissionMode,
+  type ReasoningEffort,
+  type Thread,
+} from "../../shared/types";
+import { cn, formatCompactTokens, getAgentMonogram } from "../lib/utils";
+import { ContextWindowIndicator } from "./ContextWindowIndicator";
+import { ModelPicker, resolveActiveModelOption } from "./ModelPicker";
+
+export type ComposerDraftCommand =
+  | {
+      id: number;
+      mode: "insertMention" | "replace";
+      value: string;
+    }
+  | {
+      id: number;
+      mode: "attachImage";
+      attachment: ImageAttachment;
+    };
+
+interface ComposerProps {
+  thread: Thread;
+  workspaceName: string;
+  gitBranch?: string;
+  gitChangeCount?: number;
+  previewRunning?: boolean;
+  autoRelayEnabled?: boolean;
+  detections: Record<AgentId, AgentDetection>;
+  isRunning: boolean;
+  draftCommand?: ComposerDraftCommand | null;
+  onSend: (prompt: string, attachments: ImageAttachment[]) => Promise<void>;
+  onAbort: () => Promise<void>;
+  onSelectModel: (selection: {
+    agentId: AgentId;
+    model: string;
+    reasoningEffort?: ReasoningEffort;
+  }) => Promise<void>;
+  onChangePermissionMode: (mode: PermissionMode) => Promise<void>;
+  onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
+  onToggleAutoRelay: () => void;
+  onOpenChanges: () => void;
+  onOpenPreview: () => void;
+  onClearSession: (agentId: AgentId, participantKey?: string) => Promise<void>;
+  onOpenSettings: () => void;
+}
+
+const EFFORT_SUFFIX_SOURCE = "(?:[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?";
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveItemEffort(
+  item: MentionableModel,
+  rawEffort?: string,
+  memberEfforts?: Record<string, ReasoningEffort>,
+): MentionableModel {
+  const parsed = parseReasoningEffortToken(rawEffort);
+  if (parsed && item.supportedEfforts.length > 0) {
+    const resolved = item.supportedEfforts.includes(parsed)
+      ? parsed
+      : parsed === "max"
+        ? item.supportedEfforts[item.supportedEfforts.length - 1]
+        : item.reasoningEffort;
+    return { ...item, reasoningEffort: resolved, explicitEffort: true };
+  }
+  const saved = memberEfforts?.[item.participantKey];
+  if (saved && item.supportedEfforts.includes(saved)) {
+    return { ...item, reasoningEffort: saved };
+  }
+  return item;
+}
+
+function detectDraftMentions(
+  text: string,
+  catalog: MentionableModel[],
+  memberEfforts?: Record<string, ReasoningEffort>,
+): MentionableModel[] {
+  if (!text.includes("@") || catalog.length === 0) return [];
+  const candidates: Array<{ token: string; item: MentionableModel }> = [];
+  for (const item of catalog) {
+    if (item.handle.trim()) candidates.push({ token: item.handle.trim(), item });
+    for (const alias of item.aliases) {
+      if (alias.trim()) candidates.push({ token: alias.trim(), item });
+    }
+  }
+  candidates.sort((a, b) => b.token.length - a.token.length);
+
+  const hits: Array<{ index: number; item: MentionableModel }> = [];
+  for (const { token, item } of candidates) {
+    const regex = new RegExp(
+      `(?:^|[\\s，。！？、；：（）()\\[\\]「」“”"'])(@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE})(?=$|[\\s，。！？、；：（）()\\[\\]「」“”"',.:;!?])`,
+      "gi",
+    );
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      hits.push({
+        index: match.index + match[0].indexOf("@"),
+        item: resolveItemEffort(item, match[2], memberEfforts),
+      });
+    }
+  }
+  hits.sort((a, b) => a.index - b.index);
+  const seen = new Map<string, number>();
+  const ordered: MentionableModel[] = [];
+  for (const hit of hits) {
+    const existingIdx = seen.get(hit.item.participantKey);
+    if (existingIdx !== undefined) {
+      if (hit.item.explicitEffort && !ordered[existingIdx].explicitEffort) {
+        ordered[existingIdx] = hit.item;
+      }
+      continue;
+    }
+    seen.set(hit.item.participantKey, ordered.length);
+    ordered.push(hit.item);
+  }
+  return ordered;
+}
+
+function rewriteDraftMentionEffort(
+  text: string,
+  item: MentionableModel,
+  effort: ReasoningEffort,
+): string {
+  const tokens = [item.handle, ...item.aliases]
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (tokens.length === 0) return text;
+  const pattern = tokens.map(escapeRegExp).join("|");
+  const regex = new RegExp(
+    `(^|[\\s，。！？、；：（）()\\[\\]「」“”"'])@(?:${pattern})${EFFORT_SUFFIX_SOURCE}(?=$|[\\s，。！？、；：（）()\\[\\]「」“”"',.:;!?])`,
+    "gi",
+  );
+  return text.replace(regex, `$1@${item.handle}:${effort}`);
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") resolve(reader.result);
+      else reject(new Error("无法读取图片内容"));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function PermissionModePicker({
+  modes,
+  value,
+  disabled,
+  onChange,
+}: {
+  modes: PermissionMode[];
+  value: PermissionMode;
+  disabled?: boolean;
+  onChange: (mode: PermissionMode) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (!ref.current?.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent | globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpen((prev) => !prev)}
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+      >
+        <span>{PERMISSION_MODE_LABELS[value].label}</span>
+        <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+      </button>
+
+      {open && (
+        <div className="absolute bottom-full left-0 z-40 mb-2 w-60 rounded-2xl border border-zinc-200/90 bg-white p-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.09)]">
+          <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] font-medium text-zinc-400">权限模式</div>
+          <div className="space-y-0.5">
+            {modes.map((mode) => {
+              const meta = PERMISSION_MODE_LABELS[mode];
+              const selected = mode === value;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    void onChange(mode);
+                  }}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                    selected ? "bg-zinc-100/90" : "hover:bg-zinc-100/75",
+                  )}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-zinc-900">{meta.label}</div>
+                    <div className="text-[11px] text-zinc-400">{meta.description}</div>
+                  </div>
+                  {selected && <Check className="h-4 w-4 shrink-0 text-zinc-900" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Composer({
+  thread,
+  workspaceName,
+  gitBranch,
+  gitChangeCount = 0,
+  previewRunning = false,
+  autoRelayEnabled = true,
+  detections,
+  isRunning,
+  draftCommand,
+  onSend,
+  onAbort,
+  onSelectModel,
+  onChangePermissionMode,
+  onChangeMemberEffort,
+  onToggleAutoRelay,
+  onOpenChanges,
+  onOpenPreview,
+  onClearSession,
+  onOpenSettings,
+}: ComposerProps) {
+  const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionFocusPane, setMentionFocusPane] = useState<"model" | "effort">("model");
+  const [mentionEffortIndex, setMentionEffortIndex] = useState(0);
+  const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mentionMenuRef = useRef<HTMLDivElement>(null);
+  const pipelineBarRef = useRef<HTMLDivElement>(null);
+  const lastCommandIdRef = useRef<number | null>(null);
+
+  const api = window.orchestrator;
+  const descriptor = AGENT_DESCRIPTORS[thread.agentId];
+  const detection = detections[thread.agentId];
+  const activeModel = useMemo(
+    () => resolveActiveModelOption(thread, detections),
+    [thread, detections],
+  );
+  const activeParticipantKey = makeParticipantKey(activeModel.agentId, activeModel.id);
+
+  const catalog = useMemo(() => buildMentionCatalog(detections), [detections]);
+  const draftMentions = useMemo(
+    () => detectDraftMentions(text, catalog, thread.memberEfforts),
+    [text, catalog, thread.memberEfforts],
+  );
+
+  // Apply external insertMention / replace / attachImage commands from Header, Empty State, Preview, or MessageTurn
+  useEffect(() => {
+    if (!draftCommand || draftCommand.id === lastCommandIdRef.current) return;
+    lastCommandIdRef.current = draftCommand.id;
+
+    if (draftCommand.mode === "attachImage") {
+      setAttachments((prev) => [...prev, draftCommand.attachment]);
+      setAttachmentError(null);
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+      return;
+    }
+
+    if (draftCommand.mode === "replace") {
+      setText(draftCommand.value);
+      setMentionQuery(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(draftCommand.value.length, draftCommand.value.length);
+      });
+      return;
+    }
+
+    const handle = draftCommand.value.replace(/^@/, "");
+    setText((prev) => {
+      const el = textareaRef.current;
+      const cursor = el?.selectionStart ?? prev.length;
+      const prefix = prev.slice(0, cursor);
+      const suffix = prev.slice(cursor);
+      const spacer = prefix.length > 0 && !/[\s，。！？、；：]$/.test(prefix) ? " " : "";
+      const insertion = `${spacer}@${handle} `;
+      const nextPos = prefix.length + insertion.length;
+      requestAnimationFrame(() => {
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      });
+      return `${prefix}${insertion}${suffix}`;
+    });
+    setMentionQuery(null);
+  }, [draftCommand]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionQuery) return [];
+    const q = mentionQuery.query.trim().toLowerCase();
+    return catalog.filter((item) => {
+      if (!q) return true;
+      return (
+        item.handle.toLowerCase().includes(q) ||
+        item.modelName.toLowerCase().includes(q) ||
+        AGENT_DESCRIPTORS[item.agentId].name.toLowerCase().includes(q) ||
+        AGENT_DESCRIPTORS[item.agentId].shortName.toLowerCase().includes(q) ||
+        item.aliases.some((alias) => alias.toLowerCase().includes(q))
+      );
+    });
+  }, [catalog, mentionQuery]);
+
+  const groupedMentionCandidates = useMemo(() => {
+    const groups: Array<{
+      agentId: AgentId;
+      items: Array<{ item: MentionableModel; flatIndex: number }>;
+    }> = [];
+    let flatIndex = 0;
+    for (const agentId of AGENT_ORDER) {
+      const items = mentionCandidates
+        .filter((item) => item.agentId === agentId)
+        .map((item) => ({ item, flatIndex: flatIndex++ }));
+      if (items.length > 0) {
+        groups.push({ agentId, items });
+      }
+    }
+    return groups;
+  }, [mentionCandidates]);
+
+  const flatOrderedCandidates = useMemo(
+    () => groupedMentionCandidates.flatMap((group) => group.items.map((entry) => entry.item)),
+    [groupedMentionCandidates],
+  );
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [text]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+    setMentionFocusPane("model");
+    setMentionEffortIndex(0);
+  }, [mentionQuery?.query]);
+
+  useEffect(() => {
+    if (!mentionQuery) {
+      setMentionFocusPane("model");
+      return;
+    }
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        !mentionMenuRef.current?.contains(event.target as Node) &&
+        !textareaRef.current?.contains(event.target as Node)
+      ) {
+        setMentionQuery(null);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, [mentionQuery]);
+
+  useEffect(() => {
+    if (!openPipelineEffortKey) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (!pipelineBarRef.current?.contains(event.target as Node)) {
+        setOpenPipelineEffortKey(null);
+      }
+    };
+    const handleEsc = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpenPipelineEffortKey(null);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEsc);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEsc);
+    };
+  }, [openPipelineEffortKey]);
+
+  const updateMentionState = (value: string, cursorPos: number | null) => {
+    if (cursorPos === null) {
+      setMentionQuery(null);
+      return;
+    }
+    const beforeCursor = value.slice(0, cursorPos);
+    const match = /(?:^|[\s，。！？、；：（）()[\]])@([^\s@]*)$/.exec(beforeCursor);
+    if (match) {
+      const start = cursorPos - match[1].length - 1;
+      setMentionQuery({ start, query: match[1] });
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const triggerAtButton = () => {
+    const el = textareaRef.current;
+    if (!el || isRunning) return;
+    const cursor = el.selectionStart ?? text.length;
+    const prefix = text.slice(0, cursor);
+    const suffix = text.slice(cursor);
+    const spacer = prefix.length > 0 && !/[\s，。！？、；：（）()[\]]$/.test(prefix) ? " " : "";
+    const nextText = `${prefix}${spacer}@${suffix}`;
+    const nextCursor = prefix.length + spacer.length + 1;
+    setText(nextText);
+    setMentionQuery({ start: nextCursor - 1, query: "" });
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const getEffectiveEffort = (item: MentionableModel): ReasoningEffort | undefined => {
+    if (item.supportedEfforts.length === 0) return undefined;
+    const saved = thread.memberEfforts?.[item.participantKey];
+    if (saved && item.supportedEfforts.includes(saved)) return saved;
+    if (item.participantKey === activeParticipantKey && thread.reasoningEffort && item.supportedEfforts.includes(thread.reasoningEffort)) {
+      return thread.reasoningEffort;
+    }
+    return item.reasoningEffort ?? item.supportedEfforts[0];
+  };
+
+  const insertMention = (item: MentionableModel, explicitEffort?: ReasoningEffort) => {
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? text.length;
+    const mentionTag = explicitEffort ? `@${item.handle}:${explicitEffort}` : `@${item.handle}`;
+
+    if (explicitEffort) {
+      void onChangeMemberEffort(item.participantKey, explicitEffort);
+    }
+
+    if (mentionQuery) {
+      const prefix = text.slice(0, mentionQuery.start);
+      const suffix = text.slice(cursor);
+      const nextText = `${prefix}${mentionTag} ${suffix}`;
+      setText(nextText);
+      setMentionQuery(null);
+      setMentionFocusPane("model");
+      requestAnimationFrame(() => {
+        if (!el) return;
+        const pos = prefix.length + mentionTag.length + 1;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      });
+      return;
+    }
+    const prefix = text.slice(0, cursor);
+    const suffix = text.slice(cursor);
+    const spacer = prefix.length > 0 && !/\s$/.test(prefix) ? " " : "";
+    const insertion = `${spacer}${mentionTag} `;
+    setText(`${prefix}${insertion}${suffix}`);
+    requestAnimationFrame(() => {
+      if (!el) return;
+      const pos = prefix.length + insertion.length;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const appendImageFiles = async (files: File[]) => {
+    if (!api) return;
+    setAttachmentError(null);
+    const saved: ImageAttachment[] = [];
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const item = await api.saveClipboardImage(dataUrl, file.name || undefined);
+        saved.push(item);
+      } catch (error) {
+        setAttachmentError(error instanceof Error ? error.message : "添加图片失败");
+      }
+    }
+    if (saved.length > 0) {
+      setAttachments((prev) => [...prev, ...saved]);
+    }
+  };
+
+  const handlePickImages = async () => {
+    if (!api || isRunning) return;
+    setAttachmentError(null);
+    const picked = await api.pickImages();
+    if (picked.length > 0) {
+      setAttachments((prev) => [...prev, ...picked]);
+    }
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const imageFiles = items
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      void appendImageFiles(imageFiles);
+    }
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes("Files")) {
+      event.preventDefault();
+      setDragging(true);
+    }
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+      setDragging(false);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    const files = Array.from(event.dataTransfer.files ?? []).filter((file) =>
+      file.type.startsWith("image/"),
+    );
+    if (files.length > 0) {
+      void appendImageFiles(files);
+    }
+  };
+
+  const submit = async () => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || isRunning || sending) return;
+    setSending(true);
+    setAttachmentError(null);
+    setMentionQuery(null);
+    try {
+      await onSend(trimmed, attachments);
+      setText("");
+      setAttachments([]);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const focusedMentionCandidate =
+    mentionQuery && flatOrderedCandidates.length > 0
+      ? flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0]
+      : null;
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+
+    if (mentionQuery && flatOrderedCandidates.length > 0) {
+      const focused = flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0];
+      const efforts = focused?.supportedEfforts ?? [];
+
+      if (mentionFocusPane === "effort" && focused && efforts.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setMentionEffortIndex((prev) => (prev + 1) % efforts.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setMentionEffortIndex((prev) => (prev - 1 + efforts.length) % efforts.length);
+          return;
+        }
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setMentionFocusPane("model");
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const chosenEffort = efforts[mentionEffortIndex] ?? efforts[0];
+          insertMention(focused, chosenEffort);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setMentionQuery(null);
+          return;
+        }
+      }
+
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionIndex((prev) => (prev + 1) % flatOrderedCandidates.length);
+        setMentionFocusPane("model");
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionIndex(
+          (prev) => (prev - 1 + flatOrderedCandidates.length) % flatOrderedCandidates.length,
+        );
+        setMentionFocusPane("model");
+        return;
+      }
+      if (event.key === "ArrowRight" && focused && efforts.length > 0) {
+        event.preventDefault();
+        const currentEff = getEffectiveEffort(focused);
+        const idx = currentEff ? Math.max(0, efforts.indexOf(currentEff)) : 0;
+        setMentionEffortIndex(idx);
+        setMentionFocusPane("effort");
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        if (focused) insertMention(focused);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
+
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void submit();
+    }
+  };
+
+  const runningAssistantTurn = isRunning
+    ? [...thread.turns].reverse().find((t) => t.role === "assistant" && t.status === "running")
+    : undefined;
+
+  const hasExplicitMention = draftMentions.length > 0 || /(?:^|[\s，。！？、；：（）()[\]])@\S+/.test(text);
+  const showVisionWarning =
+    attachments.length > 0 && !hasExplicitMention && activeModel.supportsImage === false;
+
+  return (
+    <div className="relative z-30 bg-gradient-to-t from-white via-white to-white/85 px-5 pt-2 pb-3">
+      <div className="relative mx-auto max-w-[760px]">
+        {!hasExplicitMention && detection.status !== "ready" && (
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-[#fafafa] px-3.5 py-2 text-xs text-zinc-600">
+            <span>
+              {descriptor.name} 未就绪：{detection.detail}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="shrink-0 rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 transition hover:bg-zinc-100"
+            >
+              配置
+            </button>
+          </div>
+        )}
+
+        {(showVisionWarning || attachmentError) && (
+          <div className="mb-2 rounded-xl border border-zinc-200 bg-[#fafafa] px-3.5 py-2 text-xs text-zinc-500">
+            {attachmentError ??
+              `${activeModel.name} 当前可能不支持图片识别，建议切换或 @ 支持视觉的模型。`}
+          </div>
+        )}
+
+        {/* @ Mention Autocomplete Popover with Cascading Thinking Effort Submenu */}
+        {mentionQuery && groupedMentionCandidates.length > 0 && (
+          <div
+            ref={mentionMenuRef}
+            className="absolute bottom-full left-0 z-40 mb-2 flex items-end"
+          >
+            <div className="w-96 overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]">
+              <div className="max-h-72 overflow-y-auto p-1.5">
+                {groupedMentionCandidates.map((group, groupIdx) => (
+                  <div
+                    key={group.agentId}
+                    className={cn(groupIdx > 0 && "mt-1 border-t border-zinc-100 pt-1")}
+                  >
+                    <div className="flex items-center gap-1.5 px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-zinc-400">
+                      <span className="flex h-4 w-4 items-center justify-center rounded bg-zinc-100 font-mono text-[9px] font-bold text-zinc-600">
+                        {getAgentMonogram(group.agentId)}
+                      </span>
+                      <span>{AGENT_DESCRIPTORS[group.agentId].name}</span>
+                    </div>
+                    <div className="space-y-0.5">
+                      {group.items.map(({ item, flatIndex }) => {
+                        const eff = getEffectiveEffort(item);
+                        const active = flatIndex === mentionIndex;
+                        return (
+                          <button
+                            key={item.participantKey}
+                            type="button"
+                            onMouseEnter={() => {
+                              setMentionIndex(flatIndex);
+                              setMentionFocusPane("model");
+                            }}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              insertMention(item);
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                              active ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                              !item.ready && "opacity-50",
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                              <span className="truncate font-mono text-[12.5px] font-semibold text-zinc-900">
+                                @{item.handle}
+                              </span>
+                              {item.badge && (
+                                <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                                  {item.badge}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-400">
+                              {item.supportsImage && (
+                                <span
+                                  title="支持图片识别"
+                                  className="inline-flex items-center rounded bg-zinc-100 px-1 py-0.5 text-zinc-500"
+                                >
+                                  <Eye className="h-3 w-3" />
+                                </span>
+                              )}
+                              {item.contextWindow && (
+                                <span className="font-mono tabular-nums">
+                                  {formatCompactTokens(item.contextWindow)}
+                                </span>
+                              )}
+                              <span>
+                                {!item.ready
+                                  ? "未就绪"
+                                  : eff
+                                    ? REASONING_EFFORT_LABELS[eff].shortLabel
+                                    : ""}
+                              </span>
+                              {item.supportedEfforts.length > 0 && (
+                                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+                <span>↑↓ 选择 · → 调思考强度 · Enter 插入</span>
+                <span>Esc 取消</span>
+              </div>
+            </div>
+
+            {/* Level 2: Thinking Effort Submenu for Focused @Model */}
+            {focusedMentionCandidate && focusedMentionCandidate.supportedEfforts.length > 0 && (
+              <div className="pl-1.5">
+                <div className="w-52 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_14px_44px_rgba(0,0,0,0.1)]">
+                  <div className="flex items-center justify-between px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-zinc-400">
+                    <span>思考强度</span>
+                    <span className="max-w-24 truncate font-mono text-[10px]">
+                      @{focusedMentionCandidate.handle}
+                    </span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {focusedMentionCandidate.supportedEfforts.map((effort, idx) => {
+                      const meta = REASONING_EFFORT_LABELS[effort];
+                      const currentEff = getEffectiveEffort(focusedMentionCandidate);
+                      const isCurrent = currentEff === effort;
+                      const isKeyboardFocused =
+                        mentionFocusPane === "effort" && mentionEffortIndex === idx;
+                      return (
+                        <button
+                          key={effort}
+                          type="button"
+                          onMouseEnter={() => {
+                            setMentionFocusPane("effort");
+                            setMentionEffortIndex(idx);
+                          }}
+                          onMouseDown={(event) => {
+                            event.preventDefault();
+                            insertMention(focusedMentionCandidate, effort);
+                          }}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                            isKeyboardFocused || isCurrent
+                              ? "bg-zinc-100/95"
+                              : "hover:bg-zinc-100/75",
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-medium text-zinc-900">
+                              {meta.label}
+                            </div>
+                            <div className="text-[10.5px] text-zinc-400">{meta.description}</div>
+                          </div>
+                          {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Main Elevated Composer Card */}
+        <div
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={cn(
+            "rounded-[20px] border bg-white transition",
+            dragging
+              ? "border-zinc-900 bg-zinc-50/70 shadow-[0_6px_28px_rgba(0,0,0,0.08)]"
+              : "border-zinc-200/95 shadow-[0_4px_20px_rgba(0,0,0,0.045),0_1px_2px_rgba(0,0,0,0.025)] focus-within:border-zinc-400 focus-within:shadow-[0_6px_28px_rgba(0,0,0,0.07)]",
+          )}
+        >
+          {/* Live Mention Pipeline Preview with Inline Per-Model Thinking Effort Switcher */}
+          {draftMentions.length > 0 && (
+            <div
+              ref={pipelineBarRef}
+              className="flex flex-wrap items-center gap-1.5 rounded-t-[20px] border-b border-zinc-100 bg-[#fafafa] px-4 py-2 text-[11px]"
+            >
+              <span className="font-medium text-zinc-400">
+                {draftMentions.length > 1 ? "协作链路" : "指定执行"}
+              </span>
+              {draftMentions.map((item, idx) => {
+                const eff = item.explicitEffort ? item.reasoningEffort : getEffectiveEffort(item);
+                const effortMenuOpen = openPipelineEffortKey === item.participantKey;
+                return (
+                  <div key={item.participantKey} className="relative inline-flex items-center gap-1.5">
+                    {idx > 0 && <ArrowRight className="h-3 w-3 text-zinc-400" />}
+                    <div className="inline-flex items-center rounded-lg border border-zinc-200/90 bg-white shadow-2xs">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-900">
+                        <span className="text-[9px] text-zinc-400">
+                          {getAgentMonogram(item.agentId)}
+                        </span>
+                        <span>@{item.handle}</span>
+                      </span>
+
+                      {item.supportedEfforts.length > 0 && eff && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenPipelineEffortKey((prev) =>
+                              prev === item.participantKey ? null : item.participantKey,
+                            )
+                          }
+                          title={`点击调整 @${item.handle} 的思考强度`}
+                          className={cn(
+                            "inline-flex items-center gap-0.5 rounded-r-lg border-l border-zinc-200/80 px-1.5 py-0.5 text-[10.5px] font-medium transition",
+                            effortMenuOpen
+                              ? "bg-zinc-900 text-white"
+                              : "bg-[#fafafa] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950",
+                          )}
+                        >
+                          <span>{REASONING_EFFORT_LABELS[eff].shortLabel}</span>
+                          <ChevronDown className="h-3 w-3 opacity-70" />
+                        </button>
+                      )}
+                    </div>
+
+                    {effortMenuOpen && item.supportedEfforts.length > 0 && (
+                      <div className="absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.1)]">
+                        <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-400">
+                          思考强度 · @{item.handle}
+                        </div>
+                        <div className="space-y-0.5">
+                          {item.supportedEfforts.map((optionEffort) => {
+                            const meta = REASONING_EFFORT_LABELS[optionEffort];
+                            const selected = eff === optionEffort;
+                            return (
+                              <button
+                                key={optionEffort}
+                                type="button"
+                                onClick={() => {
+                                  setText((prev) =>
+                                    rewriteDraftMentionEffort(prev, item, optionEffort),
+                                  );
+                                  void onChangeMemberEffort(item.participantKey, optionEffort);
+                                  setOpenPipelineEffortKey(null);
+                                }}
+                                className={cn(
+                                  "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
+                                  selected ? "bg-zinc-100" : "hover:bg-zinc-100/75",
+                                )}
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-[12px] font-medium text-zinc-900">
+                                    {meta.label}
+                                  </div>
+                                  <div className="text-[10px] text-zinc-400">{meta.description}</div>
+                                </div>
+                                {selected && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2 px-3.5 pt-3">
+              {attachments.map((image) => (
+                <div
+                  key={image.id}
+                  className="group relative h-14 w-14 overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 shadow-2xs"
+                >
+                  {image.previewDataUrl ? (
+                    <img
+                      src={image.previewDataUrl}
+                      alt={image.name}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center p-1 text-[10px] text-zinc-400">
+                      {image.name}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((item) => item.id !== image.id))
+                    }
+                    title="移除图片"
+                    className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-zinc-900/80 text-white opacity-0 transition group-hover:opacity-100 hover:bg-zinc-900"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={text}
+            onChange={(event) => {
+              setText(event.target.value);
+              updateMentionState(event.target.value, event.target.selectionStart);
+            }}
+            onClick={(event) =>
+              updateMentionState(event.currentTarget.value, event.currentTarget.selectionStart)
+            }
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            placeholder="输入任务，随时打 @ 呼唤任意模型协作（支持粘贴图片，Shift+Enter 换行）…"
+            disabled={isRunning}
+            className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60"
+          />
+
+          <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => void handlePickImages()}
+                title="添加图片（也支持 Cmd+V 粘贴或拖拽）"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+              >
+                <ImagePlus className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={triggerAtButton}
+                title="随时 @ 呼唤其他智能体/模型协作"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+              >
+                <AtSign className="h-4 w-4" />
+              </button>
+
+              <span className="h-3.5 w-px bg-zinc-200" />
+
+              <ModelPicker
+                thread={thread}
+                detections={detections}
+                disabled={isRunning}
+                onSelect={onSelectModel}
+                onOpenSettings={onOpenSettings}
+              />
+
+              <span className="h-3.5 w-px bg-zinc-200" />
+
+              <PermissionModePicker
+                modes={descriptor.supportedModes}
+                value={thread.permissionMode}
+                disabled={isRunning}
+                onChange={onChangePermissionMode}
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {isRunning && runningAssistantTurn?.memberHandle && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-[#fafafa] px-2.5 py-0.5 font-mono text-[11px] font-medium text-zinc-700">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-900" />
+                  <span>@{runningAssistantTurn.memberHandle}</span>
+                </span>
+              )}
+
+              <ContextWindowIndicator
+                thread={thread}
+                activeModel={activeModel}
+                activeParticipantKey={activeParticipantKey}
+                disabled={isRunning}
+                onClearSession={() => onClearSession(thread.agentId, activeParticipantKey)}
+              />
+
+              {isRunning ? (
+                <button
+                  type="button"
+                  onClick={() => void onAbort()}
+                  title="停止当前执行与后续接力"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white shadow-xs transition hover:bg-zinc-700"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void submit()}
+                  disabled={
+                    (!text.trim() && attachments.length === 0) ||
+                    sending ||
+                    (!hasExplicitMention && detection.status !== "ready")
+                  }
+                  title="发送（Enter）"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white shadow-xs transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Antigravity-style Bottom Workspace Footer Strip */}
+        <div className="mt-2 flex items-center justify-between gap-3 px-1.5 text-[11.5px] text-zinc-400">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenChanges}
+              title="打开工作区变更与 Git Diff (⌘⇧G)"
+              className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            >
+              <Folder className="h-3 w-3 shrink-0 text-zinc-400" />
+              <span className="max-w-28 truncate font-medium">{workspaceName}</span>
+              {gitBranch && (
+                <>
+                  <span className="text-zinc-300">·</span>
+                  <GitBranch className="h-3 w-3 shrink-0 text-zinc-400" />
+                  <span className="max-w-24 truncate font-mono text-[11px]">{gitBranch}</span>
+                </>
+              )}
+              {gitChangeCount > 0 && (
+                <span className="rounded-full bg-zinc-200/80 px-1.5 py-0 font-mono text-[10px] font-semibold text-zinc-800 tabular-nums">
+                  {gitChangeCount} 变更
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={onToggleAutoRelay}
+              title={
+                autoRelayEnabled
+                  ? "自动接力已开启：模型末尾 @ 其他模型时自动接力（点击切换为手动）"
+                  : "自动接力已暂停（点击开启）"
+              }
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-zinc-100",
+                autoRelayEnabled ? "text-zinc-600 hover:text-zinc-950" : "text-zinc-400 hover:text-zinc-700",
+              )}
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  autoRelayEnabled ? "bg-zinc-900" : "bg-zinc-300",
+                )}
+              />
+              <Repeat2 className="h-3 w-3" />
+              <span>{autoRelayEnabled ? "自动接力" : "手动"}</span>
+            </button>
+
+            <span className="text-zinc-200">·</span>
+
+            <button
+              type="button"
+              onClick={onOpenPreview}
+              title="打开内置预览浏览器 (⌘⇧P)"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
+            >
+              {previewRunning && (
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-900" />
+              )}
+              <Globe className="h-3 w-3" />
+              <span>{previewRunning ? "预览运行中" : "预览"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

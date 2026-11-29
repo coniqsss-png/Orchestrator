@@ -1,0 +1,557 @@
+import type { AgentId, ToolCallItem, UsageStats } from "../../shared/types";
+import type { NormalizedAgentEvent } from "./types";
+
+export class LineBuffer {
+  private remainder = "";
+  private readonly onLine: (line: string) => void;
+
+  constructor(onLine: (line: string) => void) {
+    this.onLine = onLine;
+  }
+
+  push(chunk: string): void {
+    this.remainder += chunk;
+    const lines = this.remainder.split(/\r?\n/);
+    this.remainder = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line.length > 0) {
+        this.onLine(line);
+      }
+    }
+  }
+
+  flush(): void {
+    if (this.remainder.length > 0) {
+      const last = this.remainder;
+      this.remainder = "";
+      this.onLine(last);
+    }
+  }
+}
+
+/**
+ * Handles both single-line NDJSON (Codex, DeepSeek Harness) and multi-line pretty-printed
+ * JSON objects (ZCode `--json`), falling back cleanly to plain text when stdout is not JSON.
+ */
+export class AgentStdoutParser {
+  private readonly agentId: AgentId;
+  private readonly onEvents: (events: NormalizedAgentEvent[], raw: string) => void;
+  private readonly lineBuffer: LineBuffer;
+  private jsonLines: string[] = [];
+  private braceDepth = 0;
+  private inString = false;
+  private escaping = false;
+
+  constructor(
+    agentId: AgentId,
+    onEvents: (events: NormalizedAgentEvent[], raw: string) => void,
+  ) {
+    this.agentId = agentId;
+    this.onEvents = onEvents;
+    this.lineBuffer = new LineBuffer((line) => this.handleLine(line));
+  }
+
+  push(chunk: string): void {
+    this.lineBuffer.push(chunk);
+  }
+
+  flush(): void {
+    this.lineBuffer.flush();
+    if (this.jsonLines.length > 0) {
+      const raw = this.jsonLines.join("\n");
+      this.resetJsonBuffer();
+      const events = normalizeAgentPayload(this.agentId, raw);
+      this.onEvents(events, raw);
+    }
+  }
+
+  private resetJsonBuffer(): void {
+    this.jsonLines = [];
+    this.braceDepth = 0;
+    this.inString = false;
+    this.escaping = false;
+  }
+
+  private advanceBraces(text: string): void {
+    for (const ch of text) {
+      if (this.escaping) {
+        this.escaping = false;
+        continue;
+      }
+      if (this.inString) {
+        if (ch === "\\") {
+          this.escaping = true;
+        } else if (ch === '"') {
+          this.inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        this.inString = true;
+      } else if (ch === "{") {
+        this.braceDepth += 1;
+      } else if (ch === "}") {
+        this.braceDepth -= 1;
+      }
+    }
+  }
+
+  private handleLine(line: string): void {
+    if (this.jsonLines.length > 0) {
+      this.jsonLines.push(line);
+      this.advanceBraces(line);
+      if (this.braceDepth <= 0) {
+        const combined = this.jsonLines.join("\n");
+        this.resetJsonBuffer();
+        const events = normalizeAgentPayload(this.agentId, combined);
+        this.onEvents(events, combined);
+      }
+      return;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (isRecord(parsed)) {
+          this.onEvents(normalizeParsedRecord(this.agentId, parsed), line);
+          return;
+        }
+      } catch {
+        // Multi-line pretty-printed JSON object (e.g. ZCode `--json`)
+        this.jsonLines = [line];
+        this.braceDepth = 0;
+        this.inString = false;
+        this.escaping = false;
+        this.advanceBraces(line);
+        if (this.braceDepth <= 0) {
+          this.resetJsonBuffer();
+          this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+        }
+        return;
+      }
+    }
+
+    this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+  }
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function extractTextFromContent(content: unknown): { text: string; thinking: string } {
+  if (typeof content === "string") {
+    return { text: content, thinking: "" };
+  }
+  if (Array.isArray(content)) {
+    const texts: string[] = [];
+    const thinkings: string[] = [];
+    for (const block of content) {
+      if (typeof block === "string") {
+        texts.push(block);
+        continue;
+      }
+      if (!isRecord(block)) continue;
+      const blockType = asString(block.type)?.toLowerCase() ?? "";
+      if (blockType === "thinking" || blockType === "reasoning") {
+        const thought = asString(block.thinking) ?? asString(block.reasoning) ?? asString(block.text);
+        if (thought) thinkings.push(thought);
+      } else {
+        const text = asString(block.text) ?? asString(block.content);
+        if (text) texts.push(text);
+      }
+    }
+    return { text: texts.join(""), thinking: thinkings.join("\n") };
+  }
+  if (isRecord(content)) {
+    return {
+      text: asString(content.text) ?? asString(content.content) ?? "",
+      thinking: asString(content.thinking) ?? asString(content.reasoning) ?? "",
+    };
+  }
+  return { text: "", thinking: "" };
+}
+
+function extractSessionId(record: JsonRecord): string | undefined {
+  const direct =
+    asString(record.session_id) ??
+    asString(record.sessionId) ??
+    asString(record.thread_id) ??
+    asString(record.threadId) ??
+    asString(record.conversation_id) ??
+    asString(record.conversationId);
+  if (direct) return direct;
+
+  if (isRecord(record.session)) {
+    const nested = asString(record.session.id) ?? asString(record.session.sessionId);
+    if (nested) return nested;
+  }
+  if (isRecord(record.thread)) {
+    const nested = asString(record.thread.id);
+    if (nested) return nested;
+  }
+  if (isRecord(record.data)) {
+    const nested = extractSessionId(record.data);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function extractUsage(record: JsonRecord): UsageStats | undefined {
+  const container =
+    (isRecord(record.usage) && record.usage) ||
+    (isRecord(record.stats) && record.stats) ||
+    (isRecord(record.data) && isRecord(record.data.usage) && record.data.usage) ||
+    null;
+  if (!container) return undefined;
+
+  const inputTokens =
+    asNumber(container.input_tokens) ??
+    asNumber(container.inputTokens) ??
+    asNumber(container.prompt_tokens);
+  const outputTokens =
+    asNumber(container.output_tokens) ??
+    asNumber(container.outputTokens) ??
+    asNumber(container.completion_tokens);
+  const totalTokens =
+    asNumber(container.total_tokens) ??
+    asNumber(container.totalTokens) ??
+    (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
+  const cacheReadTokens =
+    asNumber(container.cacheReadTokens) ??
+    asNumber(container.cached_input_tokens) ??
+    asNumber(container.cache_read_input_tokens);
+  const cacheWriteTokens =
+    asNumber(container.cacheWriteTokens) ??
+    asNumber(container.cache_creation_input_tokens);
+
+  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) {
+    return undefined;
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+  };
+}
+
+function normalizeCodexEvent(record: JsonRecord): NormalizedAgentEvent[] {
+  const events: NormalizedAgentEvent[] = [];
+  const type = asString(record.type) ?? "";
+
+  if (type === "thread.started") {
+    const sessionId = asString(record.thread_id);
+    if (sessionId) events.push({ type: "session", sessionId });
+    return events;
+  }
+
+  if ((type === "item.started" || type === "item.updated" || type === "item.completed") && isRecord(record.item)) {
+    const item = record.item;
+    const itemType = asString(item.type) ?? "";
+    const itemId = asString(item.id) ?? `codex_${itemType}_${Date.now()}`;
+
+    if (itemType === "agent_message") {
+      const text = asString(item.text) ?? extractTextFromContent(item.content).text;
+      if (text) {
+        events.push({ type: "text_replace", text });
+      }
+      return events;
+    }
+
+    if (itemType === "reasoning") {
+      const text = asString(item.text) ?? asString(item.summary);
+      if (text && type === "item.completed") {
+        events.push({ type: "thinking_delta", text: `${text}\n` });
+      }
+      return events;
+    }
+
+    if (itemType === "command_execution") {
+      const command = asString(item.command) ?? "Shell 命令";
+      const output = asString(item.aggregated_output) ?? asString(item.output);
+      const exitCode = asNumber(item.exit_code);
+      const status: ToolCallItem["status"] =
+        type !== "item.completed"
+          ? "running"
+          : exitCode !== undefined && exitCode !== 0
+            ? "error"
+            : "done";
+      events.push({
+        type: "tool_call",
+        toolCall: {
+          id: itemId,
+          name: "command_execution",
+          summary: command,
+          input: command,
+          output,
+          status,
+        },
+      });
+      return events;
+    }
+
+    if (itemType === "file_change") {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes
+        .map((change) => (isRecord(change) ? asString(change.path) : undefined))
+        .filter((p): p is string => Boolean(p));
+      events.push({
+        type: "tool_call",
+        toolCall: {
+          id: itemId,
+          name: "file_change",
+          summary: paths.length > 0 ? paths.join(", ") : "文件变更",
+          output: JSON.stringify(changes, null, 2),
+          status: type === "item.completed" ? "done" : "running",
+        },
+      });
+      return events;
+    }
+
+    if (itemType === "mcp_tool_call" || itemType === "web_search") {
+      const toolName = asString(item.tool) ?? asString(item.name) ?? itemType;
+      events.push({
+        type: "tool_call",
+        toolCall: {
+          id: itemId,
+          name: toolName,
+          summary: asString(item.query) ?? asString(item.server) ?? toolName,
+          input: item.arguments !== undefined ? JSON.stringify(item.arguments, null, 2) : undefined,
+          output:
+            item.result !== undefined
+              ? typeof item.result === "string"
+                ? item.result
+                : JSON.stringify(item.result, null, 2)
+              : undefined,
+          status: type === "item.completed" ? "done" : "running",
+        },
+      });
+      return events;
+    }
+  }
+
+  if (type === "turn.completed") {
+    const usage = extractUsage(record);
+    if (usage) events.push({ type: "usage", usage });
+    return events;
+  }
+
+  if (type === "turn.failed" || type === "error") {
+    const errorObj = isRecord(record.error) ? record.error : undefined;
+    const message =
+      asString(errorObj?.message) ?? asString(record.message) ?? asString(record.error) ?? "Codex 执行失败";
+    events.push({ type: "error", message });
+    return events;
+  }
+
+  return events;
+}
+
+function normalizeGenericJsonEvent(record: JsonRecord): NormalizedAgentEvent[] {
+  const events: NormalizedAgentEvent[] = [];
+  const sessionId = extractSessionId(record);
+  if (sessionId) {
+    events.push({ type: "session", sessionId });
+  }
+
+  const usage = extractUsage(record);
+  if (usage) {
+    events.push({ type: "usage", usage });
+  }
+
+  const rawType = (asString(record.type) ?? asString(record.event) ?? asString(record.kind) ?? "").toLowerCase();
+  const payload = isRecord(record.data) ? record.data : record;
+
+  if (rawType === "error" || rawType.endsWith(".error") || rawType.endsWith(".failed")) {
+    const errRecord = isRecord(payload.error) ? payload.error : undefined;
+    const message =
+      asString(errRecord?.message) ??
+      asString(payload.message) ??
+      asString(payload.error) ??
+      asString(record.message) ??
+      "智能体返回错误";
+    events.push({ type: "error", message });
+    return events;
+  }
+
+  if (
+    rawType.includes("thinking") ||
+    rawType.includes("reasoning") ||
+    rawType.includes("thought")
+  ) {
+    const delta =
+      asString(payload.delta) ??
+      asString(payload.thinking) ??
+      asString(payload.reasoning) ??
+      asString(payload.text) ??
+      asString(payload.content);
+    if (delta) {
+      events.push({ type: "thinking_delta", text: delta });
+    }
+    return events;
+  }
+
+  if (
+    rawType.includes("tool") ||
+    rawType.includes("command") ||
+    rawType.includes("exec")
+  ) {
+    const id =
+      asString(payload.tool_call_id) ??
+      asString(payload.toolCallId) ??
+      asString(payload.callId) ??
+      asString(payload.id) ??
+      `tool_${Date.now()}`;
+    const name =
+      asString(payload.tool_name) ??
+      asString(payload.toolName) ??
+      asString(payload.name) ??
+      asString(payload.tool) ??
+      rawType;
+    const isEnd =
+      rawType.includes("result") ||
+      rawType.includes("end") ||
+      rawType.includes("complete") ||
+      rawType.includes("done") ||
+      payload.status === "completed" ||
+      payload.status === "done";
+    const isErr = payload.is_error === true || payload.status === "error" || payload.status === "failed";
+    const rawInput = payload.input ?? payload.args ?? payload.arguments ?? payload.command;
+    const rawOutput = payload.output ?? payload.result ?? payload.stdout;
+    const summary =
+      asString(payload.summary) ??
+      asString(payload.command) ??
+      asString(payload.path) ??
+      (typeof rawInput === "string" ? rawInput : undefined);
+
+    events.push({
+      type: "tool_call",
+      toolCall: {
+        id,
+        name,
+        summary,
+        input:
+          rawInput !== undefined
+            ? typeof rawInput === "string"
+              ? rawInput
+              : JSON.stringify(rawInput, null, 2)
+            : undefined,
+        output:
+          rawOutput !== undefined
+            ? typeof rawOutput === "string"
+              ? rawOutput
+              : JSON.stringify(rawOutput, null, 2)
+            : undefined,
+        status: isErr ? "error" : isEnd ? "done" : "running",
+      },
+    });
+    return events;
+  }
+
+  if (rawType.includes("delta") || rawType.includes("chunk")) {
+    const deltaText =
+      asString(payload.delta) ??
+      asString(payload.text) ??
+      asString(payload.content) ??
+      (isRecord(payload.delta) ? asString(payload.delta.text) : undefined);
+    if (deltaText) {
+      events.push({ type: "text_delta", text: deltaText });
+    }
+    return events;
+  }
+
+  if (rawType === "text") {
+    const fullText = asString(payload.text) ?? asString(payload.content);
+    if (fullText) {
+      events.push({ type: "text_replace", text: fullText });
+    }
+    return events;
+  }
+
+  const assistantLike =
+    record.role === "assistant" ||
+    payload.role === "assistant" ||
+    ["assistant", "message", "final", "result", "response", "completed", "turn.completed", "run.completed"].includes(
+      rawType,
+    ) ||
+    (rawType === "" &&
+      (payload.response !== undefined ||
+        payload.result !== undefined ||
+        payload.finalMessage !== undefined ||
+        payload.answer !== undefined ||
+        payload.output !== undefined ||
+        payload.message !== undefined));
+
+  if (assistantLike) {
+    const candidate =
+      payload.finalMessage ??
+      payload.response ??
+      payload.answer ??
+      payload.result ??
+      payload.output ??
+      payload.content ??
+      payload.text ??
+      (isRecord(payload.message) ? payload.message.content ?? payload.message.text : payload.message);
+    const extracted = extractTextFromContent(candidate);
+    if (extracted.thinking) {
+      events.push({ type: "thinking_delta", text: extracted.thinking });
+    }
+    if (extracted.text) {
+      events.push({ type: "text_replace", text: extracted.text.trim() });
+    }
+    return events;
+  }
+
+  return events;
+}
+
+function normalizeParsedRecord(agentId: AgentId, parsed: JsonRecord): NormalizedAgentEvent[] {
+  if (agentId === "codex") {
+    const codexEvents = normalizeCodexEvent(parsed);
+    if (codexEvents.length > 0) {
+      return codexEvents;
+    }
+  }
+  return normalizeGenericJsonEvent(parsed);
+}
+
+export function normalizeAgentPayload(agentId: AgentId, payload: string): NormalizedAgentEvent[] {
+  const trimmed = payload.trim();
+  if (!trimmed) return [];
+
+  if (!trimmed.startsWith("{")) {
+    return [{ type: "text_delta", text: `${payload}\n` }];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [{ type: "text_delta", text: `${payload}\n` }];
+  }
+
+  if (!isRecord(parsed)) {
+    return [];
+  }
+
+  return normalizeParsedRecord(agentId, parsed);
+}
+
+export function normalizeAgentLine(agentId: AgentId, line: string): NormalizedAgentEvent[] {
+  return normalizeAgentPayload(agentId, line);
+}
