@@ -132,8 +132,47 @@ export interface Workspace {
   id: string;
   name: string;
   path: string;
+  rules?: string;
   createdAt: string;
   lastOpenedAt: string;
+}
+
+export interface TurnCheckpoint {
+  beforeTree: string;
+  afterTree?: string;
+  changedFiles: number;
+  insertions: number;
+  deletions: number;
+  rolledBackAt?: string;
+}
+
+export type RelayMode = "auto" | "confirm" | "manual";
+
+export type DispatchMode = "relay" | "parallel";
+
+export interface PendingRelay {
+  fromHandle: string;
+  toParticipantKey: string;
+  toHandle: string;
+  toAgentId: AgentId;
+  toModel: string;
+  toEffort?: ReasoningEffort;
+  supportedEfforts: ReasoningEffort[];
+  note: string;
+  createdAt: string;
+}
+
+export interface SlashCommand {
+  id: string;
+  trigger: string;
+  label: string;
+  description: string;
+  template: string;
+  builtin?: boolean;
+}
+
+export interface AppPreferences {
+  desktopNotifications: boolean;
 }
 
 export interface ToolCallItem {
@@ -176,6 +215,7 @@ export interface Turn {
   memberHandle?: string;
   triggeredByHandle?: string;
   autoRelayStep?: number;
+  parallelGroupId?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   permissionMode?: PermissionMode;
@@ -183,6 +223,7 @@ export interface Turn {
   attachments?: ImageAttachment[];
   thinking?: string;
   toolCalls?: ToolCallItem[];
+  checkpoint?: TurnCheckpoint;
   rawEvents?: RawEventEntry[];
   status: "running" | "completed" | "aborted" | "error";
   error?: string;
@@ -205,7 +246,11 @@ export interface Thread {
   reasoningEffort?: ReasoningEffort;
   members?: ThreadMember[];
   autoRelayEnabled?: boolean;
+  relayMode?: RelayMode;
   maxAutoRelays?: number;
+  pendingRelay?: PendingRelay | null;
+  worktreePath?: string;
+  worktreeBranch?: string;
   providerSessionIds: Partial<Record<AgentId, string>>;
   memberSessionIds?: Record<string, string>;
   memberCursors?: Record<string, number>;
@@ -221,6 +266,8 @@ export interface AppStateSnapshot {
   agentConfigs: Record<AgentId, AgentConfig>;
   agentDetections: Record<AgentId, AgentDetection>;
   activeRunThreadIds: string[];
+  slashCommands: SlashCommand[];
+  preferences: AppPreferences;
 }
 
 export interface GitFileChange {
@@ -290,8 +337,12 @@ export type StreamEvent =
   | { type: "turn-started"; threadId: string; turn: Turn }
   | { type: "turn-updated"; threadId: string; turn: Turn }
   | { type: "turn-finished"; threadId: string; turn: Turn; thread: Thread }
+  | { type: "thread-updated"; thread: Thread }
   | { type: "detections-updated"; detections: Record<AgentId, AgentDetection> }
-  | { type: "preview-updated"; state: PreviewWorkspaceState };
+  | { type: "preview-updated"; state: PreviewWorkspaceState }
+  | { type: "terminal-output"; workspacePath: string; data: string }
+  | { type: "terminal-exit"; workspacePath: string; code: number | null }
+  | { type: "focus-thread"; threadId: string };
 
 export interface SendMessageInput {
   threadId: string;
@@ -302,6 +353,7 @@ export interface SendMessageInput {
   permissionMode?: PermissionMode;
   model?: string;
   reasoningEffort?: ReasoningEffort;
+  dispatchMode?: DispatchMode;
 }
 
 export interface OrchestratorApi {
@@ -318,6 +370,16 @@ export interface OrchestratorApi {
   saveClipboardImage(dataUrl: string, name?: string): Promise<ImageAttachment>;
 
   createThread(workspaceId: string, agentId?: AgentId): Promise<{ state: AppStateSnapshot; thread: Thread }>;
+  createWorktreeThread(
+    workspaceId: string,
+    branchHint?: string,
+  ): Promise<{ ok: boolean; state?: AppStateSnapshot; thread?: Thread; error?: string }>;
+  mergeWorktreeThread(
+    threadId: string,
+  ): Promise<{ ok: boolean; summary?: string; error?: string; state: AppStateSnapshot }>;
+  removeWorktreeThread(
+    threadId: string,
+  ): Promise<{ ok: boolean; error?: string; state: AppStateSnapshot }>;
   renameThread(threadId: string, title: string): Promise<AppStateSnapshot>;
   updateThreadSettings(
     threadId: string,
@@ -331,6 +393,7 @@ export interface OrchestratorApi {
         | "members"
         | "memberEfforts"
         | "autoRelayEnabled"
+        | "relayMode"
         | "maxAutoRelays"
       >
     >,
@@ -340,6 +403,13 @@ export interface OrchestratorApi {
 
   sendMessage(input: SendMessageInput): Promise<{ ok: boolean; error?: string }>;
   abortRun(threadId: string): Promise<void>;
+  confirmPendingRelay(input: {
+    threadId: string;
+    extraNote?: string;
+    overrideParticipantKey?: string;
+    overrideEffort?: ReasoningEffort;
+  }): Promise<{ ok: boolean; error?: string }>;
+  cancelPendingRelay(threadId: string): Promise<AppStateSnapshot>;
 
   getGitStatus(cwd: string): Promise<GitStatusSnapshot>;
   getGitDiff(cwd: string, filePath?: string, staged?: boolean): Promise<string>;
@@ -347,6 +417,28 @@ export interface OrchestratorApi {
   unstageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot>;
   stageAll(cwd: string): Promise<GitStatusSnapshot>;
   commitGit(cwd: string, message: string): Promise<GitCommitResult>;
+  listWorkspaceFiles(cwd: string): Promise<string[]>;
+  getCheckpointDiff(cwd: string, beforeTree: string, afterTree?: string): Promise<string>;
+  rollbackToCheckpoint(
+    cwd: string,
+    threadId: string,
+    turnId: string,
+    targetTree: string,
+  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+
+  terminalStart(workspacePath: string): Promise<{ running: boolean; buffer: string }>;
+  terminalWrite(workspacePath: string, data: string): Promise<void>;
+  terminalStop(workspacePath: string): Promise<void>;
+  terminalClear(workspacePath: string): Promise<void>;
+
+  updatePreferences(patch: Partial<AppPreferences>): Promise<AppStateSnapshot>;
+  saveSlashCommands(commands: SlashCommand[]): Promise<AppStateSnapshot>;
+  updateWorkspaceRules(
+    workspaceId: string,
+    rules: string,
+    syncToAgentsMd?: boolean,
+  ): Promise<AppStateSnapshot>;
+  readWorkspaceRulesFile(workspacePath: string): Promise<{ content: string; source: string | null }>;
 
   openInFinder(targetPath: string): Promise<void>;
   openInTerminal(targetPath: string): Promise<void>;
@@ -401,4 +493,51 @@ export function createDefaultAgentConfigs(): Record<AgentId, AgentConfig> {
       envVars: {},
     },
   };
+}
+
+export function createDefaultPreferences(): AppPreferences {
+  return {
+    desktopNotifications: true,
+  };
+}
+
+export function createDefaultSlashCommands(): SlashCommand[] {
+  return [
+    {
+      id: "cmd_review",
+      trigger: "review",
+      label: "修改并自动审查",
+      description: "指派第一模型改动代码，完成后自动交由第二模型逐项审查",
+      template:
+        "{{first}} 帮我完成以下改动：\n\n完成后请 {{second}} 逐项审核代码质量、边界情况与潜在回归，通过后由对方汇报最终结论。",
+      builtin: true,
+    },
+    {
+      id: "cmd_parallel",
+      trigger: "compare",
+      label: "多模型同题方案对比",
+      description: "同时让多个模型独立给出架构/实现方案（建议切至「并行对比」）",
+      template:
+        "{{first}} {{second}} 请各自独立分析以下需求并给出具体实现方案、改动文件清单与利弊对比（先只分析方案，不要直接修改代码）：\n",
+      builtin: true,
+    },
+    {
+      id: "cmd_fix",
+      trigger: "fix",
+      label: "定位 Bug 并验证修复",
+      description: "排查根因、实施最小修复并跑通构建或测试验证",
+      template:
+        "请先定位以下问题的根因，实施最小、干净的修复，并运行相关类型检查/构建/测试验证修复有效：\n",
+      builtin: true,
+    },
+    {
+      id: "cmd_diff",
+      trigger: "diff",
+      label: "审查当前未提交改动",
+      description: "基于当前工作区 git diff 做全面 Code Review",
+      template:
+        "请检查当前工作区的 git diff，按严重程度列出潜在 Bug、类型问题、遗漏边界或代码风格建议；如无问题请给出简要提交说明。",
+      builtin: true,
+    },
+  ];
 }

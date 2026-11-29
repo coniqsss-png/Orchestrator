@@ -186,9 +186,24 @@ function formatTurnForDelta(turn: Turn): string {
   return `[${speaker}]\n${clipped}`;
 }
 
+export function extractHandoffNote(replyText: string): string {
+  const cleaned = stripCodeBlocks(replyText);
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const tailLines = lines.slice(-4).reverse();
+  for (const line of tailLines) {
+    if (/@[A-Za-z0-9]/.test(line)) {
+      return line.replace(/^[-*•>\s]+/, "").trim();
+    }
+  }
+  return lines[lines.length - 1] ?? "";
+}
+
 /**
  * Builds the token-efficient prompt when multiple models collaborate in a conversation:
- * - First turn of this model's native session: concise collaboration rules + available @handles + unread turns.
+ * - First turn of this model's native session: concise collaboration rules + optional project rules + available @handles + unread turns.
  * - Subsequent turns (native session resumed): ONLY incremental delta turns since this model's cursor!
  */
 export function buildCollabPrompt(input: {
@@ -197,9 +212,44 @@ export function buildCollabPrompt(input: {
   isFirstSessionTurn: boolean;
   deltaTurns: Turn[];
   triggeredByHandle?: string;
+  projectRules?: string;
+  parallelPeers?: MentionableModel[];
+  extraRelayNote?: string;
 }): string {
-  const { target, peers, isFirstSessionTurn, deltaTurns, triggeredByHandle } = input;
+  const {
+    target,
+    peers,
+    isFirstSessionTurn,
+    deltaTurns,
+    triggeredByHandle,
+    projectRules,
+    parallelPeers,
+    extraRelayNote,
+  } = input;
   const deltaText = deltaTurns.map(formatTurnForDelta).join("\n\n");
+  const rulesBlock =
+    isFirstSessionTurn && projectRules?.trim()
+      ? `<project_rules>\n${projectRules.trim()}\n</project_rules>\n\n`
+      : "";
+  const extraNoteBlock = extraRelayNote?.trim()
+    ? `\n\n[用户放行交接时的补充要求]\n${extraRelayNote.trim()}`
+    : "";
+
+  if (parallelPeers && parallelPeers.length > 1) {
+    const others = parallelPeers
+      .filter((p) => p.participantKey !== target.participantKey)
+      .map((p) => `@${p.handle}`)
+      .join("、");
+    const parallelHeader = [
+      "<orchestrator_parallel>",
+      `你当前处于「多模型同题并行对比」模式，你的代号是 @${target.handle}，同时作答的模型还有：${others}。`,
+      "规则：",
+      "1. 请独立给出你认为最清晰、最扎实的分析或方案，不要等待或 @ 其他模型。",
+      "2. 除非用户明确要求，否则在并行对比阶段优先以只读分析/方案输出为主，避免与并行模型互相覆盖同一文件。",
+      "</orchestrator_parallel>",
+    ].join("\n");
+    return `${rulesBlock}${parallelHeader}\n\n以下是最新对话：\n\n${deltaText}`;
+  }
 
   if (isFirstSessionTurn) {
     const peerList = peers
@@ -220,12 +270,12 @@ export function buildCollabPrompt(input: {
       .filter(Boolean)
       .join("\n");
 
-    return `${protocol}\n\n以下是尚未处理的最新对话：\n\n${deltaText}`;
+    return `${rulesBlock}${protocol}\n\n以下是尚未处理的最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 
   const header = triggeredByHandle
     ? `[增量同步 · @${triggeredByHandle} 刚 @了你，以下是自你上次发言后的新消息]`
     : "[增量同步 · 以下是自你上次发言后的新消息]";
 
-  return `${header}\n\n${deltaText}`;
+  return `${header}\n\n${deltaText}${extraNoteBlock}`;
 }

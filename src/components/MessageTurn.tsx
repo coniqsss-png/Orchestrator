@@ -7,11 +7,13 @@ import {
   ChevronRight,
   Copy,
   FileCode2,
+  FileDiff,
   FileText,
   Loader2,
   Search,
   Sparkles,
   Terminal,
+  Undo2,
   Wrench,
   X,
 } from "lucide-react";
@@ -136,16 +138,31 @@ function useElapsedMs(startedAt: string, active: boolean): number {
 export function MessageTurn({
   turn,
   previousTurnRole,
+  effectiveCwd,
+  compactParallel = false,
   onMentionHandle,
+  onRollbackCheckpoint,
+  onQuoteText,
+  onAdoptParallel,
 }: {
   turn: Turn;
   previousTurnRole?: Turn["role"];
+  effectiveCwd?: string;
+  compactParallel?: boolean;
   onMentionHandle?: (handle: string) => void;
+  onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
+  onQuoteText?: (text: string) => void;
+  onAdoptParallel?: (handle: string) => void;
 }) {
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const [copied, setCopied] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
+  const [showCheckpointDiff, setShowCheckpointDiff] = useState(false);
+  const [checkpointDiffText, setCheckpointDiffText] = useState<string | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [confirmingRollback, setConfirmingRollback] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
 
   const isRunning = turn.status === "running";
   const liveElapsedMs = useElapsedMs(turn.startedAt, isRunning);
@@ -249,8 +266,40 @@ export function MessageTurn({
 
   const isRelayTurn = Boolean(turn.triggeredByHandle);
   const isConsecutiveAssistant = previousTurnRole === "assistant";
-  const useRelayCard = isRelayTurn || isConsecutiveAssistant;
+  const useRelayCard = compactParallel || isRelayTurn || isConsecutiveAssistant;
   const monogram = getAgentMonogram(turn.agentId);
+
+  const handleToggleCheckpointDiff = async () => {
+    if (showCheckpointDiff) {
+      setShowCheckpointDiff(false);
+      return;
+    }
+    setShowCheckpointDiff(true);
+    if (checkpointDiffText === null && effectiveCwd && turn.checkpoint && window.orchestrator) {
+      setLoadingDiff(true);
+      try {
+        const diff = await window.orchestrator.getCheckpointDiff(
+          effectiveCwd,
+          turn.checkpoint.beforeTree,
+          turn.checkpoint.afterTree,
+        );
+        setCheckpointDiffText(diff);
+      } finally {
+        setLoadingDiff(false);
+      }
+    }
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!onRollbackCheckpoint || !turn.checkpoint?.beforeTree || rollingBack) return;
+    setRollingBack(true);
+    try {
+      await onRollbackCheckpoint(turn.id, turn.checkpoint.beforeTree);
+      setConfirmingRollback(false);
+    } finally {
+      setRollingBack(false);
+    }
+  };
 
   const totalTokens =
     turn.usage?.totalTokens ??
@@ -418,9 +467,116 @@ export function MessageTurn({
         </div>
       )}
 
+      {/* Per-Turn Checkpoint Diff & One-Click Rollback */}
+      {!isRunning && turn.checkpoint && turn.checkpoint.changedFiles > 0 && (
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-[#fafafa] px-3 py-2 text-xs">
+            <button
+              type="button"
+              onClick={() => void handleToggleCheckpointDiff()}
+              className="inline-flex items-center gap-1.5 font-medium text-zinc-700 transition hover:text-zinc-950"
+            >
+              <FileDiff className="h-3.5 w-3.5 text-zinc-500" />
+              <span>本轮改动 {turn.checkpoint.changedFiles} 个文件</span>
+              <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                +{turn.checkpoint.insertions} -{turn.checkpoint.deletions}
+              </span>
+              {showCheckpointDiff ? (
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              {turn.checkpoint.rolledBackAt ? (
+                <span className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[11px] text-zinc-400">
+                  已回滚
+                </span>
+              ) : onRollbackCheckpoint ? (
+                confirmingRollback ? (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
+                    <button
+                      type="button"
+                      disabled={rollingBack}
+                      onClick={() => void handleConfirmRollback()}
+                      className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      {rollingBack ? "回滚中…" : "确认回滚"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingRollback(false)}
+                      className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-200/70"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingRollback(true)}
+                    title="一键将工作区恢复到本轮模型修改之前的状态"
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition hover:border-zinc-400 hover:text-zinc-950"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    <span>回滚到此轮前</span>
+                  </button>
+                )
+              ) : null}
+            </div>
+          </div>
+
+          {showCheckpointDiff && (
+            <div className="overflow-hidden rounded-xl border border-zinc-200/90 bg-white">
+              <div className="flex items-center justify-between border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1.5 text-[11px] text-zinc-500">
+                <span className="font-mono">Checkpoint Diff</span>
+                {onQuoteText && checkpointDiffText && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onQuoteText(
+                        `关于本轮改动：\n\`\`\`diff\n${checkpointDiffText.slice(0, 3000)}\n\`\`\`\n请帮我调整：`,
+                      )
+                    }
+                    className="rounded px-1.5 py-0.5 font-medium text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-950"
+                  >
+                    引用 Diff 提问
+                  </button>
+                )}
+              </div>
+              <div className="max-h-72 overflow-auto py-2 font-mono text-[11px] leading-[1.6]">
+                {loadingDiff ? (
+                  <div className="px-3 py-2 text-zinc-400">正在加载本轮改动…</div>
+                ) : checkpointDiffText ? (
+                  checkpointDiffText.split(/\r?\n/).map((line, idx) => {
+                    let cls = "border-l-2 border-l-transparent text-zinc-600";
+                    if (line.startsWith("+") && !line.startsWith("+++")) {
+                      cls = "border-l-2 border-l-zinc-900 bg-zinc-100/90 font-medium text-zinc-950";
+                    } else if (line.startsWith("-") && !line.startsWith("---")) {
+                      cls = "border-l-2 border-l-zinc-300 bg-zinc-50 text-zinc-400";
+                    } else if (line.startsWith("@@") || line.startsWith("diff --git")) {
+                      cls = "border-l-2 border-l-zinc-400 bg-zinc-100/60 font-medium text-zinc-600";
+                    }
+                    return (
+                      <div key={idx} className={cn("px-2.5 whitespace-pre", cls)}>
+                        {line || " "}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="px-3 py-2 text-zinc-400">无文本差异内容</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {!isRunning && (displayContent.trim().length > 0 || mentionHandle) && (
         <div className="mt-3 flex items-center justify-between opacity-75 transition group-hover/turn:opacity-100">
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {displayContent.trim().length > 0 && (
               <button
                 type="button"
@@ -444,6 +600,17 @@ export function MessageTurn({
               >
                 <AtSign className="h-3 w-3" />
                 <span>继续追问</span>
+              </button>
+            )}
+
+            {compactParallel && onAdoptParallel && mentionHandle && (
+              <button
+                type="button"
+                onClick={() => onAdoptParallel(mentionHandle)}
+                className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-zinc-700"
+              >
+                <Check className="h-3 w-3" />
+                <span>采纳此方案</span>
               </button>
             )}
           </div>

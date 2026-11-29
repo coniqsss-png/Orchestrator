@@ -5,10 +5,15 @@ import path from "node:path";
 import {
   AGENT_ORDER,
   createDefaultAgentConfigs,
+  createDefaultPreferences,
+  createDefaultSlashCommands,
   type AgentConfig,
   type AgentId,
+  type AppPreferences,
+  type PendingRelay,
   type PermissionMode,
   type ReasoningEffort,
+  type SlashCommand,
   type Thread,
   type Turn,
   type Workspace,
@@ -19,6 +24,8 @@ export interface PersistedData {
   workspaces: Workspace[];
   threads: Thread[];
   agentConfigs: Record<AgentId, AgentConfig>;
+  slashCommands: SlashCommand[];
+  preferences: AppPreferences;
 }
 
 const MAX_RAW_EVENTS_PER_TURN = 120;
@@ -71,6 +78,14 @@ export class LocalStore {
         workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
         threads: Array.isArray(parsed.threads) ? parsed.threads : [],
         agentConfigs: mergedConfigs,
+        slashCommands:
+          Array.isArray(parsed.slashCommands) && parsed.slashCommands.length > 0
+            ? parsed.slashCommands
+            : createDefaultSlashCommands(),
+        preferences: {
+          ...createDefaultPreferences(),
+          ...(parsed.preferences ?? {}),
+        },
       };
     } catch {
       return defaults;
@@ -83,6 +98,8 @@ export class LocalStore {
       workspaces: [],
       threads: [],
       agentConfigs: createDefaultAgentConfigs(),
+      slashCommands: createDefaultSlashCommands(),
+      preferences: createDefaultPreferences(),
     };
   }
 
@@ -157,7 +174,11 @@ export class LocalStore {
     this.save();
   }
 
-  createThread(workspaceId: string, preferredAgentId?: AgentId): Thread {
+  createThread(
+    workspaceId: string,
+    preferredAgentId?: AgentId,
+    worktree?: { path: string; branch: string },
+  ): Thread {
     const agentId =
       preferredAgentId && AGENT_ORDER.includes(preferredAgentId) ? preferredAgentId : "deepseek-harness";
     const config = this.data.agentConfigs[agentId];
@@ -165,17 +186,64 @@ export class LocalStore {
     const thread: Thread = {
       id: `th_${randomUUID().slice(0, 10)}`,
       workspaceId,
-      title: "新会话",
+      title: worktree ? worktree.branch.replace(/^orch\//, "") : "新会话",
       agentId,
       permissionMode: config.defaultMode,
       model: config.model,
       reasoningEffort: config.defaultEffort,
+      ...(worktree ? { worktreePath: worktree.path, worktreeBranch: worktree.branch } : {}),
       providerSessionIds: {},
       turns: [],
       createdAt: now,
       updatedAt: now,
     };
     this.data.threads.unshift(thread);
+    this.save();
+    return structuredClone(thread);
+  }
+
+  clearThreadWorktree(threadId: string): void {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return;
+    delete thread.worktreePath;
+    delete thread.worktreeBranch;
+    thread.updatedAt = new Date().toISOString();
+    this.save();
+  }
+
+  updateWorkspaceRules(workspaceId: string, rules: string): void {
+    const ws = this.data.workspaces.find((item) => item.id === workspaceId);
+    if (!ws) return;
+    ws.rules = rules;
+    this.save();
+  }
+
+  saveSlashCommands(commands: SlashCommand[]): void {
+    this.data.slashCommands = commands
+      .map((cmd) => ({
+        ...cmd,
+        trigger: cmd.trigger.replace(/^\/+/, "").trim(),
+        label: cmd.label.trim() || cmd.trigger,
+        description: cmd.description.trim(),
+        template: cmd.template,
+      }))
+      .filter((cmd) => cmd.trigger.length > 0 && cmd.template.trim().length > 0);
+    this.save();
+  }
+
+  updatePreferences(patch: Partial<AppPreferences>): void {
+    this.data.preferences = {
+      ...this.data.preferences,
+      ...patch,
+    };
+    this.save();
+  }
+
+  setPendingRelay(threadId: string, pendingRelay: PendingRelay | null): Thread | undefined {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return undefined;
+    thread.pendingRelay = pendingRelay;
+    thread.updatedAt = new Date().toISOString();
     this.save();
     return structuredClone(thread);
   }
@@ -202,6 +270,7 @@ export class LocalStore {
         | "members"
         | "memberEfforts"
         | "autoRelayEnabled"
+        | "relayMode"
         | "maxAutoRelays"
       >
     >,
@@ -249,6 +318,13 @@ export class LocalStore {
     }
     if (patch.autoRelayEnabled !== undefined) {
       thread.autoRelayEnabled = patch.autoRelayEnabled;
+      if (patch.relayMode === undefined) {
+        thread.relayMode = patch.autoRelayEnabled ? "auto" : "manual";
+      }
+    }
+    if (patch.relayMode !== undefined) {
+      thread.relayMode = patch.relayMode;
+      thread.autoRelayEnabled = patch.relayMode !== "manual";
     }
     if (patch.maxAutoRelays !== undefined) {
       thread.maxAutoRelays = Math.max(1, Math.min(12, Math.floor(patch.maxAutoRelays)));

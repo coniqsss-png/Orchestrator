@@ -3,11 +3,14 @@ import {
   Check,
   FolderOpen,
   GitBranch,
+  GitMerge,
   Minus,
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import {
   AGENT_DESCRIPTORS,
@@ -23,62 +26,52 @@ import { cn } from "../lib/utils";
 interface GitPanelProps {
   workspace: Workspace;
   thread: Thread;
+  effectiveCwd?: string;
   refreshSignal: number;
   embedded?: boolean;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
-}
-
-function renderDiffLines(diff: string) {
-  const lines = diff.split(/\r?\n/);
-  return lines.map((line, index) => {
-    let styleClass = "border-l-2 border-l-transparent text-zinc-600";
-    if (line.startsWith("+") && !line.startsWith("+++")) {
-      styleClass = "border-l-2 border-l-zinc-900 bg-zinc-100/90 font-medium text-zinc-950";
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      styleClass = "border-l-2 border-l-zinc-300 bg-zinc-50 text-zinc-400";
-    } else if (line.startsWith("@@")) {
-      styleClass = "border-l-2 border-l-zinc-400 bg-zinc-100/60 font-medium text-zinc-500";
-    }
-    return (
-      <div
-        key={index}
-        className={cn("px-2.5 font-mono text-[11px] leading-[1.6] whitespace-pre", styleClass)}
-      >
-        {line || " "}
-      </div>
-    );
-  });
+  onQuoteDiff?: (prompt: string) => void;
+  onMergeWorktree?: () => Promise<void>;
+  onRemoveWorktree?: () => Promise<void>;
 }
 
 export function GitPanel({
   workspace,
   thread,
+  effectiveCwd,
   refreshSignal,
   embedded = false,
   onClearSession,
+  onQuoteDiff,
+  onMergeWorktree,
+  onRemoveWorktree,
 }: GitPanelProps) {
   const [status, setStatus] = useState<GitStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState<{ path: string; staged: boolean } | null>(null);
   const [diffText, setDiffText] = useState("");
+  const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [commitFeedback, setCommitFeedback] = useState<string | null>(null);
+  const [worktreeBusy, setWorktreeBusy] = useState(false);
 
   const api = window.orchestrator;
+  const cwd = effectiveCwd || thread.worktreePath || workspace.path;
 
   const loadStatus = async () => {
     if (!api) return;
     setLoading(true);
     try {
-      const next = await api.getGitStatus(workspace.path);
+      const next = await api.getGitStatus(cwd);
       setStatus(next);
       if (selectedFile) {
         const stillExists = next.files.some((item) => item.path === selectedFile.path);
         if (!stillExists) {
           setSelectedFile(null);
           setDiffText("");
+          setSelectedRange(null);
         } else {
-          const nextDiff = await api.getGitDiff(workspace.path, selectedFile.path, selectedFile.staged);
+          const nextDiff = await api.getGitDiff(cwd, selectedFile.path, selectedFile.staged);
           setDiffText(nextDiff);
         }
       }
@@ -90,15 +83,17 @@ export function GitPanel({
   useEffect(() => {
     setSelectedFile(null);
     setDiffText("");
+    setSelectedRange(null);
     setCommitFeedback(null);
     void loadStatus();
-  }, [workspace.path, refreshSignal]);
+  }, [cwd, refreshSignal]);
 
   const handleSelectFile = async (file: GitFileChange) => {
     if (!api) return;
     const useStaged = file.staged && !file.unstaged;
     setSelectedFile({ path: file.path, staged: useStaged });
-    const diff = await api.getGitDiff(workspace.path, file.path, useStaged);
+    setSelectedRange(null);
+    const diff = await api.getGitDiff(cwd, file.path, useStaged);
     setDiffText(diff);
   };
 
@@ -106,20 +101,20 @@ export function GitPanel({
     if (!api) return;
     const next =
       file.staged && !file.unstaged
-        ? await api.unstageFile(workspace.path, file.path)
-        : await api.stageFile(workspace.path, file.path);
+        ? await api.unstageFile(cwd, file.path)
+        : await api.stageFile(cwd, file.path);
     setStatus(next);
   };
 
   const handleStageAll = async () => {
     if (!api) return;
-    const next = await api.stageAll(workspace.path);
+    const next = await api.stageAll(cwd);
     setStatus(next);
   };
 
   const handleCommit = async () => {
     if (!api || !commitMessage.trim()) return;
-    const result = await api.commitGit(workspace.path, commitMessage);
+    const result = await api.commitGit(cwd, commitMessage);
     if (result.ok) {
       setCommitMessage("");
       setCommitFeedback(`已提交 ${result.hash ?? ""}`);
@@ -127,6 +122,32 @@ export function GitPanel({
     } else {
       setCommitFeedback(result.error ?? "提交失败");
     }
+  };
+
+  const diffLines = diffText ? diffText.split(/\r?\n/) : [];
+
+  const handleLineClick = (index: number, shiftKey: boolean) => {
+    if (!onQuoteDiff) return;
+    if (shiftKey && selectedRange) {
+      setSelectedRange({
+        start: Math.min(selectedRange.start, index),
+        end: Math.max(selectedRange.end, index),
+      });
+    } else if (selectedRange && selectedRange.start === index && selectedRange.end === index) {
+      setSelectedRange(null);
+    } else {
+      setSelectedRange({ start: index, end: index });
+    }
+  };
+
+  const handleQuoteCurrentDiff = () => {
+    if (!onQuoteDiff || !selectedFile || !diffText) return;
+    const snippet = selectedRange
+      ? diffLines.slice(selectedRange.start, selectedRange.end + 1).join("\n")
+      : diffText.slice(0, 3000);
+    onQuoteDiff(
+      `关于 #${selectedFile.path} 的以下改动：\n\`\`\`diff\n${snippet}\n\`\`\`\n请帮我检查并调整：`,
+    );
   };
 
   const hasStagedFiles = Boolean(status?.files.some((file) => file.staged));
@@ -195,6 +216,63 @@ export function GitPanel({
                     </div>
                   );
                 })}
+          </div>
+        </div>
+      )}
+
+      {thread.worktreeBranch && (
+        <div className="rounded-xl border border-zinc-300/90 bg-white p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <GitMerge className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
+              <span className="truncate font-mono text-xs font-semibold text-zinc-950">
+                Worktree: {thread.worktreeBranch}
+              </span>
+            </div>
+            <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600">
+              隔离分支
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+            本会话的修改在独立目录执行，不影响主工作区。提交改动后可一键合并回主分支。
+          </p>
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {onMergeWorktree && (
+              <button
+                type="button"
+                disabled={worktreeBusy}
+                onClick={async () => {
+                  setWorktreeBusy(true);
+                  try {
+                    await onMergeWorktree();
+                  } finally {
+                    setWorktreeBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-700 disabled:opacity-50"
+              >
+                <GitMerge className="h-3 w-3" />
+                <span>合并回主分支</span>
+              </button>
+            )}
+            {onRemoveWorktree && (
+              <button
+                type="button"
+                disabled={worktreeBusy}
+                onClick={async () => {
+                  setWorktreeBusy(true);
+                  try {
+                    await onRemoveWorktree();
+                  } finally {
+                    setWorktreeBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 transition hover:border-zinc-400 hover:text-zinc-950 disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>清理 Worktree</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -297,15 +375,60 @@ export function GitPanel({
 
           {selectedFile && (
             <div className="overflow-hidden rounded-xl border border-zinc-200/90 bg-white">
-              <div className="flex items-center justify-between border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1.5 font-mono text-[11px] text-zinc-700">
-                <span className="truncate">{selectedFile.path}</span>
-                <span className="shrink-0 text-[10px] text-zinc-400">
-                  {selectedFile.staged ? "已暂存" : "工作区"}
-                </span>
+              <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 bg-[#fafafa] px-3 py-1.5 text-[11px] text-zinc-700">
+                <span className="min-w-0 truncate font-mono">{selectedFile.path}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onQuoteDiff && diffText && (
+                    <button
+                      type="button"
+                      onClick={handleQuoteCurrentDiff}
+                      title="点击或 Shift+点击选中 Diff 行，发送到输入框提问"
+                      className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-white transition hover:bg-zinc-700"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      <span>
+                        {selectedRange
+                          ? `引用选中 ${selectedRange.end - selectedRange.start + 1} 行`
+                          : "引用 Diff 提问"}
+                      </span>
+                    </button>
+                  )}
+                  <span className="text-[10px] text-zinc-400">
+                    {selectedFile.staged ? "已暂存" : "工作区"}
+                  </span>
+                </div>
               </div>
               <div className="max-h-96 overflow-auto py-2">
-                {diffText ? (
-                  renderDiffLines(diffText)
+                {diffLines.length > 0 ? (
+                  diffLines.map((line, index) => {
+                    const isSelected =
+                      selectedRange !== null &&
+                      index >= selectedRange.start &&
+                      index <= selectedRange.end;
+                    let styleClass = "border-l-2 border-l-transparent text-zinc-600";
+                    if (line.startsWith("+") && !line.startsWith("+++")) {
+                      styleClass =
+                        "border-l-2 border-l-zinc-900 bg-zinc-100/90 font-medium text-zinc-950";
+                    } else if (line.startsWith("-") && !line.startsWith("---")) {
+                      styleClass = "border-l-2 border-l-zinc-300 bg-zinc-50 text-zinc-400";
+                    } else if (line.startsWith("@@")) {
+                      styleClass =
+                        "border-l-2 border-l-zinc-400 bg-zinc-100/60 font-medium text-zinc-500";
+                    }
+                    return (
+                      <div
+                        key={index}
+                        onClick={(event) => handleLineClick(index, event.shiftKey)}
+                        className={cn(
+                          "cursor-pointer px-2.5 font-mono text-[11px] leading-[1.6] whitespace-pre transition select-none",
+                          styleClass,
+                          isSelected && "bg-zinc-900 text-white border-l-zinc-950",
+                        )}
+                      >
+                        {line || " "}
+                      </div>
+                    );
+                  })
                 ) : (
                   <div className="px-3 py-2 text-xs text-zinc-400">无差异内容</div>
                 )}

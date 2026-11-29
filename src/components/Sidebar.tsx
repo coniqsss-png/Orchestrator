@@ -5,6 +5,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   ListFilter,
   MessageCirclePlus,
   MoreHorizontal,
@@ -36,6 +37,7 @@ interface SidebarProps {
   scanning: boolean;
   onSelectThread: (threadId: string) => void;
   onCreateThread: (workspaceId: string) => void;
+  onCreateWorktreeThread: (workspaceId: string) => void;
   onDeleteThread: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => void;
   onAddWorkspace: () => void;
@@ -64,6 +66,7 @@ export function Sidebar({
   scanning,
   onSelectThread,
   onCreateThread,
+  onCreateWorktreeThread,
   onDeleteThread,
   onRenameThread,
   onAddWorkspace,
@@ -284,8 +287,21 @@ export function Sidebar({
                   {menuOpen && (
                     <div
                       ref={menuRef}
-                      className="absolute top-full right-2 z-30 mt-1 w-44 rounded-xl border border-zinc-200/90 bg-white p-1 shadow-[0_10px_30px_rgba(0,0,0,0.09)]"
+                      className="absolute top-full right-2 z-30 mt-1 w-48 rounded-xl border border-zinc-200/90 bg-white p-1 shadow-[0_10px_30px_rgba(0,0,0,0.09)]"
                     >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuWorkspaceId(null);
+                          setCollapsedWorkspaces((prev) => ({ ...prev, [workspace.id]: false }));
+                          onCreateWorktreeThread(workspace.id);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-800 transition hover:bg-zinc-100"
+                      >
+                        <GitBranch className="h-3.5 w-3.5 text-zinc-600" />
+                        <span>新建隔离分支会话</span>
+                      </button>
+                      <div className="my-1 border-t border-zinc-100" />
                       <button
                         type="button"
                         onClick={() => {
@@ -380,6 +396,14 @@ export function Sidebar({
                             {editingThreadId !== thread.id && (
                               <div className="flex shrink-0 items-center gap-1">
                                 <div className="flex items-center gap-1 group-hover:hidden">
+                                  {thread.worktreeBranch && (
+                                    <span
+                                      title={`Worktree: ${thread.worktreeBranch}`}
+                                      className="inline-flex items-center rounded bg-zinc-900 px-1 py-0 font-mono text-[9px] font-semibold text-white"
+                                    >
+                                      WT
+                                    </span>
+                                  )}
                                   {modelCount >= 2 && (
                                     <span className="rounded bg-zinc-100 px-1 py-0 font-mono text-[9.5px] font-medium text-zinc-500">
                                       {modelCount}模型

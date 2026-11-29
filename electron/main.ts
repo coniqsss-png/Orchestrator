@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, shell, webContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell, webContents } from "electron";
 import type {
   AgentConfig,
   AgentId,
+  AppPreferences,
   AppStateSnapshot,
+  ReasoningEffort,
   SendMessageInput,
+  SlashCommand,
   StreamEvent,
   Thread,
 } from "../shared/types";
@@ -14,12 +18,14 @@ import { AttachmentStore } from "./attachments/AttachmentStore";
 import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
 import { LocalStore } from "./store/LocalStore";
+import { TerminalService } from "./terminal/TerminalService";
 
 const store = new LocalStore();
-const orchestrator = new AgentOrchestrator(store);
-const attachmentStore = new AttachmentStore();
 const gitService = new GitService();
+const orchestrator = new AgentOrchestrator(store, gitService);
+const attachmentStore = new AttachmentStore();
 const previewService = new PreviewService();
+const terminalService = new TerminalService();
 
 function buildStateSnapshot(): AppStateSnapshot {
   const persisted = store.getData();
@@ -29,6 +35,8 @@ function buildStateSnapshot(): AppStateSnapshot {
     agentConfigs: persisted.agentConfigs,
     agentDetections: orchestrator.getDetections(),
     activeRunThreadIds: orchestrator.getActiveThreadIds(),
+    slashCommands: persisted.slashCommands,
+    preferences: persisted.preferences,
   };
 }
 
@@ -40,10 +48,53 @@ function broadcastToRenderers(event: StreamEvent): void {
   }
 }
 
+function showDesktopNotificationIfUnfocused(summary: {
+  threadId: string;
+  workspaceName: string;
+  title: string;
+  kind: "completed" | "error" | "confirm";
+  detail: string;
+}): void {
+  const prefs = store.getData().preferences;
+  if (!prefs.desktopNotifications || !Notification.isSupported()) return;
+
+  const mainWin = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+  if (mainWin && mainWin.isFocused()) return;
+
+  const heading =
+    summary.kind === "confirm"
+      ? `待确认交接 · ${summary.workspaceName}`
+      : summary.kind === "error"
+        ? `执行出错 · ${summary.workspaceName}`
+        : `任务已完成 · ${summary.workspaceName}`;
+
+  const notification = new Notification({
+    title: heading,
+    subtitle: summary.title,
+    body: summary.detail,
+    silent: false,
+  });
+
+  notification.on("click", () => {
+    const win = BrowserWindow.getAllWindows().find((item) => !item.isDestroyed());
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      win.webContents.send("orchestrator:stream-event", {
+        type: "focus-thread",
+        threadId: summary.threadId,
+      } satisfies StreamEvent);
+    }
+  });
+
+  notification.show();
+}
+
 function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
-    width: 1360,
-    height: 860,
+    width: 1380,
+    height: 880,
     minWidth: 960,
     minHeight: 620,
     backgroundColor: "#ffffff",
@@ -174,6 +225,64 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle(
+    "orchestrator:create-worktree-thread",
+    async (_event, workspaceId: string, branchHint?: string) => {
+      const workspace = store.getWorkspace(workspaceId);
+      if (!workspace) {
+        return { ok: false, error: "项目目录不存在。" };
+      }
+      const created = await gitService.createWorktree(workspace.path, branchHint);
+      if (!created.ok || !created.worktreePath || !created.branch) {
+        return { ok: false, error: created.error ?? "创建 Worktree 失败。" };
+      }
+      const detections = orchestrator.getDetections();
+      const chosenAgent =
+        (["deepseek-harness", "zcode", "codex"] as AgentId[]).find(
+          (id) => detections[id].status === "ready",
+        ) ?? "deepseek-harness";
+      const thread = store.createThread(workspaceId, chosenAgent, {
+        path: created.worktreePath,
+        branch: created.branch,
+      });
+      return { ok: true, state: buildStateSnapshot(), thread };
+    },
+  );
+
+  ipcMain.handle("orchestrator:merge-worktree-thread", async (_event, threadId: string) => {
+    const thread = store.getThread(threadId);
+    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
+    if (!thread || !workspace || !thread.worktreeBranch) {
+      return { ok: false, error: "当前会话未绑定 Worktree 分支。", state: buildStateSnapshot() };
+    }
+    const result = await gitService.mergeWorktree(
+      workspace.path,
+      thread.worktreeBranch,
+      thread.worktreePath,
+    );
+    return { ...result, state: buildStateSnapshot() };
+  });
+
+  ipcMain.handle("orchestrator:remove-worktree-thread", async (_event, threadId: string) => {
+    const thread = store.getThread(threadId);
+    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
+    if (!thread || !workspace || !thread.worktreePath) {
+      return { ok: false, error: "当前会话未绑定 Worktree。", state: buildStateSnapshot() };
+    }
+    orchestrator.abortThread(threadId);
+    terminalService.stop(thread.worktreePath);
+    await previewService.stopDevServer(thread.worktreePath, false);
+    const result = await gitService.removeWorktree(
+      workspace.path,
+      thread.worktreePath,
+      thread.worktreeBranch,
+    );
+    if (result.ok) {
+      store.clearThreadWorktree(threadId);
+    }
+    return { ...result, state: buildStateSnapshot() };
+  });
+
   ipcMain.handle("orchestrator:rename-thread", async (_event, threadId: string, title: string) => {
     store.renameThread(threadId, title);
     return buildStateSnapshot();
@@ -194,6 +303,7 @@ function registerIpcHandlers(): void {
           | "members"
           | "memberEfforts"
           | "autoRelayEnabled"
+          | "relayMode"
           | "maxAutoRelays"
         >
       >,
@@ -204,7 +314,14 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:delete-thread", async (_event, threadId: string) => {
+    const thread = store.getThread(threadId);
+    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
     orchestrator.abortThread(threadId);
+    if (thread?.worktreePath && workspace) {
+      terminalService.stop(thread.worktreePath);
+      await previewService.stopDevServer(thread.worktreePath, false);
+      await gitService.removeWorktree(workspace.path, thread.worktreePath, thread.worktreeBranch);
+    }
     store.deleteThread(threadId);
     return buildStateSnapshot();
   });
@@ -225,6 +342,24 @@ function registerIpcHandlers(): void {
     orchestrator.abortThread(threadId);
   });
 
+  ipcMain.handle(
+    "orchestrator:confirm-pending-relay",
+    async (
+      _event,
+      input: {
+        threadId: string;
+        extraNote?: string;
+        overrideParticipantKey?: string;
+        overrideEffort?: ReasoningEffort;
+      },
+    ) => orchestrator.confirmPendingRelay(input),
+  );
+
+  ipcMain.handle("orchestrator:cancel-pending-relay", async (_event, threadId: string) => {
+    orchestrator.cancelPendingRelay(threadId);
+    return buildStateSnapshot();
+  });
+
   ipcMain.handle("orchestrator:git-status", async (_event, cwd: string) => gitService.getStatus(cwd));
   ipcMain.handle("orchestrator:git-diff", async (_event, cwd: string, filePath?: string, staged?: boolean) =>
     gitService.getDiff(cwd, filePath, staged),
@@ -239,6 +374,89 @@ function registerIpcHandlers(): void {
   ipcMain.handle("orchestrator:git-commit", async (_event, cwd: string, message: string) =>
     gitService.commit(cwd, message),
   );
+  ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) =>
+    gitService.listWorkspaceFiles(cwd),
+  );
+  ipcMain.handle(
+    "orchestrator:get-checkpoint-diff",
+    async (_event, cwd: string, beforeTree: string, afterTree?: string) =>
+      gitService.getCheckpointDiff(cwd, beforeTree, afterTree),
+  );
+  ipcMain.handle(
+    "orchestrator:rollback-checkpoint",
+    async (_event, cwd: string, threadId: string, turnId: string, targetTree: string) => {
+      const result = await gitService.rollbackToTree(cwd, targetTree);
+      if (!result.ok) {
+        return { ok: false, error: result.error };
+      }
+      store.updateTurn(
+        threadId,
+        turnId,
+        (turn) => {
+          if (turn.checkpoint) {
+            turn.checkpoint.rolledBackAt = new Date().toISOString();
+          }
+        },
+        true,
+      );
+      return { ok: true, state: buildStateSnapshot() };
+    },
+  );
+
+  ipcMain.handle("orchestrator:terminal-start", async (_event, workspacePath: string) =>
+    terminalService.start(workspacePath),
+  );
+  ipcMain.handle("orchestrator:terminal-write", async (_event, workspacePath: string, data: string) => {
+    terminalService.write(workspacePath, data);
+  });
+  ipcMain.handle("orchestrator:terminal-stop", async (_event, workspacePath: string) => {
+    terminalService.stop(workspacePath);
+  });
+  ipcMain.handle("orchestrator:terminal-clear", async (_event, workspacePath: string) => {
+    terminalService.clear(workspacePath);
+  });
+
+  ipcMain.handle("orchestrator:update-preferences", async (_event, patch: Partial<AppPreferences>) => {
+    store.updatePreferences(patch);
+    return buildStateSnapshot();
+  });
+
+  ipcMain.handle("orchestrator:save-slash-commands", async (_event, commands: SlashCommand[]) => {
+    store.saveSlashCommands(commands);
+    return buildStateSnapshot();
+  });
+
+  ipcMain.handle(
+    "orchestrator:update-workspace-rules",
+    async (_event, workspaceId: string, rules: string, syncToAgentsMd?: boolean) => {
+      store.updateWorkspaceRules(workspaceId, rules);
+      if (syncToAgentsMd) {
+        const ws = store.getWorkspace(workspaceId);
+        if (ws && fs.existsSync(ws.path)) {
+          fs.writeFileSync(path.join(ws.path, "AGENTS.md"), `${rules.trim()}\n`, "utf8");
+        }
+      }
+      return buildStateSnapshot();
+    },
+  );
+
+  ipcMain.handle("orchestrator:read-workspace-rules-file", async (_event, workspacePath: string) => {
+    const candidates = [
+      { file: "AGENTS.md", full: path.join(workspacePath, "AGENTS.md") },
+      { file: ".orchestrator/rules.md", full: path.join(workspacePath, ".orchestrator", "rules.md") },
+      { file: "CLAUDE.md", full: path.join(workspacePath, "CLAUDE.md") },
+    ];
+    for (const item of candidates) {
+      try {
+        if (fs.existsSync(item.full) && fs.statSync(item.full).isFile()) {
+          return { content: fs.readFileSync(item.full, "utf8"), source: item.file };
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { content: "", source: null };
+  });
 
   ipcMain.handle("orchestrator:open-in-finder", async (_event, targetPath: string) => {
     shell.showItemInFolder(targetPath);
@@ -306,8 +524,12 @@ app.setName("Orchestrator");
 app.whenReady().then(() => {
   registerIpcHandlers();
   orchestrator.subscribe(broadcastToRenderers);
+  orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);
   previewService.subscribe((state) => {
     broadcastToRenderers({ type: "preview-updated", state });
+  });
+  terminalService.subscribe((event) => {
+    broadcastToRenderers(event);
   });
   createMainWindow();
   void orchestrator.detectAll();
@@ -322,6 +544,7 @@ app.whenReady().then(() => {
 app.on("before-quit", () => {
   orchestrator.abortAll();
   previewService.stopAll();
+  terminalService.stopAll();
 });
 
 app.on("window-all-closed", () => {

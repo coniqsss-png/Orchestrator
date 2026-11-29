@@ -18,6 +18,12 @@ const api: OrchestratorApi = {
 
   createThread: (workspaceId, agentId) =>
     ipcRenderer.invoke("orchestrator:create-thread", workspaceId, agentId),
+  createWorktreeThread: (workspaceId, branchHint) =>
+    ipcRenderer.invoke("orchestrator:create-worktree-thread", workspaceId, branchHint),
+  mergeWorktreeThread: (threadId) =>
+    ipcRenderer.invoke("orchestrator:merge-worktree-thread", threadId),
+  removeWorktreeThread: (threadId) =>
+    ipcRenderer.invoke("orchestrator:remove-worktree-thread", threadId),
   renameThread: (threadId, title) => ipcRenderer.invoke("orchestrator:rename-thread", threadId, title),
   updateThreadSettings: (threadId, patch) =>
     ipcRenderer.invoke("orchestrator:update-thread-settings", threadId, patch),
@@ -27,6 +33,8 @@ const api: OrchestratorApi = {
 
   sendMessage: (input) => ipcRenderer.invoke("orchestrator:send-message", input),
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
+  confirmPendingRelay: (input) => ipcRenderer.invoke("orchestrator:confirm-pending-relay", input),
+  cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
 
   getGitStatus: (cwd) => ipcRenderer.invoke("orchestrator:git-status", cwd),
   getGitDiff: (cwd, filePath, staged) =>
@@ -35,6 +43,24 @@ const api: OrchestratorApi = {
   unstageFile: (cwd, filePath) => ipcRenderer.invoke("orchestrator:git-unstage-file", cwd, filePath),
   stageAll: (cwd) => ipcRenderer.invoke("orchestrator:git-stage-all", cwd),
   commitGit: (cwd, message) => ipcRenderer.invoke("orchestrator:git-commit", cwd, message),
+  listWorkspaceFiles: (cwd) => ipcRenderer.invoke("orchestrator:list-workspace-files", cwd),
+  getCheckpointDiff: (cwd, beforeTree, afterTree) =>
+    ipcRenderer.invoke("orchestrator:get-checkpoint-diff", cwd, beforeTree, afterTree),
+  rollbackToCheckpoint: (cwd, threadId, turnId, targetTree) =>
+    ipcRenderer.invoke("orchestrator:rollback-checkpoint", cwd, threadId, turnId, targetTree),
+
+  terminalStart: (workspacePath) => ipcRenderer.invoke("orchestrator:terminal-start", workspacePath),
+  terminalWrite: (workspacePath, data) =>
+    ipcRenderer.invoke("orchestrator:terminal-write", workspacePath, data),
+  terminalStop: (workspacePath) => ipcRenderer.invoke("orchestrator:terminal-stop", workspacePath),
+  terminalClear: (workspacePath) => ipcRenderer.invoke("orchestrator:terminal-clear", workspacePath),
+
+  updatePreferences: (patch) => ipcRenderer.invoke("orchestrator:update-preferences", patch),
+  saveSlashCommands: (commands) => ipcRenderer.invoke("orchestrator:save-slash-commands", commands),
+  updateWorkspaceRules: (workspaceId, rules, syncToAgentsMd) =>
+    ipcRenderer.invoke("orchestrator:update-workspace-rules", workspaceId, rules, syncToAgentsMd),
+  readWorkspaceRulesFile: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:read-workspace-rules-file", workspacePath),
 
   openInFinder: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-finder", targetPath),
   openInTerminal: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-terminal", targetPath),

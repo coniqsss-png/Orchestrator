@@ -48,16 +48,31 @@ function splitMarkdownBlocks(source: string): FenceBlock[] {
   return blocks;
 }
 
-const MENTION_TOKEN_PATTERN =
-  /(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60}(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?)/gi;
+const MENTION_OR_FILE_PATTERN =
+  /(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60}(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?|#[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10})/gi;
 
 export function renderTextWithMentions(
   text: string,
   keyPrefix: string,
   variant: "inline" | "handoff" | "user" = "inline",
 ): ReactNode[] {
-  const parts = text.split(MENTION_TOKEN_PATTERN);
+  const parts = text.split(MENTION_OR_FILE_PATTERN);
   return parts.map((part, idx) => {
+    if (part.startsWith("#") && part.length > 3 && part.includes(".")) {
+      const prev = parts[idx - 1] ?? "";
+      if (/[A-Za-z0-9._%+-]$/.test(prev)) {
+        return <span key={`${keyPrefix}-${idx}`}>{part}</span>;
+      }
+      return (
+        <span
+          key={`${keyPrefix}-${idx}`}
+          className="mx-0.5 inline-flex items-center rounded-md border border-zinc-200/90 bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-zinc-700"
+        >
+          {part}
+        </span>
+      );
+    }
+
     if (part.startsWith("@") && part.length > 2) {
       const prev = parts[idx - 1] ?? "";
       if (/[A-Za-z0-9._%+-]$/.test(prev)) {

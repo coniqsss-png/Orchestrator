@@ -3,6 +3,7 @@ import { buildMentionCatalog } from "../shared/catalog";
 import {
   buildCollabPrompt,
   extractAutoRelayTarget,
+  extractHandoffNote,
   findMentionedModelsInOrder,
 } from "../electron/agents/groupProtocol";
 import type { AgentDetection, AgentId, Turn } from "../shared/types";
@@ -203,5 +204,46 @@ describe("dynamic @mention catalog & collaboration", () => {
     expect(relayWithEffort?.handle).toBe("GPT-6.1-Sol");
     expect(relayWithEffort?.reasoningEffort).toBe("xhigh");
     expect(relayWithEffort?.explicitEffort).toBe(true);
+  });
+
+  it("injects projectRules, parallel comparison guardrails, and user relay notes properly", () => {
+    const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+    const gpt = catalog.find((c) => c.agentId === "codex")!;
+    const userTurn: Turn = {
+      id: "u1",
+      role: "user",
+      content: "@DeepSeek/DeepSeek-V4.1-Flash @GPT-6.1-Sol 给出重构方案",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+    };
+
+    const parallelPrompt = buildCollabPrompt({
+      target: ds,
+      peers: catalog,
+      isFirstSessionTurn: true,
+      deltaTurns: [userTurn],
+      projectRules: "使用纯白黑白极简风格，严禁引入多余第三方依赖。",
+      parallelPeers: [ds, gpt],
+    });
+    expect(parallelPrompt).toContain("<project_rules>");
+    expect(parallelPrompt).toContain("使用纯白黑白极简风格");
+    expect(parallelPrompt).toContain("<orchestrator_parallel>");
+    expect(parallelPrompt).toContain("@GPT-6.1-Sol");
+
+    const confirmRelayPrompt = buildCollabPrompt({
+      target: gpt,
+      peers: catalog,
+      isFirstSessionTurn: false,
+      deltaTurns: [userTurn],
+      triggeredByHandle: "DeepSeek/DeepSeek-V4.1-Flash",
+      extraRelayNote: "重点核对并发竞态与错误边界",
+    });
+    expect(confirmRelayPrompt).toContain("重点核对并发竞态与错误边界");
+
+    const handoffNote = extractHandoffNote(
+      "已完成重构并跑完单测。\n\n@GPT-6.1-Sol 请重点审查边界条件与性能。",
+    );
+    expect(handoffNote).toContain("@GPT-6.1-Sol");
+    expect(handoffNote).toContain("边界条件");
   });
 });

@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowRight,
   Bug,
+  Columns2,
   Folder,
   FolderPlus,
   GitBranch,
@@ -14,36 +15,77 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Terminal,
 } from "lucide-react";
 import { buildMentionCatalog, makeParticipantKey } from "../shared/catalog";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
+  createDefaultPreferences,
+  createDefaultSlashCommands,
   type AgentConfig,
   type AgentId,
+  type AppPreferences,
   type AppStateSnapshot,
+  type DispatchMode,
   type GitStatusSnapshot,
   type ImageAttachment,
   type PermissionMode,
   type PreviewWorkspaceState,
   type ReasoningEffort,
+  type RelayMode,
+  type SlashCommand,
   type StreamEvent,
   type Thread,
+  type Turn,
 } from "../shared/types";
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import { MessageTurn } from "./components/MessageTurn";
+import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
 import { cn, formatCompactTokens, getAgentMonogram } from "./lib/utils";
 
-function upsertTurn(thread: Thread, nextTurn: Thread["turns"][number]): Thread {
+const TERMINAL_BUFFER_MAX = 80_000;
+
+function upsertTurn(thread: Thread, nextTurn: Turn): Thread {
   const index = thread.turns.findIndex((item) => item.id === nextTurn.id);
   const turns =
     index >= 0
       ? thread.turns.map((item, idx) => (idx === index ? nextTurn : item))
       : [...thread.turns, nextTurn];
   return { ...thread, turns, updatedAt: new Date().toISOString() };
+}
+
+type RenderBlock =
+  | { kind: "single"; turn: Turn; prevRole?: Turn["role"] }
+  | { kind: "parallel"; groupId: string; turns: Turn[]; prevRole?: Turn["role"] };
+
+function groupTurnsForRender(turns: Turn[]): RenderBlock[] {
+  const blocks: RenderBlock[] = [];
+  let i = 0;
+  while (i < turns.length) {
+    const turn = turns[i];
+    const prevRole = i > 0 ? turns[i - 1]?.role : undefined;
+    if (turn.role === "assistant" && turn.parallelGroupId) {
+      const groupId = turn.parallelGroupId;
+      const group: Turn[] = [turn];
+      let j = i + 1;
+      while (j < turns.length && turns[j].parallelGroupId === groupId) {
+        group.push(turns[j]);
+        j += 1;
+      }
+      if (group.length >= 2) {
+        blocks.push({ kind: "parallel", groupId, turns: group, prevRole });
+        i = j;
+        continue;
+      }
+    }
+    blocks.push({ kind: "single", turn, prevRole });
+    i += 1;
+  }
+  return blocks;
 }
 
 export function App() {
@@ -53,11 +95,13 @@ export function App() {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("preview");
   const [previewStates, setPreviewStates] = useState<Record<string, PreviewWorkspaceState>>({});
+  const [terminalBuffers, setTerminalBuffers] = useState<Record<string, string>>({});
+  const [terminalRunningByPath, setTerminalRunningByPath] = useState<Record<string, boolean>>({});
   const [showSettings, setShowSettings] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [gitSummary, setGitSummary] = useState<GitStatusSnapshot | null>(null);
-  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState("");
   const [draftCommand, setDraftCommand] = useState<ComposerDraftCommand | null>(null);
@@ -90,11 +134,46 @@ export function App() {
         return;
       }
 
+      if (event.type === "focus-thread") {
+        setActiveThreadId(event.threadId);
+        return;
+      }
+
+      if (event.type === "terminal-output") {
+        setTerminalBuffers((prev) => {
+          const next = `${prev[event.workspacePath] ?? ""}${event.data}`;
+          return {
+            ...prev,
+            [event.workspacePath]:
+              next.length > TERMINAL_BUFFER_MAX ? next.slice(-TERMINAL_BUFFER_MAX) : next,
+          };
+        });
+        setTerminalRunningByPath((prev) =>
+          prev[event.workspacePath] ? prev : { ...prev, [event.workspacePath]: true },
+        );
+        return;
+      }
+
+      if (event.type === "terminal-exit") {
+        setTerminalRunningByPath((prev) => ({
+          ...prev,
+          [event.workspacePath]: false,
+        }));
+        return;
+      }
+
       setState((prev) => {
         if (!prev) return prev;
         switch (event.type) {
           case "detections-updated":
             return { ...prev, agentDetections: event.detections };
+          case "thread-updated":
+            return {
+              ...prev,
+              threads: prev.threads.map((thread) =>
+                thread.id === event.thread.id ? event.thread : thread,
+              ),
+            };
           case "turn-started": {
             const activeRunThreadIds =
               event.turn.role === "assistant" && !prev.activeRunThreadIds.includes(event.threadId)
@@ -147,9 +226,16 @@ export function App() {
     [state, activeThread],
   );
 
+  const effectiveCwd = activeThread?.worktreePath || activeWorkspace?.path || "";
+
   const readyCatalog = useMemo(
     () => (state ? buildMentionCatalog(state.agentDetections).filter((item) => item.ready) : []),
     [state],
+  );
+
+  const renderBlocks = useMemo(
+    () => (activeThread ? groupTurnsForRender(activeThread.turns) : []),
+    [activeThread],
   );
 
   const participantHandles = useMemo(() => {
@@ -174,15 +260,15 @@ export function App() {
     return list;
   }, [activeThread]);
 
-  // Fetch Git summary whenever workspace changes or a turn completes
+  // Fetch Git summary whenever effectiveCwd changes or a turn completes
   useEffect(() => {
-    if (!api || !activeWorkspace?.path) {
+    if (!api || !effectiveCwd) {
       setGitSummary(null);
       return;
     }
     let cancelled = false;
     void api
-      .getGitStatus(activeWorkspace.path)
+      .getGitStatus(effectiveCwd)
       .then((snapshot) => {
         if (!cancelled) setGitSummary(snapshot);
       })
@@ -192,14 +278,14 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [api, activeWorkspace?.path, gitRefreshTick]);
+  }, [api, effectiveCwd, gitRefreshTick]);
 
-  // Load preview detection/state whenever active workspace changes or workbench opens
+  // Load preview detection/state whenever effectiveCwd changes or workbench opens
   useEffect(() => {
-    if (!api || !activeWorkspace?.path) return;
+    if (!api || !effectiveCwd) return;
     let cancelled = false;
     void api
-      .getPreviewState(activeWorkspace.path)
+      .getPreviewState(effectiveCwd)
       .then((nextState) => {
         if (!cancelled) {
           setPreviewStates((prev) => ({
@@ -209,12 +295,12 @@ export function App() {
         }
       })
       .catch(() => {
-        // ignore if main process was not restarted yet
+        // ignore if main process has not restarted yet
       });
     return () => {
       cancelled = true;
     };
-  }, [api, activeWorkspace?.path, workbenchOpen]);
+  }, [api, effectiveCwd, workbenchOpen]);
 
   // Reset scroll state when switching threads
   useEffect(() => {
@@ -232,7 +318,12 @@ export function App() {
     if (nearBottomRef.current) {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
-  }, [activeThread?.turns.length, lastTurn?.content.length, lastTurn?.status]);
+  }, [
+    activeThread?.turns.length,
+    lastTurn?.content.length,
+    lastTurn?.status,
+    activeThread?.pendingRelay?.createdAt,
+  ]);
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -249,15 +340,18 @@ export function App() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, []);
 
-  const openOrToggleWorkbenchTab = useCallback((tab: WorkbenchTab) => {
-    setWorkbenchOpen((wasOpen) => {
-      if (wasOpen && workbenchTab === tab) {
-        return false;
-      }
-      setWorkbenchTab(tab);
-      return true;
-    });
-  }, [workbenchTab]);
+  const openOrToggleWorkbenchTab = useCallback(
+    (tab: WorkbenchTab) => {
+      setWorkbenchOpen((wasOpen) => {
+        if (wasOpen && workbenchTab === tab) {
+          return false;
+        }
+        setWorkbenchTab(tab);
+        return true;
+      });
+    },
+    [workbenchTab],
+  );
 
   const dispatchMentionInsert = useCallback((handle: string) => {
     setDraftCommand({
@@ -286,6 +380,7 @@ export function App() {
   const handleCreateThread = useCallback(
     async (workspaceId: string) => {
       if (!api) return;
+      setBannerMessage(null);
       const created = await api.createThread(workspaceId);
       setState(created.state);
       setActiveThreadId(created.thread.id);
@@ -293,7 +388,24 @@ export function App() {
     [api],
   );
 
-  // macOS keyboard shortcuts: Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+N (New Thread), Cmd+, (Settings)
+  const handleCreateWorktreeThread = useCallback(
+    async (workspaceId: string) => {
+      if (!api) return;
+      setBannerMessage(null);
+      const res = await api.createWorktreeThread(workspaceId);
+      if (!res.ok || !res.state || !res.thread) {
+        setBannerMessage(res.error ?? "创建 Git Worktree 隔离会话失败");
+        return;
+      }
+      setState(res.state);
+      setActiveThreadId(res.thread.id);
+      setGitRefreshTick((tick) => tick + 1);
+    },
+    [api],
+  );
+
+  // macOS keyboard shortcuts:
+  // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal), Cmd+N (New Thread), Cmd+, (Settings)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.metaKey) return;
@@ -313,6 +425,9 @@ export function App() {
       } else if (key === "p" && event.shiftKey) {
         event.preventDefault();
         openOrToggleWorkbenchTab("preview");
+      } else if (key === "t" && event.shiftKey) {
+        event.preventDefault();
+        openOrToggleWorkbenchTab("terminal");
       } else if (key === "n" && !event.shiftKey) {
         const wsId = activeWorkspace?.id ?? state?.workspaces[0]?.id;
         if (wsId) {
@@ -347,12 +462,17 @@ export function App() {
   }
 
   const isRunning = activeThread ? state.activeRunThreadIds.includes(activeThread.id) : false;
-  const autoRelayEnabled = activeThread?.autoRelayEnabled ?? true;
+  const relayMode: RelayMode =
+    activeThread?.relayMode ?? (activeThread?.autoRelayEnabled === false ? "manual" : "auto");
   const gitChangeCount = gitSummary?.isGitRepo ? gitSummary.files.length : 0;
   const gitBranch = gitSummary?.isGitRepo ? gitSummary.branch : undefined;
-  const activePreviewState = activeWorkspace ? previewStates[activeWorkspace.path] ?? null : null;
+  const activePreviewState = effectiveCwd ? previewStates[effectiveCwd] ?? null : null;
   const previewRunning =
     activePreviewState?.devStatus === "running" || activePreviewState?.devStatus === "starting";
+  const terminalOutput = effectiveCwd ? terminalBuffers[effectiveCwd] ?? "" : "";
+  const terminalRunning = effectiveCwd ? Boolean(terminalRunningByPath[effectiveCwd]) : false;
+  const preferences = state.preferences ?? createDefaultPreferences();
+  const slashCommands = state.slashCommands ?? createDefaultSlashCommands();
 
   const starterPrimary = readyCatalog[0];
   const starterReviewer =
@@ -412,9 +532,32 @@ export function App() {
     setState(nextState);
   };
 
-  const handleSend = async (prompt: string, attachments: ImageAttachment[]) => {
+  const handleUpdatePreferences = async (patch: Partial<AppPreferences>) => {
+    const nextState = await api.updatePreferences(patch);
+    setState(nextState);
+  };
+
+  const handleSaveSlashCommands = async (commands: SlashCommand[]) => {
+    const nextState = await api.saveSlashCommands(commands);
+    setState(nextState);
+  };
+
+  const handleSaveWorkspaceRules = async (rules: string, syncToAgentsMd: boolean) => {
+    if (!activeWorkspace) return;
+    const nextState = await api.updateWorkspaceRules(activeWorkspace.id, rules, syncToAgentsMd);
+    setState(nextState);
+    if (syncToAgentsMd) {
+      setGitRefreshTick((tick) => tick + 1);
+    }
+  };
+
+  const handleSend = async (
+    prompt: string,
+    attachments: ImageAttachment[],
+    dispatchMode: DispatchMode,
+  ) => {
     if (!activeThread) return;
-    setBannerError(null);
+    setBannerMessage(null);
     nearBottomRef.current = true;
     const result = await api.sendMessage({
       threadId: activeThread.id,
@@ -424,9 +567,10 @@ export function App() {
       permissionMode: activeThread.permissionMode,
       model: activeThread.model,
       reasoningEffort: activeThread.reasoningEffort,
+      dispatchMode,
     });
     if (!result.ok && result.error) {
-      setBannerError(result.error);
+      setBannerMessage(result.error);
     }
   };
 
@@ -464,12 +608,103 @@ export function App() {
     setState(nextState);
   };
 
-  const handleToggleAutoRelay = async () => {
+  const handleCycleRelayMode = async () => {
     if (!activeThread) return;
+    const nextMode: RelayMode =
+      relayMode === "auto" ? "confirm" : relayMode === "confirm" ? "manual" : "auto";
     const nextState = await api.updateThreadSettings(activeThread.id, {
-      autoRelayEnabled: !autoRelayEnabled,
+      relayMode: nextMode,
+      autoRelayEnabled: nextMode !== "manual",
     });
     setState(nextState);
+  };
+
+  const handleConfirmPendingRelay = async (options: {
+    extraNote?: string;
+    overrideParticipantKey?: string;
+    overrideEffort?: ReasoningEffort;
+  }) => {
+    if (!activeThread) return;
+    setBannerMessage(null);
+    nearBottomRef.current = true;
+    const res = await api.confirmPendingRelay({
+      threadId: activeThread.id,
+      ...options,
+    });
+    if (!res.ok && res.error) {
+      setBannerMessage(res.error);
+    }
+  };
+
+  const handleCancelPendingRelay = async () => {
+    if (!activeThread) return;
+    const nextState = await api.cancelPendingRelay(activeThread.id);
+    setState(nextState);
+  };
+
+  const handleRollbackCheckpoint = async (turnId: string, targetTree: string) => {
+    if (!activeThread || !effectiveCwd) return;
+    setBannerMessage(null);
+    const res = await api.rollbackToCheckpoint(effectiveCwd, activeThread.id, turnId, targetTree);
+    if (!res.ok) {
+      setBannerMessage(res.error ?? "回滚检查点失败");
+      return;
+    }
+    if (res.state) {
+      setState(res.state);
+    }
+    setGitRefreshTick((tick) => tick + 1);
+    setBannerMessage("已将工作区代码回滚到该轮修改前的状态。");
+  };
+
+  const handleMergeWorktree = async () => {
+    if (!activeThread) return;
+    setBannerMessage(null);
+    const res = await api.mergeWorktreeThread(activeThread.id);
+    setState(res.state);
+    setGitRefreshTick((tick) => tick + 1);
+    if (!res.ok) {
+      setBannerMessage(res.error ?? "合并 Worktree 失败");
+    } else {
+      setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+    }
+  };
+
+  const handleRemoveWorktree = async () => {
+    if (!activeThread) return;
+    setBannerMessage(null);
+    const res = await api.removeWorktreeThread(activeThread.id);
+    setState(res.state);
+    setGitRefreshTick((tick) => tick + 1);
+    if (!res.ok) {
+      setBannerMessage(res.error ?? "清理 Worktree 失败");
+    } else {
+      setBannerMessage("已清理隔离 Worktree，该会话已切回主工作区。");
+    }
+  };
+
+  const handleTerminalStart = async () => {
+    if (!effectiveCwd) return;
+    const res = await api.terminalStart(effectiveCwd);
+    setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: res.buffer }));
+    setTerminalRunningByPath((prev) => ({ ...prev, [effectiveCwd]: res.running }));
+  };
+
+  const handleTerminalWrite = async (data: string) => {
+    if (!effectiveCwd) return;
+    await api.terminalWrite(effectiveCwd, data);
+  };
+
+  const handleTerminalStop = async () => {
+    if (!effectiveCwd) return;
+    await api.terminalStop(effectiveCwd);
+    setTerminalRunningByPath((prev) => ({ ...prev, [effectiveCwd]: false }));
+  };
+
+  const handleTerminalClear = async () => {
+    if (!effectiveCwd) return;
+    await api.terminalClear(effectiveCwd);
+    setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: "" }));
   };
 
   const handleClearSession = async (agentId: AgentId, participantKey?: string) => {
@@ -501,6 +736,7 @@ export function App() {
           scanning={scanning}
           onSelectThread={setActiveThreadId}
           onCreateThread={(workspaceId) => void handleCreateThread(workspaceId)}
+          onCreateWorktreeThread={(workspaceId) => void handleCreateWorktreeThread(workspaceId)}
           onDeleteThread={(threadId) => void handleDeleteThread(threadId)}
           onRenameThread={(threadId, title) => void handleRenameThread(threadId, title)}
           onAddWorkspace={() => void handleAddWorkspace()}
@@ -567,6 +803,18 @@ export function App() {
                     className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-[13.5px] font-semibold tracking-tight text-zinc-900 transition hover:bg-zinc-100"
                   >
                     {activeThread.title}
+                  </button>
+                )}
+
+                {activeThread.worktreeBranch && (
+                  <button
+                    type="button"
+                    onClick={() => openOrToggleWorkbenchTab("changes")}
+                    title={`Git Worktree 隔离分支：${activeThread.worktreeBranch}`}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-zinc-300 bg-[#fafafa] px-2 py-0.5 font-mono text-[10.5px] font-medium text-zinc-800 transition hover:border-zinc-500"
+                  >
+                    <GitBranch className="h-3 w-3 text-zinc-600" />
+                    <span className="max-w-28 truncate">{activeThread.worktreeBranch}</span>
                   </button>
                 )}
 
@@ -650,6 +898,29 @@ export function App() {
                   )}
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => openOrToggleWorkbenchTab("terminal")}
+                  title="内置交互终端 (⌘⇧T)"
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition",
+                    workbenchOpen && workbenchTab === "terminal"
+                      ? "bg-zinc-900 text-white"
+                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950",
+                  )}
+                >
+                  {terminalRunning && (
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        workbenchOpen && workbenchTab === "terminal" ? "bg-white" : "bg-zinc-900",
+                      )}
+                    />
+                  )}
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>终端</span>
+                </button>
+
                 <span className="mx-0.5 h-3.5 w-px bg-zinc-200" />
 
                 <button
@@ -677,12 +948,12 @@ export function App() {
               </div>
             </header>
 
-            {bannerError && (
-              <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50 px-5 py-2 text-xs text-zinc-700">
-                <span>{bannerError}</span>
+            {bannerMessage && (
+              <div className="flex items-center justify-between border-b border-zinc-200 bg-[#fafafa] px-5 py-2 text-xs text-zinc-700">
+                <span>{bannerMessage}</span>
                 <button
                   type="button"
-                  onClick={() => setBannerError(null)}
+                  onClick={() => setBannerMessage(null)}
                   className="text-zinc-400 hover:text-zinc-900"
                 >
                   关闭
@@ -711,17 +982,30 @@ export function App() {
                           </span>
                         </>
                       )}
+                      {activeThread.worktreeBranch && (
+                        <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-white">
+                          WORKTREE
+                        </span>
+                      )}
                     </div>
 
                     <h2 className="text-[22px] font-semibold tracking-tight text-zinc-950">
                       需要我帮你处理什么？
                     </h2>
                     <p className="text-[13px] leading-relaxed text-zinc-500">
-                      直接描述需求，或用{" "}
+                      直接输入需求，或使用{" "}
                       <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
                         @模型
                       </code>{" "}
-                      指派多个智能体自动接力协作；右上角可随时打开内置浏览器预览与 Git Diff。
+                      接力 / 并行对比、
+                      <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
+                        #文件
+                      </code>{" "}
+                      精准引用路径、
+                      <code className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-800">
+                        /指令
+                      </code>{" "}
+                      调用快捷配方。
                     </p>
                   </div>
 
@@ -856,15 +1140,62 @@ export function App() {
                   </div>
                 </div>
               ) : (
-                <div className="mx-auto max-w-[760px] space-y-6 pb-4">
-                  {activeThread.turns.map((turn, idx) => (
-                    <MessageTurn
-                      key={turn.id}
-                      turn={turn}
-                      previousTurnRole={idx > 0 ? activeThread.turns[idx - 1]?.role : undefined}
-                      onMentionHandle={dispatchMentionInsert}
-                    />
-                  ))}
+                <div className="mx-auto w-full max-w-[960px] space-y-6 pb-4">
+                  {renderBlocks.map((block) =>
+                    block.kind === "parallel" ? (
+                      <div key={block.groupId} className="space-y-2.5">
+                        <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-500">
+                          <span className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-[#fafafa] px-2.5 py-0.5 font-medium text-zinc-700">
+                            <Columns2 className="h-3 w-3 text-zinc-900" />
+                            <span>并行方案对比 · {block.turns.length} 个模型同时回答</span>
+                          </span>
+                          <span className="h-px flex-1 bg-zinc-200/70" />
+                        </div>
+                        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                          {block.turns.map((turn) => (
+                            <MessageTurn
+                              key={turn.id}
+                              turn={turn}
+                              previousTurnRole={block.prevRole}
+                              effectiveCwd={effectiveCwd}
+                              compactParallel
+                              onMentionHandle={dispatchMentionInsert}
+                              onRollbackCheckpoint={handleRollbackCheckpoint}
+                              onQuoteText={dispatchDraftReplace}
+                              onAdoptParallel={(handle) =>
+                                dispatchDraftReplace(
+                                  `采纳 @${handle} 的方案，请基于此方案继续落地实施：`,
+                                )
+                              }
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div key={block.turn.id} className="mx-auto w-full max-w-[760px]">
+                        <MessageTurn
+                          turn={block.turn}
+                          previousTurnRole={block.prevRole}
+                          effectiveCwd={effectiveCwd}
+                          onMentionHandle={dispatchMentionInsert}
+                          onRollbackCheckpoint={handleRollbackCheckpoint}
+                          onQuoteText={dispatchDraftReplace}
+                        />
+                      </div>
+                    ),
+                  )}
+
+                  {activeThread.pendingRelay && (
+                    <div className="mx-auto w-full max-w-[760px]">
+                      <PendingRelayCard
+                        pending={activeThread.pendingRelay}
+                        detections={state.agentDetections}
+                        onConfirm={handleConfirmPendingRelay}
+                        onCancel={handleCancelPendingRelay}
+                      />
+                    </div>
+                  )}
+
                   <div ref={messagesEndRef} />
                 </div>
               )}
@@ -886,10 +1217,13 @@ export function App() {
             <Composer
               thread={activeThread}
               workspaceName={activeWorkspace.name}
+              effectiveCwd={effectiveCwd}
               gitBranch={gitBranch}
               gitChangeCount={gitChangeCount}
               previewRunning={previewRunning}
-              autoRelayEnabled={autoRelayEnabled}
+              terminalRunning={terminalRunning}
+              relayMode={relayMode}
+              slashCommands={slashCommands}
               detections={state.agentDetections}
               isRunning={isRunning}
               draftCommand={draftCommand}
@@ -898,9 +1232,10 @@ export function App() {
               onSelectModel={handleSelectModel}
               onChangePermissionMode={handleChangePermissionMode}
               onChangeMemberEffort={handleChangeMemberEffort}
-              onToggleAutoRelay={() => void handleToggleAutoRelay()}
+              onCycleRelayMode={() => void handleCycleRelayMode()}
               onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
               onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
+              onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
               onClearSession={handleClearSession}
               onOpenSettings={() => setShowSettings(true)}
             />
@@ -932,7 +1267,7 @@ export function App() {
                   </div>
                   <h1 className="text-2xl font-semibold tracking-tight text-zinc-950">Orchestrator</h1>
                   <p className="text-sm leading-relaxed text-zinc-500">
-                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode 与 Codex，随时 @ 任意模型自动接力协作。
+                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode 与 Codex，随时 @ 任意模型自动接力或并行对比协作。
                   </p>
                 </div>
 
@@ -1024,14 +1359,17 @@ export function App() {
         )}
       </main>
 
-      {/* Pane 3: Unified Resizable Antigravity Right Workbench (Preview / Changes / Context) */}
+      {/* Pane 3: Unified Resizable Antigravity Right Workbench (Preview / Changes / Terminal / Context) */}
       {activeThread && activeWorkspace && workbenchOpen && (
         <WorkbenchPanel
           activeTab={workbenchTab}
           workspace={activeWorkspace}
+          effectiveCwd={effectiveCwd}
           thread={activeThread}
           detections={state.agentDetections}
           previewState={activePreviewState}
+          terminalOutput={terminalOutput}
+          terminalRunning={terminalRunning}
           gitChangeCount={gitChangeCount}
           refreshSignal={gitRefreshTick}
           onChangeTab={setWorkbenchTab}
@@ -1041,11 +1379,18 @@ export function App() {
               [nextState.workspacePath]: nextState,
             }))
           }
+          onTerminalStart={handleTerminalStart}
+          onTerminalWrite={handleTerminalWrite}
+          onTerminalStop={handleTerminalStop}
+          onTerminalClear={handleTerminalClear}
           onAttachScreenshot={dispatchAttachImage}
           onSendErrorToComposer={dispatchDraftReplace}
           onMentionHandle={dispatchMentionInsert}
           onChangeMemberEffort={handleChangeMemberEffort}
+          onSaveWorkspaceRules={handleSaveWorkspaceRules}
           onClearSession={handleClearSession}
+          onMergeWorktree={handleMergeWorktree}
+          onRemoveWorktree={handleRemoveWorktree}
           onClose={() => setWorkbenchOpen(false)}
         />
       )}
@@ -1055,10 +1400,14 @@ export function App() {
         open={showSettings}
         configs={state.agentConfigs}
         detections={state.agentDetections}
+        preferences={preferences}
+        slashCommands={slashCommands}
         scanning={scanning}
         onClose={() => setShowSettings(false)}
         onRescan={handleRescanAgents}
         onSaveConfig={handleSaveAgentConfig}
+        onUpdatePreferences={handleUpdatePreferences}
+        onSaveSlashCommands={handleSaveSlashCommands}
       />
     </div>
   );

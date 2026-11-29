@@ -1,0 +1,128 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { GitService } from "../electron/git/GitService";
+
+const tempDirs: string[] = [];
+
+function createTempGitRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-git-test-"));
+  tempDirs.push(dir);
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@orchestrator.local"], {
+    cwd: dir,
+    stdio: "ignore",
+  });
+  execFileSync("git", ["config", "user.name", "Orchestrator Test"], {
+    cwd: dir,
+    stdio: "ignore",
+  });
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "README.md"), "# Demo\nInitial line\n", "utf8");
+  fs.writeFileSync(path.join(dir, "src", "app.ts"), "export const version = 1;\n", "utf8");
+  execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial commit"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("GitService checkpoints, file listing & worktrees", () => {
+  const git = new GitService();
+
+  it("captures checkpoints without mutating user index, computes stats/diff, and rolls back edits + untracked + deletions", async () => {
+    const repo = createTempGitRepo();
+
+    // Stage an unrelated user change beforehand to make sure captureCheckpointTree preserves index
+    fs.writeFileSync(path.join(repo, "staged.txt"), "user staged content\n", "utf8");
+    execFileSync("git", ["add", "staged.txt"], { cwd: repo, stdio: "ignore" });
+
+    const beforeTree = await git.captureCheckpointTree(repo);
+    expect(beforeTree).toBeTruthy();
+
+    // Verify user's staged file is still staged after capture
+    const stagedAfterCapture = execFileSync("git", ["diff", "--cached", "--name-only"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    expect(stagedAfterCapture).toBe("staged.txt");
+
+    // Simulate an agent turn: modify app.ts, delete README.md, add an untracked file
+    fs.writeFileSync(
+      path.join(repo, "src", "app.ts"),
+      "export const version = 2;\nexport const extra = true;\n",
+      "utf8",
+    );
+    fs.rmSync(path.join(repo, "README.md"));
+    fs.writeFileSync(path.join(repo, "src", "generated.ts"), "export const created = 42;\n", "utf8");
+
+    const afterTree = await git.captureCheckpointTree(repo);
+    expect(afterTree).toBeTruthy();
+    expect(afterTree).not.toBe(beforeTree);
+
+    const stats = await git.computeCheckpointStats(repo, beforeTree!, afterTree!);
+    expect(stats.changedFiles).toBe(3);
+    expect(stats.insertions).toBeGreaterThanOrEqual(3);
+    expect(stats.deletions).toBeGreaterThanOrEqual(2);
+
+    const diffText = await git.getCheckpointDiff(repo, beforeTree!, afterTree!);
+    expect(diffText).toContain("src/app.ts");
+    expect(diffText).toContain("src/generated.ts");
+
+    // Roll back to beforeTree
+    const rollback = await git.rollbackToTree(repo, beforeTree!);
+    expect(rollback.ok).toBe(true);
+
+    expect(fs.readFileSync(path.join(repo, "src", "app.ts"), "utf8")).toBe(
+      "export const version = 1;\n",
+    );
+    expect(fs.readFileSync(path.join(repo, "README.md"), "utf8")).toBe("# Demo\nInitial line\n");
+    expect(fs.existsSync(path.join(repo, "src", "generated.ts"))).toBe(false);
+  });
+
+  it("lists workspace files cleanly for #file mentions", async () => {
+    const repo = createTempGitRepo();
+    fs.writeFileSync(path.join(repo, "src", "new-untracked.ts"), "export {};\n", "utf8");
+    const files = await git.listWorkspaceFiles(repo);
+    expect(files).toContain("README.md");
+    expect(files).toContain("src/app.ts");
+    expect(files).toContain("src/new-untracked.ts");
+    expect(files.some((f) => f.startsWith(".git/"))).toBe(false);
+  });
+
+  it("creates, merges, and cleans up an isolated Git worktree thread", async () => {
+    const repo = createTempGitRepo();
+    const created = await git.createWorktree(repo, "feature-test");
+    expect(created.ok).toBe(true);
+    expect(created.worktreePath).toBeTruthy();
+    expect(created.branch).toBeTruthy();
+    expect(fs.existsSync(created.worktreePath!)).toBe(true);
+
+    try {
+      // Edit inside isolated worktree without touching main workspace
+      fs.writeFileSync(
+        path.join(created.worktreePath!, "src", "isolated.ts"),
+        "export const isolated = true;\n",
+        "utf8",
+      );
+      expect(fs.existsSync(path.join(repo, "src", "isolated.ts"))).toBe(false);
+
+      const merged = await git.mergeWorktree(repo, created.branch!, created.worktreePath!);
+      expect(merged.ok).toBe(true);
+      expect(fs.existsSync(path.join(repo, "src", "isolated.ts"))).toBe(true);
+    } finally {
+      const removed = await git.removeWorktree(repo, created.worktreePath!, created.branch!);
+      expect(removed.ok).toBe(true);
+      expect(fs.existsSync(created.worktreePath!)).toBe(false);
+    }
+  });
+});

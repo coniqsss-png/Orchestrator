@@ -1,11 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AtSign,
+  Check,
+  FileText,
   FolderOpen,
   GitBranch,
   Globe,
   Layers,
   RotateCcw,
+  Save,
   Terminal,
   X,
 } from "lucide-react";
@@ -24,52 +27,96 @@ import {
 import { cn, formatCompactTokens, getAgentMonogram } from "../lib/utils";
 import { GitPanel } from "./GitPanel";
 import { PreviewPanel } from "./PreviewPanel";
+import { TerminalPane } from "./TerminalPane";
 
-export type WorkbenchTab = "preview" | "changes" | "context";
+export type WorkbenchTab = "preview" | "changes" | "terminal" | "context";
 
 interface WorkbenchPanelProps {
   activeTab: WorkbenchTab;
   workspace: Workspace;
+  effectiveCwd: string;
   thread: Thread;
   detections: Record<AgentId, AgentDetection>;
   previewState: PreviewWorkspaceState | null;
+  terminalOutput: string;
+  terminalRunning: boolean;
   gitChangeCount: number;
   refreshSignal: number;
   onChangeTab: (tab: WorkbenchTab) => void;
   onUpdatePreviewState: (state: PreviewWorkspaceState) => void;
+  onTerminalStart: () => Promise<void>;
+  onTerminalWrite: (data: string) => Promise<void>;
+  onTerminalStop: () => Promise<void>;
+  onTerminalClear: () => Promise<void>;
   onAttachScreenshot: (attachment: ImageAttachment) => void;
   onSendErrorToComposer: (prompt: string) => void;
   onMentionHandle: (handle: string) => void;
   onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
+  onSaveWorkspaceRules: (rules: string, syncToAgentsMd: boolean) => Promise<void>;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
+  onMergeWorktree: () => Promise<void>;
+  onRemoveWorktree: () => Promise<void>;
   onClose: () => void;
 }
 
 export function WorkbenchPanel({
   activeTab,
   workspace,
+  effectiveCwd,
   thread,
   detections,
   previewState,
+  terminalOutput,
+  terminalRunning,
   gitChangeCount,
   refreshSignal,
   onChangeTab,
   onUpdatePreviewState,
+  onTerminalStart,
+  onTerminalWrite,
+  onTerminalStop,
+  onTerminalClear,
   onAttachScreenshot,
   onSendErrorToComposer,
   onMentionHandle,
   onChangeMemberEffort,
+  onSaveWorkspaceRules,
   onClearSession,
+  onMergeWorktree,
+  onRemoveWorktree,
   onClose,
 }: WorkbenchPanelProps) {
   const [width, setWidth] = useState(540);
   const [resizing, setResizing] = useState(false);
+
+  const [rulesDraft, setRulesDraft] = useState(workspace.rules ?? "");
+  const [rulesFileSource, setRulesFileSource] = useState<string | null>(null);
+  const [savingRules, setSavingRules] = useState(false);
+  const [rulesSavedTip, setRulesSavedTip] = useState(false);
 
   const api = window.orchestrator;
   const previewRunning =
     previewState?.devStatus === "running" || previewState?.devStatus === "starting";
 
   const catalog = useMemo(() => buildMentionCatalog(detections), [detections]);
+
+  // Sync workspace rules draft + detect existing AGENTS.md when workspace changes
+  useEffect(() => {
+    setRulesDraft(workspace.rules ?? "");
+    setRulesFileSource(null);
+    if (!api) return;
+    let cancelled = false;
+    void api.readWorkspaceRulesFile(effectiveCwd).then((res) => {
+      if (cancelled) return;
+      setRulesFileSource(res.source);
+      if (!workspace.rules && res.content) {
+        setRulesDraft(res.content);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, workspace.id, workspace.rules, effectiveCwd]);
 
   const handleStartResize = useCallback(
     (event: React.MouseEvent) => {
@@ -106,7 +153,8 @@ export function WorkbenchPanel({
       const cleanModel = fallbackModel.includes("::")
         ? fallbackModel.split("::").slice(1).join("::")
         : fallbackModel;
-      const handle = match?.handle ?? (cleanModel || AGENT_DESCRIPTORS[agentId]?.shortName || participantKey);
+      const handle =
+        match?.handle ?? (cleanModel || AGENT_DESCRIPTORS[agentId]?.shortName || participantKey);
       const supportedEfforts = match?.supportedEfforts ?? [];
       const currentEffort =
         thread.memberEfforts?.[participantKey] ?? match?.reasoningEffort ?? supportedEfforts[0];
@@ -121,6 +169,23 @@ export function WorkbenchPanel({
       };
     });
   }, [thread.memberSessionIds, thread.memberEfforts, catalog]);
+
+  const handleSaveRules = async (syncToAgentsMd: boolean) => {
+    setSavingRules(true);
+    try {
+      await onSaveWorkspaceRules(rulesDraft, syncToAgentsMd);
+      if (syncToAgentsMd) setRulesFileSource("AGENTS.md");
+      setRulesSavedTip(true);
+      setTimeout(() => setRulesSavedTip(false), 1800);
+    } finally {
+      setSavingRules(false);
+    }
+  };
+
+  const previewWorkspace = useMemo(
+    () => ({ ...workspace, path: effectiveCwd }),
+    [workspace, effectiveCwd],
+  );
 
   return (
     <aside
@@ -141,7 +206,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("preview")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition",
+              "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition",
               activeTab === "preview"
                 ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -158,7 +223,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("changes")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition",
+              "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition",
               activeTab === "changes"
                 ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -175,9 +240,24 @@ export function WorkbenchPanel({
 
           <button
             type="button"
+            onClick={() => onChangeTab("terminal")}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition",
+              activeTab === "terminal"
+                ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                : "text-zinc-500 hover:text-zinc-900",
+            )}
+          >
+            {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-zinc-900" />}
+            <Terminal className="h-3.5 w-3.5" />
+            <span>终端</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onChangeTab("context")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition",
+              "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition",
               activeTab === "context"
                 ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -196,16 +276,16 @@ export function WorkbenchPanel({
         <div className="no-drag flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() => void api?.openInFinder(workspace.path)}
-            title="在访达中打开项目目录"
+            onClick={() => void api?.openInFinder(effectiveCwd)}
+            title="在访达中打开当前工作目录"
             className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/70 hover:text-zinc-900"
           >
             <FolderOpen className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            onClick={() => void api?.openInTerminal(workspace.path)}
-            title="在终端中打开项目目录"
+            onClick={() => void api?.openInTerminal(effectiveCwd)}
+            title="在系统终端中打开"
             className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/70 hover:text-zinc-900"
           >
             <Terminal className="h-3.5 w-3.5" />
@@ -213,7 +293,7 @@ export function WorkbenchPanel({
           <button
             type="button"
             onClick={onClose}
-            title="收起右侧工作台"
+            title="收起右侧工作台 (⌘\)"
             className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/70 hover:text-zinc-900"
           >
             <X className="h-3.5 w-3.5" />
@@ -221,10 +301,10 @@ export function WorkbenchPanel({
         </div>
       </div>
 
-      {/* Tab Contents (keep Preview mounted when switched away so live page/state stays intact!) */}
+      {/* Tab 1: Preview (kept mounted to preserve live webview state) */}
       <div className={cn("min-h-0 flex-1 flex-col", activeTab === "preview" ? "flex" : "hidden")}>
         <PreviewPanel
-          workspace={workspace}
+          workspace={previewWorkspace}
           previewState={previewState}
           refreshSignal={refreshSignal}
           embedded
@@ -235,16 +315,36 @@ export function WorkbenchPanel({
         />
       </div>
 
+      {/* Tab 2: Git Changes & Worktree */}
       {activeTab === "changes" && (
         <GitPanel
           workspace={workspace}
           thread={thread}
+          effectiveCwd={effectiveCwd}
           refreshSignal={refreshSignal}
           embedded
           onClearSession={onClearSession}
+          onQuoteDiff={onSendErrorToComposer}
+          onMergeWorktree={onMergeWorktree}
+          onRemoveWorktree={onRemoveWorktree}
         />
       )}
 
+      {/* Tab 3: Built-in Interactive Terminal */}
+      {activeTab === "terminal" && (
+        <TerminalPane
+          cwd={effectiveCwd}
+          output={terminalOutput}
+          running={terminalRunning}
+          onStart={onTerminalStart}
+          onWrite={onTerminalWrite}
+          onStop={onTerminalStop}
+          onClear={onTerminalClear}
+          onSendOutputToComposer={onSendErrorToComposer}
+        />
+      )}
+
+      {/* Tab 4: Collaboration Sessions + Unified Project Rules (AGENTS.md) */}
       {activeTab === "context" && (
         <div className="flex-1 space-y-4 overflow-y-auto bg-[#fafafa] p-4">
           <div className="rounded-2xl border border-zinc-200/90 bg-white p-4">
@@ -255,7 +355,7 @@ export function WorkbenchPanel({
               </span>
             </div>
             <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
-              每个模型保持自己的原生 CLI Session，互不覆盖；交接时仅同步未读增量消息。
+              每个模型保持独立原生 Session 与独立思考强度，交接时仅同步未读增量消息。
             </p>
 
             {sessionRows.length === 0 ? (
@@ -277,7 +377,10 @@ export function WorkbenchPanel({
                         <div className="truncate font-mono text-xs font-semibold text-zinc-900">
                           @{row.handle}
                         </div>
-                        <div className="truncate font-mono text-[10px] text-zinc-400" title={row.sessionId}>
+                        <div
+                          className="truncate font-mono text-[10px] text-zinc-400"
+                          title={row.sessionId}
+                        >
                           {row.sessionId}
                         </div>
                       </div>
@@ -324,6 +427,60 @@ export function WorkbenchPanel({
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Feature #9: Unified Project Rules / AGENTS.md */}
+          <div className="rounded-2xl border border-zinc-200/90 bg-white p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <FileText className="h-3.5 w-3.5 text-zinc-500" />
+                <h3 className="text-xs font-semibold text-zinc-900">统一项目规范与记忆</h3>
+              </div>
+              {rulesFileSource && (
+                <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+                  {rulesFileSource}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
+              DeepSeek、ZCode、Codex 首次进入本项目的对话时都会自动注入此规则，保持统一代码规范与约束。
+            </p>
+            <textarea
+              rows={6}
+              value={rulesDraft}
+              onChange={(event) => setRulesDraft(event.target.value)}
+              placeholder="例如：&#10;- 保持现有视觉风格与目录结构，不要随意引入大型依赖&#10;- 改动完成后必须运行 npm run build 验证&#10;- 禁止修改生产环境配置"
+              className="mt-2.5 w-full rounded-xl border border-zinc-200 bg-[#fafafa] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-400 focus:bg-white focus:outline-none"
+            />
+            <div className="mt-2.5 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500">
+                {rulesSavedTip && (
+                  <>
+                    <Check className="h-3 w-3 text-zinc-900" />
+                    <span>已保存</span>
+                  </>
+                )}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={savingRules}
+                  onClick={() => void handleSaveRules(false)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 transition hover:border-zinc-400 hover:text-zinc-950 disabled:opacity-50"
+                >
+                  <Save className="h-3 w-3" />
+                  <span>仅保存</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingRules}
+                  onClick={() => void handleSaveRules(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  <span>同步写入 AGENTS.md</span>
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-zinc-200/90 bg-white p-4">

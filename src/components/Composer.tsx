@@ -14,13 +14,19 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   Eye,
+  FileText,
   Folder,
   GitBranch,
   Globe,
+  Hash,
   ImagePlus,
   Repeat2,
+  ShieldAlert,
+  Slash,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { buildMentionCatalog, makeParticipantKey, type MentionableModel } from "../../shared/catalog";
@@ -32,9 +38,12 @@ import {
   REASONING_EFFORT_LABELS,
   type AgentDetection,
   type AgentId,
+  type DispatchMode,
   type ImageAttachment,
   type PermissionMode,
   type ReasoningEffort,
+  type RelayMode,
+  type SlashCommand,
   type Thread,
 } from "../../shared/types";
 import { cn, formatCompactTokens, getAgentMonogram } from "../lib/utils";
@@ -56,14 +65,21 @@ export type ComposerDraftCommand =
 interface ComposerProps {
   thread: Thread;
   workspaceName: string;
+  effectiveCwd: string;
   gitBranch?: string;
   gitChangeCount?: number;
   previewRunning?: boolean;
-  autoRelayEnabled?: boolean;
+  terminalRunning?: boolean;
+  relayMode: RelayMode;
+  slashCommands: SlashCommand[];
   detections: Record<AgentId, AgentDetection>;
   isRunning: boolean;
   draftCommand?: ComposerDraftCommand | null;
-  onSend: (prompt: string, attachments: ImageAttachment[]) => Promise<void>;
+  onSend: (
+    prompt: string,
+    attachments: ImageAttachment[],
+    dispatchMode: DispatchMode,
+  ) => Promise<void>;
   onAbort: () => Promise<void>;
   onSelectModel: (selection: {
     agentId: AgentId;
@@ -72,9 +88,10 @@ interface ComposerProps {
   }) => Promise<void>;
   onChangePermissionMode: (mode: PermissionMode) => Promise<void>;
   onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
-  onToggleAutoRelay: () => void;
+  onCycleRelayMode: () => void;
   onOpenChanges: () => void;
   onOpenPreview: () => void;
+  onOpenTerminal: () => void;
   onClearSession: (agentId: AgentId, participantKey?: string) => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -264,10 +281,13 @@ function PermissionModePicker({
 export function Composer({
   thread,
   workspaceName,
+  effectiveCwd,
   gitBranch,
   gitChangeCount = 0,
   previewRunning = false,
-  autoRelayEnabled = true,
+  terminalRunning = false,
+  relayMode,
+  slashCommands,
   detections,
   isRunning,
   draftCommand,
@@ -276,9 +296,10 @@ export function Composer({
   onSelectModel,
   onChangePermissionMode,
   onChangeMemberEffort,
-  onToggleAutoRelay,
+  onCycleRelayMode,
   onOpenChanges,
   onOpenPreview,
+  onOpenTerminal,
   onClearSession,
   onOpenSettings,
 }: ComposerProps) {
@@ -287,13 +308,26 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [dispatchMode, setDispatchMode] = useState<DispatchMode>("relay");
+
   const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionFocusPane, setMentionFocusPane] = useState<"model" | "effort">("model");
   const [mentionEffortIndex, setMentionEffortIndex] = useState(0);
+
+  const [fileQuery, setFileQuery] = useState<{ start: number; query: string } | null>(null);
+  const [fileIndex, setFileIndex] = useState(0);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const loadedFilesCwdRef = useRef<string | null>(null);
+
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+
   const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const mentionMenuRef = useRef<HTMLDivElement>(null);
+  const fileMenuRef = useRef<HTMLDivElement>(null);
+  const slashMenuRef = useRef<HTMLDivElement>(null);
   const pipelineBarRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
 
@@ -394,6 +428,93 @@ export function Composer({
     [groupedMentionCandidates],
   );
 
+  // Reset cached file list when cwd changes
+  useEffect(() => {
+    loadedFilesCwdRef.current = null;
+    setWorkspaceFiles([]);
+  }, [effectiveCwd]);
+
+  const ensureWorkspaceFilesLoaded = () => {
+    if (!api || !effectiveCwd || loadedFilesCwdRef.current === effectiveCwd) return;
+    loadedFilesCwdRef.current = effectiveCwd;
+    void api.listWorkspaceFiles(effectiveCwd).then((files) => {
+      setWorkspaceFiles(files);
+    });
+  };
+
+  const fileCandidates = useMemo(() => {
+    if (!fileQuery) return [];
+    const q = fileQuery.query.trim().toLowerCase();
+    if (!q) return workspaceFiles.slice(0, 14);
+    const scored: Array<{ file: string; score: number }> = [];
+    for (const file of workspaceFiles) {
+      const lower = file.toLowerCase();
+      const base = lower.split("/").pop() ?? lower;
+      if (base.startsWith(q)) scored.push({ file, score: 0 });
+      else if (base.includes(q)) scored.push({ file, score: 1 });
+      else if (lower.includes(q)) scored.push({ file, score: 2 });
+    }
+    scored.sort((a, b) => a.score - b.score || a.file.length - b.file.length);
+    return scored.slice(0, 14).map((s) => s.file);
+  }, [fileQuery, workspaceFiles]);
+
+  const slashCandidates = useMemo(() => {
+    if (slashQuery === null) return [];
+    const q = slashQuery.trim().toLowerCase();
+    return slashCommands.filter((cmd) => {
+      if (!q) return true;
+      return (
+        cmd.trigger.toLowerCase().includes(q) ||
+        cmd.label.toLowerCase().includes(q) ||
+        cmd.description.toLowerCase().includes(q)
+      );
+    });
+  }, [slashQuery, slashCommands]);
+
+  useEffect(() => {
+    setFileIndex(0);
+  }, [fileQuery?.query]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashQuery]);
+
+  // Reset dispatchMode back to relay if fewer than 2 mentions remain
+  useEffect(() => {
+    if (draftMentions.length < 2 && dispatchMode === "parallel") {
+      setDispatchMode("relay");
+    }
+  }, [draftMentions.length, dispatchMode]);
+
+  useEffect(() => {
+    if (!fileQuery) return;
+    ensureWorkspaceFilesLoaded();
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        !fileMenuRef.current?.contains(event.target as Node) &&
+        !textareaRef.current?.contains(event.target as Node)
+      ) {
+        setFileQuery(null);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, [fileQuery]);
+
+  useEffect(() => {
+    if (slashQuery === null) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        !slashMenuRef.current?.contains(event.target as Node) &&
+        !textareaRef.current?.contains(event.target as Node)
+      ) {
+        setSlashQuery(null);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, [slashQuery]);
+
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -445,16 +566,101 @@ export function Composer({
   const updateMentionState = (value: string, cursorPos: number | null) => {
     if (cursorPos === null) {
       setMentionQuery(null);
+      setFileQuery(null);
+      setSlashQuery(null);
       return;
     }
     const beforeCursor = value.slice(0, cursorPos);
-    const match = /(?:^|[\s，。！？、；：（）()[\]])@([^\s@]*)$/.exec(beforeCursor);
-    if (match) {
-      const start = cursorPos - match[1].length - 1;
-      setMentionQuery({ start, query: match[1] });
-    } else {
+
+    // 1. Slash command at very beginning of input: /cmd
+    const slashMatch = /^\/([^\s]*)$/.exec(beforeCursor);
+    if (slashMatch) {
+      setSlashQuery(slashMatch[1]);
       setMentionQuery(null);
+      setFileQuery(null);
+      return;
     }
+    setSlashQuery(null);
+
+    // 2. @model mention
+    const atMatch = /(?:^|[\s，。！？、；：（）()[\]])@([^\s@]*)$/.exec(beforeCursor);
+    if (atMatch) {
+      const start = cursorPos - atMatch[1].length - 1;
+      setMentionQuery({ start, query: atMatch[1] });
+      setFileQuery(null);
+      return;
+    }
+    setMentionQuery(null);
+
+    // 3. #file mention
+    const hashMatch = /(?:^|[\s，。！？、；：（）()[\]])#([^\s#]*)$/.exec(beforeCursor);
+    if (hashMatch) {
+      const start = cursorPos - hashMatch[1].length - 1;
+      setFileQuery({ start, query: hashMatch[1] });
+      return;
+    }
+    setFileQuery(null);
+  };
+
+  const triggerHashButton = () => {
+    const el = textareaRef.current;
+    if (!el || isRunning) return;
+    ensureWorkspaceFilesLoaded();
+    const cursor = el.selectionStart ?? text.length;
+    const prefix = text.slice(0, cursor);
+    const suffix = text.slice(cursor);
+    const spacer = prefix.length > 0 && !/[\s，。！？、；：（）()[\]]$/.test(prefix) ? " " : "";
+    const nextText = `${prefix}${spacer}#${suffix}`;
+    const nextCursor = prefix.length + spacer.length + 1;
+    setText(nextText);
+    setFileQuery({ start: nextCursor - 1, query: "" });
+    setMentionQuery(null);
+    setSlashQuery(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const insertFileMention = (filePath: string) => {
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? text.length;
+    if (fileQuery) {
+      const prefix = text.slice(0, fileQuery.start);
+      const suffix = text.slice(cursor);
+      const nextText = `${prefix}#${filePath} ${suffix}`;
+      setText(nextText);
+      setFileQuery(null);
+      requestAnimationFrame(() => {
+        if (!el) return;
+        const pos = prefix.length + filePath.length + 2;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      });
+    }
+  };
+
+  const applySlashCommand = (cmd: SlashCommand) => {
+    const ready = catalog.filter((item) => item.ready);
+    const first = ready[0] ? `@${ready[0].handle}` : "@deepseek";
+    const second =
+      (ready.find((item) => item.agentId !== ready[0]?.agentId) ?? ready[1])
+        ? `@${(ready.find((item) => item.agentId !== ready[0]?.agentId) ?? ready[1])!.handle}`
+        : "@gpt";
+    const expanded = cmd.template
+      .replace(/\{\{first\}\}/g, first)
+      .replace(/\{\{second\}\}/g, second);
+    setText(expanded);
+    setSlashQuery(null);
+    if (cmd.trigger === "compare") {
+      setDispatchMode("parallel");
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(expanded.length, expanded.length);
+    });
   };
 
   const triggerAtButton = () => {
@@ -591,10 +797,15 @@ export function Composer({
     setSending(true);
     setAttachmentError(null);
     setMentionQuery(null);
+    setFileQuery(null);
+    setSlashQuery(null);
+    const effectiveDispatchMode: DispatchMode =
+      draftMentions.length >= 2 ? dispatchMode : "relay";
     try {
-      await onSend(trimmed, attachments);
+      await onSend(trimmed, attachments, effectiveDispatchMode);
       setText("");
       setAttachments([]);
+      setDispatchMode("relay");
     } finally {
       setSending(false);
     }
@@ -607,6 +818,54 @@ export function Composer({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
+
+    if (slashQuery !== null && slashCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setSlashIndex((prev) => (prev + 1) % slashCandidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setSlashIndex((prev) => (prev - 1 + slashCandidates.length) % slashCandidates.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const chosen = slashCandidates[slashIndex] ?? slashCandidates[0];
+        if (chosen) applySlashCommand(chosen);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSlashQuery(null);
+        return;
+      }
+    }
+
+    if (fileQuery && fileCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setFileIndex((prev) => (prev + 1) % fileCandidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setFileIndex((prev) => (prev - 1 + fileCandidates.length) % fileCandidates.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const chosen = fileCandidates[fileIndex] ?? fileCandidates[0];
+        if (chosen) insertFileMention(chosen);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setFileQuery(null);
+        return;
+      }
+    }
 
     if (mentionQuery && flatOrderedCandidates.length > 0) {
       const focused = flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0];
@@ -711,6 +970,106 @@ export function Composer({
           <div className="mb-2 rounded-xl border border-zinc-200 bg-[#fafafa] px-3.5 py-2 text-xs text-zinc-500">
             {attachmentError ??
               `${activeModel.name} 当前可能不支持图片识别，建议切换或 @ 支持视觉的模型。`}
+          </div>
+        )}
+
+        {/* / Slash Command Picker Popover */}
+        {slashQuery !== null && slashCandidates.length > 0 && (
+          <div
+            ref={slashMenuRef}
+            className="absolute bottom-full left-0 z-40 mb-2 w-96 overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]"
+          >
+            <div className="border-b border-zinc-100 px-3 py-2 text-[11px] font-medium text-zinc-400">
+              快捷指令配方
+            </div>
+            <div className="max-h-64 space-y-0.5 overflow-y-auto p-1.5">
+              {slashCandidates.map((cmd, idx) => (
+                <button
+                  key={cmd.id}
+                  type="button"
+                  onMouseEnter={() => setSlashIndex(idx)}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    applySlashCommand(cmd);
+                  }}
+                  className={cn(
+                    "flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                    idx === slashIndex ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                  )}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[12px] font-semibold text-zinc-900">
+                        /{cmd.trigger}
+                      </span>
+                      <span className="text-xs font-medium text-zinc-700">{cmd.label}</span>
+                    </div>
+                    {cmd.description && (
+                      <div className="mt-0.5 truncate text-[11px] text-zinc-400">
+                        {cmd.description}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+              <span>↑↓ 选择 · Enter 展开模板</span>
+              <span>可在设置中自定义</span>
+            </div>
+          </div>
+        )}
+
+        {/* # File Mention Autocomplete Popover */}
+        {fileQuery && (
+          <div
+            ref={fileMenuRef}
+            className="absolute bottom-full left-0 z-40 mb-2 w-[420px] max-w-full overflow-hidden rounded-2xl border border-zinc-200/95 bg-white shadow-[0_14px_44px_rgba(0,0,0,0.1)]"
+          >
+            <div className="flex items-center justify-between border-b border-zinc-100 px-3 py-2 text-[11px] font-medium text-zinc-400">
+              <span>引用项目文件</span>
+              <span className="font-mono text-[10px]">{fileCandidates.length} 项匹配</span>
+            </div>
+            <div className="max-h-64 space-y-0.5 overflow-y-auto p-1.5">
+              {fileCandidates.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs text-zinc-400">未找到匹配文件</div>
+              ) : (
+                fileCandidates.map((filePath, idx) => {
+                  const parts = filePath.split("/");
+                  const fileName = parts.pop() ?? filePath;
+                  const dirPath = parts.join("/");
+                  return (
+                    <button
+                      key={filePath}
+                      type="button"
+                      onMouseEnter={() => setFileIndex(idx)}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        insertFileMention(filePath);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
+                        idx === fileIndex ? "bg-zinc-100" : "hover:bg-zinc-100/70",
+                      )}
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                      <span className="shrink-0 font-mono text-[12px] font-medium text-zinc-900">
+                        {fileName}
+                      </span>
+                      {dirPath && (
+                        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-zinc-400">
+                          {dirPath}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex items-center justify-between border-t border-zinc-100 bg-[#fafafa] px-3 py-1.5 text-[10.5px] text-zinc-400">
+              <span>↑↓ 选择 · Enter / Tab 插入文件路径</span>
+              <span>Esc 取消</span>
+            </div>
           </div>
         )}
 
@@ -868,94 +1227,140 @@ export function Composer({
               : "border-zinc-200/95 shadow-[0_4px_20px_rgba(0,0,0,0.045),0_1px_2px_rgba(0,0,0,0.025)] focus-within:border-zinc-400 focus-within:shadow-[0_6px_28px_rgba(0,0,0,0.07)]",
           )}
         >
-          {/* Live Mention Pipeline Preview with Inline Per-Model Thinking Effort Switcher */}
+          {/* Live Mention Pipeline Preview with Inline Effort Switcher & Parallel/Relay Toggle */}
           {draftMentions.length > 0 && (
             <div
               ref={pipelineBarRef}
-              className="flex flex-wrap items-center gap-1.5 rounded-t-[20px] border-b border-zinc-100 bg-[#fafafa] px-4 py-2 text-[11px]"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-[#fafafa] px-4 py-2 text-[11px]"
             >
-              <span className="font-medium text-zinc-400">
-                {draftMentions.length > 1 ? "协作链路" : "指定执行"}
-              </span>
-              {draftMentions.map((item, idx) => {
-                const eff = item.explicitEffort ? item.reasoningEffort : getEffectiveEffort(item);
-                const effortMenuOpen = openPipelineEffortKey === item.participantKey;
-                return (
-                  <div key={item.participantKey} className="relative inline-flex items-center gap-1.5">
-                    {idx > 0 && <ArrowRight className="h-3 w-3 text-zinc-400" />}
-                    <div className="inline-flex items-center rounded-lg border border-zinc-200/90 bg-white shadow-2xs">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-900">
-                        <span className="text-[9px] text-zinc-400">
-                          {getAgentMonogram(item.agentId)}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium text-zinc-400">
+                  {draftMentions.length > 1
+                    ? dispatchMode === "parallel"
+                      ? "并行对比"
+                      : "顺序接力"
+                    : "指定执行"}
+                </span>
+                {draftMentions.map((item, idx) => {
+                  const eff = item.explicitEffort ? item.reasoningEffort : getEffectiveEffort(item);
+                  const effortMenuOpen = openPipelineEffortKey === item.participantKey;
+                  return (
+                    <div key={item.participantKey} className="relative inline-flex items-center gap-1.5">
+                      {idx > 0 &&
+                        (dispatchMode === "parallel" ? (
+                          <span className="font-mono text-[11px] font-semibold text-zinc-400">∥</span>
+                        ) : (
+                          <ArrowRight className="h-3 w-3 text-zinc-400" />
+                        ))}
+                      <div className="inline-flex items-center rounded-lg border border-zinc-200/90 bg-white shadow-2xs">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-900">
+                          <span className="text-[9px] text-zinc-400">
+                            {getAgentMonogram(item.agentId)}
+                          </span>
+                          <span>@{item.handle}</span>
                         </span>
-                        <span>@{item.handle}</span>
-                      </span>
 
-                      {item.supportedEfforts.length > 0 && eff && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setOpenPipelineEffortKey((prev) =>
-                              prev === item.participantKey ? null : item.participantKey,
-                            )
-                          }
-                          title={`点击调整 @${item.handle} 的思考强度`}
-                          className={cn(
-                            "inline-flex items-center gap-0.5 rounded-r-lg border-l border-zinc-200/80 px-1.5 py-0.5 text-[10.5px] font-medium transition",
-                            effortMenuOpen
-                              ? "bg-zinc-900 text-white"
-                              : "bg-[#fafafa] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950",
-                          )}
-                        >
-                          <span>{REASONING_EFFORT_LABELS[eff].shortLabel}</span>
-                          <ChevronDown className="h-3 w-3 opacity-70" />
-                        </button>
+                        {item.supportedEfforts.length > 0 && eff && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenPipelineEffortKey((prev) =>
+                                prev === item.participantKey ? null : item.participantKey,
+                              )
+                            }
+                            title={`点击调整 @${item.handle} 的思考强度`}
+                            className={cn(
+                              "inline-flex items-center gap-0.5 rounded-r-lg border-l border-zinc-200/80 px-1.5 py-0.5 text-[10.5px] font-medium transition",
+                              effortMenuOpen
+                                ? "bg-zinc-900 text-white"
+                                : "bg-[#fafafa] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950",
+                            )}
+                          >
+                            <span>{REASONING_EFFORT_LABELS[eff].shortLabel}</span>
+                            <ChevronDown className="h-3 w-3 opacity-70" />
+                          </button>
+                        )}
+                      </div>
+
+                      {effortMenuOpen && item.supportedEfforts.length > 0 && (
+                        <div className="absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.1)]">
+                          <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-400">
+                            思考强度 · @{item.handle}
+                          </div>
+                          <div className="space-y-0.5">
+                            {item.supportedEfforts.map((optionEffort) => {
+                              const meta = REASONING_EFFORT_LABELS[optionEffort];
+                              const selected = eff === optionEffort;
+                              return (
+                                <button
+                                  key={optionEffort}
+                                  type="button"
+                                  onClick={() => {
+                                    setText((prev) =>
+                                      rewriteDraftMentionEffort(prev, item, optionEffort),
+                                    );
+                                    void onChangeMemberEffort(item.participantKey, optionEffort);
+                                    setOpenPipelineEffortKey(null);
+                                  }}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
+                                    selected ? "bg-zinc-100" : "hover:bg-zinc-100/75",
+                                  )}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-[12px] font-medium text-zinc-900">
+                                      {meta.label}
+                                    </div>
+                                    <div className="text-[10px] text-zinc-400">
+                                      {meta.description}
+                                    </div>
+                                  </div>
+                                  {selected && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
+                  );
+                })}
+              </div>
 
-                    {effortMenuOpen && item.supportedEfforts.length > 0 && (
-                      <div className="absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-2xl border border-zinc-200/95 bg-white p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.1)]">
-                        <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-zinc-400">
-                          思考强度 · @{item.handle}
-                        </div>
-                        <div className="space-y-0.5">
-                          {item.supportedEfforts.map((optionEffort) => {
-                            const meta = REASONING_EFFORT_LABELS[optionEffort];
-                            const selected = eff === optionEffort;
-                            return (
-                              <button
-                                key={optionEffort}
-                                type="button"
-                                onClick={() => {
-                                  setText((prev) =>
-                                    rewriteDraftMentionEffort(prev, item, optionEffort),
-                                  );
-                                  void onChangeMemberEffort(item.participantKey, optionEffort);
-                                  setOpenPipelineEffortKey(null);
-                                }}
-                                className={cn(
-                                  "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition",
-                                  selected ? "bg-zinc-100" : "hover:bg-zinc-100/75",
-                                )}
-                              >
-                                <div className="min-w-0">
-                                  <div className="text-[12px] font-medium text-zinc-900">
-                                    {meta.label}
-                                  </div>
-                                  <div className="text-[10px] text-zinc-400">{meta.description}</div>
-                                </div>
-                                {selected && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-zinc-900" />
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
+              {draftMentions.length >= 2 && (
+                <div className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200/90 bg-white p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setDispatchMode("relay")}
+                    title="按顺序依次接力执行（适合写代码 + 审查）"
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
+                      dispatchMode === "relay"
+                        ? "bg-zinc-900 text-white"
+                        : "text-zinc-500 hover:text-zinc-900",
                     )}
-                  </div>
-                );
-              })}
+                  >
+                    <Repeat2 className="h-3 w-3" />
+                    <span>接力</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchMode("parallel")}
+                    title="多个模型同时独立作答并排对比（适合方案选型/分析）"
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
+                      dispatchMode === "parallel"
+                        ? "bg-zinc-900 text-white"
+                        : "text-zinc-500 hover:text-zinc-900",
+                    )}
+                  >
+                    <Columns2 className="h-3 w-3" />
+                    <span>并行对比</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1005,7 +1410,7 @@ export function Composer({
             }
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder="输入任务，随时打 @ 呼唤任意模型协作（支持粘贴图片，Shift+Enter 换行）…"
+            placeholder="输入任务，@ 呼唤模型，# 引用文件，/ 快捷配方（支持粘贴图片）…"
             disabled={isRunning}
             className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60"
           />
@@ -1030,6 +1435,37 @@ export function Composer({
                 className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
               >
                 <AtSign className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={triggerHashButton}
+                title="输入 # 快速搜索并引用项目文件"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+              >
+                <Hash className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => {
+                  setText("/");
+                  setSlashQuery("");
+                  setMentionQuery(null);
+                  setFileQuery(null);
+                  requestAnimationFrame(() => {
+                    const el = textareaRef.current;
+                    if (!el) return;
+                    el.focus();
+                    el.setSelectionRange(1, 1);
+                  });
+                }}
+                title="输入 / 展开快捷协作指令配方"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50"
+              >
+                <Slash className="h-3.5 w-3.5" />
               </button>
 
               <span className="h-3.5 w-px bg-zinc-200" />
@@ -1125,25 +1561,56 @@ export function Composer({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={onToggleAutoRelay}
+              onClick={onCycleRelayMode}
               title={
-                autoRelayEnabled
-                  ? "自动接力已开启：模型末尾 @ 其他模型时自动接力（点击切换为手动）"
-                  : "自动接力已暂停（点击开启）"
+                relayMode === "auto"
+                  ? "自动接力：模型末尾 @ 其他模型时自动唤醒下一棒（点击切换为「交接确认」）"
+                  : relayMode === "confirm"
+                    ? "交接确认：模型请求交接前先暂停等你确认或补充说明（点击切换为「手动」）"
+                    : "手动模式：不自动接力（点击切换为「自动接力」）"
               }
               className={cn(
                 "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-zinc-100",
-                autoRelayEnabled ? "text-zinc-600 hover:text-zinc-950" : "text-zinc-400 hover:text-zinc-700",
+                relayMode !== "manual"
+                  ? "text-zinc-600 hover:text-zinc-950"
+                  : "text-zinc-400 hover:text-zinc-700",
               )}
             >
               <span
                 className={cn(
                   "h-1.5 w-1.5 rounded-full",
-                  autoRelayEnabled ? "bg-zinc-900" : "bg-zinc-300",
+                  relayMode === "auto"
+                    ? "bg-zinc-900"
+                    : relayMode === "confirm"
+                      ? "border border-zinc-900 bg-white"
+                      : "bg-zinc-300",
                 )}
               />
-              <Repeat2 className="h-3 w-3" />
-              <span>{autoRelayEnabled ? "自动接力" : "手动"}</span>
+              {relayMode === "confirm" ? (
+                <ShieldAlert className="h-3 w-3" />
+              ) : (
+                <Repeat2 className="h-3 w-3" />
+              )}
+              <span>
+                {relayMode === "auto"
+                  ? "自动接力"
+                  : relayMode === "confirm"
+                    ? "交接确认"
+                    : "手动"}
+              </span>
+            </button>
+
+            <span className="text-zinc-200">·</span>
+
+            <button
+              type="button"
+              onClick={onOpenTerminal}
+              title="打开内置终端 (⌘⇧T)"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
+            >
+              {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-zinc-900" />}
+              <Terminal className="h-3 w-3" />
+              <span>终端</span>
             </button>
 
             <span className="text-zinc-200">·</span>
