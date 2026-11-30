@@ -190,7 +190,7 @@ export function WorkbenchPanel({
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="relative flex h-full shrink-0 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel"
+      className="relative flex h-full shrink-0 flex-col overflow-hidden border-l border-zinc-200/80 bg-white"
     >
       {/* Smooth Left Edge Splitter */}
       <div
@@ -199,8 +199,8 @@ export function WorkbenchPanel({
         className="absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition hover:bg-brand-500/25"
       />
 
-      {/* Unified h-11 Antigravity Workbench Tab Bar */}
-      <div className="drag-region flex h-11 shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-white px-2.5">
+      {/* Unified h-12 Workbench Tab Bar */}
+      <div className="drag-region flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-white px-2.5">
         <div className="no-drag flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
           <button
             type="button"

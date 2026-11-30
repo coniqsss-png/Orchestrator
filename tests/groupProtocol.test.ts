@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { buildMentionCatalog } from "../shared/catalog";
 import {
+  buildConversationRenderBlocks,
+  detectDesignatedReporter,
+  inferSmartDispatchMode,
+  isCoordinatedOrDelegatedPrompt,
+} from "../shared/dispatch";
+import {
   buildCollabPrompt,
+  buildCompactContextDigest,
   extractAutoRelayTarget,
+  extractAutoRelayTargets,
   extractHandoffNote,
   findMentionedModelsInOrder,
 } from "../electron/agents/groupProtocol";
@@ -75,6 +83,85 @@ const MOCK_DETECTIONS: Record<AgentId, AgentDetection> = {
       },
     ],
   },
+  "claude-code": {
+    id: "claude-code",
+    status: "ready",
+    binaryPath: "/claude",
+    runnerCommand: "/claude",
+    version: "2.1.252",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "opus",
+        name: "Claude Opus",
+        agentId: "claude-code",
+        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  opencode: {
+    id: "opencode",
+    status: "ready",
+    binaryPath: "/opencode",
+    runnerCommand: "/opencode",
+    version: "1.18.30",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "local/grok-4.6",
+        name: "grok-4.6",
+        agentId: "opencode",
+        supportedEfforts: ["low", "medium", "high", "max"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  qoder: {
+    id: "qoder",
+    status: "ready",
+    binaryPath: "/qodercli",
+    runnerCommand: "/qodercli",
+    version: "1.0.0",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "performance",
+        name: "Qoder Performance",
+        agentId: "qoder",
+        supportedEfforts: ["low", "medium", "high"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  devin: {
+    id: "devin",
+    status: "ready",
+    binaryPath: "/devin",
+    runnerCommand: "/devin",
+    version: "1.0.0",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "swe-2.1",
+        name: "SWE-2.1",
+        agentId: "devin",
+        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "high",
+      },
+      {
+        id: "swe-2",
+        name: "SWE-2",
+        agentId: "devin",
+        supportedEfforts: ["medium", "high", "max"],
+        defaultEffort: "high",
+      },
+    ],
+  },
 };
 
 describe("dynamic @mention catalog & collaboration", () => {
@@ -95,6 +182,19 @@ describe("dynamic @mention catalog & collaboration", () => {
 
     const explicitZcode = findMentionedModelsInOrder("@ZCode/deepseek-v4.1-flash 看下日志", catalog);
     expect(explicitZcode[0]?.agentId).toBe("zcode");
+
+    const multiPlatform = findMentionedModelsInOrder(
+      "@qoder:high 实现接口，@devin 写单测，@claude:xhigh 审查，@oc 跑基准",
+      catalog,
+    );
+    expect(multiPlatform.map((m) => m.agentId)).toEqual([
+      "qoder",
+      "devin",
+      "claude-code",
+      "opencode",
+    ]);
+    expect(multiPlatform[0]?.reasoningEffort).toBe("high");
+    expect(multiPlatform[2]?.reasoningEffort).toBe("xhigh");
   });
 
   it("triggers auto-relay on trailing @handle handoff lines and rework requests", () => {
@@ -245,5 +345,203 @@ describe("dynamic @mention catalog & collaboration", () => {
     );
     expect(handoffNote).toContain("@GPT-6.1-Sol");
     expect(handoffNote).toContain("边界条件");
+  });
+
+  it("omits disabled agents from the @mention catalog completely", () => {
+    const withDisabled: Record<AgentId, AgentDetection> = {
+      ...MOCK_DETECTIONS,
+      devin: {
+        ...MOCK_DETECTIONS.devin,
+        status: "disabled",
+        models: [],
+      },
+    };
+    const filtered = buildMentionCatalog(withDisabled);
+    expect(filtered.some((item) => item.agentId === "devin")).toBe(false);
+    expect(findMentionedModelsInOrder("@devin 请处理", filtered)).toEqual([]);
+  });
+
+  it("extracts multiple delegated targets for parallel fan-out when a coordinator splits tasks", () => {
+    const glm = catalog.find((c) => c.handle === "glm-5.3")!;
+    const reply = [
+      "我已把本次审计拆分为两条并行任务，请同时开展：",
+      "@DeepSeek/DeepSeek-V4.1-Flash:max 负责排查后端 SQL 注入与权限越权",
+      "@GPT-6.1-Sol:xhigh 负责排查前端支付回调与依赖漏洞",
+    ].join("\n");
+
+    const targets = extractAutoRelayTargets(reply, catalog, glm.participantKey);
+    expect(targets.map((t) => t.handle)).toEqual([
+      "DeepSeek/DeepSeek-V4.1-Flash",
+      "GPT-6.1-Sol",
+    ]);
+    expect(targets[0]?.reasoningEffort).toBe("max");
+    expect(targets[1]?.reasoningEffort).toBe("xhigh");
+  });
+
+  it("does not split dotted model version handles like @SWE-2.1:max into @SWE-2", () => {
+    const mentioned = findMentionedModelsInOrder(
+      "首先由 @SWE-2.1:max 来设计效果，再交给 @GPT-6.1-Sol 审查。",
+      catalog,
+    );
+    expect(mentioned.map((m) => m.handle)).toEqual(["SWE-2.1", "GPT-6.1-Sol"]);
+    expect(mentioned[0]?.reasoningEffort).toBe("max");
+  });
+
+  it("builds compact context digests and preserves head+tail handoff instructions in long deltas", () => {
+    const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+    const longMiddle = "中间细节日志。".repeat(600);
+    const turns: Turn[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "重构教师排课系统前端界面并修复排课周次偏移 Bug。",
+        status: "completed",
+        startedAt: new Date().toISOString(),
+      },
+      {
+        id: "a1",
+        role: "assistant",
+        agentId: "devin",
+        memberHandle: "SWE-2",
+        content: `已完成样式底座重构。\n${longMiddle}\n请 @DeepSeek/DeepSeek-V4.1-Flash 继续重构课表组件。`,
+        checkpoint: {
+          beforeTree: "a",
+          afterTree: "b",
+          changedFiles: 4,
+          insertions: 210,
+          deletions: 45,
+          changedPaths: ["src/styles/theme.css (+120/-20)", "src/components/Timetable.vue (+90/-25)"],
+        },
+        status: "completed",
+        startedAt: new Date().toISOString(),
+      },
+    ];
+
+    const digest = buildCompactContextDigest(turns);
+    expect(digest).toContain("[原始目标]");
+    expect(digest).toContain("重构教师排课系统前端界面");
+    expect(digest).toContain("改动 4 文件 +210/-45");
+    expect(digest).toContain("src/styles/theme.css");
+    expect(digest.length).toBeLessThanOrEqual(2400);
+
+    const prompt = buildCollabPrompt({
+      target: ds,
+      peers: catalog.slice(0, 3),
+      isFirstSessionTurn: true,
+      deltaTurns: [turns[1]],
+      compactedSummary: digest,
+    });
+    expect(prompt).toContain("<compacted_context>");
+    expect(prompt).toContain("成本与效率纪律");
+    expect(prompt).toContain("已压缩中间");
+    expect(prompt).toContain("本轮改动文件清单");
+    expect(prompt).toContain("src/components/Timetable.vue (+90/-25)");
+    // Trailing handoff instruction must survive head+tail clipping!
+    expect(prompt).toContain("继续重构课表组件");
+  });
+
+  it("routes coordinator delegation and designated reporter prompts to relay mode and identifies the reporter", () => {
+    const swe21 = catalog.find((c) => c.handle === "SWE-2.1")!;
+    const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+    const swe2 = catalog.find((c) => c.handle === "SWE-2")!;
+
+    const delegatedPrompt =
+      "@SWE-2.1:max 我有三个数学题分别是 1+1=? 2+2=? 1+1+2+3=? 你做第三个，剩下两个你分给 @DeepSeek/DeepSeek-V4.1-Flash:max 和 @SWE-2:max 来做，最后由你给我汇报所有结果";
+    expect(inferSmartDispatchMode(delegatedPrompt)).toBe("relay");
+    expect(isCoordinatedOrDelegatedPrompt(delegatedPrompt)).toBe(true);
+    expect(detectDesignatedReporter(delegatedPrompt, [swe21, ds, swe2])?.handle).toBe("SWE-2.1");
+
+    const explicitReporterPrompt =
+      "@DeepSeek/DeepSeek-V4.1-Flash 做前端，@SWE-2 做后端，最后由 @SWE-2.1 统一汇报结果";
+    expect(inferSmartDispatchMode(explicitReporterPrompt)).toBe("relay");
+    expect(detectDesignatedReporter(explicitReporterPrompt, [ds, swe2, swe21])?.handle).toBe(
+      "SWE-2.1",
+    );
+
+    const comparePrompt =
+      "@DeepSeek/DeepSeek-V4.1-Flash @SWE-2.1 请各自独立给出登录重构方案对比";
+    expect(inferSmartDispatchMode(comparePrompt)).toBe("parallel");
+    expect(isCoordinatedOrDelegatedPrompt(comparePrompt)).toBe(false);
+    expect(detectDesignatedReporter(comparePrompt, [ds, swe21])).toBeUndefined();
+  });
+
+  it("folds intermediate worker turns into a collapsible collab-process block and promotes only the final reporter", () => {
+    const now = new Date().toISOString();
+
+    // Case 1: Existing 3-way parallel batch where prompt designated @SWE-2.1 as final reporter
+    const parallelDesignatedBlocks = buildConversationRenderBlocks([
+      {
+        id: "u1",
+        role: "user",
+        content:
+          "@SWE-2.1:max 你做第三题，剩下两题分给 @DeepSeek/DeepSeek-V4.1-Flash 和 @SWE-2-Flash，最后由你给我汇报所有结果",
+        status: "completed",
+        startedAt: now,
+      },
+      {
+        id: "a1",
+        role: "assistant",
+        agentId: "devin",
+        memberHandle: "SWE-2.1",
+        parallelGroupId: "pg_1",
+        content: "最终结果汇总：2, 4, 7。",
+        status: "completed",
+        startedAt: now,
+      },
+      {
+        id: "a2",
+        role: "assistant",
+        agentId: "deepseek-harness",
+        memberHandle: "DeepSeek/DeepSeek-V4.1-Flash",
+        parallelGroupId: "pg_1",
+        content: "1+1 = 2",
+        status: "completed",
+        startedAt: now,
+      },
+      {
+        id: "a3",
+        role: "assistant",
+        agentId: "devin",
+        memberHandle: "SWE-2-Flash",
+        parallelGroupId: "pg_1",
+        content: "2+2 = 4",
+        status: "completed",
+        startedAt: now,
+      },
+    ]);
+    expect(parallelDesignatedBlocks.map((b) => b.kind)).toEqual([
+      "single",
+      "collab-process",
+      "single",
+    ]);
+    const procBlock = parallelDesignatedBlocks[1];
+    const finalBlock = parallelDesignatedBlocks[2];
+    expect(procBlock?.kind === "collab-process" && procBlock.turns.map((t) => t.memberHandle)).toEqual([
+      "DeepSeek/DeepSeek-V4.1-Flash",
+      "SWE-2-Flash",
+    ]);
+    expect(finalBlock?.kind === "single" && finalBlock.turn.memberHandle).toBe("SWE-2.1");
+    expect(finalBlock?.kind === "single" && finalBlock.isFinalReport).toBe(true);
+
+    // Case 2: Multi-step coordinator -> parallel workers -> coordinator fan-in final report
+    const fanInBlocks = buildConversationRenderBlocks([
+      { id: "u2", role: "user", content: "@SWE-2.1 统筹重构", status: "completed", startedAt: now },
+      { id: "p1", role: "assistant", memberHandle: "SWE-2.1", content: "分工如下", status: "completed", startedAt: now },
+      { id: "w1", role: "assistant", memberHandle: "DeepSeek", parallelGroupId: "pg_2", triggeredByHandle: "SWE-2.1", content: "前端完成", status: "completed", startedAt: now },
+      { id: "w2", role: "assistant", memberHandle: "SWE-2-Flash", parallelGroupId: "pg_2", triggeredByHandle: "SWE-2.1", content: "后端完成", status: "completed", startedAt: now },
+      { id: "f1", role: "assistant", memberHandle: "SWE-2.1", triggeredByHandle: "DeepSeek / SWE-2-Flash", content: "全部完成，最终汇总如下", status: "completed", startedAt: now },
+    ]);
+    expect(fanInBlocks.map((b) => b.kind)).toEqual(["single", "collab-process", "single"]);
+    expect(fanInBlocks[1]?.kind === "collab-process" && fanInBlocks[1].turns.length).toBe(3);
+    expect(fanInBlocks[2]?.kind === "single" && fanInBlocks[2].turn.id).toBe("f1");
+
+    // Case 3: Genuine parallel proposal comparison stays side-by-side with allowAdopt = true
+    const compareBlocks = buildConversationRenderBlocks([
+      { id: "u3", role: "user", content: "@SWE-2.1 @DeepSeek 各自独立给出重构方案对比", status: "completed", startedAt: now },
+      { id: "c1", role: "assistant", memberHandle: "SWE-2.1", parallelGroupId: "pg_3", content: "方案A", status: "completed", startedAt: now },
+      { id: "c2", role: "assistant", memberHandle: "DeepSeek", parallelGroupId: "pg_3", content: "方案B", status: "completed", startedAt: now },
+    ]);
+    expect(compareBlocks.map((b) => b.kind)).toEqual(["single", "parallel-compare"]);
+    expect(compareBlocks[1]?.kind === "parallel-compare" && compareBlocks[1].allowAdopt).toBe(true);
   });
 });

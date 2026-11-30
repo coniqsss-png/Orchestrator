@@ -272,9 +272,11 @@ function resolveZCodeModelProperties(
   const supportedEfforts = mapZCodeReasoningLevels(rawReasoningValues);
   const defaultEffort = supportedEfforts.includes("high")
     ? "high"
-    : supportedEfforts.includes("max")
-      ? "max"
-      : supportedEfforts.find((eff) => eff !== "off") ?? supportedEfforts[0];
+    : supportedEfforts.includes("medium")
+      ? "medium"
+      : supportedEfforts.includes("low")
+        ? "low"
+        : supportedEfforts.find((eff) => eff !== "off") ?? supportedEfforts[0];
 
   return {
     contextWindow,

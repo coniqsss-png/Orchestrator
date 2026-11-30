@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RotateCcw } from "lucide-react";
-import type { ModelOption, Thread, UsageStats } from "../../shared/types";
-import { formatCompactTokens } from "../lib/utils";
+import { RotateCcw, Sparkles } from "lucide-react";
+import type { AgentId, ModelOption, Thread, UsageStats } from "../../shared/types";
+import {
+  computeCacheHitStats,
+  computeContextWindowTokens,
+  computeThreadUsageSummary,
+} from "../../shared/usage";
+import { cn, formatCompactTokens } from "../lib/utils";
 
 interface ContextWindowIndicatorProps {
   thread: Thread;
   activeModel: ModelOption;
   activeParticipantKey?: string;
+  autoCompactThresholdTokens?: number;
   disabled?: boolean;
+  onCompactSession?: () => Promise<void>;
   onClearSession: () => Promise<void>;
 }
 
@@ -43,7 +50,9 @@ export function ContextWindowIndicator({
   thread,
   activeModel,
   activeParticipantKey,
+  autoCompactThresholdTokens = 100_000,
   disabled,
+  onCompactSession,
   onClearSession,
 }: ContextWindowIndicatorProps) {
   const [open, setOpen] = useState(false);
@@ -52,9 +61,12 @@ export function ContextWindowIndicator({
   const boundSessionId =
     (activeParticipantKey ? thread.memberSessionIds?.[activeParticipantKey] : undefined) ??
     thread.providerSessionIds[thread.agentId];
+  const pendingCompaction = Boolean(
+    activeParticipantKey && thread.memberPendingCompaction?.[activeParticipantKey],
+  );
   const contextWindow = activeModel.contextWindow ?? 200_000;
 
-  const latestUsage = useMemo<UsageStats | undefined>(() => {
+  const latestTurnInfo = useMemo<{ usage: UsageStats; agentId?: AgentId } | undefined>(() => {
     for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
       const turn = thread.turns[i];
       if (turn.role !== "assistant") continue;
@@ -67,20 +79,31 @@ export function ContextWindowIndicator({
         return undefined;
       }
       const usage = turn.usage ?? recoverLegacyUsage(turn.content);
-      if (usage) return usage;
+      if (usage) return { usage, agentId: turn.agentId };
     }
     return undefined;
   }, [thread.turns, thread.agentId, activeParticipantKey, boundSessionId]);
 
-  const usedTokens =
-    latestUsage?.totalTokens ??
-    ((latestUsage?.inputTokens ?? 0) + (latestUsage?.outputTokens ?? 0));
+  const latestUsage = latestTurnInfo?.usage;
+  const usedTokens = computeContextWindowTokens(
+    latestUsage,
+    latestTurnInfo?.agentId ?? thread.agentId,
+  );
+  const latestCacheStats = useMemo(
+    () => computeCacheHitStats(latestUsage, latestTurnInfo?.agentId ?? thread.agentId),
+    [latestUsage, latestTurnInfo?.agentId, thread.agentId],
+  );
+  const threadSummary = useMemo(() => computeThreadUsageSummary(thread.turns), [thread.turns]);
+
   const ratio = contextWindow > 0 ? Math.min(1, usedTokens / contextWindow) : 0;
   const percent = ratio * 100;
   const percentText =
     percent === 0 ? "0%" : percent < 1 ? "<1%" : `${Math.round(percent)}%`;
   const detailPercentText =
     percent === 0 ? "0%" : percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
+
+  const isHighWater =
+    autoCompactThresholdTokens > 0 && usedTokens >= autoCompactThresholdTokens * 0.8;
 
   useEffect(() => {
     if (!open) return;
@@ -101,11 +124,19 @@ export function ContextWindowIndicator({
   }, [open]);
 
   const usageTone =
-    ratio >= 0.9 ? "rose" : ratio >= 0.75 ? "amber" : "brand";
+    ratio >= 0.9 ? "rose" : ratio >= 0.75 || isHighWater ? "amber" : "brand";
   const usageStrokeClass =
-    usageTone === "rose" ? "text-rose-500" : usageTone === "amber" ? "text-amber-500" : "text-brand-500";
+    usageTone === "rose"
+      ? "text-rose-500"
+      : usageTone === "amber"
+        ? "text-amber-500"
+        : "text-brand-500";
   const usageBarClass =
-    usageTone === "rose" ? "bg-rose-500" : usageTone === "amber" ? "bg-amber-500" : "bg-brand-500";
+    usageTone === "rose"
+      ? "bg-rose-500"
+      : usageTone === "amber"
+        ? "bg-amber-500"
+        : "bg-brand-500";
 
   const radius = 5.5;
   const circumference = 2 * Math.PI * radius;
@@ -116,8 +147,13 @@ export function ContextWindowIndicator({
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        title={`上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}`}
-        className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+        title={`上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
+          latestCacheStats ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%` : ""
+        }`}
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition hover:bg-zinc-100 hover:text-zinc-900",
+          isHighWater ? "font-medium text-amber-600" : "text-zinc-500",
+        )}
       >
         <svg className="h-3.5 w-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
           <circle
@@ -146,9 +182,9 @@ export function ContextWindowIndicator({
       </button>
 
       {open && (
-        <div className="absolute right-0 bottom-full z-40 mb-2 w-64 animate-pop-in rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop">
+        <div className="animate-pop-in absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-zinc-900">上下文窗口</span>
+            <span className="font-medium text-zinc-900">上下文与缓存监控</span>
             <span className="font-mono text-zinc-500 tabular-nums">{detailPercentText}</span>
           </div>
 
@@ -159,6 +195,18 @@ export function ContextWindowIndicator({
             />
           </div>
 
+          {isHighWater && (
+            <div className="mt-2.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800">
+              当前上下文已达 {formatCompactTokens(usedTokens)}（高水位），建议压缩上下文以降低后续每步 Token 扣费。
+            </div>
+          )}
+
+          {pendingCompaction && (
+            <div className="mt-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-emerald-700">
+              已就绪：下条消息将携带精简摘要开启干净会话。
+            </div>
+          )}
+
           <div className="mt-3 space-y-1.5 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-zinc-400">当前模型</span>
@@ -167,25 +215,35 @@ export function ContextWindowIndicator({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-zinc-400">已使用</span>
+              <span className="text-zinc-400">当前上下文</span>
               <span className="font-mono text-zinc-800 tabular-nums">
                 {formatCompactTokens(usedTokens)} / {formatCompactTokens(contextWindow)}
               </span>
             </div>
 
+            {latestCacheStats && (
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">最近缓存命中率</span>
+                <span
+                  className={cn(
+                    "font-mono font-medium tabular-nums",
+                    latestCacheStats.hitRate >= 0.7
+                      ? "text-emerald-600"
+                      : latestCacheStats.hitRate < 0.5
+                        ? "text-amber-600"
+                        : "text-zinc-700",
+                  )}
+                >
+                  {Math.round(latestCacheStats.hitRate * 100)}%
+                </span>
+              </div>
+            )}
+
             {latestUsage && (
               <>
-                {latestUsage.inputTokens !== undefined && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">输入 Tokens</span>
-                    <span className="font-mono text-zinc-600 tabular-nums">
-                      {latestUsage.inputTokens.toLocaleString()}
-                    </span>
-                  </div>
-                )}
                 {latestUsage.outputTokens !== undefined && (
                   <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">输出 Tokens</span>
+                    <span className="text-zinc-400">末步输出 Tokens</span>
                     <span className="font-mono text-zinc-600 tabular-nums">
                       {latestUsage.outputTokens.toLocaleString()}
                     </span>
@@ -193,26 +251,58 @@ export function ContextWindowIndicator({
                 )}
                 {latestUsage.cacheReadTokens !== undefined && latestUsage.cacheReadTokens > 0 && (
                   <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">缓存命中</span>
+                    <span className="text-zinc-400">末步缓存读取</span>
                     <span className="font-mono text-zinc-600 tabular-nums">
                       {latestUsage.cacheReadTokens.toLocaleString()}
                     </span>
                   </div>
                 )}
-                {latestUsage.cacheWriteTokens !== undefined && latestUsage.cacheWriteTokens > 0 && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">缓存写入</span>
-                    <span className="font-mono text-zinc-600 tabular-nums">
-                      {latestUsage.cacheWriteTokens.toLocaleString()}
-                    </span>
-                  </div>
-                )}
               </>
+            )}
+
+            {threadSummary.totalCumulativeTokens > 0 && (
+              <div className="mt-2 space-y-1.5 border-t border-zinc-100 pt-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">本会话累计消耗</span>
+                  <span className="font-mono font-medium text-zinc-800 tabular-nums">
+                    {formatCompactTokens(threadSummary.totalCumulativeTokens)} tok
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">累计 API 步数 / 缓存</span>
+                  <span className="font-mono text-zinc-600 tabular-nums">
+                    {threadSummary.totalApiCalls} 步
+                    {threadSummary.overallCacheHitRate !== null
+                      ? ` · ${Math.round(threadSummary.overallCacheHitRate * 100)}%`
+                      : ""}
+                  </span>
+                </div>
+              </div>
             )}
           </div>
 
           {boundSessionId && (
-            <div className="mt-3 border-t border-zinc-100 pt-2.5">
+            <div className="mt-3 space-y-1.5 border-t border-zinc-100 pt-2.5">
+              {onCompactSession && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    setOpen(false);
+                    void onCompactSession();
+                  }}
+                  className={cn(
+                    "flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium shadow-card transition disabled:opacity-50",
+                    isHighWater
+                      ? "bg-brand-600 text-white hover:bg-brand-700"
+                      : "border border-brand-200 bg-brand-50/70 text-brand-700 hover:bg-brand-50",
+                  )}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>压缩上下文（保留摘要）</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 disabled={disabled}
@@ -220,10 +310,10 @@ export function ContextWindowIndicator({
                   setOpen(false);
                   void onClearSession();
                 }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>重置当前上下文</span>
+                <span>彻底清空上下文</span>
               </button>
             </div>
           )}

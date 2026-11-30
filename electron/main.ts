@@ -98,10 +98,10 @@ function createMainWindow(): BrowserWindow {
     height: 880,
     minWidth: 960,
     minHeight: 620,
-    backgroundColor: "#eef0f4",
+    backgroundColor: "#ffffff",
     title: "Orchestrator",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: process.platform === "darwin" ? { x: 18, y: 23 } : undefined,
+    trafficLightPosition: process.platform === "darwin" ? { x: 16, y: 18 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -151,7 +151,7 @@ function registerIpcHandlers(): void {
     "orchestrator:update-agent-config",
     async (_event, agentId: AgentId, patch: Partial<AgentConfig>) => {
       store.updateAgentConfig(agentId, patch);
-      await orchestrator.detectAll();
+      await orchestrator.detectOne(agentId);
       return buildStateSnapshot();
     },
   );
@@ -217,7 +217,10 @@ function registerIpcHandlers(): void {
       const detections = orchestrator.getDetections();
       const chosenAgent =
         agentId ??
-        AGENT_ORDER.find((id) => detections[id].status === "ready") ??
+        AGENT_ORDER.find(
+          (id) => store.getAgentConfig(id).enabled !== false && detections[id].status === "ready",
+        ) ??
+        AGENT_ORDER.find((id) => store.getAgentConfig(id).enabled !== false) ??
         "deepseek-harness";
       const thread = store.createThread(workspaceId, chosenAgent);
       return { state: buildStateSnapshot(), thread };
@@ -237,7 +240,11 @@ function registerIpcHandlers(): void {
       }
       const detections = orchestrator.getDetections();
       const chosenAgent =
-        AGENT_ORDER.find((id) => detections[id].status === "ready") ?? "deepseek-harness";
+        AGENT_ORDER.find(
+          (id) => store.getAgentConfig(id).enabled !== false && detections[id].status === "ready",
+        ) ??
+        AGENT_ORDER.find((id) => store.getAgentConfig(id).enabled !== false) ??
+        "deepseek-harness";
       const thread = store.createThread(workspaceId, chosenAgent, {
         path: created.worktreePath,
         branch: created.branch,
@@ -327,6 +334,14 @@ function registerIpcHandlers(): void {
     "orchestrator:clear-thread-session",
     async (_event, threadId: string, agentId: AgentId, memberId?: string) => {
       store.clearThreadSession(threadId, agentId, memberId);
+      return buildStateSnapshot();
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:compact-thread-session",
+    async (_event, threadId: string, agentId: AgentId, memberId?: string) => {
+      store.compactThreadSession(threadId, agentId, memberId);
       return buildStateSnapshot();
     },
   );

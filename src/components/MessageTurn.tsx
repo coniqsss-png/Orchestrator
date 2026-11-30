@@ -11,6 +11,7 @@ import {
   FileText,
   Loader2,
   Search,
+  ShieldAlert,
   Sparkles,
   Terminal,
   Undo2,
@@ -24,6 +25,7 @@ import {
   type ToolCallItem,
   type Turn,
 } from "../../shared/types";
+import { computeCacheHitStats, computeEffectiveBillableTokens } from "../../shared/usage";
 import {
   cn,
   copyToClipboard,
@@ -141,6 +143,8 @@ export function MessageTurn({
   previousTurnRole,
   effectiveCwd,
   compactParallel = false,
+  suppressRelayBanner = false,
+  finalReportBadge = false,
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
@@ -150,6 +154,8 @@ export function MessageTurn({
   previousTurnRole?: Turn["role"];
   effectiveCwd?: string;
   compactParallel?: boolean;
+  suppressRelayBanner?: boolean;
+  finalReportBadge?: boolean;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
@@ -267,7 +273,8 @@ export function MessageTurn({
 
   const isRelayTurn = Boolean(turn.triggeredByHandle);
   const isConsecutiveAssistant = previousTurnRole === "assistant";
-  const useRelayCard = compactParallel || isRelayTurn || isConsecutiveAssistant;
+  const useRelayCard =
+    compactParallel || (!finalReportBadge && (isRelayTurn || isConsecutiveAssistant));
   const monogram = getAgentMonogram(turn.agentId);
 
   const handleToggleCheckpointDiff = async () => {
@@ -305,6 +312,34 @@ export function MessageTurn({
   const totalTokens =
     turn.usage?.totalTokens ??
     ((turn.usage?.inputTokens ?? 0) + (turn.usage?.outputTokens ?? 0) || undefined);
+  const cumulativeTokens = turn.usage?.cumulativeTotalTokens;
+  const apiCalls = turn.usage?.apiCalls;
+  const hasMultiStepUsage = Boolean(
+    apiCalls && apiCalls > 1 && cumulativeTokens && cumulativeTokens > 0,
+  );
+  const cacheStats = computeCacheHitStats(turn.usage, turn.agentId);
+  const cachePct = cacheStats ? Math.round(cacheStats.hitRate * 100) : null;
+  const effectiveBillable = computeEffectiveBillableTokens(turn.usage, turn.agentId);
+  const usageTooltip = turn.usage
+    ? [
+        totalTokens ? `末步上下文: ${formatCompactTokens(totalTokens)} tok` : "",
+        apiCalls ? `API 步数: ${apiCalls} 次` : "",
+        cumulativeTokens ? `原始累计: ${formatCompactTokens(cumulativeTokens)} tok` : "",
+        effectiveBillable > 0
+          ? `折算有效计费: ${formatCompactTokens(effectiveBillable)} tok`
+          : "",
+        cacheStats && cachePct !== null
+          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)})`
+          : "",
+        turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens
+          ? `输出: ${formatCompactTokens(
+              turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens ?? 0,
+            )} tok`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : undefined;
 
   const durationText = isRunning
     ? formatDuration(liveElapsedMs)
@@ -323,8 +358,8 @@ export function MessageTurn({
   };
 
   const speakerHeader = (
-    <div className="flex items-center justify-between gap-3">
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         <span
           className={cn(
             "flex h-6 w-6 shrink-0 items-center justify-center rounded-lg font-mono text-[9px] font-bold tracking-wide shadow-card",
@@ -333,7 +368,10 @@ export function MessageTurn({
         >
           {monogram}
         </span>
-        <span className="max-w-[14rem] shrink-0 truncate text-[13px] font-semibold tracking-tight text-zinc-900">
+        <span
+          title={primaryBadge}
+          className="min-w-0 truncate text-[13px] font-semibold tracking-tight text-zinc-900"
+        >
           {primaryBadge}
         </span>
         {turn.reasoningEffort && (
@@ -341,19 +379,26 @@ export function MessageTurn({
             {REASONING_EFFORT_LABELS[turn.reasoningEffort].shortLabel}
           </span>
         )}
-        {showSecondaryAgent && descriptor && (
+        {!compactParallel && showSecondaryAgent && descriptor && (
           <span className="hidden shrink-0 text-[11.5px] font-medium text-zinc-400 @[600px]:inline">
             {descriptor.shortName}
           </span>
         )}
-        {isRelayTurn && (
+        {finalReportBadge ? (
           <span className="hidden shrink-0 rounded-full bg-brand-50 px-2 py-0 text-[10.5px] font-medium text-brand-700 @[600px]:inline">
-            接力回复
+            最终汇报
           </span>
+        ) : (
+          !compactParallel &&
+          isRelayTurn && (
+            <span className="hidden shrink-0 rounded-full bg-brand-50 px-2 py-0 text-[10.5px] font-medium text-brand-700 @[600px]:inline">
+              接力回复
+            </span>
+          )
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5">
         {isRunning ? (
           <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
             <Loader2 className="h-3 w-3 animate-spin text-brand-500" />
@@ -363,12 +408,50 @@ export function MessageTurn({
             )}
           </span>
         ) : turn.status === "aborted" ? (
-          <span className="text-[11px] text-zinc-400">已停止</span>
+          turn.guardTriggered ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset">
+              <ShieldAlert className="h-3 w-3" />
+              <span>保护暂停</span>
+            </span>
+          ) : (
+            <span className="text-[11px] text-zinc-400">已停止</span>
+          )
         ) : (
-          <div className="flex items-center gap-2 text-[11px] text-zinc-400 tabular-nums">
+          <div
+            className="flex items-center gap-1.5 text-[11px] whitespace-nowrap text-zinc-400 tabular-nums"
+            title={usageTooltip}
+          >
             {durationText && <span>{durationText}</span>}
-            {totalTokens !== undefined && totalTokens > 0 && (
-              <span>{formatCompactTokens(totalTokens)} tok</span>
+            {hasMultiStepUsage ? (
+              <span>
+                {compactParallel
+                  ? `${apiCalls}步 · ${formatCompactTokens(cumulativeTokens!)}`
+                  : `${apiCalls}步 · 累计 ${formatCompactTokens(cumulativeTokens!)} tok`}
+              </span>
+            ) : (
+              totalTokens !== undefined &&
+              totalTokens > 0 && (
+                <span>
+                  {compactParallel
+                    ? formatCompactTokens(totalTokens)
+                    : `${formatCompactTokens(totalTokens)} tok`}
+                </span>
+              )
+            )}
+            {cacheStats && cachePct !== null && cacheStats.totalPromptTokens >= 5_000 && (
+              <span
+                className={cn(
+                  cacheStats.isLowCache
+                    ? "rounded-full bg-amber-50 px-1.5 py-0 font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
+                    : "text-zinc-400",
+                )}
+              >
+                {cacheStats.isLowCache
+                  ? `低缓存 ${cachePct}%`
+                  : compactParallel
+                    ? `${cachePct}%`
+                    : `缓存 ${cachePct}%`}
+              </span>
             )}
           </div>
         )}
@@ -378,6 +461,13 @@ export function MessageTurn({
 
   const traceAndBody = (
     <>
+      {turn.compactedNotice && (
+        <div className="mb-3 flex items-start gap-2 rounded-xl border border-brand-100 bg-brand-50/50 px-3 py-2 text-[11.5px] leading-relaxed text-brand-700">
+          <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" />
+          <span>{turn.compactedNotice}</span>
+        </div>
+      )}
+
       {(hasThinking || toolCount > 0) && (
         <div className="mb-3 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -461,8 +551,22 @@ export function MessageTurn({
       ) : null}
 
       {turn.error && (
-        <div className="mt-3 rounded-xl border border-rose-200/70 bg-rose-50/70 px-3.5 py-2.5 font-mono text-xs leading-relaxed text-rose-700 whitespace-pre-wrap">
-          {turn.error}
+        <div
+          className={cn(
+            "mt-3 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap",
+            turn.guardTriggered
+              ? "border-amber-200/80 bg-amber-50/70 text-amber-800"
+              : "border-rose-200/70 bg-rose-50/70 font-mono text-rose-700",
+          )}
+        >
+          {turn.guardTriggered ? (
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span>{turn.error}</span>
+            </div>
+          ) : (
+            turn.error
+          )}
         </div>
       )}
 
@@ -630,7 +734,7 @@ export function MessageTurn({
 
   return (
     <div className="animate-fade-in">
-      {isRelayTurn && turn.triggeredByHandle && (
+      {!suppressRelayBanner && !finalReportBadge && isRelayTurn && turn.triggeredByHandle && (
         <div className="my-3 flex flex-col items-center">
           <div className="flex w-full items-center gap-3">
             <div className="h-px flex-1 bg-gradient-to-r from-transparent to-zinc-200" />

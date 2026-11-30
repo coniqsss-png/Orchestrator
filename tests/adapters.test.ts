@@ -1,11 +1,25 @@
+import fs from "node:fs";
 import { describe, expect, it } from "vitest";
+import { buildClaudeCodeArgs } from "../electron/agents/claudeCodeAdapter";
 import { buildCodexArgs } from "../electron/agents/codexAdapter";
 import {
   buildDeepSeekHarnessArgs,
+  DeepSeekHarnessAdapter,
   mapDeepSeekEffort,
   mapDeepSeekPermissionPreset,
   parseDesktopDshPatch,
 } from "../electron/agents/deepseekHarnessAdapter";
+import {
+  buildDevinArgs,
+  parseDevinExportJson,
+  parseDevinModelsJson,
+  resolveDevinModelUid,
+} from "../electron/agents/devinAdapter";
+import {
+  buildOpenCodeArgs,
+  parseOpenCodeModelsOutput,
+} from "../electron/agents/openCodeAdapter";
+import { buildQoderArgs, parseQoderModelsOutput } from "../electron/agents/qoderAdapter";
 import {
   buildZCodeArgs,
   decodeZCodeModelKey,
@@ -81,6 +95,8 @@ describe("CLI argument builders", () => {
     expect(mapDeepSeekEffort("off")).toBe("off");
     expect(mapDeepSeekEffort("low")).toBe("low");
     expect(mapDeepSeekEffort("high")).toBe("high");
+    expect(mapDeepSeekEffort("high", ["off", "low", "medium", "max"])).toBe("medium");
+    expect(mapDeepSeekEffort("max", ["off", "low", "medium", "max"])).toBe("max");
     expect(mapDeepSeekEffort("xhigh")).toBe("max");
 
     const args = buildDeepSeekHarnessArgs({
@@ -181,12 +197,49 @@ describe("CLI argument builders", () => {
         name: "DeepSeek-V4.1-Flash",
         agentId: "deepseek-harness",
         supportedEfforts: ["off", "low", "medium", "max"],
-        defaultEffort: "max",
+        defaultEffort: "medium",
         contextWindow: 1_000_000,
         supportsImage: true,
         badge: "workbuddy",
       },
     ]);
+
+    const withOfficialApiConfig = parseDesktopDshPatch(`
+- id: llm-deepseek
+  name: "@deepseek-ai/dsh-llm-deepseek-api-key"
+  config:
+    baseURL: https://api.deepseek.com
+`);
+    expect(withOfficialApiConfig.llmDeepseekConfigYaml).toContain("id: llm-deepseek");
+    expect(withOfficialApiConfig.llmDeepseekConfigYaml).toContain("https://api.deepseek.com");
+  });
+
+  it("defaults DeepSeek official models to deepseek-official (DeepSeek API) and remaps legacy deepseek-account", async () => {
+    const adapter = new DeepSeekHarnessAdapter();
+    const spec = await adapter.buildSpawnSpec({
+      cwd: "/tmp",
+      prompt: "hi",
+      permissionMode: "edit",
+      model: "deepseek-account::deepseek-flash",
+      reasoningEffort: "high",
+      config: {
+        enabled: true,
+        binaryPath: "/bin/sh",
+        defaultMode: "edit",
+        model: "",
+        extraArgs: "",
+        envVars: {},
+      },
+    });
+    const patchIdx = spec.args.indexOf("--patch");
+    expect(patchIdx).toBeGreaterThan(-1);
+    const patchPath = spec.args[patchIdx + 1]!;
+    const patchContent = fs.readFileSync(patchPath, "utf8");
+    expect(patchContent).toContain("id: credentials");
+    expect(patchContent).toContain("disabled: false");
+    expect(patchContent).toContain("provider: deepseek-official");
+    expect(patchContent).not.toContain("provider: deepseek-account");
+    expect(patchContent).toContain("model: deepseek-flash");
   });
 
   it("encodes and decodes ZCode provider/model keys and maps reasoning levels", () => {
@@ -219,6 +272,198 @@ describe("CLI argument builders", () => {
       "hello world",
       "--single",
       "a b",
+    ]);
+  });
+
+  it("builds Qoder, Devin, Claude Code, and OpenCode CLI arguments and parses models cleanly", () => {
+    const qoderArgs = buildQoderArgs({
+      prompt: "refactor api",
+      attachments: [SAMPLE_IMAGE],
+      permissionMode: "full-auto",
+      model: "performance",
+      reasoningEffort: "xhigh",
+      sessionId: "q_sess_1",
+    });
+    expect(qoderArgs.slice(2)).toEqual([
+      "--output-format",
+      "stream-json",
+      "--yolo",
+      "--model",
+      "performance",
+      "--reasoning-effort",
+      "high",
+      "--resume",
+      "q_sess_1",
+    ]);
+    expect(qoderArgs[0]).toBe("-p");
+    expect(qoderArgs[1]).toContain("/tmp/orchestrator-att/shot.png");
+
+    const parsedQoder = parseQoderModelsOutput("auto\tQoder Auto\nperformance   Qoder Performance\n");
+    expect(parsedQoder.map((m) => m.id)).toEqual(["auto", "performance"]);
+
+    const devinParsed = parseDevinModelsJson(
+      JSON.stringify({
+        families: [
+          {
+            family_label: "SWE-2.1",
+            slug: "swe-2.1",
+            variants: [
+              { model_uid: "swe-2-1-low", max_context_tokens: 262144, cost_tier: "Free" },
+              { model_uid: "swe-2-1-high", max_context_tokens: 262144, cost_tier: "Free" },
+              { model_uid: "swe-2-1-xhigh", max_context_tokens: 262144, cost_tier: "Free" },
+              { model_uid: "swe-2-1-xhigh-lightning", max_context_tokens: 262144, cost_tier: "High cost" },
+            ],
+          },
+          {
+            family_label: "Claude Sonnet 4.6",
+            slug: "claude-sonnet-4.6",
+            variants: [
+              { model_uid: "claude-sonnet-4-6", max_context_tokens: 200000 },
+              { model_uid: "claude-sonnet-4-6-thinking", max_context_tokens: 200000 },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(devinParsed.models[0]).toMatchObject({
+      id: "swe-2.1",
+      name: "SWE-2.1",
+      supportedEfforts: ["low", "high", "xhigh"],
+      defaultEffort: "high",
+      contextWindow: 262144,
+      badge: "Free",
+    });
+    expect(devinParsed.models[1]?.supportedEfforts).toEqual(["off", "high"]);
+    expect(
+      resolveDevinModelUid("swe-2.1", "xhigh", devinParsed.variantMap, devinParsed.defaultUidMap),
+    ).toBe("swe-2-1-xhigh");
+
+    const devinArgs = buildDevinArgs({
+      prompt: "- fix bug",
+      permissionMode: "edit",
+      model: "swe-2.1",
+      reasoningEffort: "xhigh",
+      variantMap: devinParsed.variantMap,
+      defaultUidMap: devinParsed.defaultUidMap,
+      sessionId: "dv_1",
+      exportPath: "/tmp/dv-export.json",
+    });
+    expect(devinArgs).toEqual([
+      "--permission-mode",
+      "dangerous",
+      "--sandbox",
+      "--respect-workspace-trust",
+      "false",
+      "--verbosity",
+      "1",
+      "--model",
+      "swe-2-1-xhigh",
+      "--resume",
+      "dv_1",
+      "--export",
+      "/tmp/dv-export.json",
+      "--print",
+      "--",
+      "- fix bug",
+    ]);
+
+    const parsedExport = parseDevinExportJson(
+      JSON.stringify({
+        session_id: "booming-vinyl",
+        final_metrics: {
+          total_prompt_tokens: 24362,
+          total_completion_tokens: 28,
+          total_cached_tokens: 11520,
+        },
+        steps: [
+          { metrics: { prompt_tokens: 12171, completion_tokens: 13, cached_tokens: 0 } },
+          { metrics: { prompt_tokens: 12191, completion_tokens: 15, cached_tokens: 11520 } },
+        ],
+      }),
+    );
+    expect(parsedExport.sessionId).toBe("booming-vinyl");
+    expect(parsedExport.usage).toEqual({
+      inputTokens: 12191,
+      outputTokens: 15,
+      totalTokens: 12206,
+      cacheReadTokens: 11520,
+      cumulativeInputTokens: 24362,
+      cumulativeOutputTokens: 28,
+      cumulativeCacheReadTokens: 11520,
+      cumulativeTotalTokens: 24390,
+      apiCalls: 2,
+    });
+
+    const claudeArgs = buildClaudeCodeArgs({
+      prompt: "audit auth",
+      attachments: [SAMPLE_IMAGE],
+      permissionMode: "full-auto",
+      model: "opus",
+      reasoningEffort: "xhigh",
+      sessionId: "cc_1",
+    });
+    expect(claudeArgs.slice(0, -1)).toEqual([
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--disable-slash-commands",
+      "--permission-mode",
+      "bypassPermissions",
+      "--dangerously-skip-permissions",
+      "--model",
+      "opus",
+      "--effort",
+      "xhigh",
+      "--resume",
+      "cc_1",
+      "--add-dir",
+      "/tmp/orchestrator-att",
+      "--",
+    ]);
+
+    const ocModels = parseOpenCodeModelsOutput(
+      [
+        "opencode/claude-opus-5-5",
+        "opencode/random-other",
+        "deepseek/deepseek-v4-pro",
+        "workbuddy/deepseek-flash",
+      ].join("\n"),
+    );
+    expect(ocModels.slice(0, 3).map((m) => m.id)).toEqual([
+      "deepseek/deepseek-v4-pro",
+      "workbuddy/deepseek-flash",
+      "opencode/claude-opus-5-5",
+    ]);
+
+    const ocArgs = buildOpenCodeArgs({
+      cwd: "/tmp/repo",
+      prompt: "add tests",
+      attachments: [SAMPLE_IMAGE],
+      permissionMode: "full-auto",
+      model: "deepseek/deepseek-v4-pro",
+      reasoningEffort: "xhigh",
+      sessionId: "ses_oc_1",
+    });
+    expect(ocArgs).toEqual([
+      "run",
+      "--format",
+      "json",
+      "--dir",
+      "/tmp/repo",
+      "--thinking",
+      "--auto",
+      "--model",
+      "deepseek/deepseek-v4-pro",
+      "--variant",
+      "max",
+      "--session",
+      "ses_oc_1",
+      "--file",
+      "/tmp/orchestrator-att/shot.png",
+      "--",
+      "add tests",
     ]);
   });
 });

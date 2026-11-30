@@ -108,4 +108,83 @@ describe("normalizeAgentLine", () => {
       { type: "text_delta", text: "hello plain output\n" },
     ]);
   });
+
+  it("parses Claude Code / Qoder stream-json events (partial deltas, tool_use, tool_result, result)", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("claude-code", (events) => received.push(...events));
+    parser.push('{"type":"system","subtype":"init","session_id":"cc_sess_9"}\n');
+    parser.push(
+      '{"type":"stream_event","session_id":"cc_sess_9","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi "}}}\n',
+    );
+    parser.push(
+      '{"type":"assistant","session_id":"cc_sess_9","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"git status"}}]}}\n',
+    );
+    parser.push(
+      '{"type":"user","session_id":"cc_sess_9","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"clean"}]}}\n',
+    );
+    parser.push(
+      '{"type":"result","subtype":"success","session_id":"cc_sess_9","result":"Hi done","usage":{"input_tokens":50,"output_tokens":10}}\n',
+    );
+    parser.flush();
+
+    expect(received).toContainEqual({ type: "session", sessionId: "cc_sess_9" });
+    expect(received).toContainEqual({ type: "text_delta", text: "Hi " });
+    expect(received).toContainEqual({
+      type: "tool_call",
+      toolCall: {
+        id: "tu_1",
+        name: "Bash",
+        summary: "git status",
+        input: '{\n  "command": "git status"\n}',
+        status: "running",
+      },
+    });
+    expect(received).toContainEqual({
+      type: "tool_call",
+      toolCall: {
+        id: "tu_1",
+        name: "tool_result",
+        output: "clean",
+        status: "done",
+      },
+    });
+    expect(received).toContainEqual({ type: "text_replace", text: "Hi done" });
+  });
+
+  it("parses OpenCode JSONLines text, reasoning, tool_use, and step_finish token usage", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("opencode", (events) => received.push(...events));
+    parser.push(
+      '{"type":"reasoning","sessionID":"ses_oc_7","part":{"type":"reasoning","text":"checking files"}}\n',
+    );
+    parser.push(
+      '{"type":"tool_use","sessionID":"ses_oc_7","part":{"callID":"call_1","type":"tool","tool":"bash","state":{"status":"completed","title":"Run tests","input":{"command":"npm test"},"output":"25 passed"}}}\n',
+    );
+    parser.push(
+      '{"type":"text","sessionID":"ses_oc_7","part":{"type":"text","text":"All green."}}\n',
+    );
+    parser.push(
+      '{"type":"step_finish","sessionID":"ses_oc_7","part":{"type":"step-finish","tokens":{"input":300,"output":80,"reasoning":20,"cache":{"read":100}}}}\n',
+    );
+    parser.flush();
+
+    expect(received).toContainEqual({ type: "session", sessionId: "ses_oc_7" });
+    expect(received).toContainEqual({ type: "thinking_delta", text: "checking files" });
+    expect(received).toContainEqual({
+      type: "tool_call",
+      toolCall: {
+        id: "call_1",
+        name: "bash",
+        summary: "Run tests",
+        input: '{\n  "command": "npm test"\n}',
+        output: "25 passed",
+        status: "done",
+      },
+    });
+    expect(received).toContainEqual({ type: "text_delta", text: "All green." });
+    expect(received).toContainEqual({
+      type: "usage",
+      usage: { inputTokens: 300, outputTokens: 80, totalTokens: 500, cacheReadTokens: 100 },
+    });
+  });
 });

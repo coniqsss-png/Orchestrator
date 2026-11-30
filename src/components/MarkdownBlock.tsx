@@ -225,7 +225,7 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
   };
 
   return (
-    <div className="group/code my-3 overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50/80">
+    <div className="group/code my-3 overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50/80 font-sans">
       <div className="flex items-center justify-between border-b border-zinc-200/60 bg-zinc-100/60 px-3.5 py-1.5 text-[11px] text-zinc-500">
         <div className="flex items-center gap-2">
           <span className="font-mono font-medium text-zinc-600">{lang || "code"}</span>
@@ -334,7 +334,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h5
           key={`${sectionKey}-h4-${i}`}
-          className="pt-2 text-[13.5px] font-semibold tracking-tight text-zinc-900"
+          className="pt-2 text-[14.5px] font-semibold tracking-[-0.012em] text-zinc-900"
         >
           {renderInline(trimmed.slice(5))}
         </h5>,
@@ -345,7 +345,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h4
           key={`${sectionKey}-h3-${i}`}
-          className="pt-2.5 text-[14.5px] font-semibold tracking-tight text-zinc-900"
+          className="pt-2.5 text-[15.5px] font-semibold tracking-[-0.015em] text-zinc-900"
         >
           {renderInline(trimmed.slice(4))}
         </h4>,
@@ -356,7 +356,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h3
           key={`${sectionKey}-h2-${i}`}
-          className="pt-3 text-[15.5px] font-semibold tracking-tight text-zinc-950"
+          className="pt-3 text-[17px] font-semibold tracking-[-0.018em] text-zinc-950"
         >
           {renderInline(trimmed.slice(3))}
         </h3>,
@@ -367,7 +367,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h2
           key={`${sectionKey}-h1-${i}`}
-          className="pt-3 text-[17px] font-semibold tracking-tight text-zinc-950"
+          className="pt-3 text-[19px] font-semibold tracking-[-0.02em] text-zinc-950"
         >
           {renderInline(trimmed.slice(2))}
         </h2>,
@@ -459,7 +459,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <div
           key={`${sectionKey}-ho-${i}`}
-          className="mt-4 overflow-hidden rounded-xl border border-brand-200/70 bg-brand-50/30 shadow-card"
+          className="mt-4 overflow-hidden rounded-xl border border-brand-200/70 bg-brand-50/30 font-sans shadow-card"
         >
           <div className="flex items-center gap-1.5 border-b border-brand-100 bg-brand-50/70 px-3.5 py-1.5 text-[11px] font-semibold tracking-wide text-brand-700">
             <CornerDownRight className="h-3.5 w-3.5 text-brand-500" />
@@ -487,7 +487,7 @@ export function MarkdownBlock({ content }: { content: string }) {
   const blocks = splitMarkdownBlocks(content);
 
   return (
-    <div className="space-y-2 text-[14px] leading-[1.72] text-zinc-800">
+    <div className="claude-prose space-y-2.5 text-[15px] leading-[1.78] text-zinc-800">
       {blocks.map((block, index) => {
         if (block.type === "code") {
           return <CodeFence key={index} lang={block.lang} content={block.content} />;

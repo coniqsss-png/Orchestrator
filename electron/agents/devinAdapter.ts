@@ -1,0 +1,574 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type {
+  AgentConfig,
+  AgentDetection,
+  ImageAttachment,
+  ModelOption,
+  PermissionMode,
+  ReasoningEffort,
+  UsageStats,
+} from "../../shared/types";
+import {
+  buildAugmentedPath,
+  findInPath,
+  formatCommandPreview,
+  isExecutableFile,
+  probeVersion,
+  spawnStreamingCli,
+  splitExtraArgs,
+  type AgentAdapter,
+  type AgentRunInput,
+  type AgentRunResult,
+  type AgentSpawnSpec,
+} from "./types";
+
+const execFileAsync = promisify(execFile);
+
+const EFFORT_SORT_ORDER: ReasoningEffort[] = ["off", "low", "medium", "high", "xhigh", "max"];
+const SPEED_TIER_SUFFIX_RE = /-(lightning|fast|priority)$/i;
+
+export type DevinVariantMap = Record<string, Partial<Record<ReasoningEffort, string>>>;
+
+interface RawDevinVariant {
+  model_uid?: string;
+  label?: string;
+  max_context_tokens?: number;
+  cost_tier?: string;
+}
+
+interface RawDevinFamily {
+  family_label?: string;
+  family_uid?: string;
+  slug?: string;
+  aliases?: string[];
+  variants?: RawDevinVariant[];
+}
+
+const FALLBACK_DEVIN_MODELS: ModelOption[] = [
+  {
+    id: "adaptive",
+    name: "Adaptive",
+    agentId: "devin",
+    supportedEfforts: [],
+    supportsImage: true,
+    badge: "Devin",
+  },
+  {
+    id: "swe-2.1",
+    name: "SWE-2.1",
+    agentId: "devin",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "high",
+    contextWindow: 262_144,
+    supportsImage: true,
+    badge: "Free",
+  },
+];
+
+function inferDevinBadge(slug: string, label: string, isFree: boolean): string {
+  if (isFree) return "Free";
+  const lower = `${slug} ${label}`.toLowerCase();
+  if (lower.includes("swe") || lower.includes("adaptive")) return "Cognition";
+  if (lower.includes("claude")) return "Anthropic";
+  if (lower.includes("gpt") || lower.includes("codex") || lower.includes("o3") || lower.includes("o4")) {
+    return "OpenAI";
+  }
+  if (lower.includes("gemini")) return "Google";
+  if (lower.includes("deepseek")) return "DeepSeek";
+  if (lower.includes("glm")) return "Zhipu";
+  if (lower.includes("kimi")) return "Moonshot";
+  if (lower.includes("qwen")) return "Qwen";
+  if (lower.includes("grok")) return "xAI";
+  if (lower.includes("nemotron")) return "NVIDIA";
+  return "Devin";
+}
+
+function extractEffortFromDevinUid(uid: string): ReasoningEffort | null {
+  const lower = uid.toLowerCase();
+  if (lower.endsWith("-none")) return "off";
+  if (lower.endsWith("-xhigh")) return "xhigh";
+  if (lower.endsWith("-max")) return "max";
+  if (lower.endsWith("-high")) return "high";
+  if (lower.endsWith("-medium")) return "medium";
+  if (lower.endsWith("-low")) return "low";
+  if (lower.endsWith("-minimal")) return "low";
+  if (lower.endsWith("-thinking")) return "high";
+  return null;
+}
+
+function chooseDefaultEffort(efforts: ReasoningEffort[]): ReasoningEffort | undefined {
+  if (efforts.length === 0) return undefined;
+  if (efforts.includes("high")) return "high";
+  if (efforts.includes("medium")) return "medium";
+  return efforts[0];
+}
+
+/**
+ * Parses `devin models list --format json` output into clean model families,
+ * extracting exact context windows, Free/provider badges, and effort-to-UID maps.
+ */
+export function parseDevinModelsJson(
+  stdout: string,
+  customDefaultModel?: string,
+): {
+  models: ModelOption[];
+  variantMap: DevinVariantMap;
+  defaultUidMap: Record<string, string>;
+} {
+  let parsed: { families?: RawDevinFamily[] } | null = null;
+  try {
+    const startIdx = stdout.indexOf("{");
+    if (startIdx >= 0) {
+      parsed = JSON.parse(stdout.slice(startIdx)) as { families?: RawDevinFamily[] };
+    }
+  } catch {
+    return { models: [], variantMap: {}, defaultUidMap: {} };
+  }
+
+  const families = Array.isArray(parsed?.families) ? parsed.families : [];
+  const models: ModelOption[] = [];
+  const variantMap: DevinVariantMap = {};
+  const defaultUidMap: Record<string, string> = {};
+  const seenIds = new Set<string>();
+
+  for (const family of families) {
+    const slug = (family.slug ?? family.family_uid ?? "").trim();
+    const label = (family.family_label ?? slug).trim();
+    const variants = Array.isArray(family.variants)
+      ? family.variants.filter((v) => typeof v.model_uid === "string" && v.model_uid.trim().length > 0)
+      : [];
+    if (!slug || !label || variants.length === 0 || seenIds.has(slug)) continue;
+    seenIds.add(slug);
+
+    // Prefer standard-tier variants over paid fast/lightning/priority variants
+    const standardVariants = variants.filter((v) => !SPEED_TIER_SUFFIX_RE.test(v.model_uid!));
+    const pool = standardVariants.length > 0 ? standardVariants : variants;
+
+    const effortsMap: Partial<Record<ReasoningEffort, string>> = {};
+    let hasThinkingPair = false;
+    let baseNoThinkingUid: string | undefined;
+
+    for (const variant of pool) {
+      const uid = variant.model_uid!.trim();
+      // Skip 1M duplicate suffix if a base variant exists for the same effort
+      if (/-1m$/i.test(uid)) continue;
+      if (uid.toLowerCase().endsWith("-thinking")) {
+        hasThinkingPair = true;
+        effortsMap.high = uid;
+        continue;
+      }
+      const eff = extractEffortFromDevinUid(uid);
+      if (eff) {
+        // Don't let `-minimal` overwrite an explicit `-low`
+        if (!(eff === "low" && uid.toLowerCase().endsWith("-minimal") && effortsMap.low)) {
+          effortsMap[eff] = uid;
+        }
+      } else if (!baseNoThinkingUid) {
+        baseNoThinkingUid = uid;
+      }
+    }
+
+    if (hasThinkingPair && baseNoThinkingUid && !effortsMap.off) {
+      effortsMap.off = baseNoThinkingUid;
+    }
+
+    const supportedEfforts = EFFORT_SORT_ORDER.filter((eff) => Boolean(effortsMap[eff]));
+    const defaultEffort = chooseDefaultEffort(supportedEfforts);
+
+    if (supportedEfforts.length > 0) {
+      variantMap[slug] = effortsMap;
+    }
+
+    const preferredUid =
+      (defaultEffort && effortsMap[defaultEffort]) ||
+      baseNoThinkingUid ||
+      pool[0]?.model_uid?.trim() ||
+      slug;
+    defaultUidMap[slug] = preferredUid;
+
+    const preferredVariant =
+      pool.find((v) => v.model_uid?.trim() === preferredUid) ?? pool[0];
+    const maxContext = pool.reduce(
+      (max, v) =>
+        typeof v.max_context_tokens === "number" && v.max_context_tokens > max
+          ? v.max_context_tokens
+          : max,
+      0,
+    );
+    const isFree =
+      preferredVariant?.cost_tier?.toLowerCase() === "free" ||
+      pool.some((v) => v.cost_tier?.toLowerCase() === "free");
+
+    models.push({
+      id: slug,
+      name: label,
+      agentId: "devin",
+      supportedEfforts,
+      defaultEffort,
+      contextWindow: maxContext > 0 ? maxContext : undefined,
+      supportsImage: true,
+      badge: inferDevinBadge(slug, label, isFree),
+    });
+  }
+
+  const custom = customDefaultModel?.trim();
+  if (custom && !seenIds.has(custom)) {
+    models.unshift({
+      id: custom,
+      name: custom,
+      agentId: "devin",
+      supportedEfforts: [],
+      supportsImage: true,
+      badge: "custom",
+    });
+  }
+
+  return { models, variantMap, defaultUidMap };
+}
+
+export function resolveDevinModelUid(
+  model: string | undefined,
+  effort: ReasoningEffort | undefined,
+  variantMap: DevinVariantMap = {},
+  defaultUidMap: Record<string, string> = {},
+): string | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed) return undefined;
+
+  const familyVariants = variantMap[trimmed];
+  if (familyVariants) {
+    if (effort && familyVariants[effort]) {
+      return familyVariants[effort];
+    }
+    const available = EFFORT_SORT_ORDER.filter((eff) => Boolean(familyVariants[eff]));
+    if (effort === "max" && available.length > 0) {
+      return familyVariants[available[available.length - 1]];
+    }
+    const fallbackEff = chooseDefaultEffort(available);
+    if (fallbackEff && familyVariants[fallbackEff]) {
+      return familyVariants[fallbackEff];
+    }
+  }
+
+  return defaultUidMap[trimmed] ?? trimmed;
+}
+
+export function mapDevinPermissionArgs(mode: PermissionMode): string[] {
+  switch (mode) {
+    case "plan":
+      return ["--permission-mode", "auto"];
+    case "default":
+      return ["--permission-mode", "accept-edits"];
+    case "edit":
+      // Sandbox-protected auto-approve so workspace builds/tests succeed without rejecting exec 3x
+      return ["--permission-mode", "dangerous", "--sandbox"];
+    case "full-auto":
+      return ["--permission-mode", "dangerous"];
+  }
+}
+
+export function parseDevinExportJson(raw: string): {
+  sessionId?: string;
+  usage?: UsageStats;
+} {
+  try {
+    const parsed = JSON.parse(raw) as {
+      session_id?: string;
+      final_metrics?: {
+        total_prompt_tokens?: number;
+        total_completion_tokens?: number;
+        total_cached_tokens?: number;
+        total_steps?: number;
+      };
+      steps?: Array<{
+        metrics?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          cached_tokens?: number;
+        };
+      }>;
+    };
+    const sessionId =
+      typeof parsed.session_id === "string" && parsed.session_id.trim().length > 0
+        ? parsed.session_id.trim()
+        : undefined;
+
+    const fm = parsed.final_metrics;
+    const stepsWithMetrics = (parsed.steps ?? []).filter((s) => s?.metrics);
+    const lastMetrics = stepsWithMetrics[stepsWithMetrics.length - 1]?.metrics;
+
+    const lastPrompt = lastMetrics?.prompt_tokens ?? fm?.total_prompt_tokens;
+    const lastCompletion = lastMetrics?.completion_tokens ?? fm?.total_completion_tokens;
+    const lastCached = lastMetrics?.cached_tokens ?? fm?.total_cached_tokens;
+    const lastTotal =
+      lastPrompt !== undefined || lastCompletion !== undefined
+        ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
+        : undefined;
+
+    const cumPrompt = fm?.total_prompt_tokens;
+    const cumCompletion = fm?.total_completion_tokens;
+    const cumCached = fm?.total_cached_tokens;
+    const cumTotal =
+      cumPrompt !== undefined || cumCompletion !== undefined
+        ? (cumPrompt ?? 0) + (cumCompletion ?? 0)
+        : undefined;
+
+    const usage: UsageStats | undefined =
+      lastTotal !== undefined || cumTotal !== undefined
+        ? {
+            inputTokens: lastPrompt,
+            outputTokens: lastCompletion,
+            totalTokens: lastTotal ?? cumTotal,
+            ...(lastCached !== undefined ? { cacheReadTokens: lastCached } : {}),
+            ...(cumPrompt !== undefined ? { cumulativeInputTokens: cumPrompt } : {}),
+            ...(cumCompletion !== undefined ? { cumulativeOutputTokens: cumCompletion } : {}),
+            ...(cumCached !== undefined ? { cumulativeCacheReadTokens: cumCached } : {}),
+            ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
+            ...(stepsWithMetrics.length > 0 ? { apiCalls: stepsWithMetrics.length } : {}),
+          }
+        : undefined;
+
+    return { sessionId, usage };
+  } catch {
+    return {};
+  }
+}
+
+export function buildDevinArgs(options: {
+  prompt: string;
+  attachments?: ImageAttachment[];
+  permissionMode: PermissionMode;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  variantMap?: DevinVariantMap;
+  defaultUidMap?: Record<string, string>;
+  sessionId?: string;
+  exportPath?: string;
+  extraArgs?: string;
+}): string[] {
+  let effectivePrompt = options.prompt;
+  if (options.attachments && options.attachments.length > 0) {
+    const list = options.attachments.map((att, idx) => `${idx + 1}. ${att.path}`).join("\n");
+    effectivePrompt = `${options.prompt}\n\n[用户附带了本地图片文件，请直接查看以下路径：]\n${list}`;
+  }
+
+  const args: string[] = [
+    ...mapDevinPermissionArgs(options.permissionMode),
+    "--respect-workspace-trust",
+    "false",
+    "--verbosity",
+    "1",
+  ];
+
+  const resolvedModel = resolveDevinModelUid(
+    options.model,
+    options.reasoningEffort,
+    options.variantMap,
+    options.defaultUidMap,
+  );
+  if (resolvedModel) {
+    args.push("--model", resolvedModel);
+  }
+
+  if (options.sessionId) {
+    args.push("--resume", options.sessionId);
+  }
+
+  if (options.exportPath) {
+    args.push("--export", options.exportPath);
+  }
+
+  if (options.extraArgs) {
+    args.push(...splitExtraArgs(options.extraArgs));
+  }
+
+  args.push("--print", "--", effectivePrompt);
+  return args;
+}
+
+function resolveDevinBinary(config: AgentConfig): string | null {
+  const configured = config.binaryPath.trim();
+  if (configured && isExecutableFile(configured)) {
+    return configured;
+  }
+
+  const fromPath = findInPath("devin");
+  if (fromPath) return fromPath;
+
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, ".local", "bin", "devin"),
+    path.join(home, ".devin", "bin", "devin"),
+    "/opt/homebrew/bin/devin",
+    "/usr/local/bin/devin",
+  ];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+async function discoverDevinModels(
+  binaryPath: string,
+  config: AgentConfig,
+): Promise<{
+  models: ModelOption[];
+  variantMap: DevinVariantMap;
+  defaultUidMap: Record<string, string>;
+}> {
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["models", "list", "--format", "json"], {
+      timeout: 20_000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: {
+        ...process.env,
+        PATH: buildAugmentedPath(),
+        ...config.envVars,
+      },
+    });
+    const parsed = parseDevinModelsJson(stdout, config.model);
+    if (parsed.models.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // Fall back cleanly if offline or network is unavailable
+  }
+
+  const fallback = FALLBACK_DEVIN_MODELS.map((item) => ({ ...item }));
+  const custom = config.model.trim();
+  if (custom && !fallback.some((item) => item.id === custom)) {
+    fallback.unshift({
+      id: custom,
+      name: custom,
+      agentId: "devin",
+      supportedEfforts: [],
+      supportsImage: true,
+      badge: "custom",
+    });
+  }
+  return { models: fallback, variantMap: {}, defaultUidMap: {} };
+}
+
+export class DevinAdapter implements AgentAdapter {
+  readonly id = "devin" as const;
+  private cachedVariantMap: DevinVariantMap = {};
+  private cachedDefaultUidMap: Record<string, string> = {};
+
+  async detect(config: AgentConfig): Promise<AgentDetection> {
+    const checkedAt = new Date().toISOString();
+    const binaryPath = resolveDevinBinary(config);
+    if (!binaryPath) {
+      return {
+        id: this.id,
+        status: "missing",
+        binaryPath: null,
+        runnerCommand: null,
+        version: null,
+        detail:
+          "未检测到 Devin CLI（可运行 curl -fsSL https://cli.devin.ai/install.sh | bash 安装后点击重新检测）。",
+        checkedAt,
+        models: [],
+      };
+    }
+
+    const probe = await probeVersion(binaryPath, ["--version"], config.envVars);
+    if (probe.error) {
+      return {
+        id: this.id,
+        status: "error",
+        binaryPath,
+        runnerCommand: binaryPath,
+        version: null,
+        detail: `检测 Devin CLI 失败：${probe.error}`,
+        checkedAt,
+        models: [],
+      };
+    }
+
+    const discovered = await discoverDevinModels(binaryPath, config);
+    this.cachedVariantMap = discovered.variantMap;
+    this.cachedDefaultUidMap = discovered.defaultUidMap;
+
+    return {
+      id: this.id,
+      status: "ready",
+      binaryPath,
+      runnerCommand: binaryPath,
+      version: probe.version ?? "devin",
+      detail: `已检测到 Devin CLI（${discovered.models.length} 个模型族，支持思考强度切换）`,
+      checkedAt,
+      models: discovered.models,
+    };
+  }
+
+  async buildSpawnSpec(
+    input: Omit<AgentRunInput, "signal" | "emit">,
+    exportPath?: string,
+  ): Promise<AgentSpawnSpec> {
+    const binaryPath = resolveDevinBinary(input.config);
+    if (!binaryPath) {
+      throw new Error("未找到 Devin CLI（devin），请先安装或在设置中配置路径。");
+    }
+
+    const args = buildDevinArgs({
+      prompt: input.prompt,
+      attachments: input.attachments,
+      permissionMode: input.permissionMode,
+      model: input.model || input.config.model || undefined,
+      reasoningEffort: input.reasoningEffort ?? input.config.defaultEffort,
+      variantMap: this.cachedVariantMap,
+      defaultUidMap: this.cachedDefaultUidMap,
+      sessionId: input.sessionId,
+      exportPath,
+      extraArgs: input.config.extraArgs,
+    });
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: buildAugmentedPath(),
+      NO_COLOR: "1",
+      ...input.config.envVars,
+    };
+
+    return {
+      command: binaryPath,
+      args,
+      env,
+      preview: formatCommandPreview(binaryPath, args),
+    };
+  }
+
+  async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
+    const exportDir = path.join(os.tmpdir(), "orchestrator-devin-exports");
+    fs.mkdirSync(exportDir, { recursive: true });
+    const exportPath = path.join(exportDir, `devin-${randomUUID().slice(0, 10)}.json`);
+    const spec = await this.buildSpawnSpec(input, exportPath);
+
+    try {
+      const result = await spawnStreamingCli(this.id, spec, input);
+      if (fs.existsSync(exportPath)) {
+        const raw = fs.readFileSync(exportPath, "utf8");
+        const exported = parseDevinExportJson(raw);
+        if (exported.sessionId) {
+          input.emit({ type: "session", sessionId: exported.sessionId });
+        }
+        if (exported.usage) {
+          input.emit({ type: "usage", usage: exported.usage });
+        }
+      }
+      return result;
+    } finally {
+      try {
+        fs.rmSync(exportPath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+}

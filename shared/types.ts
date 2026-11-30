@@ -1,4 +1,11 @@
-export type AgentId = "codex" | "deepseek-harness" | "zcode";
+export type AgentId =
+  | "codex"
+  | "deepseek-harness"
+  | "zcode"
+  | "claude-code"
+  | "opencode"
+  | "qoder"
+  | "devin";
 
 export type PermissionMode = "default" | "edit" | "full-auto" | "plan";
 
@@ -96,9 +103,61 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     defaultBinaryHint: "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
     supportsModelOverride: false,
   },
+  "claude-code": {
+    id: "claude-code",
+    name: "Claude Code",
+    shortName: "Claude",
+    accentColor: "#18181b",
+    tagline: "Anthropic Claude Code CLI（claude -p --output-format stream-json + 会话恢复）",
+    supportedModes: ["default", "edit", "full-auto", "plan"],
+    installHint: "运行 npm i -g @anthropic-ai/claude-code 或 brew install claude-code",
+    defaultBinaryHint: "/opt/homebrew/bin/claude",
+    supportsModelOverride: true,
+  },
+  opencode: {
+    id: "opencode",
+    name: "OpenCode",
+    shortName: "OpenCode",
+    accentColor: "#18181b",
+    tagline: "OpenCode CLI（opencode run --format json + 多供应商模型自动发现）",
+    supportedModes: ["default", "edit", "full-auto", "plan"],
+    installHint: "运行 brew install anomalyco/tap/opencode 或 curl -fsSL https://opencode.ai/install | bash",
+    defaultBinaryHint: "/opt/homebrew/bin/opencode",
+    supportsModelOverride: true,
+  },
+  qoder: {
+    id: "qoder",
+    name: "Qoder",
+    shortName: "Qoder",
+    accentColor: "#18181b",
+    tagline: "Qoder CLI（qodercli -p --output-format stream-json + 思考强度与会话恢复）",
+    supportedModes: ["default", "edit", "full-auto", "plan"],
+    installHint: "运行 curl -fsSL https://qoder.com/install | bash 或 npm i -g @qoder-ai/qodercli",
+    defaultBinaryHint: "~/.local/bin/qodercli",
+    supportsModelOverride: true,
+  },
+  devin: {
+    id: "devin",
+    name: "Devin",
+    shortName: "Devin",
+    accentColor: "#18181b",
+    tagline: "Cognition Devin CLI（devin --print + 多模型与权限模式）",
+    supportedModes: ["default", "edit", "full-auto", "plan"],
+    installHint: "运行 curl -fsSL https://cli.devin.ai/install.sh | bash 安装 Cognition Devin CLI",
+    defaultBinaryHint: "~/.local/bin/devin",
+    supportsModelOverride: true,
+  },
 };
 
-export const AGENT_ORDER: AgentId[] = ["deepseek-harness", "zcode", "codex"];
+export const AGENT_ORDER: AgentId[] = [
+  "deepseek-harness",
+  "zcode",
+  "codex",
+  "claude-code",
+  "opencode",
+  "qoder",
+  "devin",
+];
 
 export const PERMISSION_MODE_LABELS: Record<PermissionMode, { label: string; description: string }> = {
   default: { label: "标准模式", description: "遵循智能体默认安全策略" },
@@ -119,7 +178,7 @@ export interface AgentConfig {
 
 export interface AgentDetection {
   id: AgentId;
-  status: "ready" | "missing" | "error";
+  status: "ready" | "missing" | "error" | "disabled";
   binaryPath: string | null;
   runnerCommand: string | null;
   version: string | null;
@@ -143,6 +202,7 @@ export interface TurnCheckpoint {
   changedFiles: number;
   insertions: number;
   deletions: number;
+  changedPaths?: string[];
   rolledBackAt?: string;
 }
 
@@ -173,6 +233,22 @@ export interface SlashCommand {
 
 export interface AppPreferences {
   desktopNotifications: boolean;
+  /** Default-collapse intermediate multi-agent turns so users see only the final report (expandable anytime). */
+  collapseIntermediateTurns: boolean;
+  /** Internal schema revision for Cost Guard preference defaults. */
+  costGuardVersion?: number;
+  /** Enable mature-harness cost & runaway protection (auto-compaction + doom-loop & runaway safety net). */
+  costGuardEnabled: boolean;
+  /** Extreme runaway safety ceiling for API steps / tool calls in a single turn (0 = unlimited). */
+  maxStepsPerTurn: number;
+  /** Extreme runaway ceiling for billable-equivalent tokens (cache read = 0.1x; 0 = unlimited; Free models exempt). */
+  maxCumulativeTokensPerTurn: number;
+  /** Max single-turn duration in minutes (0 = unlimited; protects buffered CLIs). */
+  maxTurnDurationMinutes: number;
+  /** Auto-compact & roll over to a clean session between turns when context reaches this token count (0 = off). */
+  autoCompactThresholdTokens: number;
+  /** Roll over heavy (>= 40K) sessions between turns if idle longer than provider KV-cache TTL (minutes, 0 = off). */
+  staleCacheMinutes: number;
 }
 
 export interface ToolCallItem {
@@ -190,6 +266,12 @@ export interface UsageStats {
   totalTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  cumulativeInputTokens?: number;
+  cumulativeOutputTokens?: number;
+  cumulativeCacheReadTokens?: number;
+  cumulativeCacheWriteTokens?: number;
+  cumulativeTotalTokens?: number;
+  apiCalls?: number;
 }
 
 export interface RawEventEntry {
@@ -227,6 +309,8 @@ export interface Turn {
   rawEvents?: RawEventEntry[];
   status: "running" | "completed" | "aborted" | "error";
   error?: string;
+  compactedNotice?: string;
+  guardTriggered?: boolean;
   commandPreview?: string;
   providerSessionId?: string;
   handoffFrom?: AgentId;
@@ -255,6 +339,9 @@ export interface Thread {
   memberSessionIds?: Record<string, string>;
   memberCursors?: Record<string, number>;
   memberEfforts?: Record<string, ReasoningEffort>;
+  memberLastActiveAt?: Record<string, string>;
+  memberContextTokens?: Record<string, number>;
+  memberPendingCompaction?: Record<string, boolean>;
   turns: Turn[];
   createdAt: string;
   updatedAt: string;
@@ -400,6 +487,7 @@ export interface OrchestratorApi {
   ): Promise<AppStateSnapshot>;
   deleteThread(threadId: string): Promise<AppStateSnapshot>;
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): Promise<AppStateSnapshot>;
+  compactThreadSession(threadId: string, agentId: AgentId, memberId?: string): Promise<AppStateSnapshot>;
 
   sendMessage(input: SendMessageInput): Promise<{ ok: boolean; error?: string }>;
   abortRun(threadId: string): Promise<void>;
@@ -492,12 +580,56 @@ export function createDefaultAgentConfigs(): Record<AgentId, AgentConfig> {
       extraArgs: "",
       envVars: {},
     },
+    "claude-code": {
+      enabled: true,
+      binaryPath: "",
+      defaultMode: "edit",
+      model: "",
+      defaultEffort: "high",
+      extraArgs: "",
+      envVars: {},
+    },
+    opencode: {
+      enabled: true,
+      binaryPath: "",
+      defaultMode: "edit",
+      model: "",
+      defaultEffort: "high",
+      extraArgs: "",
+      envVars: {},
+    },
+    qoder: {
+      enabled: true,
+      binaryPath: "",
+      defaultMode: "edit",
+      model: "",
+      defaultEffort: "high",
+      extraArgs: "",
+      envVars: {},
+    },
+    devin: {
+      enabled: true,
+      binaryPath: "",
+      defaultMode: "edit",
+      model: "",
+      defaultEffort: "high",
+      extraArgs: "",
+      envVars: {},
+    },
   };
 }
 
 export function createDefaultPreferences(): AppPreferences {
   return {
     desktopNotifications: true,
+    collapseIntermediateTurns: true,
+    costGuardVersion: 2,
+    costGuardEnabled: true,
+    maxStepsPerTurn: 100,
+    maxCumulativeTokensPerTurn: 3_000_000,
+    maxTurnDurationMinutes: 20,
+    autoCompactThresholdTokens: 100_000,
+    staleCacheMinutes: 8,
   };
 }
 

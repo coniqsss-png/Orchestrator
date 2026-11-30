@@ -1,55 +1,63 @@
 @import "tailwindcss";
 
 /*
- * Design tokens — "Antigravity-like" light theme.
- * - Cool, slightly blue-tinted neutrals replace the stock zinc scale so every
- *   existing zinc-* utility picks up the softer palette automatically.
- * - A single brand blue is used sparingly: primary actions, focus, live state.
- * - Surfaces are layered: a tinted window canvas + floating white panels.
+ * Design tokens — Claude Desktop-inspired quiet editorial light theme.
+ * - Pure crisp white main canvas + soft matte warm-neutral flush sidebar.
+ * - Warm stone neutrals replace cold grays; refined terracotta accent used sparingly.
+ * - Editorial serif (Newsreader + Songti SC) for greetings & assistant prose;
+ *   warm geometric sans (DM Sans + PingFang SC) for UI controls; Fira Code for code.
  */
 @theme {
-  --color-zinc-50: #f7f8fa;
-  --color-zinc-100: #f0f2f5;
-  --color-zinc-200: #e3e6eb;
-  --color-zinc-300: #cfd4db;
-  --color-zinc-400: #9ba2ad;
-  --color-zinc-500: #6c7380;
-  --color-zinc-600: #4f5663;
-  --color-zinc-700: #3a404b;
-  --color-zinc-800: #282d36;
-  --color-zinc-900: #1b1f26;
-  --color-zinc-950: #111418;
+  --color-zinc-50: #faf9f7;
+  --color-zinc-100: #f3f2ef;
+  --color-zinc-200: #e5e4e0;
+  --color-zinc-300: #d5d3cd;
+  --color-zinc-400: #9b9992;
+  --color-zinc-500: #706e68;
+  --color-zinc-600: #52504b;
+  --color-zinc-700: #3d3b37;
+  --color-zinc-800: #292825;
+  --color-zinc-900: #1c1b19;
+  --color-zinc-950: #121110;
 
-  --color-brand-50: #f0f4ff;
-  --color-brand-100: #e2e9fe;
-  --color-brand-200: #c8d6fd;
-  --color-brand-300: #a1b9fb;
-  --color-brand-400: #7095f7;
-  --color-brand-500: #4a74f2;
-  --color-brand-600: #3459e6;
-  --color-brand-700: #2a47c9;
-  --color-brand-800: #263ea3;
-  --color-brand-900: #243881;
+  --color-brand-50: #fdf5f2;
+  --color-brand-100: #fae6de;
+  --color-brand-200: #f3ccbd;
+  --color-brand-300: #e8a78f;
+  --color-brand-400: #df8a6c;
+  --color-brand-500: #d97757;
+  --color-brand-600: #c86443;
+  --color-brand-700: #ad5133;
+  --color-brand-800: #8f432b;
+  --color-brand-900: #753825;
 
-  --color-canvas: #eef0f4;
+  --color-canvas: #ffffff;
+  --color-sidebar: #f0f0ee;
 
-  --shadow-panel:
-    0 0 0 1px rgb(17 20 24 / 0.05), 0 1px 2px rgb(17 20 24 / 0.04),
-    0 6px 20px -8px rgb(17 20 24 / 0.08);
-  --shadow-card: 0 1px 2px rgb(17 20 24 / 0.04), 0 2px 8px -2px rgb(17 20 24 / 0.05);
+  --shadow-panel: none;
+  --shadow-card: 0 1px 2px rgb(20 18 16 / 0.04);
   --shadow-pop:
-    0 0 0 1px rgb(17 20 24 / 0.04), 0 4px 10px -4px rgb(17 20 24 / 0.08),
-    0 16px 40px -12px rgb(17 20 24 / 0.18);
+    0 0 0 1px rgb(20 18 16 / 0.05), 0 4px 12px -4px rgb(20 18 16 / 0.08),
+    0 14px 36px -12px rgb(20 18 16 / 0.14);
   --shadow-modal:
-    0 0 0 1px rgb(17 20 24 / 0.05), 0 24px 64px -16px rgb(17 20 24 / 0.28);
+    0 0 0 1px rgb(20 18 16 / 0.06), 0 24px 64px -16px rgb(20 18 16 / 0.22);
   --shadow-composer:
-    0 1px 2px rgb(17 20 24 / 0.04), 0 8px 28px -10px rgb(17 20 24 / 0.12);
-  --shadow-glow: 0 0 0 4px rgb(74 116 242 / 0.12);
+    0 1px 2px rgb(20 18 16 / 0.03), 0 4px 18px -6px rgb(20 18 16 / 0.07);
+  --shadow-glow: 0 0 0 3px rgb(217 119 87 / 0.14);
 
+  /* Claude-matched typography (standard static WOFF2 for guaranteed Electron rendering):
+   * - Sans (UI chrome, controls, user input): Anthropic Sans / Styrene B / DM Sans + PingFang SC
+   * - Serif (assistant responses & hero headings): Anthropic Serif / Newsreader + Songti SC
+   * - Mono (code blocks & inline code): Fira Code / SF Mono
+   */
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
-    system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    "Anthropic Sans", "Styrene B", "DM Sans", -apple-system, BlinkMacSystemFont,
+    "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-serif:
+    "Anthropic Serif", "Newsreader", "New York", Georgia, "Songti SC", "STSong",
+    "Noto Serif SC", serif;
+  --font-mono:
+    "Fira Code", "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --animate-fade-in: fadeInUp 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   --animate-pop-in: popIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1) both;
@@ -79,7 +87,7 @@
   }
 
   ::selection {
-    background-color: rgb(74 116 242 / 0.2);
+    background-color: rgb(217 119 87 / 0.18);
     color: inherit;
   }
 
@@ -93,7 +101,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid rgb(74 116 242 / 0.55);
+    outline: 2px solid rgb(217 119 87 / 0.45);
     outline-offset: 1px;
     border-radius: 6px;
   }
@@ -119,16 +127,21 @@
     box-shadow: var(--shadow-panel);
   }
 
-  /* Subtle brand gradient used for the logo mark and hero accents. */
+  /* Claude-style editorial serif reading rhythm for assistant prose. */
+  .claude-prose {
+    font-family: var(--font-serif);
+    font-optical-sizing: auto;
+    font-feature-settings: "kern", "liga", "onum" 0;
+    letter-spacing: -0.004em;
+  }
+
+  /* Warm terracotta accent mark matching Claude Desktop. */
   .brand-gradient {
-    background-image: linear-gradient(135deg, #4a74f2 0%, #7c5cf5 52%, #22b8cf 100%);
+    background-image: linear-gradient(135deg, #e08364 0%, #c86443 100%);
   }
 
   .brand-gradient-text {
-    background-image: linear-gradient(100deg, #1b1f26 0%, #2f4fd8 62%, #7c5cf5 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--color-zinc-900);
   }
 
   /* Shared form field style. */

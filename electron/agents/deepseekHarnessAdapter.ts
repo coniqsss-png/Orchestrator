@@ -45,6 +45,7 @@ export interface ParsedDesktopDshConfig {
   defaultProvider?: string;
   defaultModel?: string;
   defaultEffort?: ReasoningEffort;
+  llmDeepseekConfigYaml?: string;
   llmPiAiConfigYaml?: string;
   customModels: ModelOption[];
 }
@@ -118,6 +119,18 @@ export function parseDesktopDshPatch(yaml: string): ParsedDesktopDshConfig {
     }
   }
 
+  const deepseekEntry = extractTopLevelEntryLines(yaml, "llm-deepseek");
+  if (deepseekEntry) {
+    const configStartIdx = deepseekEntry.findIndex((line) => /^\s{2}config:\s*$/.test(line));
+    if (configStartIdx >= 0) {
+      result.llmDeepseekConfigYaml = [
+        "- op: set",
+        "  id: llm-deepseek",
+        ...deepseekEntry.slice(configStartIdx),
+      ].join("\n");
+    }
+  }
+
   const piAiEntry = extractTopLevelEntryLines(yaml, "llm-pi-ai");
   if (piAiEntry) {
     // Keep config block verbatim so dsh --patch mounts the exact desktop custom providers
@@ -150,14 +163,25 @@ export function parseDesktopDshPatch(yaml: string): ParsedDesktopDshConfig {
       const efforts = currentModel.efforts;
       const isDefault =
         result.defaultProvider === currentProviderId && result.defaultModel === currentModel.id;
-      const defaultEffort =
-        isDefault && result.defaultEffort && efforts.includes(result.defaultEffort)
+      // Never auto-default to "max"/"xhigh" even if desktop config had max, to prevent
+      // runaway thinking-token bills across multi-step tool loops (users can still pick Max explicitly).
+      const safeDesktopEffort =
+        isDefault &&
+        result.defaultEffort &&
+        result.defaultEffort !== "max" &&
+        result.defaultEffort !== "xhigh" &&
+        efforts.includes(result.defaultEffort)
           ? result.defaultEffort
-          : efforts.includes("high")
-            ? "high"
-            : efforts.includes("medium")
-              ? "medium"
-              : efforts[0];
+          : undefined;
+      const defaultEffort =
+        safeDesktopEffort ??
+        (efforts.includes("high")
+          ? "high"
+          : efforts.includes("medium")
+            ? "medium"
+            : efforts.includes("low")
+              ? "low"
+              : efforts[0]);
 
       result.customModels.push({
         id: encodeDeepSeekModelKey(currentProviderId, currentModel.id),
@@ -290,11 +314,13 @@ function loadDesktopDshConfig(): ParsedDesktopDshConfig {
   }
 }
 
-function discoverDeepSeekModels(config: AgentConfig): ModelOption[] {
+function discoverDeepSeekModels(_config: AgentConfig): ModelOption[] {
   const desktop = loadDesktopDshConfig();
-  const hasApiKey = Boolean(config.envVars.DEEPSEEK_API_KEY || process.env.DEEPSEEK_API_KEY);
-  const officialProvider = hasApiKey ? "deepseek-official" : "deepseek-account";
-  const officialBadge = hasApiKey ? "API Key" : "官方账号";
+  // Always use dsh's built-in `deepseek-official` (DeepSeek API via `@deepseek-ai/dsh-llm-deepseek-api-key`
+  // + local credentials store). `deepseek-account` is disabled in `dsh --profile headless` and fails with
+  // `ACCOUNT_SIGN_IN_REQUIRED`.
+  const officialProvider = "deepseek-official";
+  const officialBadge = "DeepSeek API";
 
   const officialModels: ModelOption[] = [
     {
@@ -305,7 +331,7 @@ function discoverDeepSeekModels(config: AgentConfig): ModelOption[] {
       defaultEffort: "high",
       contextWindow: 1_048_576,
       supportsImage: true,
-      badge: desktop.customModels.length > 0 ? officialBadge : undefined,
+      badge: officialBadge,
     },
     {
       id: encodeDeepSeekModelKey(officialProvider, "deepseek-v4-pro"),
@@ -315,7 +341,7 @@ function discoverDeepSeekModels(config: AgentConfig): ModelOption[] {
       defaultEffort: "high",
       contextWindow: 1_048_576,
       supportsImage: false,
-      badge: desktop.customModels.length > 0 ? officialBadge : undefined,
+      badge: officialBadge,
     },
   ];
 
@@ -323,7 +349,9 @@ function discoverDeepSeekModels(config: AgentConfig): ModelOption[] {
 
   // Put the desktop profile's active default model first so headless matches the user's desktop setup
   if (desktop.defaultProvider && desktop.defaultModel) {
-    const defaultKey = encodeDeepSeekModelKey(desktop.defaultProvider, desktop.defaultModel);
+    const normalizedDefaultProvider =
+      desktop.defaultProvider === "deepseek-account" ? officialProvider : desktop.defaultProvider;
+    const defaultKey = encodeDeepSeekModelKey(normalizedDefaultProvider, desktop.defaultModel);
     const idx = all.findIndex((m) => m.id === defaultKey);
     if (idx > 0) {
       const [chosen] = all.splice(idx, 1);
@@ -341,8 +369,8 @@ export function mapDeepSeekEffort(
   if (!effort) return undefined;
   if (supportedEfforts && supportedEfforts.length > 0) {
     if (supportedEfforts.includes(effort)) return effort;
-    if (effort === "high" && supportedEfforts.includes("max")) return "max";
     if (effort === "high" && supportedEfforts.includes("medium")) return "medium";
+    if (effort === "high" && supportedEfforts.includes("max")) return "max";
     if (effort === "xhigh" && supportedEfforts.includes("max")) return "max";
     if (effort === "medium" && supportedEfforts.includes("high")) return "high";
     return supportedEfforts[0];
@@ -365,6 +393,7 @@ function writeDeepSeekPatchFile(input: {
   provider: string;
   modelId: string;
   effort?: ReasoningEffort;
+  llmDeepseekConfigYaml?: string;
   llmPiAiConfigYaml?: string;
 }): string {
   const dir = path.join(os.tmpdir(), "orchestrator-dsh-patches");
@@ -377,9 +406,12 @@ function writeDeepSeekPatchFile(input: {
 
   const blocks: string[] = [
     // dsh's headless profile disables @deepseek-ai/dsh-credentials-local by default;
-    // re-enable it so headless can use credentials already saved by DeepSeek Harness Desktop.
+    // re-enable it so headless can use credentials (including DeepSeek API key) saved by DeepSeek Harness.
     ["- op: set", "  id: credentials", "  disabled: false"].join("\n"),
   ];
+  if (input.llmDeepseekConfigYaml) {
+    blocks.push(input.llmDeepseekConfigYaml);
+  }
   if (input.llmPiAiConfigYaml) {
     blocks.push(input.llmPiAiConfigYaml);
   }
@@ -548,25 +580,30 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
       chosenModelId = firstDecoded.modelId;
     }
 
+    if (chosenProvider === "deepseek-account") {
+      // Headless profile disables account OAuth login; remap legacy saved account selections to DeepSeek API.
+      chosenProvider = "deepseek-official";
+    }
+
     if (!chosenProvider) {
-      // Legacy unprefixed model ID: prefer desktop active provider if it matches, else deepseek-account / API key
+      // Legacy unprefixed model ID: prefer desktop active provider if it matches, else DeepSeek API (`deepseek-official`)
       const matchingCustom = desktop.customModels.find(
         (m) => decodeDeepSeekModelKey(m.id).modelId === chosenModelId,
       );
       if (matchingCustom) {
         chosenProvider = decodeDeepSeekModelKey(matchingCustom.id).provider;
       } else if (chosenModelId === "deepseek-flash" && desktop.defaultProvider && desktop.defaultModel) {
-        chosenProvider = desktop.defaultProvider;
+        chosenProvider =
+          desktop.defaultProvider === "deepseek-account"
+            ? "deepseek-official"
+            : desktop.defaultProvider;
         chosenModelId = desktop.defaultModel;
       } else {
-        const hasApiKey = Boolean(
-          input.config.envVars.DEEPSEEK_API_KEY || process.env.DEEPSEEK_API_KEY,
-        );
-        chosenProvider = hasApiKey ? "deepseek-official" : "deepseek-account";
+        chosenProvider = "deepseek-official";
       }
     }
 
-    const resolvedProvider = chosenProvider ?? "deepseek-account";
+    const resolvedProvider = chosenProvider ?? "deepseek-official";
     const encodedChosen = encodeDeepSeekModelKey(resolvedProvider, chosenModelId);
     const matchedOption = discovered.find((m) => m.id === encodedChosen);
     const chosenEffort = mapDeepSeekEffort(
@@ -578,6 +615,7 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
       provider: resolvedProvider,
       modelId: chosenModelId,
       effort: chosenEffort,
+      llmDeepseekConfigYaml: desktop.llmDeepseekConfigYaml,
       llmPiAiConfigYaml: desktop.llmPiAiConfigYaml,
     });
 

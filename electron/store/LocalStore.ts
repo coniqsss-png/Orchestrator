@@ -64,14 +64,32 @@ export class LocalStore {
       const raw = fs.readFileSync(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedData>;
       const defaultConfigs = createDefaultAgentConfigs();
-      const mergedConfigs: Record<AgentId, AgentConfig> = {
-        codex: { ...defaultConfigs.codex, ...(parsed.agentConfigs?.codex ?? {}) },
-        "deepseek-harness": {
-          ...defaultConfigs["deepseek-harness"],
-          ...(parsed.agentConfigs?.["deepseek-harness"] ?? {}),
-        },
-        zcode: { ...defaultConfigs.zcode, ...(parsed.agentConfigs?.zcode ?? {}) },
+      const mergedConfigs = {} as Record<AgentId, AgentConfig>;
+      for (const agentId of AGENT_ORDER) {
+        mergedConfigs[agentId] = {
+          ...defaultConfigs[agentId],
+          ...(parsed.agentConfigs?.[agentId] ?? {}),
+        };
+      }
+
+      const mergedPreferences: AppPreferences = {
+        ...createDefaultPreferences(),
+        ...(parsed.preferences ?? {}),
       };
+      // Migrate overly aggressive v1 hard-breaker defaults (35 steps / 1.5M raw / 8 min)
+      // to v2 non-disruptive safety net (100 steps / 3M billable-weighted / 20 min).
+      if ((parsed.preferences?.costGuardVersion ?? 1) < 2) {
+        if (mergedPreferences.maxStepsPerTurn === 35) {
+          mergedPreferences.maxStepsPerTurn = 100;
+        }
+        if (mergedPreferences.maxCumulativeTokensPerTurn === 1_500_000) {
+          mergedPreferences.maxCumulativeTokensPerTurn = 3_000_000;
+        }
+        if (mergedPreferences.maxTurnDurationMinutes === 8) {
+          mergedPreferences.maxTurnDurationMinutes = 20;
+        }
+        mergedPreferences.costGuardVersion = 2;
+      }
 
       return {
         version: 1,
@@ -82,10 +100,7 @@ export class LocalStore {
           Array.isArray(parsed.slashCommands) && parsed.slashCommands.length > 0
             ? parsed.slashCommands
             : createDefaultSlashCommands(),
-        preferences: {
-          ...createDefaultPreferences(),
-          ...(parsed.preferences ?? {}),
-        },
+        preferences: mergedPreferences,
       };
     } catch {
       return defaults;
@@ -312,6 +327,21 @@ export class LocalStore {
           if (!validIds.has(id)) delete thread.memberCursors[id];
         }
       }
+      if (thread.memberLastActiveAt) {
+        for (const id of Object.keys(thread.memberLastActiveAt)) {
+          if (!validIds.has(id)) delete thread.memberLastActiveAt[id];
+        }
+      }
+      if (thread.memberContextTokens) {
+        for (const id of Object.keys(thread.memberContextTokens)) {
+          if (!validIds.has(id)) delete thread.memberContextTokens[id];
+        }
+      }
+      if (thread.memberPendingCompaction) {
+        for (const id of Object.keys(thread.memberPendingCompaction)) {
+          if (!validIds.has(id)) delete thread.memberPendingCompaction[id];
+        }
+      }
     }
     if (patch.memberEfforts !== undefined) {
       thread.memberEfforts = { ...(thread.memberEfforts ?? {}), ...patch.memberEfforts };
@@ -355,10 +385,63 @@ export class LocalStore {
     if (memberId) {
       if (thread.memberSessionIds) delete thread.memberSessionIds[memberId];
       if (thread.memberCursors) delete thread.memberCursors[memberId];
+      if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[memberId];
+      if (thread.memberContextTokens) delete thread.memberContextTokens[memberId];
+      if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[memberId];
+      if (thread.agentId === agentId) {
+        delete thread.providerSessionIds[agentId];
+      }
     } else {
       delete thread.providerSessionIds[agentId];
     }
     thread.updatedAt = new Date().toISOString();
+    this.save();
+  }
+
+  /**
+   * Resets the bloated native CLI session for a participant while marking it for
+   * automatic compact-summary seeding on its next turn (preserving key context at ~5% token cost).
+   */
+  compactThreadSession(threadId: string, agentId: AgentId, memberId?: string): void {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return;
+    const key = memberId ?? `${agentId}::${thread.model || ""}`;
+    if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+    if (thread.agentId === agentId) {
+      delete thread.providerSessionIds[agentId];
+    }
+    if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
+    if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+    thread.memberCursors = {
+      ...(thread.memberCursors ?? {}),
+      [key]: thread.turns.length,
+    };
+    thread.memberPendingCompaction = {
+      ...(thread.memberPendingCompaction ?? {}),
+      [key]: true,
+    };
+    thread.updatedAt = new Date().toISOString();
+    this.save();
+  }
+
+  recordMemberActivity(threadId: string, participantKey: string, contextTokens?: number): void {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return;
+    const now = new Date().toISOString();
+    thread.memberLastActiveAt = {
+      ...(thread.memberLastActiveAt ?? {}),
+      [participantKey]: now,
+    };
+    if (typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0) {
+      thread.memberContextTokens = {
+        ...(thread.memberContextTokens ?? {}),
+        [participantKey]: Math.round(contextTokens),
+      };
+    }
+    if (thread.memberPendingCompaction?.[participantKey]) {
+      delete thread.memberPendingCompaction[participantKey];
+    }
+    thread.updatedAt = now;
     this.save();
   }
 

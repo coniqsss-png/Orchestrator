@@ -1,25 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
-  ArrowRight,
-  Bug,
   Columns2,
-  Folder,
   FolderPlus,
   GitBranch,
   Globe,
   Info,
-  Layers,
   MessageSquarePlus,
   PanelLeft,
   PanelRight,
   Settings,
-  ShieldCheck,
-  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
-import { buildMentionCatalog, makeParticipantKey } from "../shared/catalog";
+import { makeParticipantKey } from "../shared/catalog";
+import { buildConversationRenderBlocks } from "../shared/dispatch";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
@@ -42,14 +37,21 @@ import {
   type Turn,
 } from "../shared/types";
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
+import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import { MessageTurn } from "./components/MessageTurn";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
-import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "./lib/utils";
+import { cn, getAgentMonogram, getAgentTone } from "./lib/utils";
 
 const TERMINAL_BUFFER_MAX = 80_000;
+const WEEKDAYS_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+
+function getWeekdayGreeting(): string {
+  const day = WEEKDAYS_CN[new Date().getDay()] ?? "今天";
+  return `${day}快乐，Orchestrator`;
+}
 
 function upsertTurn(thread: Thread, nextTurn: Turn): Thread {
   const index = thread.turns.findIndex((item) => item.id === nextTurn.id);
@@ -58,36 +60,6 @@ function upsertTurn(thread: Thread, nextTurn: Turn): Thread {
       ? thread.turns.map((item, idx) => (idx === index ? nextTurn : item))
       : [...thread.turns, nextTurn];
   return { ...thread, turns, updatedAt: new Date().toISOString() };
-}
-
-type RenderBlock =
-  | { kind: "single"; turn: Turn; prevRole?: Turn["role"] }
-  | { kind: "parallel"; groupId: string; turns: Turn[]; prevRole?: Turn["role"] };
-
-function groupTurnsForRender(turns: Turn[]): RenderBlock[] {
-  const blocks: RenderBlock[] = [];
-  let i = 0;
-  while (i < turns.length) {
-    const turn = turns[i];
-    const prevRole = i > 0 ? turns[i - 1]?.role : undefined;
-    if (turn.role === "assistant" && turn.parallelGroupId) {
-      const groupId = turn.parallelGroupId;
-      const group: Turn[] = [turn];
-      let j = i + 1;
-      while (j < turns.length && turns[j].parallelGroupId === groupId) {
-        group.push(turns[j]);
-        j += 1;
-      }
-      if (group.length >= 2) {
-        blocks.push({ kind: "parallel", groupId, turns: group, prevRole });
-        i = j;
-        continue;
-      }
-    }
-    blocks.push({ kind: "single", turn, prevRole });
-    i += 1;
-  }
-  return blocks;
 }
 
 export function App() {
@@ -230,13 +202,8 @@ export function App() {
 
   const effectiveCwd = activeThread?.worktreePath || activeWorkspace?.path || "";
 
-  const readyCatalog = useMemo(
-    () => (state ? buildMentionCatalog(state.agentDetections).filter((item) => item.ready) : []),
-    [state],
-  );
-
   const renderBlocks = useMemo(
-    () => (activeThread ? groupTurnsForRender(activeThread.turns) : []),
+    () => (activeThread ? buildConversationRenderBlocks(activeThread.turns) : []),
     [activeThread],
   );
 
@@ -475,10 +442,8 @@ export function App() {
   const terminalRunning = effectiveCwd ? Boolean(terminalRunningByPath[effectiveCwd]) : false;
   const preferences = state.preferences ?? createDefaultPreferences();
   const slashCommands = state.slashCommands ?? createDefaultSlashCommands();
-
-  const starterPrimary = readyCatalog[0];
-  const starterReviewer =
-    readyCatalog.find((item) => item.agentId !== starterPrimary?.agentId) ?? readyCatalog[1];
+  const isEmptyThread = activeThread ? activeThread.turns.length === 0 : false;
+  const weekdayGreeting = getWeekdayGreeting();
 
   const handleAddWorkspace = async () => {
     const folder = await api.pickWorkspaceFolder();
@@ -530,7 +495,28 @@ export function App() {
   };
 
   const handleSaveAgentConfig = async (agentId: AgentId, patch: Partial<AgentConfig>) => {
-    const nextState = await api.updateAgentConfig(agentId, patch);
+    let nextState = await api.updateAgentConfig(agentId, patch);
+    if (
+      patch.enabled === false &&
+      activeThread &&
+      activeThread.agentId === agentId &&
+      !nextState.activeRunThreadIds.includes(activeThread.id)
+    ) {
+      const fallbackAgent =
+        AGENT_ORDER.find(
+          (id) =>
+            nextState.agentConfigs[id].enabled !== false &&
+            nextState.agentDetections[id].status === "ready",
+        ) ?? AGENT_ORDER.find((id) => nextState.agentConfigs[id].enabled !== false);
+      if (fallbackAgent) {
+        const fallbackModel = nextState.agentDetections[fallbackAgent].models?.[0];
+        nextState = await api.updateThreadSettings(activeThread.id, {
+          agentId: fallbackAgent,
+          model: fallbackModel?.id ?? "",
+          reasoningEffort: fallbackModel?.defaultEffort ?? fallbackModel?.supportedEfforts[0],
+        });
+      }
+    }
     setState(nextState);
   };
 
@@ -715,6 +701,13 @@ export function App() {
     setState(nextState);
   };
 
+  const handleCompactSession = async (agentId: AgentId, participantKey?: string) => {
+    if (!activeThread) return;
+    const nextState = await api.compactThreadSession(activeThread.id, agentId, participantKey);
+    setState(nextState);
+    setBannerMessage("已压缩当前模型上下文：下一条消息将携带精简摘要开启干净的低消耗会话。");
+  };
+
   const commitHeaderTitle = () => {
     if (activeThread) {
       const trimmed = headerTitleDraft.trim();
@@ -749,20 +742,16 @@ export function App() {
         />
       )}
 
-      {/* Pane 2: Center Antigravity Agent Conversation Column (floating panel on canvas) */}
-      <main
-        className={cn(
-          "@container relative my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel",
-          !sidebarOpen && "ml-2",
-        )}
-      >
+      {/* Pane 2: Pure-White Edge-to-Edge Claude Desktop Main Canvas */}
+      <main className="@container relative flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
         {activeThread && activeWorkspace ? (
           <>
-            {/* Unified h-11 Minimal Top Bar */}
+            {/* Quiet Minimal Top Bar (borderless on empty state, hairline divider during active conversation) */}
             <header
               className={cn(
-                "drag-region flex h-11 shrink-0 items-center justify-between gap-3 border-b border-zinc-100 bg-white/90 pr-2.5 backdrop-blur-md",
-                sidebarOpen ? "pl-4" : "pl-[76px]",
+                "drag-region flex h-12 shrink-0 items-center justify-between gap-3 bg-white pr-3",
+                isEmptyThread ? "border-b border-transparent" : "border-b border-zinc-100",
+                sidebarOpen ? "pl-5" : "pl-[74px]",
               )}
             >
               <div className="no-drag flex min-w-0 items-center gap-1.5">
@@ -787,139 +776,141 @@ export function App() {
                   </>
                 )}
 
-                {editingHeaderTitle ? (
-                  <input
-                    autoFocus
-                    value={headerTitleDraft}
-                    onChange={(event) => setHeaderTitleDraft(event.target.value)}
-                    onBlur={commitHeaderTitle}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") commitHeaderTitle();
-                      if (event.key === "Escape") setEditingHeaderTitle(false);
-                    }}
-                    className="field w-64 px-2 py-0.5 text-[13px] font-medium text-zinc-900"
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onDoubleClick={() => {
-                      setHeaderTitleDraft(activeThread.title);
-                      setEditingHeaderTitle(true);
-                    }}
-                    title="双击重命名会话"
-                    className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-[13.5px] font-semibold tracking-tight text-zinc-900 transition hover:bg-zinc-100"
-                  >
-                    {activeThread.title}
-                  </button>
-                )}
-
-                {activeThread.worktreeBranch && (
-                  <button
-                    type="button"
-                    onClick={() => openOrToggleWorkbenchTab("changes")}
-                    title={`Git Worktree 隔离分支：${activeThread.worktreeBranch}`}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-violet-700 ring-1 ring-violet-100 transition ring-inset hover:ring-violet-200"
-                  >
-                    <GitBranch className="h-3 w-3 text-violet-500" />
-                    <span className="max-w-28 truncate">{activeThread.worktreeBranch}</span>
-                  </button>
-                )}
-
-                {participantHandles.length > 0 && (
-                  <div className="ml-1 hidden items-center gap-1 @[920px]:flex">
-                    {participantHandles.slice(0, 3).map((item) => (
+                {!isEmptyThread && (
+                  <>
+                    {editingHeaderTitle ? (
+                      <input
+                        autoFocus
+                        value={headerTitleDraft}
+                        onChange={(event) => setHeaderTitleDraft(event.target.value)}
+                        onBlur={commitHeaderTitle}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") commitHeaderTitle();
+                          if (event.key === "Escape") setEditingHeaderTitle(false);
+                        }}
+                        className="field w-64 px-2 py-0.5 text-[13px] font-medium text-zinc-900"
+                      />
+                    ) : (
                       <button
-                        key={item.handle}
                         type="button"
-                        onClick={() => dispatchMentionInsert(item.handle)}
-                        title={`点击在输入框插入 @${item.handle}`}
-                        className={cn(
-                          "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10.5px] ring-1 transition ring-inset",
-                          item.running
-                            ? "bg-brand-50 text-brand-700 ring-brand-100"
-                            : "bg-white text-zinc-500 ring-zinc-200 hover:text-zinc-900 hover:ring-zinc-300",
-                        )}
+                        onDoubleClick={() => {
+                          setHeaderTitleDraft(activeThread.title);
+                          setEditingHeaderTitle(true);
+                        }}
+                        title="双击重命名会话"
+                        className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-[13.5px] font-medium tracking-tight text-zinc-900 transition hover:bg-zinc-100"
                       >
-                        <span
-                          className={cn(
-                            "h-1.5 w-1.5 rounded-full",
-                            item.running ? "animate-pulse bg-brand-500" : getAgentTone(item.agentId).dot,
-                          )}
-                        />
-                        <span className="max-w-32 truncate">@{item.handle}</span>
+                        {activeThread.title}
                       </button>
-                    ))}
-                  </div>
+                    )}
+
+                    {activeThread.worktreeBranch && (
+                      <button
+                        type="button"
+                        onClick={() => openOrToggleWorkbenchTab("changes")}
+                        title={`Git Worktree 隔离分支：${activeThread.worktreeBranch}`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-900"
+                      >
+                        <GitBranch className="h-3 w-3 text-zinc-400" />
+                        <span className="max-w-28 truncate">{activeThread.worktreeBranch}</span>
+                      </button>
+                    )}
+
+                    {participantHandles.length > 0 && (
+                      <div className="ml-1 hidden items-center gap-1 @[920px]:flex">
+                        {participantHandles.slice(0, 3).map((item) => (
+                          <button
+                            key={item.handle}
+                            type="button"
+                            onClick={() => dispatchMentionInsert(item.handle)}
+                            title={`点击在输入框插入 @${item.handle}`}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10.5px] ring-1 transition ring-inset",
+                              item.running
+                                ? "bg-brand-50 text-brand-700 ring-brand-100"
+                                : "bg-white text-zinc-500 ring-zinc-200 hover:text-zinc-900 hover:ring-zinc-300",
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                item.running ? "animate-pulse bg-brand-500" : getAgentTone(item.agentId).dot,
+                              )}
+                            />
+                            <span className="max-w-32 truncate">@{item.handle}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
-              {/* Right Workbench Controls */}
-              <div className="no-drag flex shrink-0 items-center gap-1.5">
-                <div className="flex items-center gap-0.5 rounded-[10px] bg-zinc-100/80 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => openOrToggleWorkbenchTab("preview")}
-                    title="内置浏览器与编译预览 (⌘⇧P)"
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
-                      workbenchOpen && workbenchTab === "preview"
-                        ? "bg-white text-zinc-900 shadow-card"
-                        : "text-zinc-500 hover:text-zinc-900",
-                    )}
-                  >
-                    {previewRunning && (
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-                    )}
-                    <Globe className="h-3.5 w-3.5" />
-                    <span className="hidden @[560px]:inline">预览</span>
-                  </button>
+              {/* Whisper-Quiet Right Workbench Controls */}
+              <div className="no-drag flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => openOrToggleWorkbenchTab("preview")}
+                  title="内置浏览器与编译预览 (⌘⇧P)"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    workbenchOpen && workbenchTab === "preview"
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  {previewRunning && (
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                  )}
+                  <Globe className="h-4 w-4" />
+                  {!isEmptyThread && <span className="hidden @[640px]:inline">预览</span>}
+                </button>
 
-                  <button
-                    type="button"
-                    onClick={() => openOrToggleWorkbenchTab("changes")}
-                    title="代码变更与 Git Diff (⌘⇧G)"
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
-                      workbenchOpen && workbenchTab === "changes"
-                        ? "bg-white text-zinc-900 shadow-card"
-                        : "text-zinc-500 hover:text-zinc-900",
-                    )}
-                  >
-                    <GitBranch className="h-3.5 w-3.5" />
-                    <span className="hidden @[560px]:inline">变更</span>
-                    {gitChangeCount > 0 && (
-                      <span className="min-w-4 rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] leading-4 font-semibold text-white tabular-nums">
-                        {gitChangeCount}
-                      </span>
-                    )}
-                  </button>
+                <button
+                  type="button"
+                  onClick={() => openOrToggleWorkbenchTab("changes")}
+                  title="代码变更与 Git Diff (⌘⇧G)"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    workbenchOpen && workbenchTab === "changes"
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  <GitBranch className="h-4 w-4" />
+                  {!isEmptyThread && <span className="hidden @[640px]:inline">变更</span>}
+                  {gitChangeCount > 0 && (
+                    <span className="min-w-4 rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] leading-4 font-semibold text-white tabular-nums">
+                      {gitChangeCount}
+                    </span>
+                  )}
+                </button>
 
-                  <button
-                    type="button"
-                    onClick={() => openOrToggleWorkbenchTab("terminal")}
-                    title="内置交互终端 (⌘⇧T)"
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition",
-                      workbenchOpen && workbenchTab === "terminal"
-                        ? "bg-white text-zinc-900 shadow-card"
-                        : "text-zinc-500 hover:text-zinc-900",
-                    )}
-                  >
-                    {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
-                    <Terminal className="h-3.5 w-3.5" />
-                    <span className="hidden @[560px]:inline">终端</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => openOrToggleWorkbenchTab("terminal")}
+                  title="内置交互终端 (⌘⇧T)"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    workbenchOpen && workbenchTab === "terminal"
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
+                  <Terminal className="h-4 w-4" />
+                  {!isEmptyThread && <span className="hidden @[640px]:inline">终端</span>}
+                </button>
 
                 <button
                   type="button"
                   onClick={() => setWorkbenchOpen((prev) => !prev)}
                   title="展开/收起右侧工作台 (⌘\)"
                   className={cn(
-                    "rounded-lg p-1.5 transition",
+                    "inline-flex h-8 w-8 items-center justify-center rounded-lg transition",
                     workbenchOpen
                       ? "bg-zinc-100 text-zinc-900"
-                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
                   )}
                 >
                   <PanelRight className="h-4 w-4" />
@@ -929,7 +920,7 @@ export function App() {
                   type="button"
                   onClick={() => setShowSettings(true)}
                   title="智能体设置 (⌘,)"
-                  className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                 >
                   <Settings className="h-4 w-4" />
                 </button>
@@ -937,7 +928,7 @@ export function App() {
             </header>
 
             {bannerMessage && (
-              <div className="animate-fade-in mx-auto mt-3 flex w-[calc(100%-2.5rem)] max-w-[760px] items-center justify-between gap-3 rounded-xl border border-brand-100 bg-brand-50/60 px-3.5 py-2 text-xs text-zinc-700">
+              <div className="animate-fade-in mx-auto mt-3 flex w-[calc(100%-2.5rem)] max-w-[740px] items-center justify-between gap-3 rounded-xl border border-brand-100 bg-brand-50/60 px-3.5 py-2 text-xs text-zinc-700">
                 <span className="flex min-w-0 items-center gap-2">
                   <Info className="h-3.5 w-3.5 shrink-0 text-brand-500" />
                   <span className="min-w-0">{bannerMessage}</span>
@@ -953,296 +944,208 @@ export function App() {
               </div>
             )}
 
-            {/* Main Scrollable Stream / Antigravity Empty State */}
-            <div
-              ref={scrollContainerRef}
-              onScroll={handleScroll}
-              className="relative flex-1 overflow-y-auto px-5 py-6"
-            >
-              {activeThread.turns.length === 0 ? (
-                <div className="animate-fade-in mx-auto flex min-h-full max-w-[760px] flex-col justify-center py-6">
-                  <div className="mb-8 space-y-3">
-                    <div className="inline-flex items-center gap-2 rounded-full bg-zinc-50 px-3 py-1 text-xs text-zinc-600 ring-1 ring-zinc-200/80 ring-inset">
-                      <Folder className="h-3.5 w-3.5 text-zinc-400" />
-                      <span className="font-medium text-zinc-800">{activeWorkspace.name}</span>
-                      {gitBranch && (
-                        <>
-                          <span className="text-zinc-300">·</span>
-                          <span className="inline-flex items-center gap-1 font-mono text-[11px] text-zinc-500">
-                            <GitBranch className="h-3 w-3" />
-                            {gitBranch}
-                          </span>
-                        </>
-                      )}
-                      {activeThread.worktreeBranch && (
-                        <span className="rounded-full bg-violet-50 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-violet-700 ring-1 ring-violet-100 ring-inset">
-                          WORKTREE
-                        </span>
-                      )}
-                    </div>
+            {isEmptyThread ? (
+              /* Claude Desktop Serene Centered Empty State */
+              <div className="animate-fade-in flex flex-1 flex-col items-center justify-center px-6 pb-20">
+                <h2 className="mb-7 text-center font-serif text-[32px] leading-tight font-normal tracking-[-0.02em] text-zinc-900">
+                  {weekdayGreeting}
+                </h2>
 
-                    <h2 className="brand-gradient-text pb-0.5 text-[28px] leading-tight font-semibold tracking-tight">
-                      需要我帮你处理什么？
-                    </h2>
-                    <p className="text-[13px] leading-relaxed text-zinc-500">
-                      直接输入需求，或使用{" "}
-                      <code className="rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[11.5px] text-brand-700">
-                        @模型
-                      </code>{" "}
-                      接力 / 并行对比、
-                      <code className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-700">
-                        #文件
-                      </code>{" "}
-                      精准引用路径、
-                      <code className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-700">
-                        /指令
-                      </code>{" "}
-                      调用快捷配方。
-                    </p>
-                  </div>
-
-                  {readyCatalog.length > 0 && (
-                    <div className="mb-6">
-                      <div className="mb-2 text-[11px] font-medium tracking-wide text-zinc-400">
-                        点击快速 @ 呼唤模型
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {readyCatalog.map((item) => (
-                          <button
-                            key={item.participantKey}
-                            type="button"
-                            onClick={() => dispatchMentionInsert(item.handle)}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white py-1 pr-2.5 pl-1 text-xs shadow-card transition hover:-translate-y-px hover:border-zinc-300"
-                          >
-                            <span
-                              className={cn(
-                                "flex h-5 w-5 items-center justify-center rounded-full font-mono text-[8.5px] font-bold",
-                                getAgentTone(item.agentId).avatar,
-                              )}
-                            >
-                              {getAgentMonogram(item.agentId)}
-                            </span>
-                            <span className="font-mono text-[12px] font-medium text-zinc-800">
-                              @{item.handle}
-                            </span>
-                            {item.contextWindow && (
-                              <span className="font-mono text-[10.5px] text-zinc-400">
-                                {formatCompactTokens(item.contextWindow)}
-                              </span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (starterPrimary && starterReviewer) {
-                          dispatchDraftReplace(
-                            `@${starterPrimary.handle} 帮我实现本次改动，完成后请 @${starterReviewer.handle} 逐项审核代码质量与边界情况，审核通过后由对方汇报最终结论。`,
-                          );
-                        } else {
-                          dispatchDraftReplace("帮我完成本次代码改动，并给出自检与验证结论。");
-                        }
-                      }}
-                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
-                          <ShieldCheck className="h-3.5 w-3.5" />
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
-                      </div>
-                      <div className="mt-3 text-[13px] font-semibold text-zinc-900">
-                        修改 + 自动接力审查
-                      </div>
-                      <div className="mt-1 text-[12px] leading-relaxed text-zinc-500">
-                        {starterPrimary && starterReviewer
-                          ? `@${starterPrimary.handle} 编写改动 → @${starterReviewer.handle} 自动审核并汇报`
-                          : "按需指定执行与审查模型，自动接力闭环"}
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        dispatchDraftReplace(
-                          "先梳理一下当前项目的目录结构、核心入口、技术栈和关键数据流，用简洁表格总结。",
-                        )
-                      }
-                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
-                          <Layers className="h-3.5 w-3.5" />
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
-                      </div>
-                      <div className="mt-3 text-[13px] font-semibold text-zinc-900">
-                        项目架构快速摸底
-                      </div>
-                      <div className="mt-1 text-[12px] leading-relaxed text-zinc-500">
-                        扫描目录结构、依赖栈与核心模块，快速建立全局上下文
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        dispatchDraftReplace(
-                          "帮我排查当前项目中的潜在 Bug、类型问题和性能瓶颈，按严重程度列出位置与修复建议。",
-                        )
-                      }
-                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
-                          <Bug className="h-3.5 w-3.5" />
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
-                      </div>
-                      <div className="mt-3 text-[13px] font-semibold text-zinc-900">
-                        定位问题与质量巡检
-                      </div>
-                      <div className="mt-1 text-[12px] leading-relaxed text-zinc-500">
-                        检索边界漏洞、隐蔽报错与可维护性风险，输出修复清单
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        dispatchDraftReplace(
-                          "查看当前工作区的 git diff，总结所有未提交改动并检查是否存在遗漏或回归风险。",
-                        )
-                      }
-                      className="group rounded-2xl border border-zinc-200/60 bg-zinc-50/70 p-4 text-left transition duration-200 hover:-translate-y-px hover:border-zinc-200 hover:bg-white hover:shadow-card"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-white text-zinc-600 shadow-card ring-1 ring-zinc-200/70 transition ring-inset group-hover:bg-brand-50 group-hover:text-brand-600 group-hover:ring-brand-100">
-                          <Sparkles className="h-3.5 w-3.5" />
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-zinc-300 transition group-hover:translate-x-0.5 group-hover:text-brand-600" />
-                      </div>
-                      <div className="mt-3 text-[13px] font-semibold text-zinc-900">
-                        审查未提交的 Git 改动
-                      </div>
-                      <div className="mt-1 text-[12px] leading-relaxed text-zinc-500">
-                        检查本地 Diff、核对回归风险，必要时直接给出提交说明
-                      </div>
-                    </button>
-                  </div>
+                <div className="w-full">
+                  <Composer
+                    centered
+                    thread={activeThread}
+                    workspaceName={activeWorkspace.name}
+                    effectiveCwd={effectiveCwd}
+                    gitBranch={gitBranch}
+                    gitChangeCount={gitChangeCount}
+                    previewRunning={previewRunning}
+                    terminalRunning={terminalRunning}
+                    relayMode={relayMode}
+                    slashCommands={slashCommands}
+                    detections={state.agentDetections}
+                    isRunning={isRunning}
+                    draftCommand={draftCommand}
+                    onSend={handleSend}
+                    onAbort={() => api.abortRun(activeThread.id)}
+                    onSelectModel={handleSelectModel}
+                    onChangePermissionMode={handleChangePermissionMode}
+                    onChangeMemberEffort={handleChangeMemberEffort}
+                    onCycleRelayMode={() => void handleCycleRelayMode()}
+                    onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
+                    onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
+                    onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
+                    autoCompactThresholdTokens={
+                      preferences.costGuardEnabled ? preferences.autoCompactThresholdTokens : 0
+                    }
+                    onCompactSession={handleCompactSession}
+                    onClearSession={handleClearSession}
+                    onOpenSettings={() => setShowSettings(true)}
+                  />
                 </div>
-              ) : (
-                <div className="mx-auto w-full max-w-[960px] space-y-6 pb-4">
-                  {renderBlocks.map((block) =>
-                    block.kind === "parallel" ? (
-                      <div key={block.groupId} className="space-y-2.5">
-                        <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-500">
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-2.5 py-0.5 font-medium text-brand-700 ring-1 ring-brand-100 ring-inset">
-                            <Columns2 className="h-3 w-3 text-brand-500" />
-                            <span>并行方案对比 · {block.turns.length} 个模型同时回答</span>
-                          </span>
-                          <span className="h-px flex-1 bg-gradient-to-r from-zinc-200/80 to-transparent" />
-                        </div>
-                        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-                          {block.turns.map((turn) => (
-                            <MessageTurn
-                              key={turn.id}
-                              turn={turn}
-                              previousTurnRole={block.prevRole}
-                              effectiveCwd={effectiveCwd}
-                              compactParallel
-                              onMentionHandle={dispatchMentionInsert}
-                              onRollbackCheckpoint={handleRollbackCheckpoint}
-                              onQuoteText={dispatchDraftReplace}
-                              onAdoptParallel={(handle) =>
-                                dispatchDraftReplace(
-                                  `采纳 @${handle} 的方案，请基于此方案继续落地实施：`,
-                                )
-                              }
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      <div key={block.turn.id} className="mx-auto w-full max-w-[760px]">
-                        <MessageTurn
-                          turn={block.turn}
-                          previousTurnRole={block.prevRole}
+              </div>
+            ) : (
+              <>
+                {/* Main Scrollable Conversation Stream */}
+                <div
+                  ref={scrollContainerRef}
+                  onScroll={handleScroll}
+                  className="relative flex-1 overflow-y-auto px-6 py-7"
+                >
+                  <div className="mx-auto w-full max-w-[960px] space-y-6 pb-4">
+                    {renderBlocks.map((block) =>
+                      block.kind === "collab-process" ? (
+                        <CollaborationProcessDrawer
+                          key={block.key}
+                          turns={block.turns}
+                          defaultExpanded={preferences.collapseIntermediateTurns === false}
                           effectiveCwd={effectiveCwd}
                           onMentionHandle={dispatchMentionInsert}
                           onRollbackCheckpoint={handleRollbackCheckpoint}
                           onQuoteText={dispatchDraftReplace}
                         />
+                      ) : block.kind === "parallel-compare" ? (
+                        <div key={block.groupId} className="space-y-2.5">
+                          {(() => {
+                            const runningCount = block.turns.filter(
+                              (item) => item.status === "running",
+                            ).length;
+                            const delegator = block.turns.find(
+                              (item) => item.triggeredByHandle,
+                            )?.triggeredByHandle;
+                            return (
+                              <>
+                                <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-500">
+                                  <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-2.5 py-0.5 font-medium text-brand-700 ring-1 ring-brand-100 ring-inset">
+                                    {runningCount > 0 ? (
+                                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+                                    ) : (
+                                      <Columns2 className="h-3 w-3 text-brand-500" />
+                                    )}
+                                    <span>
+                                      {delegator
+                                        ? runningCount > 0
+                                          ? `并行分工执行 · @${delegator} 派发（${runningCount}/${block.turns.length} 运行中）`
+                                          : `并行分工完成 · @${delegator} 派发`
+                                        : runningCount > 0
+                                          ? `并行执行中 · ${runningCount}/${block.turns.length} 个模型运行中`
+                                          : `并行方案对比 · ${block.turns.length} 个模型同时完成`}
+                                    </span>
+                                  </span>
+                                  <span className="h-px flex-1 bg-gradient-to-r from-zinc-200/80 to-transparent" />
+                                </div>
+                                <div
+                                  className={cn(
+                                    "grid grid-cols-1 gap-4 xl:grid-cols-2",
+                                    block.turns.length >= 3 && "2xl:grid-cols-3",
+                                  )}
+                                >
+                                  {block.turns.map((turn) => (
+                                    <MessageTurn
+                                      key={turn.id}
+                                      turn={turn}
+                                      previousTurnRole={block.prevRole}
+                                      effectiveCwd={effectiveCwd}
+                                      compactParallel
+                                      onMentionHandle={dispatchMentionInsert}
+                                      onRollbackCheckpoint={handleRollbackCheckpoint}
+                                      onQuoteText={dispatchDraftReplace}
+                                      onAdoptParallel={
+                                        block.allowAdopt
+                                          ? (handle) =>
+                                              dispatchDraftReplace(
+                                                `采纳 @${handle} 的方案，请基于此方案继续落地实施：`,
+                                              )
+                                          : undefined
+                                      }
+                                    />
+                                  ))}
+                                </div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      ) : (
+                        <div key={block.turn.id} className="mx-auto w-full max-w-[740px]">
+                          <MessageTurn
+                            turn={block.turn}
+                            previousTurnRole={block.prevRole}
+                            effectiveCwd={effectiveCwd}
+                            finalReportBadge={block.isFinalReport}
+                            onMentionHandle={dispatchMentionInsert}
+                            onRollbackCheckpoint={handleRollbackCheckpoint}
+                            onQuoteText={dispatchDraftReplace}
+                          />
+                        </div>
+                      ),
+                    )}
+
+                    {activeThread.pendingRelay && (
+                      <div className="mx-auto w-full max-w-[740px]">
+                        <PendingRelayCard
+                          pending={activeThread.pendingRelay}
+                          detections={state.agentDetections}
+                          onConfirm={handleConfirmPendingRelay}
+                          onCancel={handleCancelPendingRelay}
+                        />
                       </div>
-                    ),
-                  )}
+                    )}
 
-                  {activeThread.pendingRelay && (
-                    <div className="mx-auto w-full max-w-[760px]">
-                      <PendingRelayCard
-                        pending={activeThread.pendingRelay}
-                        detections={state.agentDetections}
-                        onConfirm={handleConfirmPendingRelay}
-                        onCancel={handleCancelPendingRelay}
-                      />
-                    </div>
-                  )}
-
-                  <div ref={messagesEndRef} />
+                    <div ref={messagesEndRef} />
+                  </div>
                 </div>
-              )}
-            </div>
 
-            {showScrollBottom && (
-              <div className="pointer-events-none absolute right-0 bottom-40 left-0 z-20 flex justify-center">
-                <button
-                  type="button"
-                  onClick={scrollToBottom}
-                  className="animate-pop-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-zinc-200/70 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-pop backdrop-blur-md transition hover:text-zinc-950"
-                >
-                  <ArrowDown className="h-3.5 w-3.5" />
-                  <span>回到底部</span>
-                </button>
-              </div>
+                {showScrollBottom && (
+                  <div className="pointer-events-none absolute right-0 bottom-40 left-0 z-20 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={scrollToBottom}
+                      className="animate-pop-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-zinc-200/70 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-pop backdrop-blur-md transition hover:text-zinc-950"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                      <span>回到底部</span>
+                    </button>
+                  </div>
+                )}
+
+                <Composer
+                  thread={activeThread}
+                  workspaceName={activeWorkspace.name}
+                  effectiveCwd={effectiveCwd}
+                  gitBranch={gitBranch}
+                  gitChangeCount={gitChangeCount}
+                  previewRunning={previewRunning}
+                  terminalRunning={terminalRunning}
+                  relayMode={relayMode}
+                  slashCommands={slashCommands}
+                  detections={state.agentDetections}
+                  isRunning={isRunning}
+                  draftCommand={draftCommand}
+                  onSend={handleSend}
+                  onAbort={() => api.abortRun(activeThread.id)}
+                  onSelectModel={handleSelectModel}
+                  onChangePermissionMode={handleChangePermissionMode}
+                  onChangeMemberEffort={handleChangeMemberEffort}
+                  onCycleRelayMode={() => void handleCycleRelayMode()}
+                  onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
+                  onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
+                  onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
+                  autoCompactThresholdTokens={
+                    preferences.costGuardEnabled ? preferences.autoCompactThresholdTokens : 0
+                  }
+                  onCompactSession={handleCompactSession}
+                  onClearSession={handleClearSession}
+                  onOpenSettings={() => setShowSettings(true)}
+                />
+              </>
             )}
-
-            <Composer
-              thread={activeThread}
-              workspaceName={activeWorkspace.name}
-              effectiveCwd={effectiveCwd}
-              gitBranch={gitBranch}
-              gitChangeCount={gitChangeCount}
-              previewRunning={previewRunning}
-              terminalRunning={terminalRunning}
-              relayMode={relayMode}
-              slashCommands={slashCommands}
-              detections={state.agentDetections}
-              isRunning={isRunning}
-              draftCommand={draftCommand}
-              onSend={handleSend}
-              onAbort={() => api.abortRun(activeThread.id)}
-              onSelectModel={handleSelectModel}
-              onChangePermissionMode={handleChangePermissionMode}
-              onChangeMemberEffort={handleChangeMemberEffort}
-              onCycleRelayMode={() => void handleCycleRelayMode()}
-              onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
-              onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
-              onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
-              onClearSession={handleClearSession}
-              onOpenSettings={() => setShowSettings(true)}
-            />
           </>
         ) : (
           <div className="flex h-full flex-col bg-white">
             <div
               className={cn(
-                "drag-region flex h-11 shrink-0 items-center pr-4",
-                sidebarOpen ? "pl-4" : "pl-[76px]",
+                "drag-region flex h-12 shrink-0 items-center pr-4",
+                sidebarOpen ? "pl-5" : "pl-[74px]",
               )}
             >
               {!sidebarOpen && (
@@ -1259,17 +1162,20 @@ export function App() {
             <div className="flex flex-1 items-center justify-center p-8">
               <div className="animate-fade-in w-full max-w-xl space-y-7">
                 <div className="space-y-3">
-                  <div className="brand-gradient inline-flex h-11 w-11 items-center justify-center rounded-[14px] text-white shadow-[0_8px_24px_-8px_rgba(74,116,242,0.6)]">
-                    <Sparkles className="h-5 w-5" />
-                  </div>
-                  <h1 className="text-[26px] font-semibold tracking-tight text-zinc-950">Orchestrator</h1>
-                  <p className="text-sm leading-relaxed text-zinc-500">
-                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode 与 Codex，随时 @ 任意模型自动接力或并行对比协作。
+                  <h1 className="font-serif text-[32px] font-normal tracking-[-0.02em] text-zinc-900">
+                    Orchestrator
+                  </h1>
+                  <p className="text-[14px] leading-relaxed text-zinc-500">
+                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode、Codex、Claude Code、OpenCode、Qoder 与 Devin，随时 @ 任意模型自动接力或并行对比协作。
                   </p>
                 </div>
 
-                <div className="overflow-hidden rounded-2xl border border-zinc-200/70 bg-zinc-50/60 p-1">
-                  {AGENT_ORDER.map((id) => {
+                <div className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-zinc-50/50 p-1">
+                  {AGENT_ORDER.filter(
+                    (id) =>
+                      state.agentConfigs[id].enabled !== false &&
+                      state.agentDetections[id].status !== "disabled",
+                  ).map((id) => {
                     const desc = AGENT_DESCRIPTORS[id];
                     const det = state.agentDetections[id];
                     const ready = det.status === "ready";
@@ -1277,7 +1183,7 @@ export function App() {
                     return (
                       <div
                         key={id}
-                        className="flex items-center justify-between rounded-xl px-3.5 py-3 text-xs transition hover:bg-white hover:shadow-card"
+                        className="flex items-center justify-between rounded-xl px-3.5 py-3 text-xs transition hover:bg-white"
                       >
                         <div className="flex items-center gap-3">
                           <span
@@ -1291,7 +1197,7 @@ export function App() {
                             {getAgentMonogram(id)}
                           </span>
                           <div>
-                            <div className="text-[13px] font-semibold text-zinc-900">{desc.name}</div>
+                            <div className="text-[13px] font-medium text-zinc-900">{desc.name}</div>
                             <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
                               {det.version ?? det.detail}
                             </div>
@@ -1327,7 +1233,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => void handleAddWorkspace()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-xs font-medium text-white shadow-[0_6px_16px_-6px_rgba(52,89,230,0.6)] transition hover:bg-brand-700"
+                    className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-[13px] font-medium text-white transition hover:bg-brand-700"
                   >
                     <FolderPlus className="h-4 w-4" />
                     <span>选择本地项目</span>
@@ -1336,7 +1242,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => void handleCreateThread(state.workspaces[0].id)}
-                      className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
+                      className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-[13px] font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50"
                     >
                       <MessageSquarePlus className="h-4 w-4" />
                       <span>新建会话</span>
@@ -1345,7 +1251,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setShowSettings(true)}
-                    className="inline-flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                    className="inline-flex items-center gap-2 rounded-xl px-3 py-2.5 text-[13px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     <Settings className="h-4 w-4" />
                     <span>智能体设置</span>
@@ -1357,9 +1263,9 @@ export function App() {
         )}
       </main>
 
-      {/* Pane 3: Unified Resizable Antigravity Right Workbench (Preview / Changes / Terminal / Context) */}
+      {/* Pane 3: Flush Edge-to-Edge Resizable Right Workbench (Preview / Changes / Terminal / Context) */}
       {activeThread && activeWorkspace && workbenchOpen && (
-        <div className="my-2 mr-2 flex min-h-0 shrink-0">
+        <div className="flex min-h-0 shrink-0">
           <WorkbenchPanel
           activeTab={workbenchTab}
           workspace={activeWorkspace}

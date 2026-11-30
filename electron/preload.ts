@@ -30,6 +30,8 @@ const api: OrchestratorApi = {
   deleteThread: (threadId) => ipcRenderer.invoke("orchestrator:delete-thread", threadId),
   clearThreadSession: (threadId, agentId, memberId) =>
     ipcRenderer.invoke("orchestrator:clear-thread-session", threadId, agentId, memberId),
+  compactThreadSession: (threadId, agentId, memberId) =>
+    ipcRenderer.invoke("orchestrator:compact-thread-session", threadId, agentId, memberId),
 
   sendMessage: (input) => ipcRenderer.invoke("orchestrator:send-message", input),
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),

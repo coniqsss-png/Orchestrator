@@ -1,5 +1,18 @@
 import { useEffect, useState } from "react";
-import { Bell, Check, Eye, Plus, RefreshCw, Save, Slash, Trash2, X } from "lucide-react";
+import {
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Slash,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
@@ -74,34 +87,40 @@ export function AgentSettingsModal({
         envText: string;
       }
     >
-  >(() => ({
-    codex: {
-      binaryPath: configs.codex.binaryPath,
-      defaultMode: configs.codex.defaultMode,
-      model: configs.codex.model,
-      extraArgs: configs.codex.extraArgs,
-      envText: serializeEnvVars(configs.codex.envVars),
-    },
-    "deepseek-harness": {
-      binaryPath: configs["deepseek-harness"].binaryPath,
-      defaultMode: configs["deepseek-harness"].defaultMode,
-      model: configs["deepseek-harness"].model,
-      extraArgs: configs["deepseek-harness"].extraArgs,
-      envText: serializeEnvVars(configs["deepseek-harness"].envVars),
-    },
-    zcode: {
-      binaryPath: configs.zcode.binaryPath,
-      defaultMode: configs.zcode.defaultMode,
-      model: configs.zcode.model,
-      extraArgs: configs.zcode.extraArgs,
-      envText: serializeEnvVars(configs.zcode.envVars),
-    },
-  }));
+  >(() => {
+    const initial = {} as Record<
+      AgentId,
+      {
+        binaryPath: string;
+        defaultMode: PermissionMode;
+        model: string;
+        extraArgs: string;
+        envText: string;
+      }
+    >;
+    for (const id of AGENT_ORDER) {
+      initial[id] = {
+        binaryPath: configs[id].binaryPath,
+        defaultMode: configs[id].defaultMode,
+        model: configs[id].model,
+        extraArgs: configs[id].extraArgs,
+        envText: serializeEnvVars(configs[id].envVars),
+      };
+    }
+    return initial;
+  });
   const [commandsDraft, setCommandsDraft] = useState<SlashCommand[]>(() =>
     slashCommands.map((cmd) => ({ ...cmd })),
   );
   const [saving, setSaving] = useState(false);
+  const [togglingAgent, setTogglingAgent] = useState<AgentId | null>(null);
   const [savedTip, setSavedTip] = useState(false);
+  const [showInactiveAgents, setShowInactiveAgents] = useState(false);
+  const [showAllModels, setShowAllModels] = useState(false);
+
+  useEffect(() => {
+    setShowAllModels(false);
+  }, [section]);
 
   useEffect(() => {
     if (!open) return;
@@ -118,8 +137,30 @@ export function AgentSettingsModal({
   const selectedAgent: AgentId = isAgentSection ? section : "deepseek-harness";
   const descriptor = AGENT_DESCRIPTORS[selectedAgent];
   const detection = detections[selectedAgent];
+  const selectedEnabled = configs[selectedAgent].enabled !== false;
   const draft = drafts[selectedAgent];
   const detectedModels = detection.models ?? [];
+
+  const activeAgentIds = AGENT_ORDER.filter(
+    (id) => configs[id].enabled !== false && detections[id].status === "ready",
+  );
+  const inactiveAgentIds = AGENT_ORDER.filter((id) => !activeAgentIds.includes(id));
+  const inactiveExpanded =
+    showInactiveAgents ||
+    activeAgentIds.length === 0 ||
+    (isAgentSection && inactiveAgentIds.includes(selectedAgent));
+  const visibleModels =
+    showAllModels || detectedModels.length <= 8 ? detectedModels : detectedModels.slice(0, 8);
+
+  const handleToggleAgentEnabled = async (agentId: AgentId) => {
+    if (togglingAgent) return;
+    setTogglingAgent(agentId);
+    try {
+      await onSaveConfig(agentId, { enabled: configs[agentId].enabled === false });
+    } finally {
+      setTogglingAgent(null);
+    }
+  };
 
   const updateDraft = (patch: Partial<typeof draft>) => {
     setDrafts((prev) => ({
@@ -193,53 +234,105 @@ export function AgentSettingsModal({
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-12">
-          <div className="col-span-4 space-y-1 border-r border-zinc-100 bg-zinc-50/70 p-3">
-            <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-zinc-400">本机智能体</div>
-            {AGENT_ORDER.map((id) => {
-              const desc = AGENT_DESCRIPTORS[id];
-              const det = detections[id];
-              const active = section === id;
-              const ready = det.status === "ready";
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setSection(id)}
-                  className={cn(
-                    "w-full rounded-lg border px-3 py-2.5 text-left transition",
-                    active
-                      ? "border-zinc-200/70 bg-white text-zinc-900 shadow-card"
-                      : "border-transparent text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={cn(
-                          "flex h-5 w-5 items-center justify-center rounded-md font-mono text-[9.5px] font-bold",
-                          ready ? getAgentTone(id).avatar : "border border-zinc-200 bg-zinc-50 text-zinc-400",
-                        )}
-                      >
-                        {getAgentMonogram(id)}
-                      </span>
-                      <span className="text-xs font-semibold">{desc.name}</span>
-                    </div>
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 rounded-full",
-                        ready ? "bg-emerald-500" : "bg-zinc-300",
-                      )}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-2 pl-7 font-mono text-[10px] text-zinc-400">
-                    <span className="truncate">{det.version ?? "未检测到"}</span>
-                    {ready && det.models && (
-                      <span className="shrink-0">{det.models.length} 模型</span>
+          <div className="col-span-4 space-y-1 overflow-y-auto border-r border-zinc-100 bg-zinc-50/70 p-3">
+            {(() => {
+              const renderAgentItem = (id: AgentId) => {
+                const desc = AGENT_DESCRIPTORS[id];
+                const det = detections[id];
+                const active = section === id;
+                const isEnabled = configs[id].enabled !== false && det.status !== "disabled";
+                const ready = isEnabled && det.status === "ready";
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSection(id)}
+                    className={cn(
+                      "w-full rounded-lg border px-3 py-2 text-left transition",
+                      active
+                        ? "border-zinc-200/70 bg-white text-zinc-900 shadow-card"
+                        : "border-transparent text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
+                      !isEnabled && "opacity-60",
                     )}
-                  </div>
-                </button>
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={cn(
+                            "flex h-5 w-5 items-center justify-center rounded-md font-mono text-[9.5px] font-bold",
+                            ready
+                              ? getAgentTone(id).avatar
+                              : "border border-zinc-200 bg-zinc-50 text-zinc-400",
+                          )}
+                        >
+                          {getAgentMonogram(id)}
+                        </span>
+                        <span className="text-xs font-semibold">{desc.name}</span>
+                      </div>
+                      {!isEnabled ? (
+                        <span className="rounded bg-zinc-200/80 px-1.5 py-0 text-[9.5px] font-medium text-zinc-500">
+                          已停用
+                        </span>
+                      ) : (
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            ready ? "bg-emerald-500" : "bg-zinc-300",
+                          )}
+                        />
+                      )}
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 pl-7 font-mono text-[10px] text-zinc-400">
+                      <span className="truncate">
+                        {!isEnabled ? "已取消使用" : det.version ?? "未检测到"}
+                      </span>
+                      {ready && det.models && (
+                        <span className="shrink-0">{det.models.length} 模型</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              };
+
+              return (
+                <>
+                  {activeAgentIds.length > 0 && (
+                    <>
+                      <div className="flex items-center justify-between px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-zinc-400">
+                        <span>已启用智能体</span>
+                        <span className="font-mono text-[10px]">{activeAgentIds.length}</span>
+                      </div>
+                      {activeAgentIds.map(renderAgentItem)}
+                    </>
+                  )}
+
+                  {inactiveAgentIds.length > 0 && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowInactiveAgents((prev) => !prev)}
+                        className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-800"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          {inactiveExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                          )}
+                          <span>已停用 / 未就绪</span>
+                        </span>
+                        <span className="rounded-full bg-zinc-200/70 px-1.5 py-0 font-mono text-[10px] text-zinc-500">
+                          {inactiveAgentIds.length}
+                        </span>
+                      </button>
+                      {inactiveExpanded && (
+                        <div className="mt-1 space-y-1">{inactiveAgentIds.map(renderAgentItem)}</div>
+                      )}
+                    </div>
+                  )}
+                </>
               );
-            })}
+            })()}
 
             <div className="mx-2 my-2 border-t border-zinc-200/70" />
             <div className="px-2 pb-0.5 text-[10.5px] font-medium text-zinc-400">工作台偏好</div>
@@ -271,8 +364,8 @@ export function AgentSettingsModal({
                   : "border-transparent font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
               )}
             >
-              <Bell className="h-3.5 w-3.5 text-zinc-500" />
-              <span>通知与常规</span>
+              <ShieldCheck className="h-3.5 w-3.5 text-zinc-500" />
+              <span>防护与常规</span>
             </button>
           </div>
 
@@ -285,7 +378,7 @@ export function AgentSettingsModal({
                       <span
                         className={cn(
                           "flex h-6 w-6 items-center justify-center rounded-lg font-mono text-[10px] font-bold",
-                          detection.status === "ready"
+                          selectedEnabled && detection.status === "ready"
                             ? cn(getAgentTone(selectedAgent).avatar, "shadow-card")
                             : "border border-zinc-200 bg-zinc-50 text-zinc-400",
                         )}
@@ -293,23 +386,64 @@ export function AgentSettingsModal({
                         {getAgentMonogram(selectedAgent)}
                       </span>
                       <span className="text-sm font-semibold text-zinc-900">{descriptor.name}</span>
-                    </div>
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
-                        detection.status === "ready"
-                          ? "bg-emerald-50 text-emerald-700"
-                          : "bg-zinc-100 text-zinc-500",
-                      )}
-                    >
                       <span
                         className={cn(
-                          "h-1.5 w-1.5 rounded-full",
-                          detection.status === "ready" ? "bg-emerald-500" : "bg-zinc-300",
+                          "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                          !selectedEnabled
+                            ? "bg-zinc-200/70 text-zinc-500"
+                            : detection.status === "ready"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : "bg-zinc-100 text-zinc-500",
                         )}
-                      />
-                      {detection.status === "ready" ? "已就绪" : "未就绪"}
-                    </span>
+                      >
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            selectedEnabled && detection.status === "ready"
+                              ? "bg-emerald-500"
+                              : "bg-zinc-300",
+                          )}
+                        />
+                        {!selectedEnabled
+                          ? "已停用"
+                          : detection.status === "ready"
+                            ? "已就绪"
+                            : "未就绪"}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-medium text-zinc-500">
+                        {togglingAgent === selectedAgent
+                          ? "切换中…"
+                          : selectedEnabled
+                            ? "启用中"
+                            : "已停用"}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={selectedEnabled}
+                        disabled={togglingAgent !== null}
+                        onClick={() => void handleToggleAgentEnabled(selectedAgent)}
+                        title={
+                          selectedEnabled
+                            ? `停用 ${descriptor.name}（隐藏并跳过检测）`
+                            : `重新启用 ${descriptor.name}`
+                        }
+                        className={cn(
+                          "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50",
+                          selectedEnabled ? "bg-brand-600" : "bg-zinc-300",
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-card transition",
+                            selectedEnabled ? "translate-x-[18px]" : "translate-x-[3px]",
+                          )}
+                        />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="mt-2.5 space-y-1 font-mono text-[11px] text-zinc-500">
@@ -322,11 +456,20 @@ export function AgentSettingsModal({
 
                   {detectedModels.length > 0 && (
                     <div className="mt-3 border-t border-zinc-200/70 pt-2.5">
-                      <div className="mb-1.5 text-[10.5px] font-medium text-zinc-400">
-                        已发现模型 ({detectedModels.length})
+                      <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-medium text-zinc-400">
+                        <span>已发现模型 ({detectedModels.length})</span>
+                        {detectedModels.length > 8 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllModels((prev) => !prev)}
+                            className="font-medium text-brand-600 transition hover:text-brand-700"
+                          >
+                            {showAllModels ? "收起" : `展开全部 (${detectedModels.length})`}
+                          </button>
+                        )}
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        {detectedModels.map((model) => (
+                        {visibleModels.map((model) => (
                           <span
                             key={model.id || model.name}
                             className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-zinc-700 shadow-card ring-1 ring-zinc-200/70 ring-inset"
@@ -340,6 +483,15 @@ export function AgentSettingsModal({
                             {model.supportsImage && <Eye className="h-3 w-3 text-zinc-400" />}
                           </span>
                         ))}
+                        {!showAllModels && detectedModels.length > 8 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllModels(true)}
+                            className="inline-flex items-center rounded-md border border-dashed border-zinc-300 bg-white/70 px-2 py-0.5 font-mono text-[10.5px] text-zinc-500 transition hover:border-zinc-400 hover:text-zinc-800"
+                          >
+                            +{detectedModels.length - 8} 更多
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -571,15 +723,260 @@ export function AgentSettingsModal({
             ) : (
               <div className="space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-900">通知与常规偏好</h3>
+                  <h3 className="text-sm font-semibold text-zinc-900">费用防护与常规偏好</h3>
                   <p className="mt-0.5 text-xs text-zinc-500">
-                    管理任务结束提醒与桌面端体验开关。
+                    内置成熟 Harness 的熔断与上下文自动压缩机制，防止死循环与过期缓存导致异常扣费。
                   </p>
+                </div>
+
+                {/* Cost Guard & Context Compaction Card */}
+                <div className="space-y-3.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
+                        <ShieldCheck className="h-3.5 w-3.5 text-brand-600" />
+                        <span>防异常消耗保护（Cost Guard）</span>
+                      </div>
+                      <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
+                        自动限制单轮步数、累计 Token 与耗时并拦截工具死循环；在上下文高水位或 KV 缓存过期时自动压缩为精简摘要开启新会话。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={preferences.costGuardEnabled}
+                      onClick={() =>
+                        void onUpdatePreferences({
+                          costGuardEnabled: !preferences.costGuardEnabled,
+                        })
+                      }
+                      className={cn(
+                        "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
+                        preferences.costGuardEnabled ? "bg-brand-600" : "bg-zinc-300",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "inline-block h-4 w-4 transform rounded-full bg-white shadow-card transition",
+                          preferences.costGuardEnabled ? "translate-x-6" : "translate-x-1",
+                        )}
+                      />
+                    </button>
+                  </div>
+
+                  {preferences.costGuardEnabled && (
+                    <div className="space-y-3 border-t border-zinc-200/70 pt-3">
+                      <div className="rounded-lg border border-zinc-200/70 bg-white px-3 py-2 text-[11px] leading-relaxed text-zinc-500">
+                        <span className="font-medium text-zinc-700">无感省费已默认开启（不打断正常任务）：</span>
+                        轮间高水位压缩、空闲缓存轮转、跨模型交接自动注入改动文件清单（免全仓重搜）、以及工具死循环拦截（连续报错 5 次 / 重复调用 6 次）。下方为极端失控安全网：
+                      </div>
+
+                      <div>
+                        <div className="mb-1 flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-zinc-700">高水位自动压缩上下文（轮间）</span>
+                          <span className="text-[10.5px] text-zinc-400">仅在轮次间隙生效，绝不中途打断</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
+                          {[
+                            { label: "80K", value: 80_000 },
+                            { label: "100K · 推荐", value: 100_000 },
+                            { label: "150K", value: 150_000 },
+                            { label: "关闭", value: 0 },
+                          ].map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() =>
+                                void onUpdatePreferences({
+                                  autoCompactThresholdTokens: opt.value,
+                                })
+                              }
+                              className={cn(
+                                "rounded-md px-2 py-1 text-[11px] font-medium transition",
+                                preferences.autoCompactThresholdTokens === opt.value
+                                  ? "bg-white text-zinc-900 shadow-card"
+                                  : "text-zinc-500 hover:text-zinc-900",
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-zinc-700">单轮有效计费 Token 安全网</span>
+                          <span className="text-[10.5px] text-zinc-400">缓存读按 0.1x 折算 · Free 模型免限</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
+                          {[
+                            { label: "1.5M 有效", value: 1_500_000 },
+                            { label: "3M 有效 · 推荐", value: 3_000_000 },
+                            { label: "6M 有效", value: 6_000_000 },
+                            { label: "不限制", value: 0 },
+                          ].map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() =>
+                                void onUpdatePreferences({
+                                  maxCumulativeTokensPerTurn: opt.value,
+                                })
+                              }
+                              className={cn(
+                                "rounded-md px-2 py-1 text-[11px] font-medium transition",
+                                preferences.maxCumulativeTokensPerTurn === opt.value
+                                  ? "bg-white text-zinc-900 shadow-card"
+                                  : "text-zinc-500 hover:text-zinc-900",
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-zinc-700">单轮极端步数安全网</span>
+                          <span className="text-[10.5px] text-zinc-400">仅拦截超长失控循环，不影响正常开发验证</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
+                          {[
+                            { label: "50 步", value: 50 },
+                            { label: "100 步 · 推荐", value: 100 },
+                            { label: "200 步", value: 200 },
+                            { label: "不限制", value: 0 },
+                          ].map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() =>
+                                void onUpdatePreferences({ maxStepsPerTurn: opt.value })
+                              }
+                              className={cn(
+                                "rounded-md px-2 py-1 text-[11px] font-medium transition",
+                                preferences.maxStepsPerTurn === opt.value
+                                  ? "bg-white text-zinc-900 shadow-card"
+                                  : "text-zinc-500 hover:text-zinc-900",
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="mb-1 text-[11.5px] font-medium text-zinc-700">
+                            空闲缓存过期轮转
+                          </div>
+                          <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
+                            {[
+                              { label: "5分", value: 5 },
+                              { label: "8分", value: 8 },
+                              { label: "15分", value: 15 },
+                              { label: "关", value: 0 },
+                            ].map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  void onUpdatePreferences({ staleCacheMinutes: opt.value })
+                                }
+                                className={cn(
+                                  "rounded-md px-1.5 py-1 text-[11px] font-medium transition",
+                                  preferences.staleCacheMinutes === opt.value
+                                    ? "bg-white text-zinc-900 shadow-card"
+                                    : "text-zinc-500 hover:text-zinc-900",
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="mb-1 text-[11.5px] font-medium text-zinc-700">
+                            单轮最长耗时兜底
+                          </div>
+                          <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
+                            {[
+                              { label: "10分", value: 10 },
+                              { label: "20分", value: 20 },
+                              { label: "40分", value: 40 },
+                              { label: "无限", value: 0 },
+                            ].map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  void onUpdatePreferences({
+                                    maxTurnDurationMinutes: opt.value,
+                                  })
+                                }
+                                className={cn(
+                                  "rounded-md px-1.5 py-1 text-[11px] font-medium transition",
+                                  preferences.maxTurnDurationMinutes === opt.value
+                                    ? "bg-white text-zinc-900 shadow-card"
+                                    : "text-zinc-500 hover:text-zinc-900",
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between gap-4 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4">
                   <div>
-                    <div className="text-xs font-semibold text-zinc-900">macOS 系统完成通知</div>
+                    <div className="text-xs font-semibold text-zinc-900">
+                      多模型协作默认折叠中间过程（只展示最终汇报）
+                    </div>
+                    <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
+                      指定统筹/汇报模型或多模型接力时，默认收起中间分工与子模型汇报，直接呈现指定模型的最终输出；随时可点击「查看中间汇报」展开全部过程。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={preferences.collapseIntermediateTurns !== false}
+                    onClick={() =>
+                      void onUpdatePreferences({
+                        collapseIntermediateTurns: preferences.collapseIntermediateTurns === false,
+                      })
+                    }
+                    className={cn(
+                      "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
+                      preferences.collapseIntermediateTurns !== false
+                        ? "bg-brand-600"
+                        : "bg-zinc-300",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "inline-block h-4 w-4 transform rounded-full bg-white shadow-card transition",
+                        preferences.collapseIntermediateTurns !== false
+                          ? "translate-x-6"
+                          : "translate-x-1",
+                      )}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
+                      <Bell className="h-3.5 w-3.5 text-zinc-500" />
+                      <span>macOS 系统完成通知</span>
+                    </div>
                     <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
                       窗口处于后台时，多模型接力完成、出错或等待交接确认时自动弹出系统通知，点击通知直达对应会话。
                     </div>

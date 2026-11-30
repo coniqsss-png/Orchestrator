@@ -63,6 +63,7 @@ export function buildMentionCatalog(
 
   for (const agentId of AGENT_ORDER) {
     const det = detections[agentId];
+    if (det?.status === "disabled") continue;
     const ready = det?.status === "ready";
     const models = getAgentModels(agentId, detections);
     models.forEach((option, indexInAgent) => {
@@ -100,6 +101,10 @@ export function buildMentionCatalog(
       if (entry.agentId === "deepseek-harness") aliases.push("deepseek", "dsh");
       if (entry.agentId === "zcode") aliases.push("zcode");
       if (entry.agentId === "codex") aliases.push("gpt", "codex");
+      if (entry.agentId === "claude-code") aliases.push("claude");
+      if (entry.agentId === "opencode") aliases.push("opencode", "oc");
+      if (entry.agentId === "qoder") aliases.push("qoder");
+      if (entry.agentId === "devin") aliases.push("devin");
     }
 
     return {

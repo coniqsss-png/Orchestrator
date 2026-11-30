@@ -260,15 +260,16 @@ export class GitService {
     cwd: string,
     beforeTree: string,
     afterTree: string,
-  ): Promise<{ changedFiles: number; insertions: number; deletions: number }> {
+  ): Promise<{ changedFiles: number; insertions: number; deletions: number; changedPaths: string[] }> {
     if (beforeTree === afterTree) {
-      return { changedFiles: 0, insertions: 0, deletions: 0 };
+      return { changedFiles: 0, insertions: 0, deletions: 0, changedPaths: [] };
     }
     try {
       const { stdout } = await runGit(cwd, ["diff", "--numstat", beforeTree, afterTree]);
       let changedFiles = 0;
       let insertions = 0;
       let deletions = 0;
+      const changedPaths: string[] = [];
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
@@ -277,12 +278,18 @@ export class GitService {
         changedFiles += 1;
         const add = Number(parts[0]);
         const del = Number(parts[1]);
+        const filePath = parts.slice(2).join("\t").trim();
         if (Number.isFinite(add)) insertions += add;
         if (Number.isFinite(del)) deletions += del;
+        if (filePath && changedPaths.length < 25) {
+          const stat =
+            Number.isFinite(add) && Number.isFinite(del) ? ` (+${add}/-${del})` : "";
+          changedPaths.push(`${filePath}${stat}`);
+        }
       }
-      return { changedFiles, insertions, deletions };
+      return { changedFiles, insertions, deletions, changedPaths };
     } catch {
-      return { changedFiles: 0, insertions: 0, deletions: 0 };
+      return { changedFiles: 0, insertions: 0, deletions: 0, changedPaths: [] };
     }
   }
 

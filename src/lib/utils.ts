@@ -48,6 +48,10 @@ export function getAgentMonogram(agentId?: AgentId): string {
   if (agentId === "deepseek-harness") return "DS";
   if (agentId === "zcode") return "ZC";
   if (agentId === "codex") return "CX";
+  if (agentId === "claude-code") return "CC";
+  if (agentId === "opencode") return "OC";
+  if (agentId === "qoder") return "QD";
+  if (agentId === "devin") return "DV";
   return "AI";
 }
 
@@ -79,6 +83,26 @@ const AGENT_TONES: Record<AgentId | "default", AgentTone> = {
     avatar: "bg-gradient-to-br from-[#4a505c] to-[#1b1f26] text-white",
     soft: "bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-200",
     dot: "bg-zinc-700",
+  },
+  "claude-code": {
+    avatar: "bg-gradient-to-br from-[#df8a5f] to-[#b85a32] text-white",
+    soft: "bg-[#fdf3ed] text-[#a94d27] ring-1 ring-inset ring-[#f7dfd1]",
+    dot: "bg-[#c96a40]",
+  },
+  opencode: {
+    avatar: "bg-gradient-to-br from-[#64748b] to-[#334155] text-white",
+    soft: "bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200",
+    dot: "bg-slate-600",
+  },
+  qoder: {
+    avatar: "bg-gradient-to-br from-[#8b7cf6] to-[#5b4ce2] text-white",
+    soft: "bg-[#f3f1ff] text-[#5546d6] ring-1 ring-inset ring-[#e4dfff]",
+    dot: "bg-[#6d5ce8]",
+  },
+  devin: {
+    avatar: "bg-gradient-to-br from-[#38bdf8] to-[#0284c7] text-white",
+    soft: "bg-[#eef8ff] text-[#0369a1] ring-1 ring-inset ring-[#d2edff]",
+    dot: "bg-[#0ea5e9]",
   },
   default: {
     avatar: "brand-gradient text-white",
