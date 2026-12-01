@@ -11,6 +11,7 @@ import "@fontsource/newsreader/600.css";
 import "@fontsource/newsreader/700.css";
 import "@fontsource/fira-code/400.css";
 import "@fontsource/fira-code/500.css";
+import "@fontsource/fira-code/600.css";
 import { App } from "./App";
 import "./index.css";
 

@@ -265,9 +265,9 @@ export function mapDevinPermissionArgs(mode: PermissionMode): string[] {
     case "default":
       return ["--permission-mode", "accept-edits"];
     case "edit":
-      // Sandbox-protected auto-approve so workspace builds/tests succeed without rejecting exec 3x
-      return ["--permission-mode", "dangerous", "--sandbox"];
     case "full-auto":
+      // Avoid `--sandbox` in edit/full-auto modes: sandbox blocks `/tmp`, `kill`, and JVM/Mockito
+      // agent attachment, causing Devin to burn 20+ extra retry steps (~1M+ wasted tokens).
       return ["--permission-mode", "dangerous"];
   }
 }

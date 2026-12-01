@@ -17,6 +17,7 @@ async function runGit(
   const result = await execFileAsync("git", args, {
     cwd,
     maxBuffer: 12 * 1024 * 1024,
+    timeout: 25_000,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...(extraEnv ?? {}) },
   });
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -244,6 +245,10 @@ export class GitService {
     if (!(await this.isGitRepo(cwd))) return null;
     const tempIndex = path.join(os.tmpdir(), `orchestrator-idx-${randomUUID()}`);
     try {
+      const { stdout: gitIndexRel } = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
+      const realIndex = path.resolve(cwd, gitIndexRel.trim());
+      await fs.copyFile(realIndex, tempIndex).catch(() => undefined);
+
       const env = { GIT_INDEX_FILE: tempIndex };
       await runGit(cwd, ["add", "-A"], env);
       const { stdout } = await runGit(cwd, ["write-tree"], env);

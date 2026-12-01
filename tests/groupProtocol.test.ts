@@ -458,6 +458,15 @@ describe("dynamic @mention catalog & collaboration", () => {
       "SWE-2.1",
     );
 
+    const singleWorkerCommandPrompt =
+      "@GPT-6.1-Sol 我需要阅读一下后端中的支付模块，请你指挥 @DeepSeek/DeepSeek-V4.1-Flash 来完成这个任务，最后完成后由 @GPT-6.1-Sol 来向我汇报";
+    const gpt = catalog.find((c) => c.agentId === "codex")!;
+    expect(inferSmartDispatchMode(singleWorkerCommandPrompt)).toBe("relay");
+    expect(isCoordinatedOrDelegatedPrompt(singleWorkerCommandPrompt)).toBe(true);
+    expect(detectDesignatedReporter(singleWorkerCommandPrompt, [gpt, ds])?.handle).toBe(
+      "GPT-6.1-Sol",
+    );
+
     const comparePrompt =
       "@DeepSeek/DeepSeek-V4.1-Flash @SWE-2.1 请各自独立给出登录重构方案对比";
     expect(inferSmartDispatchMode(comparePrompt)).toBe("parallel");
@@ -543,5 +552,102 @@ describe("dynamic @mention catalog & collaboration", () => {
     ]);
     expect(compareBlocks.map((b) => b.kind)).toEqual(["single", "parallel-compare"]);
     expect(compareBlocks[1]?.kind === "parallel-compare" && compareBlocks[1].allowAdopt).toBe(true);
+
+    // Case 4: Interrupted / Cost-Guard-paused worker before designated reporter summarizes
+    // must NOT fold the coordinator's earlier report into collab-process or promote the paused worker!
+    const interruptedBlocks = buildConversationRenderBlocks([
+      {
+        id: "u4",
+        role: "user",
+        content:
+          "@DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API:max 我需要你读取项目结构。你负责前端 把后端分给 @SWE-2-Flash:max 最后由你统一汇报",
+        status: "completed",
+        startedAt: now,
+      },
+      {
+        id: "d1",
+        role: "assistant",
+        agentId: "deepseek-harness",
+        memberId: "deepseek-harness::deepseek-official::deepseek-flash",
+        memberHandle: "DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API",
+        content: "前端结构梳理完成，后端交接给 @SWE-2-Flash",
+        status: "completed",
+        startedAt: now,
+      },
+      {
+        id: "s1",
+        role: "assistant",
+        agentId: "devin",
+        memberId: "devin::swe-2-flash",
+        memberHandle: "SWE-2-Flash",
+        triggeredByHandle: "DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API",
+        content: "后端审查阶段性结果...",
+        status: "aborted",
+        guardTriggered: true,
+        error: "保护暂停",
+        startedAt: now,
+      },
+    ]);
+    expect(interruptedBlocks.map((b) => b.kind)).toEqual(["single", "single", "single"]);
+    expect(interruptedBlocks[1]?.kind === "single" && interruptedBlocks[1].turn.id).toBe("d1");
+    expect(interruptedBlocks[2]?.kind === "single" && interruptedBlocks[2].isFinalReport).toBe(false);
+  });
+
+  it("prioritizes active thread peers for short aliases (@DeepSeek) over uninvolved default profiles", () => {
+    const multiProfileDetections: Record<AgentId, AgentDetection> = {
+      ...MOCK_DETECTIONS,
+      "deepseek-harness": {
+        ...MOCK_DETECTIONS["deepseek-harness"],
+        models: [
+          {
+            id: "deepseek-account::deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            agentId: "deepseek-harness",
+            badge: "官方账号",
+            supportedEfforts: ["off", "low", "high", "max"],
+            defaultEffort: "high",
+          },
+          {
+            id: "deepseek-official::deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            agentId: "deepseek-harness",
+            badge: "DeepSeek API",
+            supportedEfforts: ["off", "low", "high", "max"],
+            defaultEffort: "high",
+          },
+        ],
+      },
+    };
+    const multiCatalog = buildMentionCatalog(multiProfileDetections);
+    const dsApi = multiCatalog.find((m) => m.model === "deepseek-official::deepseek-flash")!;
+    const swe = multiCatalog.find((m) => m.handle === "SWE-2.1")!;
+
+    // Worker writes short `@DeepSeek` instead of `@DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API`
+    const targets = extractAutoRelayTargets(
+      "后端审查完成。\n@DeepSeek 请汇总最终报告。",
+      multiCatalog,
+      swe.participantKey,
+      [dsApi, swe],
+    );
+    expect(targets[0]?.participantKey).toBe(dsApi.participantKey);
+
+    // Designated reporter detection also handles both "最后由你统一汇报" and short "@DeepSeek"
+    const prompt1 =
+      "@DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API:max 我需要你读取项目结构。你负责前端 把后端分给 @SWE-2.1:max 最后由你统一汇报";
+    expect(detectDesignatedReporter(prompt1, [dsApi, swe])?.participantKey).toBe(
+      dsApi.participantKey,
+    );
+    const prompt2 =
+      "@DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API:max 负责前端，@SWE-2.1 负责后端，最后由 deepseek 给我统一汇报";
+    expect(detectDesignatedReporter(prompt2, [dsApi, swe])?.participantKey).toBe(
+      dsApi.participantKey,
+    );
+    // Genuine parallel "你总结前端，你总结后端" without finality cue must NOT false-match a designated reporter
+    expect(
+      detectDesignatedReporter("@DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API 你总结前端，@SWE-2.1 你总结后端", [
+        dsApi,
+        swe,
+      ]),
+    ).toBeUndefined();
   });
 });

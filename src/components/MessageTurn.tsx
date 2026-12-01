@@ -31,10 +31,9 @@ import {
   copyToClipboard,
   formatCompactTokens,
   formatDuration,
-  getAgentMonogram,
-  getAgentTone,
 } from "../lib/utils";
-import { MarkdownBlock, renderTextWithMentions } from "./MarkdownBlock";
+import { MarkdownBlock, renderTextWithMentions, type FileLinkClickPayload } from "./MarkdownBlock";
+import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
 function extractCleanDisplayContent(raw: string): string {
   const trimmed = raw.trim();
@@ -149,6 +148,7 @@ export function MessageTurn({
   onRollbackCheckpoint,
   onQuoteText,
   onAdoptParallel,
+  onOpenFile,
 }: {
   turn: Turn;
   previousTurnRole?: Turn["role"];
@@ -160,9 +160,11 @@ export function MessageTurn({
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
+  onOpenFile?: (payload: FileLinkClickPayload) => void;
 }) {
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
+  const [showCompactedSummary, setShowCompactedSummary] = useState(false);
   const [copied, setCopied] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
   const [showCheckpointDiff, setShowCheckpointDiff] = useState(false);
@@ -223,7 +225,10 @@ export function MessageTurn({
               )}
             </button>
             <div className="min-w-0 rounded-[18px] rounded-br-md bg-zinc-100 px-4 py-2.5 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
-              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user")}
+              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user", {
+                cwd: effectiveCwd,
+                onOpenFile,
+              })}
             </div>
           </div>
         )}
@@ -275,7 +280,6 @@ export function MessageTurn({
   const isConsecutiveAssistant = previousTurnRole === "assistant";
   const useRelayCard =
     compactParallel || (!finalReportBadge && (isRelayTurn || isConsecutiveAssistant));
-  const monogram = getAgentMonogram(turn.agentId);
 
   const handleToggleCheckpointDiff = async () => {
     if (showCheckpointDiff) {
@@ -329,7 +333,7 @@ export function MessageTurn({
           ? `折算有效计费: ${formatCompactTokens(effectiveBillable)} tok`
           : "",
         cacheStats && cachePct !== null
-          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)})`
+          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入约省费 ${Math.round(cacheStats.hitRate * 90)}%)`
           : "",
         turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens
           ? `输出: ${formatCompactTokens(
@@ -360,14 +364,12 @@ export function MessageTurn({
   const speakerHeader = (
     <div className="flex items-center justify-between gap-2">
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-        <span
-          className={cn(
-            "flex h-6 w-6 shrink-0 items-center justify-center rounded-lg font-mono text-[9px] font-bold tracking-wide shadow-card",
-            getAgentTone(turn.agentId).avatar,
-          )}
-        >
-          {monogram}
-        </span>
+        <ModelLogoAvatar
+          agentId={turn.agentId}
+          model={cleanModel}
+          handle={turn.memberHandle}
+          size="md"
+        />
         <span
           title={primaryBadge}
           className="min-w-0 truncate text-[13px] font-semibold tracking-tight text-zinc-900"
@@ -462,9 +464,36 @@ export function MessageTurn({
   const traceAndBody = (
     <>
       {turn.compactedNotice && (
-        <div className="mb-3 flex items-start gap-2 rounded-xl border border-brand-100 bg-brand-50/50 px-3 py-2 text-[11.5px] leading-relaxed text-brand-700">
-          <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" />
-          <span>{turn.compactedNotice}</span>
+        <div className="mb-3 overflow-hidden rounded-xl border border-brand-100 bg-brand-50/50 text-[11.5px] leading-relaxed text-brand-700">
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex min-w-0 items-start gap-2">
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" />
+              <span>{turn.compactedNotice}</span>
+            </div>
+            {turn.compactedSummary && (
+              <button
+                type="button"
+                onClick={() => setShowCompactedSummary((prev) => !prev)}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-700 transition hover:bg-brand-100/60"
+              >
+                <span>{showCompactedSummary ? "收起摘要" : "查看摘要"}</span>
+                {showCompactedSummary ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+              </button>
+            )}
+          </div>
+          {showCompactedSummary && turn.compactedSummary && (
+            <div className="max-h-72 overflow-y-auto border-t border-brand-100/80 bg-white/90 px-3.5 py-2.5 text-zinc-700">
+              <MarkdownBlock
+                content={turn.compactedSummary}
+                cwd={effectiveCwd}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -534,7 +563,11 @@ export function MessageTurn({
       )}
 
       {displayContent.trim().length > 0 ? (
-        <MarkdownBlock content={displayContent} />
+        <MarkdownBlock
+          content={displayContent}
+          cwd={effectiveCwd}
+          onOpenFile={onOpenFile}
+        />
       ) : isRunning ? (
         <div className="flex items-center gap-2.5 py-1 text-sm text-zinc-500">
           <div className="flex items-center gap-1">
@@ -738,10 +771,21 @@ export function MessageTurn({
         <div className="my-3 flex flex-col items-center">
           <div className="flex w-full items-center gap-3">
             <div className="h-px flex-1 bg-gradient-to-r from-transparent to-zinc-200" />
-            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200/80 bg-white py-1 pr-1.5 pl-3 text-[11.5px] font-medium text-zinc-700 shadow-card">
-              <span className="font-mono text-zinc-500">@{turn.triggeredByHandle}</span>
+            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200/80 bg-white py-1 pr-1.5 pl-2.5 text-[11.5px] font-medium text-zinc-700 shadow-card">
+              <span className="inline-flex items-center gap-1.5 text-zinc-500">
+                <ModelLogoIcon handle={turn.triggeredByHandle} className="h-3.5 w-3.5" />
+                <span>@{turn.triggeredByHandle}</span>
+              </span>
               <ArrowRight className="h-3.5 w-3.5 text-brand-500" />
-              <span className="font-mono font-semibold text-zinc-900">{primaryBadge}</span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-900">
+                <ModelLogoIcon
+                  agentId={turn.agentId}
+                  model={cleanModel}
+                  handle={turn.memberHandle}
+                  className="h-3.5 w-3.5"
+                />
+                <span>{primaryBadge}</span>
+              </span>
               <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-medium text-brand-700">
                 自动接力
               </span>

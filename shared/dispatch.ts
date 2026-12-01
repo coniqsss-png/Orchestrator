@@ -6,13 +6,25 @@ import type { DispatchMode, Turn } from "./types";
  * or a designated coordinator/reporter (as opposed to competing proposal comparisons).
  */
 const COORDINATED_WORKFLOW_RE =
-  /(?:完成后|改完后|修改完|写完后|实现后|做完后|之后再|然后再|再由|再让|再请|交由|交给|转交|接力|审核|审查|复查|review|->|→|分给|分配|拆给|拆分给|派给|派发|指派|分工|统筹|牵头|主导|调度|最后由|最终由|统一由|由你.{0,12}(?:汇报|汇总|总结|整合|验收|收尾)|由.{0,24}(?:给我|向我|统一|最终)?(?:汇报|汇总|总结|验收|收尾)|给我汇报|汇报(?:所有|全部|最终)?结果|汇总(?:所有|全部|最终)?结果)/i;
+  /(?:完成后|改完后|修改完|写完后|实现后|做完后|之后再|然后再|再由|再让|再请|交由|交给|转交|接力|审核|审查|复查|review|->|→|指挥|委派|安排|分给|分配|拆给|拆分给|派给|派发|指派|分工|统筹|牵头|主导|调度|最后由|最终由|统一由|由你.{0,12}(?:汇报|汇总|总结|整合|验收|收尾)|由.{0,24}(?:给我|向我|统一|最终)?(?:汇报|汇总|总结|验收|收尾)|给我汇报|汇报(?:所有|全部|最终)?结果|汇总(?:所有|全部|最终)?结果)/i;
 
 const EXPLICIT_COMPARE_RE =
   /(?:方案对比|同题对比|各自独立|分别给出.{0,8}方案|对比.{0,8}方案|pk|compare)/i;
 
-const REPORTER_CUE_RE =
-  /(?:最后|最终|统一|完成后|做完后|全部完成后)?\s*(?:由|让|请)\s*(?:你|他|它|@[^\s，。！？、；：（）()[\]]+)\s*(?:来|去|统一|最终)?\s*(?:给我|向我|帮我)?\s*(?:汇报|汇总|总结|整合|验收|收尾)/i;
+const REPORTER_MODIFIERS_SOURCE =
+  "(?:(?:来|去|统一|最终|最后|直接|一并|一起|负责|做|做个|做一次|进行|给我|向我|帮我|跟我)\\s*){0,5}";
+
+const REPORTER_VERBS_SOURCE = "(?:汇报|汇总|总结|整合|验收|收尾)";
+
+const REPORTER_CUE_RE = new RegExp(
+  `(?:(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)\\s*(?:再\\s*)?(?:由|让|请)?|(?:由|归)\\s*)(?:你|他|它|@[^\\s，。！？、；：（）()[\\]]+)\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
+  "i",
+);
+
+const PRONOMINAL_REPORTER_RE = new RegExp(
+  `(?:(?:最后|最终|完成后|做完后|全部完成后|结束后)\\s*(?:再\\s*)?(?:由|让|请)?\\s*你\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}|(?:由|归)\\s*你\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}|你\\s*(?:来|去)?\\s*(?:统一|最终|一并|向我|给我|跟我)\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE})`,
+  "i",
+);
 
 /**
  * Returns true when a prompt asks models to divide tasks, coordinate, hand off, or
@@ -52,12 +64,39 @@ export function detectDesignatedReporter(
 ): MentionableModel | undefined {
   if (!promptText.trim() || targets.length === 0) return undefined;
 
+  const countByAgent = new Map<string, number>();
+  for (const item of targets) {
+    countByAgent.set(item.agentId, (countByAgent.get(item.agentId) ?? 0) + 1);
+  }
+
   // Priority 1: Explicit "@Target ... 汇报/汇总/总结/验收/收尾"
   const candidates: Array<{ token: string; item: MentionableModel }> = [];
   for (const item of targets) {
-    if (item.handle.trim()) candidates.push({ token: item.handle.trim(), item });
+    const tokenSet = new Set<string>();
+    if (item.handle.trim()) tokenSet.add(item.handle.trim());
     for (const alias of item.aliases) {
-      if (alias.trim()) candidates.push({ token: alias.trim(), item });
+      if (alias.trim()) tokenSet.add(alias.trim());
+    }
+    if ((countByAgent.get(item.agentId) ?? 0) === 1) {
+      const slashPrefix = item.handle.includes("/") ? item.handle.split("/")[0]?.trim() : "";
+      if (slashPrefix) tokenSet.add(slashPrefix);
+      const cleanModel = item.modelName.trim().replace(/\s+/g, "-");
+      if (cleanModel) tokenSet.add(cleanModel);
+      if (item.agentId === "deepseek-harness") {
+        tokenSet.add("deepseek");
+        tokenSet.add("dsh");
+      } else if (item.agentId === "codex") {
+        tokenSet.add("codex");
+        tokenSet.add("gpt");
+      } else if (item.agentId === "claude-code") {
+        tokenSet.add("claude");
+      } else if (item.agentId === "opencode") {
+        tokenSet.add("opencode");
+        tokenSet.add("oc");
+      }
+    }
+    for (const token of tokenSet) {
+      candidates.push({ token, item });
     }
   }
   candidates.sort((a, b) => b.token.length - a.token.length);
@@ -65,7 +104,7 @@ export function detectDesignatedReporter(
   for (const { token, item } of candidates) {
     const escaped = escapeRegExp(token);
     const explicitReporter = new RegExp(
-      `(?:最后|最终|统一|完成后|做完后)?\\s*(?:由|让|请)\\s*@${escaped}(?:[:#][a-z_-]+)?\\s*(?:来|去|统一|最终)?\\s*(?:给我|向我|帮我)?\\s*(?:汇报|汇总|总结|整合|验收|收尾)`,
+      `(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)?\\s*(?:再\\s*)?(?:由|让|请)\\s*@?${escaped}(?!\\.[0-9]|[A-Za-z0-9_-])(?:[:#][a-z_-]+)?\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
       "i",
     );
     if (explicitReporter.test(promptText)) {
@@ -73,10 +112,8 @@ export function detectDesignatedReporter(
     }
   }
 
-  // Priority 2: Prompt starts by addressing the first mentioned model ("@A ... 最后由你给我汇报")
-  const pronominalReporter =
-    /(?:最后|最终|统一|完成后|做完后)?\s*(?:由|让|请)?\s*你\s*(?:来|去|统一|最终)?\s*(?:给我|向我|帮我)?\s*(?:汇报|汇总|总结|整合|验收|收尾)/i;
-  if (pronominalReporter.test(promptText)) {
+  // Priority 2: Prompt starts by addressing the first mentioned model ("@A ... 最后由你统一汇报")
+  if (PRONOMINAL_REPORTER_RE.test(promptText)) {
     return targets[0];
   }
 
@@ -84,8 +121,8 @@ export function detectDesignatedReporter(
 }
 
 /**
- * Matches a designated reporter directly against rendered assistant turns in a parallel batch
- * (used by the UI to promote the designated reporter's output and collapse worker cards by default).
+ * Matches a designated reporter directly against rendered assistant turns
+ * (used by the UI to promote the designated reporter's output and avoid promoting a worker turn by mistake).
  */
 export function detectDesignatedReporterTurn(
   promptText: string | undefined,
@@ -93,13 +130,25 @@ export function detectDesignatedReporterTurn(
 ): Turn | undefined {
   if (!promptText?.trim() || turns.length < 2) return undefined;
 
+  const uniqueAgents = new Map<string, number>();
+  for (const turn of turns) {
+    if (turn.agentId) {
+      uniqueAgents.set(turn.agentId, (uniqueAgents.get(turn.agentId) ?? 0) + 1);
+    }
+  }
+
   const turnTokens = turns
     .map((turn) => {
       const handle = (turn.memberHandle ?? "").trim();
+      const slashPrefix = handle.includes("/") ? handle.split("/")[0]?.trim() ?? "" : "";
       const shortModel = (turn.model ?? "").split("::").pop()?.trim() ?? "";
-      const tokens = Array.from(new Set([handle, shortModel].filter(Boolean))).sort(
-        (a, b) => b.length - a.length,
-      );
+      const extraAliases: string[] = [];
+      if (turn.agentId && (uniqueAgents.get(turn.agentId) ?? 0) === 1) {
+        if (slashPrefix) extraAliases.push(slashPrefix);
+      }
+      const tokens = Array.from(
+        new Set([handle, shortModel, ...extraAliases].filter(Boolean)),
+      ).sort((a, b) => b.length - a.length);
       return { turn, tokens };
     })
     .filter((entry) => entry.tokens.length > 0);
@@ -109,7 +158,7 @@ export function detectDesignatedReporterTurn(
     for (const token of tokens) {
       const escaped = escapeRegExp(token);
       const explicitReporter = new RegExp(
-        `(?:最后|最终|统一|完成后|做完后)?\\s*(?:由|让|请)\\s*@${escaped}(?:[:#][a-z_-]+)?\\s*(?:来|去|统一|最终)?\\s*(?:给我|向我|帮我)?\\s*(?:汇报|汇总|总结|整合|验收|收尾)`,
+        `(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)?\\s*(?:再\\s*)?(?:由|让|请)\\s*@?${escaped}(?!\\.[0-9]|[A-Za-z0-9_-])(?:[:#][a-z_-]+)?\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
         "i",
       );
       if (explicitReporter.test(promptText)) {
@@ -118,10 +167,8 @@ export function detectDesignatedReporterTurn(
     }
   }
 
-  // Priority 2: pronominal "最后由你给我汇报" -> matches the first @-mentioned model in the prompt
-  const pronominalReporter =
-    /(?:最后|最终|统一|完成后|做完后)?\s*(?:由|让|请)?\s*你\s*(?:来|去|统一|最终)?\s*(?:给我|向我|帮我)?\s*(?:汇报|汇总|总结|整合|验收|收尾)/i;
-  if (pronominalReporter.test(promptText)) {
+  // Priority 2: pronominal "最后由你统一汇报" -> matches the first @-mentioned model in the prompt
+  if (PRONOMINAL_REPORTER_RE.test(promptText)) {
     let earliestIdx = Number.POSITIVE_INFINITY;
     let earliestTurn: Turn | undefined;
     for (const { turn, tokens } of turnTokens) {
@@ -284,6 +331,29 @@ function appendExchangeAssistantBlocks(
         turns: tailGroup,
         prevRole: earlier.length > 0 ? "assistant" : "user",
         allowAdopt: false,
+      });
+      return;
+    }
+  }
+
+  // Do NOT fold earlier completed turns into "intermediate process" if the workflow stopped early
+  // (e.g. aborted/error/Cost Guard pause, or stopped on a worker when user designated another reporter).
+  if (lastTurn.status !== "running") {
+    const expectedReporter = detectDesignatedReporterTurn(userPrompt, assistantTurns);
+    const matchesExpectedReporter = expectedReporter
+      ? expectedReporter.memberId && lastTurn.memberId
+        ? lastTurn.memberId === expectedReporter.memberId
+        : lastTurn.memberHandle === expectedReporter.memberHandle
+      : true;
+
+    if (lastTurn.status === "aborted" || lastTurn.status === "error" || !matchesExpectedReporter) {
+      assistantTurns.forEach((turn, idx) => {
+        blocks.push({
+          kind: "single",
+          turn,
+          prevRole: idx === 0 ? "user" : "assistant",
+          isFinalReport: false,
+        });
       });
       return;
     }

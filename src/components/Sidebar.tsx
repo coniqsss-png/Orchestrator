@@ -24,7 +24,8 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
-import { cn, getAgentMonogram, getAgentTone } from "../lib/utils";
+import { cn } from "../lib/utils";
+import { ModelLogoAvatar } from "./ModelLogo";
 
 interface SidebarProps {
   workspaces: Workspace[];
@@ -458,16 +459,14 @@ export function Sidebar({
               .filter((id) => detections[id].status === "ready")
               .slice(0, 4)
               .map((id) => (
-                <span
+                <ModelLogoAvatar
                   key={id}
+                  agentId={id}
+                  size="sm"
+                  shape="circle"
                   title={`${AGENT_DESCRIPTORS[id].name}：已就绪`}
-                  className={cn(
-                    "flex h-5 w-5 items-center justify-center rounded-full font-mono text-[7.5px] font-bold ring-1 ring-sidebar",
-                    getAgentTone(id).avatar,
-                  )}
-                >
-                  {getAgentMonogram(id)}
-                </span>
+                  className="ring-1 ring-sidebar"
+                />
               ))}
           </div>
           <span className="truncate font-normal text-zinc-700 tabular-nums">

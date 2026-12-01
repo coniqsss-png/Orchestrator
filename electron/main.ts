@@ -8,6 +8,8 @@ import {
   type AgentId,
   type AppPreferences,
   type AppStateSnapshot,
+  type LocalFileOpenRequest,
+  type LocalFileRequest,
   type ReasoningEffort,
   type SendMessageInput,
   type SlashCommand,
@@ -16,6 +18,7 @@ import {
 } from "../shared/types";
 import { AgentOrchestrator } from "./agents/registry";
 import { AttachmentStore } from "./attachments/AttachmentStore";
+import { openLocalTarget, readLocalTarget } from "./files/LocalFileService";
 import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
 import { LocalStore } from "./store/LocalStore";
@@ -340,8 +343,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:compact-thread-session",
-    async (_event, threadId: string, agentId: AgentId, memberId?: string) => {
-      store.compactThreadSession(threadId, agentId, memberId);
+    async (_event, threadId: string, agentId: AgentId, memberId?: string, focusNote?: string) => {
+      await orchestrator.compactThreadParticipant(threadId, agentId, memberId, focusNote);
       return buildStateSnapshot();
     },
   );
@@ -487,6 +490,14 @@ function registerIpcHandlers(): void {
       await shell.openExternal(url);
     }
   });
+
+  ipcMain.handle("orchestrator:read-local-path", async (_event, input: LocalFileRequest) =>
+    readLocalTarget(input),
+  );
+
+  ipcMain.handle("orchestrator:open-local-path", async (_event, input: LocalFileOpenRequest) =>
+    openLocalTarget(input),
+  );
 
   ipcMain.handle("orchestrator:preview-get-state", async (_event, workspacePath: string) =>
     previewService.getState(workspacePath),

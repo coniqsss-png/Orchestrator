@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,9 +14,7 @@ import {
   AtSign,
   Check,
   ChevronDown,
-  ChevronRight,
   Columns2,
-  Eye,
   FileText,
   Globe,
   Hash,
@@ -44,14 +43,15 @@ import {
   type SlashCommand,
   type Thread,
 } from "../../shared/types";
-import { cn, formatCompactTokens, getAgentTone } from "../lib/utils";
+import { cn, formatCompactTokens } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
+import { ModelLogoIcon } from "./ModelLogo";
 import { ModelPicker, resolveActiveModelOption } from "./ModelPicker";
 
 export type ComposerDraftCommand =
   | {
       id: number;
-      mode: "insertMention" | "replace";
+      mode: "insertMention" | "insertText" | "replace";
       value: string;
     }
   | {
@@ -91,8 +91,10 @@ interface ComposerProps {
   onOpenChanges: () => void;
   onOpenPreview: () => void;
   onOpenTerminal: () => void;
+  autoCompactWindowPercent?: number;
   autoCompactThresholdTokens?: number;
-  onCompactSession: (agentId: AgentId, participantKey?: string) => Promise<void>;
+  compacting?: boolean;
+  onCompactSession: (agentId: AgentId, participantKey?: string, focusNote?: string) => Promise<void>;
   onClearSession: (agentId: AgentId, participantKey?: string) => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -251,7 +253,7 @@ function PermissionModePicker({
       {open && (
         <div
           className={cn(
-            "animate-pop-in absolute z-40 w-60 rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+            "animate-pop-in absolute z-40 max-h-[min(16rem,42vh)] w-60 overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
             direction === "down" ? "top-full mt-2" : "bottom-full mb-2",
             align === "right" ? "right-0" : "left-0",
           )}
@@ -312,7 +314,9 @@ export function Composer({
   onOpenChanges,
   onOpenPreview,
   onOpenTerminal,
+  autoCompactWindowPercent,
   autoCompactThresholdTokens,
+  compacting = false,
   onCompactSession,
   onClearSession,
   onOpenSettings,
@@ -339,6 +343,8 @@ export function Composer({
   const [slashIndex, setSlashIndex] = useState(0);
 
   const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
+  const [popoverMaxHeight, setPopoverMaxHeight] = useState(320);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const mentionMenuRef = useRef<HTMLDivElement>(null);
   const fileMenuRef = useRef<HTMLDivElement>(null);
@@ -399,6 +405,27 @@ export function Composer({
       return;
     }
 
+    if (draftCommand.mode === "insertText") {
+      const raw = draftCommand.value.trim();
+      setText((prev) => {
+        const el = textareaRef.current;
+        const cursor = el?.selectionStart ?? prev.length;
+        const prefix = prev.slice(0, cursor);
+        const suffix = prev.slice(cursor);
+        const spacer = prefix.length > 0 && !/[\s，。！？、；：]$/.test(prefix) ? " " : "";
+        const insertion = `${spacer}${raw} `;
+        const nextPos = prefix.length + insertion.length;
+        requestAnimationFrame(() => {
+          if (!el) return;
+          el.focus();
+          el.setSelectionRange(nextPos, nextPos);
+        });
+        return `${prefix}${insertion}${suffix}`;
+      });
+      setMentionQuery(null);
+      return;
+    }
+
     const handle = draftCommand.value.replace(/^@/, "");
     setText((prev) => {
       const el = textareaRef.current;
@@ -421,7 +448,9 @@ export function Composer({
   const mentionCandidates = useMemo(() => {
     if (!mentionQuery) return [];
     const q = mentionQuery.query.trim().toLowerCase();
-    return catalog.filter((item) => {
+    const hasReady = catalog.some((item) => item.ready);
+    const pool = hasReady ? catalog.filter((item) => item.ready) : catalog;
+    return pool.filter((item) => {
       if (!q) return true;
       return (
         item.handle.toLowerCase().includes(q) ||
@@ -488,7 +517,16 @@ export function Composer({
   const slashCandidates = useMemo(() => {
     if (slashQuery === null) return [];
     const q = slashQuery.trim().toLowerCase();
-    return slashCommands.filter((cmd) => {
+    const builtinCompact: SlashCommand = {
+      id: "__builtin_compact__",
+      trigger: "compact",
+      label: "智能压缩当前上下文",
+      description: "由当前模型提炼结构化工程摘要并开启干净窗口（可跟保留重点，如 /compact 保留接口定义）",
+      template: "/compact ",
+      builtin: true,
+    };
+    const pool = thread.turns.length > 0 ? [builtinCompact, ...slashCommands] : slashCommands;
+    return pool.filter((cmd) => {
       if (!q) return true;
       return (
         cmd.trigger.toLowerCase().includes(q) ||
@@ -496,7 +534,7 @@ export function Composer({
         cmd.description.toLowerCase().includes(q)
       );
     });
-  }, [slashQuery, slashCommands]);
+  }, [slashQuery, slashCommands, thread.turns.length]);
 
   useEffect(() => {
     setFileIndex(0);
@@ -668,6 +706,17 @@ export function Composer({
   };
 
   const applySlashCommand = (cmd: SlashCommand) => {
+    if (cmd.id === "__builtin_compact__") {
+      setText("/compact ");
+      setSlashQuery(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(9, 9);
+      });
+      return;
+    }
     const ready = catalog.filter((item) => item.ready);
     const first = ready[0] ? `@${ready[0].handle}` : "@deepseek";
     const second =
@@ -820,7 +869,27 @@ export function Composer({
 
   const submit = async () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || isRunning || sending) return;
+    if ((!trimmed && attachments.length === 0) || isRunning || sending || compacting) return;
+
+    const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    if (compactMatch && attachments.length === 0) {
+      setSending(true);
+      setSlashQuery(null);
+      setMentionQuery(null);
+      setFileQuery(null);
+      try {
+        setText("");
+        await onCompactSession(
+          thread.agentId,
+          activeParticipantKey,
+          compactMatch[1]?.trim() || undefined,
+        );
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     setSending(true);
     setAttachmentError(null);
     setMentionQuery(null);
@@ -843,6 +912,26 @@ export function Composer({
     mentionQuery && flatOrderedCandidates.length > 0
       ? flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0]
       : null;
+
+  const anyInputPopoverOpen =
+    Boolean(mentionQuery && groupedMentionCandidates.length > 0) ||
+    Boolean(fileQuery) ||
+    Boolean(slashQuery !== null && slashCandidates.length > 0);
+
+  useLayoutEffect(() => {
+    if (!anyInputPopoverOpen) return;
+    const updateHeight = () => {
+      const rect = composerBoxRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const available = centered
+        ? window.innerHeight - rect.bottom - 20
+        : rect.top - 20;
+      setPopoverMaxHeight(Math.max(200, Math.min(340, Math.floor(available))));
+    };
+    updateHeight();
+    window.addEventListener("resize", updateHeight);
+    return () => window.removeEventListener("resize", updateHeight);
+  }, [anyInputPopoverOpen, centered]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
@@ -900,19 +989,24 @@ export function Composer({
       const efforts = focused?.supportedEfforts ?? [];
 
       if (mentionFocusPane === "effort" && focused && efforts.length > 0) {
-        if (event.key === "ArrowDown") {
+        if (event.key === "ArrowRight") {
           event.preventDefault();
           setMentionEffortIndex((prev) => (prev + 1) % efforts.length);
           return;
         }
-        if (event.key === "ArrowUp") {
+        if (event.key === "ArrowLeft") {
           event.preventDefault();
           setMentionEffortIndex((prev) => (prev - 1 + efforts.length) % efforts.length);
           return;
         }
-        if (event.key === "ArrowLeft") {
+        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
           event.preventDefault();
           setMentionFocusPane("model");
+          setMentionIndex((prev) =>
+            event.key === "ArrowDown"
+              ? (prev + 1) % flatOrderedCandidates.length
+              : (prev - 1 + flatOrderedCandidates.length) % flatOrderedCandidates.length,
+          );
           return;
         }
         if (event.key === "Enter" || event.key === "Tab") {
@@ -1008,20 +1102,21 @@ export function Composer({
           </div>
         )}
 
-        <div className="relative">
+        <div ref={composerBoxRef} className="relative">
           {/* / Slash Command Picker Popover */}
           {slashQuery !== null && slashCandidates.length > 0 && (
             <div
               ref={slashMenuRef}
+              style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "animate-pop-in absolute left-0 z-40 w-96 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                "animate-pop-in absolute left-0 z-40 flex w-[min(384px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
                 centered ? "top-full mt-2" : "bottom-full mb-2",
               )}
             >
-              <div className="px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
+              <div className="shrink-0 px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
                 快捷指令配方
               </div>
-              <div className="max-h-[min(16rem,36vh)] space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
+              <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
                 {slashCandidates.map((cmd, idx) => (
                   <button
                     key={cmd.id}
@@ -1052,7 +1147,7 @@ export function Composer({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
+              <div className="flex shrink-0 items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
                 <span>↑↓ 选择 · Enter 展开</span>
                 <span>设置中可自定义</span>
               </div>
@@ -1063,16 +1158,17 @@ export function Composer({
           {fileQuery && (
             <div
               ref={fileMenuRef}
+              style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "animate-pop-in absolute left-0 z-40 w-[420px] max-w-full overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                "animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
                 centered ? "top-full mt-2" : "bottom-full mb-2",
               )}
             >
-              <div className="flex items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
+              <div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
                 <span>引用项目文件</span>
                 <span className="tabular-nums">{fileCandidates.length} 项匹配</span>
               </div>
-              <div className="max-h-[min(16rem,36vh)] space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
+              <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
                 {fileCandidates.length === 0 ? (
                   <div className="px-3 py-4 text-center text-xs text-zinc-400">未找到匹配文件</div>
                 ) : (
@@ -1108,134 +1204,119 @@ export function Composer({
                   })
                 )}
               </div>
-              <div className="flex items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
+              <div className="flex shrink-0 items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
                 <span>↑↓ 选择 · Enter / Tab 插入</span>
                 <span>Esc 取消</span>
               </div>
             </div>
           )}
 
-          {/* @ Mention Autocomplete Popover with Cascading Thinking Effort Submenu */}
+          {/* @ Mention Autocomplete Popover with Inline Thinking Effort Strip */}
           {mentionQuery && groupedMentionCandidates.length > 0 && (
             <div
               ref={mentionMenuRef}
+              style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "absolute left-0 z-40 flex",
-                centered ? "top-full mt-2 items-start" : "bottom-full mb-2 items-end",
+                "animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                centered ? "top-full mt-2" : "bottom-full mb-2",
               )}
             >
-              <div className="animate-pop-in w-[380px] overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop">
-                <div className="max-h-[min(19rem,42vh)] overflow-y-auto p-1.5">
-                  {groupedMentionCandidates.map((group, groupIdx) => (
-                    <div
-                      key={group.agentId}
-                      className={cn(groupIdx > 0 && "mt-1.5 border-t border-zinc-100 pt-1.5")}
-                    >
-                      <div className="flex items-center gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-zinc-400">
-                        <span
-                          className={cn(
-                            "h-1.5 w-1.5 shrink-0 rounded-full opacity-80",
-                            getAgentTone(group.agentId).dot,
-                          )}
-                        />
-                        <span>{AGENT_DESCRIPTORS[group.agentId].name}</span>
-                      </div>
-                      <div className="space-y-0.5">
-                        {group.items.map(({ item, flatIndex }) => {
-                          const eff = getEffectiveEffort(item);
-                          const active = flatIndex === mentionIndex;
-                          return (
-                            <button
-                              key={item.participantKey}
-                              type="button"
-                              title={`插入 @${item.handle}`}
-                              onMouseEnter={() => {
-                                setMentionIndex(flatIndex);
-                                setMentionFocusPane("model");
-                              }}
-                              onMouseDown={(event) => {
-                                event.preventDefault();
-                                insertMention(item);
-                              }}
-                              className={cn(
-                                "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition",
-                                active ? "bg-zinc-100/90" : "hover:bg-zinc-100/70",
-                                !item.ready && "opacity-45",
-                              )}
-                            >
-                              <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                                <span className="truncate text-[13px] font-medium text-zinc-900">
-                                  {item.modelName}
-                                </span>
-                                {item.badge && (
-                                  <span className="shrink-0 text-[11.5px] font-normal text-zinc-400">
-                                    · {item.badge}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex shrink-0 items-center gap-2 text-[11.5px] text-zinc-400">
-                                {item.supportsImage && (
-                                  <span title="支持图片识别" className="text-zinc-300">
-                                    <Eye className="h-3.5 w-3.5" />
-                                  </span>
-                                )}
-                                {item.contextWindow && (
-                                  <span className="tabular-nums">
-                                    {formatCompactTokens(item.contextWindow)}
-                                  </span>
-                                )}
-                                {(!item.ready || eff) && (
-                                  <span className="text-zinc-500">
-                                    {!item.ready
-                                      ? "未就绪"
-                                      : eff
-                                        ? REASONING_EFFORT_LABELS[eff].shortLabel
-                                        : ""}
-                                  </span>
-                                )}
-                                {item.supportedEfforts.length > 0 && (
-                                  <ChevronRight
-                                    className={cn(
-                                      "h-3.5 w-3.5 transition",
-                                      active ? "text-zinc-500" : "text-zinc-300",
-                                    )}
-                                  />
-                                )}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                <div className="flex items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
-                  <span>↑↓ 选择 · → 思考强度 · Enter 插入</span>
-                  <span>Esc</span>
-                </div>
-              </div>
-
-              {/* Level 2: Thinking Effort Submenu for Focused @Model */}
-              {focusedMentionCandidate && focusedMentionCandidate.supportedEfforts.length > 0 && (
-                <div className="pl-2">
-                  <div className="animate-pop-in w-52 rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop">
-                    <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">
-                      <span className="shrink-0">思考强度</span>
-                      <span className="truncate font-normal text-zinc-400">
-                        {focusedMentionCandidate.modelName}
-                      </span>
+              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {groupedMentionCandidates.map((group, groupIdx) => (
+                  <div
+                    key={group.agentId}
+                    className={cn(groupIdx > 0 && "mt-1.5 border-t border-zinc-100 pt-1.5")}
+                  >
+                    <div className="flex items-center gap-1.5 px-2.5 pt-1 pb-1 text-[11px] font-medium text-zinc-400">
+                      <ModelLogoIcon agentId={group.agentId} className="h-3.5 w-3.5" />
+                      <span>{AGENT_DESCRIPTORS[group.agentId].name}</span>
                     </div>
                     <div className="space-y-0.5">
+                      {group.items.map(({ item, flatIndex }) => {
+                        const eff = getEffectiveEffort(item);
+                        const active = flatIndex === mentionIndex;
+                        const metaParts = [
+                          item.badge,
+                          item.contextWindow ? formatCompactTokens(item.contextWindow) : null,
+                          item.supportsImage ? "视觉" : null,
+                        ].filter(Boolean);
+                        return (
+                          <button
+                            key={item.participantKey}
+                            type="button"
+                            title={`插入 @${item.handle}`}
+                            onMouseEnter={() => {
+                              setMentionIndex(flatIndex);
+                              setMentionFocusPane("model");
+                            }}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              insertMention(item);
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left transition",
+                              active ? "bg-zinc-100/90" : "hover:bg-zinc-100/60",
+                              !item.ready && "opacity-45",
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <ModelLogoIcon
+                                agentId={item.agentId}
+                                model={item.model}
+                                handle={item.modelName}
+                                badge={item.badge}
+                                muted={!item.ready}
+                                className="h-4 w-4"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[13px] font-medium text-zinc-900">
+                                  {item.modelName}
+                                </div>
+                                {metaParts.length > 0 && (
+                                  <div className="mt-0.5 truncate text-[11px] text-zinc-400">
+                                    {metaParts.join(" · ")}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-zinc-400">
+                              {!item.ready ? (
+                                <span>未就绪</span>
+                              ) : eff ? (
+                                <span className="text-zinc-500">
+                                  {REASONING_EFFORT_LABELS[eff].shortLabel}
+                                </span>
+                              ) : null}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Fixed-Height Thinking Effort Slot for Focused @Model (zero hover jitter!) */}
+              {focusedMentionCandidate && (
+                <div className="flex h-[62px] shrink-0 flex-col justify-center border-t border-zinc-100 px-3">
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span className="shrink-0 font-medium">思考强度</span>
+                    <span className="truncate">{focusedMentionCandidate.modelName}</span>
+                  </div>
+                  {focusedMentionCandidate.supportedEfforts.length > 0 ? (
+                    <div className="flex h-7 items-center gap-0.5 rounded-xl bg-zinc-100/80 p-0.5">
                       {focusedMentionCandidate.supportedEfforts.map((effort, idx) => {
                         const meta = REASONING_EFFORT_LABELS[effort];
                         const currentEff = getEffectiveEffort(focusedMentionCandidate);
-                        const isCurrent = currentEff === effort;
-                        const isKeyboardFocused =
-                          mentionFocusPane === "effort" && mentionEffortIndex === idx;
+                        const isSelected =
+                          mentionFocusPane === "effort"
+                            ? mentionEffortIndex === idx
+                            : currentEff === effort;
                         return (
                           <button
                             key={effort}
                             type="button"
+                            title={meta.description}
                             onMouseEnter={() => {
                               setMentionFocusPane("effort");
                               setMentionEffortIndex(idx);
@@ -1245,26 +1326,29 @@ export function Composer({
                               insertMention(focusedMentionCandidate, effort);
                             }}
                             className={cn(
-                              "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                              isKeyboardFocused || isCurrent
-                                ? "bg-zinc-100/90"
-                                : "hover:bg-zinc-100/70",
+                              "flex h-full flex-1 items-center justify-center rounded-lg px-2 text-[11.5px] font-medium transition-colors",
+                              isSelected
+                                ? "bg-white text-zinc-900 shadow-card"
+                                : "text-zinc-500 hover:text-zinc-900",
                             )}
                           >
-                            <div className="min-w-0">
-                              <div className="text-[13px] font-medium text-zinc-900">
-                                {meta.label}
-                              </div>
-                              <div className="text-[11px] text-zinc-400">{meta.description}</div>
-                            </div>
-                            {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-zinc-700" />}
+                            {meta.shortLabel}
                           </button>
                         );
                       })}
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex h-7 items-center justify-center rounded-xl bg-zinc-50 text-[11px] text-zinc-400">
+                      默认思考模式（无需手动调节）
+                    </div>
+                  )}
                 </div>
               )}
+
+              <div className="flex shrink-0 items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
+                <span>↑↓ 选择模型 · ←→ 思考强度 · Enter 插入</span>
+                <span>Esc</span>
+              </div>
             </div>
           )}
 
@@ -1295,13 +1379,13 @@ export function Composer({
                 {runningAssistantTurns.map((runningTurn) => (
                   <span
                     key={runningTurn.id}
-                    className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 font-mono text-[10.5px] font-medium text-zinc-800 shadow-card ring-1 ring-brand-100 ring-inset"
+                    className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-800 shadow-card ring-1 ring-brand-100 ring-inset"
                   >
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 rounded-full",
-                        getAgentTone(runningTurn.agentId).dot,
-                      )}
+                    <ModelLogoIcon
+                      agentId={runningTurn.agentId}
+                      model={runningTurn.model}
+                      handle={runningTurn.memberHandle}
+                      className="h-3 w-3"
                     />
                     <span className="max-w-44 truncate">
                       @{runningTurn.memberHandle ?? runningTurn.model ?? "模型"}
@@ -1339,8 +1423,14 @@ export function Composer({
                           <ArrowRight className="h-3 w-3 text-brand-400" />
                         ))}
                       <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-white shadow-card">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-900">
-                          <span className={cn("h-1.5 w-1.5 rounded-full", getAgentTone(item.agentId).dot)} />
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11.5px] font-semibold text-zinc-900">
+                          <ModelLogoIcon
+                            agentId={item.agentId}
+                            model={item.model}
+                            handle={item.handle}
+                            badge={item.badge}
+                            className="h-3.5 w-3.5"
+                          />
                           <span>@{item.handle}</span>
                         </span>
 
@@ -1574,7 +1664,9 @@ export function Composer({
                   thread={thread}
                   activeModel={activeModel}
                   activeParticipantKey={activeParticipantKey}
+                  autoCompactWindowPercent={autoCompactWindowPercent}
                   autoCompactThresholdTokens={autoCompactThresholdTokens}
+                  compacting={compacting}
                   disabled={isRunning}
                   onCompactSession={() => onCompactSession(thread.agentId, activeParticipantKey)}
                   onClearSession={() => onClearSession(thread.agentId, activeParticipantKey)}

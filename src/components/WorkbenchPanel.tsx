@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AtSign,
   Check,
+  FileCode2,
   FileText,
   FolderOpen,
   GitBranch,
@@ -24,12 +25,14 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
-import { cn, formatCompactTokens, getAgentMonogram, getAgentTone } from "../lib/utils";
+import { cn, formatCompactTokens } from "../lib/utils";
+import { FileViewerPanel, type FileViewerOpenCommand } from "./FileViewerPanel";
 import { GitPanel } from "./GitPanel";
+import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 import { PreviewPanel } from "./PreviewPanel";
 import { TerminalPane } from "./TerminalPane";
 
-export type WorkbenchTab = "preview" | "changes" | "terminal" | "context";
+export type WorkbenchTab = "files" | "preview" | "changes" | "terminal" | "context";
 
 interface WorkbenchPanelProps {
   activeTab: WorkbenchTab;
@@ -42,6 +45,7 @@ interface WorkbenchPanelProps {
   terminalRunning: boolean;
   gitChangeCount: number;
   refreshSignal: number;
+  fileOpenCommand?: FileViewerOpenCommand | null;
   onChangeTab: (tab: WorkbenchTab) => void;
   onUpdatePreviewState: (state: PreviewWorkspaceState) => void;
   onTerminalStart: () => Promise<void>;
@@ -50,6 +54,8 @@ interface WorkbenchPanelProps {
   onTerminalClear: () => Promise<void>;
   onAttachScreenshot: (attachment: ImageAttachment) => void;
   onSendErrorToComposer: (prompt: string) => void;
+  onQuoteFileRef: (text: string) => void;
+  onOpenFileInViewer: (filePath: string) => void;
   onMentionHandle: (handle: string) => void;
   onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
   onSaveWorkspaceRules: (rules: string, syncToAgentsMd: boolean) => Promise<void>;
@@ -70,6 +76,7 @@ export function WorkbenchPanel({
   terminalRunning,
   gitChangeCount,
   refreshSignal,
+  fileOpenCommand,
   onChangeTab,
   onUpdatePreviewState,
   onTerminalStart,
@@ -78,6 +85,8 @@ export function WorkbenchPanel({
   onTerminalClear,
   onAttachScreenshot,
   onSendErrorToComposer,
+  onQuoteFileRef,
+  onOpenFileInViewer,
   onMentionHandle,
   onChangeMemberEffort,
   onSaveWorkspaceRules,
@@ -86,7 +95,7 @@ export function WorkbenchPanel({
   onRemoveWorktree,
   onClose,
 }: WorkbenchPanelProps) {
-  const [width, setWidth] = useState(540);
+  const [width, setWidth] = useState(580);
   const [resizing, setResizing] = useState(false);
 
   const [rulesDraft, setRulesDraft] = useState(workspace.rules ?? "");
@@ -161,6 +170,7 @@ export function WorkbenchPanel({
       return {
         participantKey,
         agentId,
+        model: match?.model ?? cleanModel,
         handle,
         sessionId: memberMap[participantKey],
         contextWindow: match?.contextWindow,
@@ -202,6 +212,20 @@ export function WorkbenchPanel({
       {/* Unified h-12 Workbench Tab Bar */}
       <div className="drag-region flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-white px-2.5">
         <div className="no-drag flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
+          <button
+            type="button"
+            onClick={() => onChangeTab("files")}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              activeTab === "files"
+                ? "bg-white text-zinc-900 shadow-card"
+                : "text-zinc-500 hover:text-zinc-900",
+            )}
+          >
+            <FileCode2 className="h-3.5 w-3.5" />
+            <span>文件</span>
+          </button>
+
           <button
             type="button"
             onClick={() => onChangeTab("preview")}
@@ -306,6 +330,17 @@ export function WorkbenchPanel({
         </div>
       </div>
 
+      {/* Tab 0: Built-in File Explorer & Previewer (kept mounted to preserve open tabs & tree state) */}
+      <div className={cn("min-h-0 flex-1 flex-col", activeTab === "files" ? "flex" : "hidden")}>
+        <FileViewerPanel
+          effectiveCwd={effectiveCwd}
+          workspaceName={workspace.name}
+          openCommand={fileOpenCommand}
+          refreshSignal={refreshSignal}
+          onQuoteFileRef={onQuoteFileRef}
+        />
+      </div>
+
       {/* Tab 1: Preview (kept mounted to preserve live webview state) */}
       <div className={cn("min-h-0 flex-1 flex-col", activeTab === "preview" ? "flex" : "hidden")}>
         <PreviewPanel
@@ -330,6 +365,7 @@ export function WorkbenchPanel({
           embedded
           onClearSession={onClearSession}
           onQuoteDiff={onSendErrorToComposer}
+          onOpenFile={onOpenFileInViewer}
           onMergeWorktree={onMergeWorktree}
           onRemoveWorktree={onRemoveWorktree}
         />
@@ -375,14 +411,12 @@ export function WorkbenchPanel({
                     className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-3 py-2.5 transition hover:bg-zinc-100/70"
                   >
                     <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={cn(
-                          "flex h-6 w-6 shrink-0 items-center justify-center rounded-md font-mono text-[9.5px] font-bold shadow-card",
-                          getAgentTone(row.agentId).avatar,
-                        )}
-                      >
-                        {getAgentMonogram(row.agentId)}
-                      </span>
+                      <ModelLogoAvatar
+                        agentId={row.agentId}
+                        model={row.model}
+                        handle={row.handle}
+                        size="md"
+                      />
                       <div className="min-w-0">
                         <div className="truncate font-mono text-xs font-semibold text-zinc-900">
                           @{row.handle}
@@ -505,14 +539,13 @@ export function WorkbenchPanel({
                     onClick={() => onMentionHandle(item.handle)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-xs transition hover:border-zinc-300 hover:bg-zinc-50"
                   >
-                    <span
-                      className={cn(
-                        "rounded px-1 font-mono text-[9.5px] font-bold",
-                        getAgentTone(item.agentId).soft,
-                      )}
-                    >
-                      {getAgentMonogram(item.agentId)}
-                    </span>
+                    <ModelLogoIcon
+                      agentId={item.agentId}
+                      model={item.model}
+                      handle={item.handle}
+                      badge={item.badge}
+                      className="h-3.5 w-3.5"
+                    />
                     <span className="font-mono text-[11.5px] font-medium text-zinc-900">
                       @{item.handle}
                     </span>

@@ -245,7 +245,9 @@ export interface AppPreferences {
   maxCumulativeTokensPerTurn: number;
   /** Max single-turn duration in minutes (0 = unlimited; protects buffered CLIs). */
   maxTurnDurationMinutes: number;
-  /** Auto-compact & roll over to a clean session between turns when context reaches this token count (0 = off). */
+  /** Auto-compact when active context reaches this % of the model's real contextWindow (default 85; 0 = off). */
+  autoCompactWindowPercent: number;
+  /** Optional explicit token ceiling override for between-turn auto-compaction (0 = use autoCompactWindowPercent). */
   autoCompactThresholdTokens: number;
   /** Roll over heavy (>= 40K) sessions between turns if idle longer than provider KV-cache TTL (minutes, 0 = off). */
   staleCacheMinutes: number;
@@ -310,6 +312,7 @@ export interface Turn {
   status: "running" | "completed" | "aborted" | "error";
   error?: string;
   compactedNotice?: string;
+  compactedSummary?: string;
   guardTriggered?: boolean;
   commandPreview?: string;
   providerSessionId?: string;
@@ -342,6 +345,7 @@ export interface Thread {
   memberLastActiveAt?: Record<string, string>;
   memberContextTokens?: Record<string, number>;
   memberPendingCompaction?: Record<string, boolean>;
+  memberCompactedSummaries?: Record<string, string>;
   turns: Turn[];
   createdAt: string;
   updatedAt: string;
@@ -443,6 +447,51 @@ export interface SendMessageInput {
   dispatchMode?: DispatchMode;
 }
 
+export interface LocalFileEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  sizeBytes?: number;
+}
+
+export interface LocalFileRequest {
+  targetPath: string;
+  cwd?: string;
+  hintPaths?: string[];
+  line?: number;
+  endLine?: number;
+}
+
+export interface LocalFileOpenRequest extends LocalFileRequest {
+  revealInFinder?: boolean;
+}
+
+export interface LocalFilePreviewResult {
+  ok: boolean;
+  kind?: "file" | "directory";
+  resolvedPath: string;
+  displayPath: string;
+  sizeBytes?: number;
+  lineCount?: number;
+  content?: string;
+  imageDataUrl?: string;
+  mimeType?: string;
+  language?: string;
+  entries?: LocalFileEntry[];
+  truncated?: boolean;
+  binary?: boolean;
+  line?: number;
+  endLine?: number;
+  error?: string;
+}
+
+export interface LocalFileOpenResult {
+  ok: boolean;
+  resolvedPath?: string;
+  openedWith?: string;
+  error?: string;
+}
+
 export interface OrchestratorApi {
   getState(): Promise<AppStateSnapshot>;
   rescanAgents(): Promise<Record<AgentId, AgentDetection>>;
@@ -487,7 +536,12 @@ export interface OrchestratorApi {
   ): Promise<AppStateSnapshot>;
   deleteThread(threadId: string): Promise<AppStateSnapshot>;
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): Promise<AppStateSnapshot>;
-  compactThreadSession(threadId: string, agentId: AgentId, memberId?: string): Promise<AppStateSnapshot>;
+  compactThreadSession(
+    threadId: string,
+    agentId: AgentId,
+    memberId?: string,
+    focusNote?: string,
+  ): Promise<AppStateSnapshot>;
 
   sendMessage(input: SendMessageInput): Promise<{ ok: boolean; error?: string }>;
   abortRun(threadId: string): Promise<void>;
@@ -531,6 +585,8 @@ export interface OrchestratorApi {
   openInFinder(targetPath: string): Promise<void>;
   openInTerminal(targetPath: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
+  readLocalPath(input: LocalFileRequest): Promise<LocalFilePreviewResult>;
+  openLocalPath(input: LocalFileOpenRequest): Promise<LocalFileOpenResult>;
 
   getPreviewState(workspacePath: string): Promise<PreviewWorkspaceState>;
   startPreviewServer(input: {
@@ -623,13 +679,14 @@ export function createDefaultPreferences(): AppPreferences {
   return {
     desktopNotifications: true,
     collapseIntermediateTurns: true,
-    costGuardVersion: 2,
+    costGuardVersion: 4,
     costGuardEnabled: true,
     maxStepsPerTurn: 100,
     maxCumulativeTokensPerTurn: 3_000_000,
     maxTurnDurationMinutes: 20,
-    autoCompactThresholdTokens: 100_000,
-    staleCacheMinutes: 8,
+    autoCompactWindowPercent: 85,
+    autoCompactThresholdTokens: 0,
+    staleCacheMinutes: 0,
   };
 }
 

@@ -1,0 +1,229 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { readLocalTarget, resolveLocalTargetPath } from "../electron/files/localPathResolver";
+import {
+  extractHintPathsFromMarkdown,
+  formatFileLinkLabel,
+  parseInlineCodeFilePath,
+  parseMarkdownLinkTarget,
+} from "../shared/fileLinks";
+import { tokenizeCodeLine } from "../src/lib/syntaxHighlight";
+
+describe("shared/fileLinks parsing", () => {
+  it("parses markdown links for absolute paths, file:// URIs, relative paths, and external URLs", () => {
+    expect(
+      parseMarkdownLinkTarget("/Users/coniqs/Desktop/dev/huatian/huatian-web-vue/src/permission.js"),
+    ).toEqual({
+      kind: "file",
+      target: {
+        raw: "/Users/coniqs/Desktop/dev/huatian/huatian-web-vue/src/permission.js",
+        path: "/Users/coniqs/Desktop/dev/huatian/huatian-web-vue/src/permission.js",
+        line: undefined,
+        endLine: undefined,
+        isDirectoryHint: false,
+      },
+    });
+
+    expect(
+      parseMarkdownLinkTarget("file:///Users/coniqs/Desktop/dev/app/src/App.tsx#L12-L30"),
+    ).toEqual({
+      kind: "file",
+      target: {
+        raw: "file:///Users/coniqs/Desktop/dev/app/src/App.tsx#L12-L30",
+        path: "/Users/coniqs/Desktop/dev/app/src/App.tsx",
+        line: 12,
+        endLine: 30,
+        isDirectoryHint: false,
+      },
+    });
+
+    expect(parseMarkdownLinkTarget("./src/router/index.js:42")).toEqual({
+      kind: "file",
+      target: {
+        raw: "./src/router/index.js:42",
+        path: "./src/router/index.js",
+        line: 42,
+        endLine: undefined,
+        isDirectoryHint: false,
+      },
+    });
+
+    expect(parseMarkdownLinkTarget("https://example.com/docs")).toEqual({
+      kind: "external",
+      url: "https://example.com/docs",
+    });
+
+    // Reject unsafe schemes
+    expect(parseMarkdownLinkTarget("javascript:alert(1)")).toBeNull();
+    expect(parseMarkdownLinkTarget("data:text/html,hi")).toBeNull();
+  });
+
+  it("detects inline code file and directory paths while rejecting non-path tokens", () => {
+    expect(parseInlineCodeFilePath("src/main.js")).toMatchObject({
+      path: "src/main.js",
+      isDirectoryHint: false,
+    });
+    expect(parseInlineCodeFilePath("src/views")).toMatchObject({
+      path: "src/views",
+      isDirectoryHint: true,
+    });
+    expect(parseInlineCodeFilePath("src/api")).toMatchObject({
+      path: "src/api",
+      isDirectoryHint: true,
+    });
+    expect(parseInlineCodeFilePath("src/router/index.js")).toMatchObject({
+      path: "src/router/index.js",
+      isDirectoryHint: false,
+    });
+    expect(parseInlineCodeFilePath("~/.dsh/profiles/headless/cordis.yml")).toMatchObject({
+      path: "~/.dsh/profiles/headless/cordis.yml",
+      isDirectoryHint: false,
+    });
+    expect(parseInlineCodeFilePath("src/App.tsx:120-135")).toMatchObject({
+      path: "src/App.tsx",
+      line: 120,
+      endLine: 135,
+      isDirectoryHint: false,
+    });
+    expect(parseInlineCodeFilePath("package.json")).toMatchObject({
+      path: "package.json",
+      isDirectoryHint: false,
+    });
+    expect(parseInlineCodeFilePath("Dockerfile")).toMatchObject({
+      path: "Dockerfile",
+      isDirectoryHint: false,
+    });
+
+    // Must NOT misclassify non-file tokens
+    expect(parseInlineCodeFilePath("CI/CD")).toBeNull();
+    expect(parseInlineCodeFilePath("UI/UX")).toBeNull();
+    expect(parseInlineCodeFilePath("GET/POST")).toBeNull();
+    expect(parseInlineCodeFilePath("application/json")).toBeNull();
+    expect(parseInlineCodeFilePath("console.log")).toBeNull();
+    expect(parseInlineCodeFilePath("process.env")).toBeNull();
+    expect(parseInlineCodeFilePath("window.orchestrator")).toBeNull();
+    expect(parseInlineCodeFilePath("/api/orders")).toBeNull();
+    expect(parseInlineCodeFilePath("npm run build")).toBeNull();
+    expect(parseInlineCodeFilePath("@types/react")).toBeNull();
+    expect(parseInlineCodeFilePath("edu_test")).toBeNull();
+    expect(parseInlineCodeFilePath("Vuex")).toBeNull();
+    expect(parseInlineCodeFilePath("2026/12/01")).toBeNull();
+  });
+
+  it("extracts sibling hint paths from markdown links and formats labels cleanly", () => {
+    const md =
+      "入口在 `src/main.js`，鉴权在 [src/permission.js](/Users/demo/repo/web-vue/src/permission.js) 和 [request](/Users/demo/repo/web-vue/src/utils/request.js)。";
+    expect(extractHintPathsFromMarkdown(md)).toEqual([
+      "/Users/demo/repo/web-vue/src/permission.js",
+      "/Users/demo/repo/web-vue/src/utils/request.js",
+    ]);
+    expect(formatFileLinkLabel("`src/permission.js`", "/Users/demo/repo/web-vue/src/permission.js")).toBe(
+      "src/permission.js",
+    );
+    expect(
+      formatFileLinkLabel(
+        "/Users/demo/repo/web-vue/src/permission.js",
+        "/Users/demo/repo/web-vue/src/permission.js",
+        "/Users/demo/repo",
+      ),
+    ).toBe("web-vue/src/permission.js");
+  });
+});
+
+describe("localPathResolver monorepo resolution & preview", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves monorepo relative paths via sibling hint paths and subdirectory scan", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-file-links-"));
+    tempDirs.push(root);
+
+    const webSrc = path.join(root, "huatian-web-vue", "src");
+    const appSrc = path.join(root, "huatian-app", "src");
+    fs.mkdirSync(path.join(webSrc, "views"), { recursive: true });
+    fs.mkdirSync(path.join(webSrc, "api"), { recursive: true });
+    fs.mkdirSync(appSrc, { recursive: true });
+
+    const webMain = path.join(webSrc, "main.js");
+    const appMain = path.join(appSrc, "main.js");
+    const webPerm = path.join(webSrc, "permission.js");
+    fs.writeFileSync(webMain, "import Vue from 'vue'\nnew Vue()\n", "utf8");
+    fs.writeFileSync(appMain, "// uni-app entry\n", "utf8");
+    fs.writeFileSync(webPerm, "export function guard() {}\n", "utf8");
+
+    // Sibling hint disambiguates `src/main.js` into `huatian-web-vue` instead of `huatian-app`
+    expect(resolveLocalTargetPath("src/main.js", root, [webPerm])).toBe(webMain);
+
+    // Subdirectory scan resolves directory paths like `src/views` even without hints
+    expect(resolveLocalTargetPath("src/views", root)).toBe(path.join(webSrc, "views"));
+
+    // Previewing a file returns content and line metadata
+    const filePreview = readLocalTarget({
+      targetPath: "src/main.js",
+      cwd: root,
+      hintPaths: [webPerm],
+      line: 2,
+    });
+    expect(filePreview.ok).toBe(true);
+    expect(filePreview.kind).toBe("file");
+    expect(filePreview.line).toBe(2);
+    expect(filePreview.content).toContain("new Vue()");
+
+    // Previewing a directory returns sorted entries
+    const dirPreview = readLocalTarget({ targetPath: "src", cwd: root, hintPaths: [webPerm] });
+    expect(dirPreview.ok).toBe(true);
+    expect(dirPreview.kind).toBe("directory");
+    expect(dirPreview.entries?.map((e) => e.name)).toEqual(["api", "views", "main.js", "permission.js"]);
+
+    // SVG files return both text content and data URL for rendered preview
+    const svgPath = path.join(webSrc, "logo.svg");
+    fs.writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', "utf8");
+    const svgPreview = readLocalTarget({ targetPath: svgPath, cwd: root });
+    expect(svgPreview.ok).toBe(true);
+    expect(svgPreview.mimeType).toBe("image/svg+xml");
+    expect(svgPreview.imageDataUrl?.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    expect(svgPreview.content).toContain("<svg");
+
+    // Raster PNG files return base64 data URL directly
+    const pngPath = path.join(webSrc, "dot.png");
+    fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const pngPreview = readLocalTarget({ targetPath: pngPath, cwd: root });
+    expect(pngPreview.ok).toBe(true);
+    expect(pngPreview.binary).toBe(true);
+    expect(pngPreview.mimeType).toBe("image/png");
+    expect(pngPreview.imageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+  });
+});
+
+describe("syntaxHighlight tokenizeCodeLine", () => {
+  it("highlights TypeScript keywords, strings, functions, types, numbers, and comments", () => {
+    const tokens = tokenizeCodeLine(
+      'export const count: MyType = compute(42, "ok") // done',
+      "typescript",
+    );
+    expect(tokens.some((t) => t.kind === "keyword" && t.text === "export")).toBe(true);
+    expect(tokens.some((t) => t.kind === "keyword" && t.text === "const")).toBe(true);
+    expect(tokens.some((t) => t.kind === "type" && t.text === "MyType")).toBe(true);
+    expect(tokens.some((t) => t.kind === "function" && t.text === "compute")).toBe(true);
+    expect(tokens.some((t) => t.kind === "number" && t.text === "42")).toBe(true);
+    expect(tokens.some((t) => t.kind === "string" && t.text === '"ok"')).toBe(true);
+    expect(tokens.some((t) => t.kind === "comment" && t.text === "// done")).toBe(true);
+  });
+
+  it("highlights JSON properties and YAML key-value pairs cleanly", () => {
+    const jsonTokens = tokenizeCodeLine('  "name": "orchestrator",', "json");
+    expect(jsonTokens.some((t) => t.kind === "property" && t.text === '"name"')).toBe(true);
+    expect(jsonTokens.some((t) => t.kind === "string" && t.text === '"orchestrator"')).toBe(true);
+
+    const yamlTokens = tokenizeCodeLine("enabled: true", "yaml");
+    expect(yamlTokens.some((t) => t.kind === "property" && t.text === "enabled")).toBe(true);
+    expect(yamlTokens.some((t) => t.kind === "keyword" && t.text === "true")).toBe(true);
+  });
+});

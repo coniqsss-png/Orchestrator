@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RotateCcw, Sparkles } from "lucide-react";
+import { Loader2, RotateCcw, Sparkles } from "lucide-react";
 import type { AgentId, ModelOption, Thread, UsageStats } from "../../shared/types";
 import {
   computeCacheHitStats,
@@ -7,12 +7,15 @@ import {
   computeThreadUsageSummary,
 } from "../../shared/usage";
 import { cn, formatCompactTokens } from "../lib/utils";
+import { ModelLogoIcon } from "./ModelLogo";
 
 interface ContextWindowIndicatorProps {
   thread: Thread;
   activeModel: ModelOption;
   activeParticipantKey?: string;
+  autoCompactWindowPercent?: number;
   autoCompactThresholdTokens?: number;
+  compacting?: boolean;
   disabled?: boolean;
   onCompactSession?: () => Promise<void>;
   onClearSession: () => Promise<void>;
@@ -50,7 +53,9 @@ export function ContextWindowIndicator({
   thread,
   activeModel,
   activeParticipantKey,
-  autoCompactThresholdTokens = 100_000,
+  autoCompactWindowPercent = 85,
+  autoCompactThresholdTokens = 0,
+  compacting = false,
   disabled,
   onCompactSession,
   onClearSession,
@@ -88,6 +93,7 @@ export function ContextWindowIndicator({
   const usedTokens = computeContextWindowTokens(
     latestUsage,
     latestTurnInfo?.agentId ?? thread.agentId,
+    contextWindow,
   );
   const latestCacheStats = useMemo(
     () => computeCacheHitStats(latestUsage, latestTurnInfo?.agentId ?? thread.agentId),
@@ -102,8 +108,15 @@ export function ContextWindowIndicator({
   const detailPercentText =
     percent === 0 ? "0%" : percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
 
-  const isHighWater =
-    autoCompactThresholdTokens > 0 && usedTokens >= autoCompactThresholdTokens * 0.8;
+  const autoCompactCeiling =
+    autoCompactThresholdTokens > 0
+      ? autoCompactThresholdTokens
+      : autoCompactWindowPercent > 0
+        ? Math.round((contextWindow * autoCompactWindowPercent) / 100)
+        : 0;
+  const highWaterTokens =
+    autoCompactCeiling > 0 ? autoCompactCeiling * 0.9 : contextWindow * 0.85;
+  const isHighWater = usedTokens > 0 && usedTokens >= highWaterTokens;
 
   useEffect(() => {
     if (!open) return;
@@ -147,45 +160,57 @@ export function ContextWindowIndicator({
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        title={`上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
-          latestCacheStats ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%` : ""
-        }`}
+        title={
+          compacting
+            ? "正在由模型提炼高密度工程状态摘要…"
+            : `上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
+                latestCacheStats ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%` : ""
+              }`
+        }
         className={cn(
           "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition hover:bg-zinc-100 hover:text-zinc-900",
-          isHighWater ? "font-medium text-amber-600" : "text-zinc-500",
+          compacting
+            ? "font-medium text-brand-600"
+            : isHighWater
+              ? "font-medium text-amber-600"
+              : "text-zinc-500",
         )}
       >
-        <svg className="h-3.5 w-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
-          <circle
-            cx="8"
-            cy="8"
-            r={radius}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            className="text-zinc-200"
-          />
-          <circle
-            cx="8"
-            cy="8"
-            r={radius}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            strokeDasharray={circumference}
-            strokeDashoffset={strokeDashoffset}
-            className={`${usageStrokeClass} transition-[stroke-dashoffset] duration-300`}
-          />
-        </svg>
-        <span className="tabular-nums">{percentText}</span>
+        {compacting ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+        ) : (
+          <svg className="h-3.5 w-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
+            <circle
+              cx="8"
+              cy="8"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              className="text-zinc-200"
+            />
+            <circle
+              cx="8"
+              cy="8"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={strokeDashoffset}
+              className={`${usageStrokeClass} transition-[stroke-dashoffset] duration-300`}
+            />
+          </svg>
+        )}
+        <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
       </button>
 
       {open && (
         <div className="animate-pop-in absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-zinc-900">上下文与缓存监控</span>
-            <span className="font-mono text-zinc-500 tabular-nums">{detailPercentText}</span>
+            <span className="text-zinc-500 tabular-nums">{detailPercentText}</span>
           </div>
 
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
@@ -197,27 +222,47 @@ export function ContextWindowIndicator({
 
           {isHighWater && (
             <div className="mt-2.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800">
-              当前上下文已达 {formatCompactTokens(usedTokens)}（高水位），建议压缩上下文以降低后续每步 Token 扣费。
+              当前上下文已接近窗口上限（{formatCompactTokens(usedTokens)}），达水位时将自动由模型提炼摘要无缝切换新窗口。
             </div>
           )}
 
           {pendingCompaction && (
             <div className="mt-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-emerald-700">
-              已就绪：下条消息将携带精简摘要开启干净会话。
+              智能工程摘要已就绪：下条消息将在全新低消耗窗口无缝续接。
             </div>
           )}
 
           <div className="mt-3 space-y-1.5 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-zinc-400">当前模型</span>
-              <span className="truncate font-mono text-zinc-700" title={activeModel.name}>
-                {activeModel.name}
+              <span
+                className="inline-flex min-w-0 items-center gap-1.5 font-medium text-zinc-800"
+                title={activeModel.name}
+              >
+                <ModelLogoIcon
+                  agentId={activeModel.agentId}
+                  model={activeModel.id}
+                  handle={activeModel.name}
+                  badge={activeModel.badge}
+                  className="h-3.5 w-3.5"
+                />
+                <span className="truncate">{activeModel.name}</span>
               </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-zinc-400">当前上下文</span>
-              <span className="font-mono text-zinc-800 tabular-nums">
+              <span className="text-zinc-800 tabular-nums">
                 {formatCompactTokens(usedTokens)} / {formatCompactTokens(contextWindow)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-400">自动压缩水位</span>
+              <span className="text-zinc-600 tabular-nums">
+                {autoCompactCeiling > 0
+                  ? `${formatCompactTokens(autoCompactCeiling)}${
+                      autoCompactThresholdTokens === 0 ? ` (${autoCompactWindowPercent}%)` : ""
+                    }`
+                  : "已关闭"}
               </span>
             </div>
 
@@ -226,7 +271,7 @@ export function ContextWindowIndicator({
                 <span className="text-zinc-400">最近缓存命中率</span>
                 <span
                   className={cn(
-                    "font-mono font-medium tabular-nums",
+                    "font-medium tabular-nums",
                     latestCacheStats.hitRate >= 0.7
                       ? "text-emerald-600"
                       : latestCacheStats.hitRate < 0.5
@@ -244,7 +289,7 @@ export function ContextWindowIndicator({
                 {latestUsage.outputTokens !== undefined && (
                   <div className="flex items-center justify-between">
                     <span className="text-zinc-400">末步输出 Tokens</span>
-                    <span className="font-mono text-zinc-600 tabular-nums">
+                    <span className="text-zinc-600 tabular-nums">
                       {latestUsage.outputTokens.toLocaleString()}
                     </span>
                   </div>
@@ -252,7 +297,7 @@ export function ContextWindowIndicator({
                 {latestUsage.cacheReadTokens !== undefined && latestUsage.cacheReadTokens > 0 && (
                   <div className="flex items-center justify-between">
                     <span className="text-zinc-400">末步缓存读取</span>
-                    <span className="font-mono text-zinc-600 tabular-nums">
+                    <span className="text-zinc-600 tabular-nums">
                       {latestUsage.cacheReadTokens.toLocaleString()}
                     </span>
                   </div>
@@ -263,14 +308,28 @@ export function ContextWindowIndicator({
             {threadSummary.totalCumulativeTokens > 0 && (
               <div className="mt-2 space-y-1.5 border-t border-zinc-100 pt-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">本会话累计消耗</span>
-                  <span className="font-mono font-medium text-zinc-800 tabular-nums">
+                  <span className="text-zinc-400">本会话原始累计</span>
+                  <span className="text-zinc-600 tabular-nums">
                     {formatCompactTokens(threadSummary.totalCumulativeTokens)} tok
                   </span>
                 </div>
+                {threadSummary.totalEffectiveBillableTokens > 0 && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">折算有效计费</span>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 tabular-nums">
+                      <span>{formatCompactTokens(threadSummary.totalEffectiveBillableTokens)} tok</span>
+                      {threadSummary.cacheSavingsPercent !== null &&
+                        threadSummary.cacheSavingsPercent >= 15 && (
+                          <span className="rounded bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-700">
+                            省费 {threadSummary.cacheSavingsPercent}%
+                          </span>
+                        )}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-400">累计 API 步数 / 缓存</span>
-                  <span className="font-mono text-zinc-600 tabular-nums">
+                  <span className="text-zinc-600 tabular-nums">
                     {threadSummary.totalApiCalls} 步
                     {threadSummary.overallCacheHitRate !== null
                       ? ` · ${Math.round(threadSummary.overallCacheHitRate * 100)}%`
@@ -286,7 +345,7 @@ export function ContextWindowIndicator({
               {onCompactSession && (
                 <button
                   type="button"
-                  disabled={disabled}
+                  disabled={disabled || compacting}
                   onClick={() => {
                     setOpen(false);
                     void onCompactSession();
@@ -298,8 +357,12 @@ export function ContextWindowIndicator({
                       : "border border-brand-200 bg-brand-50/70 text-brand-700 hover:bg-brand-50",
                   )}
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>压缩上下文（保留摘要）</span>
+                  {compacting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>{compacting ? "正在提炼工程摘要…" : "智能压缩上下文（/compact）"}</span>
                 </button>
               )}
 

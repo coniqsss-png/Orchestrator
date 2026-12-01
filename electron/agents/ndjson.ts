@@ -33,6 +33,12 @@ export class LineBuffer {
  * Handles both single-line NDJSON (Codex, DeepSeek Harness) and multi-line pretty-printed
  * JSON objects (ZCode `--json`), falling back cleanly to plain text when stdout is not JSON.
  */
+interface CodexStreamState {
+  messages: Map<string, string>;
+  toolSteps: number;
+  seenClaudeMessageIds: Set<string>;
+}
+
 export class AgentStdoutParser {
   private readonly agentId: AgentId;
   private readonly onEvents: (events: NormalizedAgentEvent[], raw: string) => void;
@@ -41,6 +47,11 @@ export class AgentStdoutParser {
   private braceDepth = 0;
   private inString = false;
   private escaping = false;
+  private readonly codexState: CodexStreamState = {
+    messages: new Map<string, string>(),
+    toolSteps: 0,
+    seenClaudeMessageIds: new Set<string>(),
+  };
 
   constructor(
     agentId: AgentId,
@@ -60,7 +71,7 @@ export class AgentStdoutParser {
     if (this.jsonLines.length > 0) {
       const raw = this.jsonLines.join("\n");
       this.resetJsonBuffer();
-      const events = normalizeAgentPayload(this.agentId, raw);
+      const events = normalizeAgentPayload(this.agentId, raw, this.codexState);
       this.onEvents(events, raw);
     }
   }
@@ -103,7 +114,7 @@ export class AgentStdoutParser {
       if (this.braceDepth <= 0) {
         const combined = this.jsonLines.join("\n");
         this.resetJsonBuffer();
-        const events = normalizeAgentPayload(this.agentId, combined);
+        const events = normalizeAgentPayload(this.agentId, combined, this.codexState);
         this.onEvents(events, combined);
       }
       return;
@@ -116,7 +127,7 @@ export class AgentStdoutParser {
       try {
         const parsed = JSON.parse(trimmed);
         if (isRecord(parsed)) {
-          this.onEvents(normalizeParsedRecord(this.agentId, parsed), line);
+          this.onEvents(normalizeParsedRecord(this.agentId, parsed, this.codexState), line);
           return;
         }
       } catch {
@@ -260,7 +271,10 @@ function extractUsage(record: JsonRecord): UsageStats | undefined {
   };
 }
 
-function normalizeCodexEvent(record: JsonRecord): NormalizedAgentEvent[] {
+function normalizeCodexEvent(
+  record: JsonRecord,
+  codexState?: CodexStreamState,
+): NormalizedAgentEvent[] {
   const events: NormalizedAgentEvent[] = [];
   const type = asString(record.type) ?? "";
 
@@ -270,15 +284,43 @@ function normalizeCodexEvent(record: JsonRecord): NormalizedAgentEvent[] {
     return events;
   }
 
+  if (type === "turn.started") {
+    if (codexState) {
+      codexState.toolSteps = 0;
+    }
+    return events;
+  }
+
   if ((type === "item.started" || type === "item.updated" || type === "item.completed") && isRecord(record.item)) {
     const item = record.item;
     const itemType = asString(item.type) ?? "";
     const itemId = asString(item.id) ?? `codex_${itemType}_${Date.now()}`;
 
+    if (
+      type === "item.completed" &&
+      codexState &&
+      (itemType === "command_execution" ||
+        itemType === "file_change" ||
+        itemType === "mcp_tool_call" ||
+        itemType === "web_search")
+    ) {
+      codexState.toolSteps += 1;
+    }
+
     if (itemType === "agent_message") {
       const text = asString(item.text) ?? extractTextFromContent(item.content).text;
       if (text) {
-        events.push({ type: "text_replace", text });
+        if (codexState) {
+          codexState.messages.set(itemId, text);
+          const combined = Array.from(codexState.messages.values())
+            .filter((part) => part.trim().length > 0)
+            .join("\n\n");
+          if (combined) {
+            events.push({ type: "text_replace", text: combined });
+          }
+        } else {
+          events.push({ type: "text_replace", text });
+        }
       }
       return events;
     }
@@ -357,7 +399,30 @@ function normalizeCodexEvent(record: JsonRecord): NormalizedAgentEvent[] {
 
   if (type === "turn.completed") {
     const usage = extractUsage(record);
-    if (usage) events.push({ type: "usage", usage });
+    if (usage) {
+      const observedCalls = (codexState?.toolSteps ?? 0) + 1;
+      if (observedCalls > 1) {
+        const cumIn = usage.inputTokens ?? 0;
+        const cumOut = usage.outputTokens ?? 0;
+        const cumCacheRead = usage.cacheReadTokens ?? 0;
+        const cumCacheWrite = usage.cacheWriteTokens ?? 0;
+        const cumTotal = usage.totalTokens ?? cumIn + cumOut;
+        events.push({
+          type: "usage",
+          usage: {
+            ...usage,
+            cumulativeInputTokens: cumIn,
+            cumulativeOutputTokens: cumOut,
+            cumulativeCacheReadTokens: cumCacheRead,
+            ...(cumCacheWrite > 0 ? { cumulativeCacheWriteTokens: cumCacheWrite } : {}),
+            cumulativeTotalTokens: cumTotal,
+            apiCalls: observedCalls,
+          },
+        });
+      } else {
+        events.push({ type: "usage", usage });
+      }
+    }
     return events;
   }
 
@@ -565,7 +630,7 @@ function summarizeToolParams(params: unknown): string | undefined {
 
 function normalizeClaudeStyleEvent(
   record: JsonRecord,
-  options: { skipAssistantTextBlocks: boolean },
+  options: { skipAssistantTextBlocks: boolean; seenMessageIds?: Set<string> },
 ): NormalizedAgentEvent[] {
   const events: NormalizedAgentEvent[] = [];
   const type = (asString(record.type) ?? "").toLowerCase();
@@ -597,8 +662,19 @@ function normalizeClaudeStyleEvent(
 
   if (type === "assistant" && isRecord(record.message)) {
     const msg = record.message;
+    const msgId = asString(msg.id);
     const msgUsage = extractUsage(msg);
-    if (msgUsage) events.push({ type: "usage", usage: msgUsage });
+    // Claude Code stream-json emits multiple `assistant` frames per API step (thinking/text/tool_use)
+    // sharing the same `message.id` & identical `message.usage`. Deduplicate by `msg.id` to avoid
+    // 2x-4x inflated token & step counts.
+    if (msgUsage) {
+      if (!msgId || !options.seenMessageIds || !options.seenMessageIds.has(msgId)) {
+        if (msgId && options.seenMessageIds) {
+          options.seenMessageIds.add(msgId);
+        }
+        events.push({ type: "usage", usage: msgUsage });
+      }
+    }
 
     const blocks = Array.isArray(msg.content) ? msg.content : [];
     for (const block of blocks) {
@@ -814,9 +890,13 @@ function normalizeOpenCodeEvent(record: JsonRecord): NormalizedAgentEvent[] {
   return events;
 }
 
-function normalizeParsedRecord(agentId: AgentId, parsed: JsonRecord): NormalizedAgentEvent[] {
+function normalizeParsedRecord(
+  agentId: AgentId,
+  parsed: JsonRecord,
+  codexState?: CodexStreamState,
+): NormalizedAgentEvent[] {
   if (agentId === "codex") {
-    const codexEvents = normalizeCodexEvent(parsed);
+    const codexEvents = normalizeCodexEvent(parsed, codexState);
     if (codexEvents.length > 0) {
       return codexEvents;
     }
@@ -824,6 +904,7 @@ function normalizeParsedRecord(agentId: AgentId, parsed: JsonRecord): Normalized
   if (agentId === "claude-code" || agentId === "qoder") {
     const claudeEvents = normalizeClaudeStyleEvent(parsed, {
       skipAssistantTextBlocks: agentId === "claude-code",
+      seenMessageIds: codexState?.seenClaudeMessageIds,
     });
     if (claudeEvents.length > 0) {
       return claudeEvents;
@@ -838,7 +919,11 @@ function normalizeParsedRecord(agentId: AgentId, parsed: JsonRecord): Normalized
   return normalizeGenericJsonEvent(parsed);
 }
 
-export function normalizeAgentPayload(agentId: AgentId, payload: string): NormalizedAgentEvent[] {
+export function normalizeAgentPayload(
+  agentId: AgentId,
+  payload: string,
+  codexState?: CodexStreamState,
+): NormalizedAgentEvent[] {
   const trimmed = payload.trim();
   if (!trimmed) return [];
 
@@ -857,7 +942,7 @@ export function normalizeAgentPayload(agentId: AgentId, payload: string): Normal
     return [];
   }
 
-  return normalizeParsedRecord(agentId, parsed);
+  return normalizeParsedRecord(agentId, parsed, codexState);
 }
 
 export function normalizeAgentLine(agentId: AgentId, line: string): NormalizedAgentEvent[] {

@@ -46,6 +46,23 @@ describe("AgentStdoutParser", () => {
       { type: "text_replace", text: "你好！" },
     ]);
   });
+
+  it("accumulates multiple distinct Codex agent_message items across tool calls without overwriting earlier blocks", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("codex", (events) => received.push(...events));
+    parser.push('{"type":"item.updated","item":{"id":"msg_1","type":"agent_message","text":"先扫描目录"}}\n');
+    parser.push('{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"先扫描目录结构。"}}\n');
+    parser.push('{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","command":"ls","aggregated_output":"pay.ts","exit_code":0}}\n');
+    parser.push('{"type":"item.completed","item":{"id":"msg_2","type":"agent_message","text":"支付模块核心逻辑位于 pay.ts。"}}\n');
+    parser.flush();
+
+    const textReplaces = received.filter((e) => e.type === "text_replace");
+    expect(textReplaces).toEqual([
+      { type: "text_replace", text: "先扫描目录" },
+      { type: "text_replace", text: "先扫描目录结构。" },
+      { type: "text_replace", text: "先扫描目录结构。\n\n支付模块核心逻辑位于 pay.ts。" },
+    ]);
+  });
 });
 
 describe("normalizeAgentLine", () => {
@@ -149,6 +166,24 @@ describe("normalizeAgentLine", () => {
       },
     });
     expect(received).toContainEqual({ type: "text_replace", text: "Hi done" });
+  });
+
+  it("deduplicates Claude Code assistant message.usage across multi-block frames sharing the same message.id", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("claude-code", (events) => received.push(...events));
+    parser.push(
+      '{"type":"assistant","message":{"id":"msg_same_1","usage":{"input_tokens":50,"cache_read_input_tokens":40000,"output_tokens":120},"content":[{"type":"thinking","thinking":"plan"}]}}\n',
+    );
+    parser.push(
+      '{"type":"assistant","message":{"id":"msg_same_1","usage":{"input_tokens":50,"cache_read_input_tokens":40000,"output_tokens":120},"content":[{"type":"tool_use","id":"tu_9","name":"Read","input":{"file_path":"a.ts"}}]}}\n',
+    );
+    parser.push(
+      '{"type":"assistant","message":{"id":"msg_next_2","usage":{"input_tokens":30,"cache_read_input_tokens":41000,"output_tokens":80},"content":[{"type":"text","text":"done"}]}}\n',
+    );
+    parser.flush();
+
+    const usages = received.filter((e) => e.type === "usage");
+    expect(usages).toHaveLength(2);
   });
 
   it("parses OpenCode JSONLines text, reasoning, tool_use, and step_finish token usage", () => {

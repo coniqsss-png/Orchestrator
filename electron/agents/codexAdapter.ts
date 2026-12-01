@@ -39,9 +39,10 @@ const FALLBACK_CODEX_MODELS: ModelOption[] = [
 
 function discoverCodexModels(config: AgentConfig): ModelOption[] {
   const codexHome = config.envVars.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+  // Prefer `models_cache.json` (active ChatGPT CLI account login) over legacy desktop caches
   const cacheCandidates = [
-    path.join(codexHome, "models_cache.codex_work_desktop.json"),
     path.join(codexHome, "models_cache.json"),
+    path.join(codexHome, "models_cache.codex_work_desktop.json"),
   ];
 
   for (const cachePath of cacheCandidates) {
@@ -78,8 +79,8 @@ function discoverCodexModels(config: AgentConfig): ModelOption[] {
           item.default_reasoning_level &&
           supportedEfforts.includes(item.default_reasoning_level as ReasoningEffort)
             ? (item.default_reasoning_level as ReasoningEffort)
-            : supportedEfforts.includes("high")
-              ? "high"
+            : supportedEfforts.includes("medium")
+              ? "medium"
               : supportedEfforts[0];
 
         options.push({
@@ -95,6 +96,7 @@ function discoverCodexModels(config: AgentConfig): ModelOption[] {
           supportsImage: Array.isArray(item.input_modalities)
             ? item.input_modalities.includes("image")
             : true,
+          badge: "ChatGPT",
         });
 
         if (options.length >= 8) break;
@@ -146,6 +148,7 @@ export function buildCodexArgs(input: {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   sessionId?: string;
+  disableDeepseekMcpBridge?: boolean;
   extraArgs?: string;
 }): string[] {
   const isResume = Boolean(input.sessionId?.trim());
@@ -155,15 +158,31 @@ export function buildCodexArgs(input: {
 
   if (!isResume) {
     args.push("--cd", input.cwd);
-    if (input.permissionMode === "full-auto") {
+    if (input.permissionMode === "full-auto" || input.permissionMode === "edit") {
       args.push("--dangerously-bypass-approvals-and-sandbox");
-    } else if (input.permissionMode === "edit") {
+    } else if (input.permissionMode === "default") {
       args.push("--sandbox", "workspace-write");
     } else if (input.permissionMode === "plan") {
       args.push("--sandbox", "read-only");
     }
-  } else if (input.permissionMode === "full-auto") {
+  } else if (input.permissionMode === "full-auto" || input.permissionMode === "edit") {
     args.push("--dangerously-bypass-approvals-and-sandbox");
+  } else if (input.permissionMode === "default") {
+    args.push("-c", 'sandbox_mode="workspace-write"');
+  } else if (input.permissionMode === "plan") {
+    args.push("-c", 'sandbox_mode="read-only"');
+  }
+
+  const extraTokens = input.extraArgs?.trim() ? splitExtraArgs(input.extraArgs) : [];
+  const hasCustomProviderOverride = extraTokens.some((tok) => tok.includes("model_provider"));
+  if (!hasCustomProviderOverride) {
+    // Route through the built-in OpenAI / ChatGPT OAuth provider (`codex login` GPT account quota)
+    // even if `~/.codex/config.toml` specifies a custom third-party `model_provider`.
+    args.push("-c", 'model_provider="openai"');
+  }
+
+  if (input.disableDeepseekMcpBridge) {
+    args.push("-c", "mcp_servers.deepseek.enabled=false");
   }
 
   if (input.model?.trim()) {
@@ -180,8 +199,8 @@ export function buildCodexArgs(input: {
     }
   }
 
-  if (input.extraArgs?.trim()) {
-    args.push(...splitExtraArgs(input.extraArgs));
+  if (extraTokens.length > 0) {
+    args.push(...extraTokens);
   }
 
   if (isResume && input.sessionId) {
@@ -243,14 +262,51 @@ export class CodexAdapter implements AgentAdapter {
     if (!binary) {
       throw new Error("未找到 codex 可执行文件，请先安装 Codex CLI 或在设置中填写二进制路径。");
     }
+
+    const discovered = discoverCodexModels(input.config);
+    const manualModel = input.config.model.trim();
+    const requestedModel = input.model?.trim() || "";
+    const matchedDiscovered =
+      discovered.find((m) => m.id === requestedModel || m.name === requestedModel) ??
+      (manualModel
+        ? discovered.find((m) => m.id === manualModel || m.name === manualModel)
+        : undefined);
+
+    // Ensure stale model slugs from old caches or `config.toml` fall back to an active ChatGPT model
+    const resolvedModel =
+      matchedDiscovered?.id ||
+      manualModel ||
+      discovered.find((m) => m.id.trim().length > 0)?.id ||
+      requestedModel;
+
+    const activeOption =
+      discovered.find((m) => m.id === resolvedModel) ?? matchedDiscovered ?? discovered[0];
+    const requestedEffort = input.reasoningEffort ?? input.config.defaultEffort;
+    const resolvedEffort: ReasoningEffort =
+      requestedEffort && ALLOWED_CODEX_EFFORTS.has(requestedEffort)
+        ? requestedEffort
+        : activeOption?.defaultEffort ?? "medium";
+
+    const codexHome = input.config.envVars.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+    let hasDeepseekMcpBridge = false;
+    try {
+      const tomlPath = path.join(codexHome, "config.toml");
+      if (fs.existsSync(tomlPath)) {
+        hasDeepseekMcpBridge = fs.readFileSync(tomlPath, "utf8").includes("[mcp_servers.deepseek]");
+      }
+    } catch {
+      // ignore unreadable config.toml
+    }
+
     const args = buildCodexArgs({
       cwd: input.cwd,
       prompt: input.prompt,
       attachments: input.attachments,
       permissionMode: input.permissionMode,
-      model: input.model || input.config.model,
-      reasoningEffort: input.reasoningEffort ?? input.config.defaultEffort,
+      model: resolvedModel,
+      reasoningEffort: resolvedEffort,
       sessionId: input.sessionId,
+      disableDeepseekMcpBridge: hasDeepseekMcpBridge,
       extraArgs: input.config.extraArgs,
     });
     return {

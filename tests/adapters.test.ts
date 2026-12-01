@@ -37,15 +37,16 @@ const SAMPLE_IMAGE = {
 };
 
 describe("CLI argument builders", () => {
-  it("builds Codex new-turn and resume arguments including reasoning effort and images", () => {
+  it("builds Codex new-turn and resume arguments pinned to ChatGPT provider, effort, and images", () => {
     expect(
       buildCodexArgs({
         cwd: "/tmp/repo",
         prompt: "fix tests",
         attachments: [SAMPLE_IMAGE],
         permissionMode: "edit",
-        model: "gpt-6.1-sol",
+        model: "gpt-6-luna",
         reasoningEffort: "xhigh",
+        disableDeepseekMcpBridge: true,
       }),
     ).toEqual([
       "exec",
@@ -53,10 +54,13 @@ describe("CLI argument builders", () => {
       "--skip-git-repo-check",
       "--cd",
       "/tmp/repo",
-      "--sandbox",
-      "workspace-write",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "-c",
+      'model_provider="openai"',
+      "-c",
+      "mcp_servers.deepseek.enabled=false",
       "--model",
-      "gpt-6.1-sol",
+      "gpt-6-luna",
       "-c",
       'model_reasoning_effort="xhigh"',
       "-i",
@@ -80,12 +84,24 @@ describe("CLI argument builders", () => {
       "--skip-git-repo-check",
       "--dangerously-bypass-approvals-and-sandbox",
       "-c",
+      'model_provider="openai"',
+      "-c",
       'model_reasoning_effort="high"',
       "-i",
       "/tmp/orchestrator-att/shot.png",
       "thr_abc",
       "continue",
     ]);
+
+    // Resuming in plan mode preserves read-only sandbox_mode so prompt prefix cache stays warm
+    expect(
+      buildCodexArgs({
+        cwd: "/tmp/repo",
+        prompt: "inspect only",
+        permissionMode: "plan",
+        sessionId: "thr_plan",
+      }),
+    ).toContain('sandbox_mode="read-only"');
   });
 
   it("builds DeepSeek Harness headless JSON arguments, patch, effort, and image --add-dir", () => {
@@ -351,7 +367,6 @@ describe("CLI argument builders", () => {
     expect(devinArgs).toEqual([
       "--permission-mode",
       "dangerous",
-      "--sandbox",
       "--respect-workspace-trust",
       "false",
       "--verbosity",

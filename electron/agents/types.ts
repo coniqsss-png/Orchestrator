@@ -223,11 +223,12 @@ export async function spawnStreamingCli(
   input: Pick<AgentRunInput, "cwd" | "signal" | "emit">,
 ): Promise<AgentRunResult> {
   return new Promise<AgentRunResult>((resolve) => {
+    const hasStdin = spec.stdinText !== undefined;
     const child = spawn(spec.command, spec.args, {
       cwd: input.cwd,
       env: spec.env,
       shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
     let aborted = false;
@@ -302,11 +303,11 @@ export async function spawnStreamingCli(
       input.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdoutParser.push(chunk.toString("utf8"));
     });
 
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderrBuffer.push(chunk.toString("utf8"));
     });
 
@@ -322,9 +323,9 @@ export async function spawnStreamingCli(
       finish(code);
     });
 
-    if (spec.stdinText !== undefined) {
+    if (spec.stdinText !== undefined && child.stdin) {
       child.stdin.write(spec.stdinText);
+      child.stdin.end();
     }
-    child.stdin.end();
   });
 }

@@ -1,7 +1,29 @@
-import { useState, type ReactNode } from "react";
-import { Check, Copy, CornerDownRight } from "lucide-react";
+import { useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { Check, Copy, CornerDownRight, ExternalLink, FileCode2, Folder } from "lucide-react";
+import {
+  extractHintPathsFromMarkdown,
+  formatFileLinkLabel,
+  parseInlineCodeFilePath,
+  parseMarkdownLinkTarget,
+  splitPathAndLine,
+} from "../../shared/fileLinks";
 import { parseReasoningEffortToken, REASONING_EFFORT_LABELS } from "../../shared/types";
 import { copyToClipboard } from "../lib/utils";
+
+export interface FileLinkClickPayload {
+  path: string;
+  label?: string;
+  line?: number;
+  endLine?: number;
+  hintPaths?: string[];
+  openExternal?: boolean;
+}
+
+interface InlineRenderContext {
+  cwd?: string;
+  hintPaths?: string[];
+  onOpenFile?: (payload: FileLinkClickPayload) => void;
+}
 
 interface FenceBlock {
   type: "code" | "text";
@@ -48,13 +70,89 @@ function splitMarkdownBlocks(source: string): FenceBlock[] {
   return blocks;
 }
 
+function formatLineBadge(line?: number, endLine?: number): string | null {
+  if (!line) return null;
+  if (endLine && endLine > line) return `L${line}-${endLine}`;
+  return `:${line}`;
+}
+
+function FileLinkChip({
+  label,
+  targetPath,
+  line,
+  endLine,
+  isDirectory,
+  ctx,
+}: {
+  label: string;
+  targetPath: string;
+  line?: number;
+  endLine?: number;
+  isDirectory: boolean;
+  ctx?: InlineRenderContext;
+}) {
+  const displayLabel = formatFileLinkLabel(label, targetPath, ctx?.cwd);
+  const lineBadge = formatLineBadge(line, endLine);
+  const lineLabelAlreadyIncluded =
+    Boolean(lineBadge) &&
+    (displayLabel.endsWith(`:${line}`) ||
+      displayLabel.includes(`#L${line}`) ||
+      (endLine !== undefined && displayLabel.includes(`L${line}-L${endLine}`)));
+
+  const tooltip = `${targetPath}${lineBadge ? ` (${lineBadge})` : ""}\n点击预览 · ⌘+点击在编辑器中打开`;
+
+  const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const openExternal = event.metaKey || event.ctrlKey;
+    if (ctx?.onOpenFile) {
+      ctx.onOpenFile({
+        path: targetPath,
+        label: displayLabel,
+        line,
+        endLine,
+        hintPaths: ctx.hintPaths,
+        openExternal,
+      });
+      return;
+    }
+    void window.orchestrator?.openLocalPath({
+      targetPath,
+      cwd: ctx?.cwd,
+      hintPaths: ctx?.hintPaths,
+      line,
+      endLine,
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      title={tooltip}
+      className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md bg-brand-50/80 px-1.5 py-[1px] align-baseline font-mono text-[12.5px] leading-[1.45] font-semibold text-brand-700 ring-1 ring-brand-200/75 transition ring-inset hover:bg-brand-100/85 hover:text-brand-800 hover:ring-brand-300 active:scale-[0.99]"
+    >
+      {isDirectory ? (
+        <Folder className="h-3 w-3 shrink-0 text-brand-500" />
+      ) : (
+        <FileCode2 className="h-3 w-3 shrink-0 text-brand-500" />
+      )}
+      <span className="truncate">{displayLabel}</span>
+      {lineBadge && !lineLabelAlreadyIncluded && (
+        <span className="shrink-0 font-normal text-brand-500/90 tabular-nums">{lineBadge}</span>
+      )}
+    </button>
+  );
+}
+
 const MENTION_OR_FILE_PATTERN =
-  /(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60}(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?|#[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10})/gi;
+  /(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60}(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?|#[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?)/gi;
 
 export function renderTextWithMentions(
   text: string,
   keyPrefix: string,
   variant: "inline" | "handoff" | "user" = "inline",
+  ctx?: InlineRenderContext,
 ): ReactNode[] {
   const parts = text.split(MENTION_OR_FILE_PATTERN);
   return parts.map((part, idx) => {
@@ -63,10 +161,24 @@ export function renderTextWithMentions(
       if (/[A-Za-z0-9._%+-]$/.test(prev)) {
         return <span key={`${keyPrefix}-${idx}`}>{part}</span>;
       }
+      const { cleanPath, line, endLine } = splitPathAndLine(part.slice(1));
+      if (ctx?.onOpenFile || variant !== "user") {
+        return (
+          <FileLinkChip
+            key={`${keyPrefix}-${idx}`}
+            label={part}
+            targetPath={cleanPath}
+            line={line}
+            endLine={endLine}
+            isDirectory={false}
+            ctx={ctx}
+          />
+        );
+      }
       return (
         <span
           key={`${keyPrefix}-${idx}`}
-          className="mx-0.5 inline-flex items-center rounded-md bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-zinc-700 ring-1 ring-zinc-200/80 ring-inset"
+          className="mx-0.5 inline-flex items-center rounded-md bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-semibold text-zinc-800 ring-1 ring-zinc-200/80 ring-inset"
         >
           {part}
         </span>
@@ -79,9 +191,10 @@ export function renderTextWithMentions(
         return <span key={`${keyPrefix}-${idx}`}>{part}</span>;
       }
 
-      const effortMatch = /^(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60})[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max)$/i.exec(
-        part,
-      );
+      const effortMatch =
+        /^(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60})[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max)$/i.exec(
+          part,
+        );
       const handleText = effortMatch ? effortMatch[1] : part;
       const effort = effortMatch ? parseReasoningEffortToken(effortMatch[2]) : undefined;
 
@@ -112,67 +225,127 @@ export function renderTextWithMentions(
   });
 }
 
+/**
+ * Matches markdown links (http/https/mailto, file://, absolute /Users/..., ~/..., ./..., relative paths),
+ * inline code spans, bold (`**...**`), strikethrough (`~~...~~`), and italic (`*...*`).
+ */
 const INLINE_TOKEN_PATTERN =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|(?<!\*)\*(?!\s)[^*\n]+(?<!\s)\*(?!\*))/g;
+  /(\[[^\]\n]+\]\((?:<[^>\n]+>|(?:file:\/\/|\/|~\/|\.\.?\/)[^)\n]+|(?:https?:\/\/|mailto:)[^)\s\n]+|[^)\s\n]+(?:\s+["'][^"'\n]*["'])?)\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*(?!\s)[^*\n]+(?<!\s)\*(?!\*))/g;
 
-function renderInline(text: string, mentionVariant: "inline" | "handoff" = "inline"): ReactNode[] {
+const MARKDOWN_LINK_EXTRACT_RE = /^\[([^\]\n]+)\]\(([^)\n]+)\)$/;
+
+function renderInline(
+  text: string,
+  mentionVariant: "inline" | "handoff" = "inline",
+  ctx?: InlineRenderContext,
+  depth = 0,
+): ReactNode[] {
+  if (depth > 3) {
+    return [<span key="max-depth">{text}</span>];
+  }
   const tokens = text.split(INLINE_TOKEN_PATTERN);
   return tokens.map((token, idx) => {
     if (!token) return null;
 
+    // 1. Markdown links: external URLs OR local file/directory links
+    if (token.startsWith("[") && token.includes("](") && token.endsWith(")")) {
+      const linkMatch = MARKDOWN_LINK_EXTRACT_RE.exec(token);
+      if (linkMatch) {
+        const parsed = parseMarkdownLinkTarget(linkMatch[2]);
+        if (parsed?.kind === "external") {
+          const cleanLabel = linkMatch[1].replace(/^`([^`]+)`$/, "$1");
+          return (
+            <a
+              key={idx}
+              href={parsed.url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(event) => {
+                if (window.orchestrator) {
+                  event.preventDefault();
+                  void window.orchestrator.openExternalUrl(parsed.url);
+                }
+              }}
+              className="inline-flex items-baseline gap-0.5 font-semibold text-brand-700 underline decoration-brand-300/80 underline-offset-3 transition hover:text-brand-800 hover:decoration-brand-600"
+            >
+              <span>{cleanLabel}</span>
+              <ExternalLink className="inline h-3 w-3 shrink-0 self-center opacity-70" />
+            </a>
+          );
+        }
+        if (parsed?.kind === "file") {
+          return (
+            <FileLinkChip
+              key={idx}
+              label={linkMatch[1]}
+              targetPath={parsed.target.path}
+              line={parsed.target.line}
+              endLine={parsed.target.endLine}
+              isDirectory={parsed.target.isDirectoryHint}
+              ctx={ctx}
+            />
+          );
+        }
+      }
+    }
+
+    // 2. Inline code: clickable bold file/folder chip when path-like, otherwise bold technical pill
     if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      const rawCode = token.slice(1, -1);
+      const fileCandidate = parseInlineCodeFilePath(rawCode);
+      if (fileCandidate) {
+        return (
+          <FileLinkChip
+            key={idx}
+            label={rawCode}
+            targetPath={fileCandidate.path}
+            line={fileCandidate.line}
+            endLine={fileCandidate.endLine}
+            isDirectory={fileCandidate.isDirectoryHint}
+            ctx={ctx}
+          />
+        );
+      }
       return (
         <code
           key={idx}
-          className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[12.5px] text-zinc-800 ring-1 ring-zinc-200/60 ring-inset"
+          className="mx-0.5 rounded-md bg-zinc-100/95 px-1.5 py-[1px] font-mono text-[12.5px] font-semibold text-zinc-900 ring-1 ring-zinc-200/80 ring-inset"
         >
-          {token.slice(1, -1)}
+          {rawCode}
         </code>
       );
     }
 
+    // 3. Bold key information (supports nested inline code & clickable file links)
     if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
       return (
-        <strong key={idx} className="font-semibold text-zinc-950">
-          {renderTextWithMentions(token.slice(2, -2), `b-${idx}`, mentionVariant)}
+        <strong key={idx} className="font-bold text-zinc-950">
+          {renderInline(token.slice(2, -2), mentionVariant, ctx, depth + 1)}
         </strong>
       );
     }
 
+    // 4. Strikethrough
     if (token.startsWith("~~") && token.endsWith("~~") && token.length > 4) {
       return (
         <del key={idx} className="text-zinc-400 line-through">
-          {renderTextWithMentions(token.slice(2, -2), `s-${idx}`, mentionVariant)}
+          {renderInline(token.slice(2, -2), mentionVariant, ctx, depth + 1)}
         </del>
       );
     }
 
-    if (token.startsWith("[") && token.includes("](") && token.endsWith(")")) {
-      const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
-      if (linkMatch) {
-        return (
-          <a
-            key={idx}
-            href={linkMatch[2]}
-            target="_blank"
-            rel="noreferrer"
-            className="font-medium text-brand-600 underline decoration-brand-200 underline-offset-3 transition hover:text-brand-700 hover:decoration-brand-500"
-          >
-            {linkMatch[1]}
-          </a>
-        );
-      }
-    }
-
+    // 5. Italic
     if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
       return (
         <em key={idx} className="italic text-zinc-700">
-          {renderTextWithMentions(token.slice(1, -1), `i-${idx}`, mentionVariant)}
+          {renderInline(token.slice(1, -1), mentionVariant, ctx, depth + 1)}
         </em>
       );
     }
 
-    return <span key={idx}>{renderTextWithMentions(token, `t-${idx}`, mentionVariant)}</span>;
+    return (
+      <span key={idx}>{renderTextWithMentions(token, `t-${idx}`, mentionVariant, ctx)}</span>
+    );
   });
 }
 
@@ -249,7 +422,11 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
   );
 }
 
-function renderTextSection(content: string, sectionKey: number): ReactNode[] {
+function renderTextSection(
+  content: string,
+  sectionKey: number,
+  ctx?: InlineRenderContext,
+): ReactNode[] {
   const lines = content.split(/\r?\n/);
   const elements: ReactNode[] = [];
 
@@ -295,9 +472,9 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
                 {headers.map((header, cellIdx) => (
                   <th
                     key={cellIdx}
-                    className={`px-3.5 py-2 text-[12.5px] font-semibold text-zinc-700 ${alignClass(cellIdx)}`}
+                    className={`px-3.5 py-2 text-[12.5px] font-bold text-zinc-900 ${alignClass(cellIdx)}`}
                   >
-                    {renderInline(header)}
+                    {renderInline(header, "inline", ctx)}
                   </th>
                 ))}
               </tr>
@@ -310,7 +487,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
                       key={cellIdx}
                       className={`px-3.5 py-2 text-zinc-700 ${alignClass(cellIdx)}`}
                     >
-                      {renderInline(row[cellIdx] ?? "")}
+                      {renderInline(row[cellIdx] ?? "", "inline", ctx)}
                     </td>
                   ))}
                 </tr>
@@ -334,9 +511,9 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h5
           key={`${sectionKey}-h4-${i}`}
-          className="pt-2 text-[14.5px] font-semibold tracking-[-0.012em] text-zinc-900"
+          className="pt-2 text-[14.5px] font-bold tracking-[-0.012em] text-zinc-950"
         >
-          {renderInline(trimmed.slice(5))}
+          {renderInline(trimmed.slice(5), "inline", ctx)}
         </h5>,
       );
       continue;
@@ -345,9 +522,9 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h4
           key={`${sectionKey}-h3-${i}`}
-          className="pt-2.5 text-[15.5px] font-semibold tracking-[-0.015em] text-zinc-900"
+          className="pt-2.5 text-[15.5px] font-bold tracking-[-0.015em] text-zinc-950"
         >
-          {renderInline(trimmed.slice(4))}
+          {renderInline(trimmed.slice(4), "inline", ctx)}
         </h4>,
       );
       continue;
@@ -356,9 +533,9 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h3
           key={`${sectionKey}-h2-${i}`}
-          className="pt-3 text-[17px] font-semibold tracking-[-0.018em] text-zinc-950"
+          className="pt-3 text-[17px] font-bold tracking-[-0.018em] text-zinc-950"
         >
-          {renderInline(trimmed.slice(3))}
+          {renderInline(trimmed.slice(3), "inline", ctx)}
         </h3>,
       );
       continue;
@@ -367,9 +544,9 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
       elements.push(
         <h2
           key={`${sectionKey}-h1-${i}`}
-          className="pt-3 text-[19px] font-semibold tracking-[-0.02em] text-zinc-950"
+          className="pt-3 text-[19px] font-bold tracking-[-0.02em] text-zinc-950"
         >
-          {renderInline(trimmed.slice(2))}
+          {renderInline(trimmed.slice(2), "inline", ctx)}
         </h2>,
       );
       continue;
@@ -381,7 +558,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
           key={`${sectionKey}-bq-${i}`}
           className="rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-1.5 pr-3 pl-3.5 text-zinc-600"
         >
-          {renderInline(trimmed.slice(2))}
+          {renderInline(trimmed.slice(2), "inline", ctx)}
         </blockquote>,
       );
       continue;
@@ -408,7 +585,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
             <Check className="h-2.5 w-2.5 stroke-[2.75]" />
           </span>
           <span className={`flex-1 break-words ${checked ? "text-zinc-500" : "text-zinc-800"}`}>
-            {renderInline(taskMatch[3])}
+            {renderInline(taskMatch[3], "inline", ctx)}
           </span>
         </div>,
       );
@@ -430,7 +607,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
               indentLevel === 0 ? "h-1.5 w-1.5 bg-zinc-300" : "h-1 w-1 border border-zinc-400"
             }`}
           />
-          <span className="flex-1 break-words">{renderInline(ulMatch[2])}</span>
+          <span className="flex-1 break-words">{renderInline(ulMatch[2], "inline", ctx)}</span>
         </div>,
       );
       continue;
@@ -449,7 +626,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
           <span className="mt-0.5 shrink-0 font-mono text-[12px] font-medium text-zinc-400 tabular-nums">
             {olMatch[2]}
           </span>
-          <span className="flex-1 break-words">{renderInline(olMatch[3])}</span>
+          <span className="flex-1 break-words">{renderInline(olMatch[3], "inline", ctx)}</span>
         </div>,
       );
       continue;
@@ -465,8 +642,8 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
             <CornerDownRight className="h-3.5 w-3.5 text-brand-500" />
             <span>交接指令</span>
           </div>
-          <div className="px-4 py-3 text-[14px] font-medium leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
-            {renderInline(trimmed, "handoff")}
+          <div className="px-4 py-3 text-[14px] leading-[1.68] font-medium whitespace-pre-wrap break-words text-zinc-900">
+            {renderInline(trimmed, "handoff", ctx)}
           </div>
         </div>,
       );
@@ -475,7 +652,7 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
 
     elements.push(
       <p key={`${sectionKey}-p-${i}`} className="whitespace-pre-wrap break-words">
-        {renderInline(line)}
+        {renderInline(line, "inline", ctx)}
       </p>,
     );
   }
@@ -483,8 +660,21 @@ function renderTextSection(content: string, sectionKey: number): ReactNode[] {
   return elements;
 }
 
-export function MarkdownBlock({ content }: { content: string }) {
-  const blocks = splitMarkdownBlocks(content);
+export function MarkdownBlock({
+  content,
+  cwd,
+  onOpenFile,
+}: {
+  content: string;
+  cwd?: string;
+  onOpenFile?: (payload: FileLinkClickPayload) => void;
+}) {
+  const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
+  const hintPaths = useMemo(() => extractHintPathsFromMarkdown(content), [content]);
+  const ctx = useMemo<InlineRenderContext>(
+    () => ({ cwd, hintPaths, onOpenFile }),
+    [cwd, hintPaths, onOpenFile],
+  );
 
   return (
     <div className="claude-prose space-y-2.5 text-[15px] leading-[1.78] text-zinc-800">
@@ -494,7 +684,7 @@ export function MarkdownBlock({ content }: { content: string }) {
         }
         return (
           <div key={index} className="space-y-1.5">
-            {renderTextSection(block.content, index)}
+            {renderTextSection(block.content, index, ctx)}
           </div>
         );
       })}

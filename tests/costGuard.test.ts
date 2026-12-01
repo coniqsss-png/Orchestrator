@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildModelCompactionPrompt } from "../electron/agents/groupProtocol";
 import { AgentStdoutParser } from "../electron/agents/ndjson";
+import { resolveEffectiveProjectRules } from "../electron/agents/registry";
 import type { NormalizedAgentEvent } from "../electron/agents/types";
 import { LocalStore } from "../electron/store/LocalStore";
 import type { Turn } from "../shared/types";
@@ -71,6 +73,29 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(zcodeCache).not.toBeNull();
     expect(zcodeCache!.totalPromptTokens).toBe(5_653_196);
     expect(zcodeCache!.hitRate).toBeCloseTo(0.9896, 3);
+    // ZCode & Codex emit turn-cumulative totals: context window footprint must strip repeated cache reads
+    expect(computeContextWindowTokens(zcodeUsage, "zcode", 200_000)).toBeLessThanOrEqual(110_000);
+
+    // Real Codex GPT-6-Luna turn (682K cumulative across internal rounds on a 272K window model)
+    const codexCumulativeTurn = {
+      inputTokens: 678_485,
+      outputTokens: 3_544,
+      totalTokens: 682_029,
+      cacheReadTokens: 549_248,
+      apiCalls: 1,
+    };
+    const codexCtx = computeContextWindowTokens(codexCumulativeTurn, "codex", 272_000);
+    expect(codexCtx).toBeLessThanOrEqual(160_000);
+    expect(codexCtx).toBeGreaterThan(100_000);
+
+    // Normal 1-step Codex turn (20.6K) keeps exact step total
+    expect(
+      computeContextWindowTokens(
+        { inputTokens: 20_004, outputTokens: 629, totalTokens: 20_633, cacheReadTokens: 7_808 },
+        "codex",
+        272_000,
+      ),
+    ).toBe(20_633);
     expect(computeStepTotalTokens({ inputTokens: 1000, outputTokens: 200, cacheReadTokens: 800 }, "zcode")).toBe(
       1200,
     );
@@ -120,6 +145,24 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(summary.totalCumulativeTokens).toBe(1_566_500 + 5_673_990);
     expect(summary.totalApiCalls).toBe(28);
     expect(summary.overallCacheHitRate).toBeGreaterThan(0.98);
+    expect(summary.totalEffectiveBillableTokens).toBeLessThan(1_000_000);
+    expect(summary.cacheSavingsPercent).toBeGreaterThanOrEqual(85);
+  });
+
+  it("avoids duplicating native AGENTS.md / CLAUDE.md files into <project_rules>", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-rules-"));
+    tempDirs.push(dir);
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "# Team Rules\nAlways test.", "utf8");
+
+    // Codex & DeepSeek natively load AGENTS.md -> skip duplicate injection
+    expect(resolveEffectiveProjectRules(dir, undefined, "codex")).toBe("");
+    expect(resolveEffectiveProjectRules(dir, undefined, "deepseek-harness")).toBe("");
+    // Claude Code doesn't natively read AGENTS.md -> still receives it
+    expect(resolveEffectiveProjectRules(dir, undefined, "claude-code")).toContain("Team Rules");
+    // Explicit custom Orchestrator rules not matching AGENTS.md are injected for all agents
+    expect(resolveEffectiveProjectRules(dir, "Custom UI spec", "codex")).toBe("Custom UI spec");
+    // Synced identical copy of AGENTS.md in workspaceRules is deduplicated for native agents
+    expect(resolveEffectiveProjectRules(dir, "# Team Rules\nAlways test.", "codex")).toBe("");
   });
 
   it("emits authoritative cumulative usage on Claude Code result events without losing num_turns", () => {
@@ -159,14 +202,15 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     const store = new LocalStore(storePath);
     const initialPrefs = store.getData().preferences;
     expect(initialPrefs.costGuardEnabled).toBe(true);
-    expect(initialPrefs.costGuardVersion).toBe(2);
+    expect(initialPrefs.costGuardVersion).toBe(4);
     expect(initialPrefs.maxStepsPerTurn).toBe(100);
     expect(initialPrefs.maxCumulativeTokensPerTurn).toBe(3_000_000);
     expect(initialPrefs.maxTurnDurationMinutes).toBe(20);
-    expect(initialPrefs.autoCompactThresholdTokens).toBe(100_000);
-    expect(initialPrefs.staleCacheMinutes).toBe(8);
+    expect(initialPrefs.autoCompactWindowPercent).toBe(85);
+    expect(initialPrefs.autoCompactThresholdTokens).toBe(0);
+    expect(initialPrefs.staleCacheMinutes).toBe(0);
 
-    // Verify automatic v1 -> v2 migration of overly aggressive defaults
+    // Verify automatic v1/v2 -> v4 migration of overly aggressive defaults
     const legacyPath = path.join(dir, "legacy-v1.json");
     fs.writeFileSync(
       legacyPath,
@@ -187,12 +231,19 @@ describe("Cost Guard usage telemetry & context compaction", () => {
       "utf8",
     );
     const migrated = new LocalStore(legacyPath).getData().preferences;
-    expect(migrated.costGuardVersion).toBe(2);
+    expect(migrated.costGuardVersion).toBe(4);
     expect(migrated.maxStepsPerTurn).toBe(100);
     expect(migrated.maxCumulativeTokensPerTurn).toBe(3_000_000);
     expect(migrated.maxTurnDurationMinutes).toBe(20);
+    expect(migrated.autoCompactWindowPercent).toBe(85);
+    expect(migrated.autoCompactThresholdTokens).toBe(0);
+    expect(migrated.staleCacheMinutes).toBe(0);
 
-    store.updatePreferences({ maxStepsPerTurn: 20, autoCompactThresholdTokens: 80_000 });
+    const compactionPrompt = buildModelCompactionPrompt("重点保留支付回调签名校验逻辑");
+    expect(compactionPrompt).toContain("不要调用任何工具");
+    expect(compactionPrompt).toContain("重点保留支付回调签名校验逻辑");
+
+    store.updatePreferences({ maxStepsPerTurn: 20, autoCompactWindowPercent: 92 });
     const ws = store.addWorkspace(dir);
     const thread = store.createThread(ws.id, "deepseek-harness");
     const key = "deepseek-harness::workbuddy::deepseek-v4.1-flash";
@@ -205,17 +256,26 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(loaded.memberContextTokens?.[key]).toBe(145_000);
     expect(loaded.memberLastActiveAt?.[key]).toBeTruthy();
 
-    // Compact session clears native session ID and marks pending compaction digest
-    store.compactThreadSession(thread.id, "deepseek-harness", key);
+    // Compact session clears native session ID and stores precomputed model summary
+    store.compactThreadSession(
+      thread.id,
+      "deepseek-harness",
+      key,
+      "### 1. 用户目标\n已完成支付回调签名校验重构。",
+    );
     loaded = store.getThread(thread.id)!;
     expect(loaded.memberSessionIds?.[key]).toBeUndefined();
     expect(loaded.memberContextTokens?.[key]).toBeUndefined();
     expect(loaded.memberPendingCompaction?.[key]).toBe(true);
+    expect(loaded.memberCompactedSummaries?.[key]).toContain("支付回调签名校验重构");
 
     // Reload from disk to confirm full persistence
     const reloaded = new LocalStore(storePath);
     expect(reloaded.getData().preferences.maxStepsPerTurn).toBe(20);
-    expect(reloaded.getData().preferences.autoCompactThresholdTokens).toBe(80_000);
+    expect(reloaded.getData().preferences.autoCompactWindowPercent).toBe(92);
     expect(reloaded.getThread(thread.id)?.memberPendingCompaction?.[key]).toBe(true);
+    expect(reloaded.getThread(thread.id)?.memberCompactedSummaries?.[key]).toContain(
+      "支付回调签名校验重构",
+    );
   });
 });

@@ -90,6 +90,23 @@ export class LocalStore {
         }
         mergedPreferences.costGuardVersion = 2;
       }
+      // Migrate v2 lossy 100K / 8-minute session-wiping defaults to v3/v4:
+      // disable arbitrary 100K/8m cutoffs and enable mature harness 85%-of-model-window auto-compaction.
+      if ((parsed.preferences?.costGuardVersion ?? 1) < 3) {
+        if (mergedPreferences.autoCompactThresholdTokens === 100_000) {
+          mergedPreferences.autoCompactThresholdTokens = 0;
+        }
+        if (mergedPreferences.staleCacheMinutes === 8) {
+          mergedPreferences.staleCacheMinutes = 0;
+        }
+        mergedPreferences.costGuardVersion = 3;
+      }
+      if ((parsed.preferences?.costGuardVersion ?? 1) < 4) {
+        if (mergedPreferences.autoCompactWindowPercent === undefined) {
+          mergedPreferences.autoCompactWindowPercent = 85;
+        }
+        mergedPreferences.costGuardVersion = 4;
+      }
 
       return {
         version: 1,
@@ -342,6 +359,11 @@ export class LocalStore {
           if (!validIds.has(id)) delete thread.memberPendingCompaction[id];
         }
       }
+      if (thread.memberCompactedSummaries) {
+        for (const id of Object.keys(thread.memberCompactedSummaries)) {
+          if (!validIds.has(id)) delete thread.memberCompactedSummaries[id];
+        }
+      }
     }
     if (patch.memberEfforts !== undefined) {
       thread.memberEfforts = { ...(thread.memberEfforts ?? {}), ...patch.memberEfforts };
@@ -388,6 +410,7 @@ export class LocalStore {
       if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[memberId];
       if (thread.memberContextTokens) delete thread.memberContextTokens[memberId];
       if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[memberId];
+      if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[memberId];
       if (thread.agentId === agentId) {
         delete thread.providerSessionIds[agentId];
       }
@@ -402,7 +425,12 @@ export class LocalStore {
    * Resets the bloated native CLI session for a participant while marking it for
    * automatic compact-summary seeding on its next turn (preserving key context at ~5% token cost).
    */
-  compactThreadSession(threadId: string, agentId: AgentId, memberId?: string): void {
+  compactThreadSession(
+    threadId: string,
+    agentId: AgentId,
+    memberId?: string,
+    precomputedSummary?: string,
+  ): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return;
     const key = memberId ?? `${agentId}::${thread.model || ""}`;
@@ -420,6 +448,14 @@ export class LocalStore {
       ...(thread.memberPendingCompaction ?? {}),
       [key]: true,
     };
+    if (precomputedSummary?.trim()) {
+      thread.memberCompactedSummaries = {
+        ...(thread.memberCompactedSummaries ?? {}),
+        [key]: precomputedSummary.trim(),
+      };
+    } else if (thread.memberCompactedSummaries) {
+      delete thread.memberCompactedSummaries[key];
+    }
     thread.updatedAt = new Date().toISOString();
     this.save();
   }
@@ -440,6 +476,9 @@ export class LocalStore {
     }
     if (thread.memberPendingCompaction?.[participantKey]) {
       delete thread.memberPendingCompaction[participantKey];
+    }
+    if (thread.memberCompactedSummaries?.[participantKey]) {
+      delete thread.memberCompactedSummaries[participantKey];
     }
     thread.updatedAt = now;
     this.save();
@@ -480,14 +519,17 @@ export class LocalStore {
 
   setProviderSessionId(threadId: string, agentId: AgentId, sessionId: string, memberId?: string): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread || !sessionId.trim()) return;
+    const trimmed = sessionId.trim();
+    if (!thread || !trimmed) return;
     if (memberId) {
+      if (thread.memberSessionIds?.[memberId] === trimmed) return;
       thread.memberSessionIds = {
         ...(thread.memberSessionIds ?? {}),
-        [memberId]: sessionId.trim(),
+        [memberId]: trimmed,
       };
     } else {
-      thread.providerSessionIds[agentId] = sessionId.trim();
+      if (thread.providerSessionIds[agentId] === trimmed) return;
+      thread.providerSessionIds[agentId] = trimmed;
     }
     thread.updatedAt = new Date().toISOString();
     this.save();

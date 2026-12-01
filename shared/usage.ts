@@ -64,10 +64,61 @@ export function computeStepTotalTokens(usage: UsageStats, agentId?: AgentId): nu
 
 /**
  * Computes the last step's active context window footprint (not cumulative across steps).
+ *
+ * Note: Some CLIs (`codex exec --json`, `zcode --json`, or summary-only `result` payloads)
+ * only emit turn-cumulative token sums (`inputTokens` = sum across all internal tool-loop rounds,
+ * `cacheReadTokens` = sum of repeated prefix cache hits across rounds). Mistaking that cumulative
+ * sum (e.g. 682K on a 272K model, or 5.6M across 70 steps) for the active context window causes
+ * bogus >100% occupancy readings and premature compaction.
  */
-export function computeContextWindowTokens(usage?: UsageStats, agentId?: AgentId): number {
+export function computeContextWindowTokens(
+  usage?: UsageStats,
+  agentId?: AgentId,
+  maxContextWindow?: number,
+): number {
   if (!usage) return 0;
-  return computeStepTotalTokens(usage, agentId);
+  const rawStepTotal = computeStepTotalTokens(usage, agentId);
+
+  const isSummaryOnlyCumulative =
+    agentId === "codex" ||
+    agentId === "zcode" ||
+    ((usage.apiCalls ?? 1) > 1 &&
+      usage.cumulativeInputTokens !== undefined &&
+      usage.inputTokens === usage.cumulativeInputTokens);
+
+  if (!isSummaryOnlyCumulative) {
+    return maxContextWindow && maxContextWindow > 0
+      ? Math.min(rawStepTotal, maxContextWindow)
+      : rawStepTotal;
+  }
+
+  const inp = usage.cumulativeInputTokens ?? usage.inputTokens ?? 0;
+  const out = usage.cumulativeOutputTokens ?? usage.outputTokens ?? 0;
+  const cacheRead = usage.cumulativeCacheReadTokens ?? usage.cacheReadTokens ?? 0;
+  const cacheWrite = usage.cumulativeCacheWriteTokens ?? usage.cacheWriteTokens ?? 0;
+  const uncachedSemantics = usesUncachedInputSemantics(usage, agentId, true);
+  const uncachedInput = uncachedSemantics ? inp : Math.max(0, inp - cacheRead);
+  const calls = usage.apiCalls ?? 1;
+
+  let estimated = rawStepTotal;
+  const exceedsWindow = Boolean(maxContextWindow && maxContextWindow > 0 && rawStepTotal > maxContextWindow);
+  const likelyMultiRoundCacheSum =
+    calls > 1 || exceedsWindow || (rawStepTotal > 64_000 && cacheRead > uncachedInput * 1.5);
+
+  if (likelyMultiRoundCacheSum) {
+    if (calls > 1) {
+      const avgPerCall = Math.round(rawStepTotal / calls);
+      const uniqueGrowthBound = Math.min(cacheRead, 24_000) + uncachedInput + cacheWrite + out;
+      estimated = Math.min(rawStepTotal, Math.max(avgPerCall, uniqueGrowthBound));
+    } else {
+      // Internal sub-steps were not emitted individually: strip repeated prefix cache reads
+      estimated = Math.min(rawStepTotal, Math.min(cacheRead, 24_000) + uncachedInput + cacheWrite + out);
+    }
+  }
+
+  return maxContextWindow && maxContextWindow > 0
+    ? Math.min(estimated, maxContextWindow)
+    : estimated;
 }
 
 export interface CacheHitStats {
@@ -148,18 +199,23 @@ export function computeCacheHitStats(
 
 export interface ThreadUsageSummary {
   totalCumulativeTokens: number;
+  totalEffectiveBillableTokens: number;
   totalOutputTokens: number;
   totalCacheReadTokens: number;
   totalPromptTokens: number;
   overallCacheHitRate: number | null;
+  /** Estimated percentage of input-token bill saved via upstream KV prefix caching (0..90). */
+  cacheSavingsPercent: number | null;
   totalApiCalls: number;
 }
 
 /**
- * Aggregates real cumulative token burn and overall KV-cache hit rate across an entire thread.
+ * Aggregates real cumulative token burn, billable-equivalent tokens (cache read = 0.1x),
+ * and overall KV-cache hit rate & savings across an entire thread.
  */
 export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
   let totalCumulativeTokens = 0;
+  let totalEffectiveBillableTokens = 0;
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
   let totalPromptTokens = 0;
@@ -170,6 +226,7 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
     const u = turn.usage;
     const stepTotal = computeStepTotalTokens(u, turn.agentId);
     totalCumulativeTokens += u.cumulativeTotalTokens ?? stepTotal;
+    totalEffectiveBillableTokens += computeEffectiveBillableTokens(u, turn.agentId);
     totalOutputTokens += u.cumulativeOutputTokens ?? u.outputTokens ?? 0;
     totalApiCalls += u.apiCalls ?? (stepTotal > 0 ? 1 : 0);
 
@@ -180,13 +237,22 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
     }
   }
 
+  const overallCacheHitRate =
+    totalPromptTokens > 0 ? Math.min(1, totalCacheReadTokens / totalPromptTokens) : null;
+  // Each cached prompt token saves ~90% compared to uncached 1.0x input billing
+  const cacheSavingsPercent =
+    overallCacheHitRate !== null && totalCacheReadTokens > 0
+      ? Math.round(overallCacheHitRate * 90)
+      : null;
+
   return {
     totalCumulativeTokens,
+    totalEffectiveBillableTokens,
     totalOutputTokens,
     totalCacheReadTokens,
     totalPromptTokens,
-    overallCacheHitRate:
-      totalPromptTokens > 0 ? Math.min(1, totalCacheReadTokens / totalPromptTokens) : null,
+    overallCacheHitRate,
+    cacheSavingsPercent,
     totalApiCalls,
   };
 }

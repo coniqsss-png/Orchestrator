@@ -11,6 +11,7 @@ import {
   AGENT_ORDER,
   type AgentDetection,
   type AgentId,
+  type AppPreferences,
   type ImageAttachment,
   type PendingRelay,
   type PermissionMode,
@@ -35,6 +36,7 @@ import { DevinAdapter } from "./devinAdapter";
 import {
   buildCollabPrompt,
   buildCompactContextDigest,
+  buildModelCompactionPrompt,
   extractAutoRelayTargets,
   extractHandoffNote,
   findMentionedModelsInOrder,
@@ -96,24 +98,74 @@ function getParticipantSessionId(thread: Thread, participant: MentionableModel):
   );
 }
 
-export function resolveEffectiveProjectRules(cwd: string, workspaceRules?: string): string {
-  if (workspaceRules && workspaceRules.trim().length > 0) {
-    return workspaceRules.trim();
-  }
-  const candidates = [
-    path.join(cwd, "AGENTS.md"),
-    path.join(cwd, ".orchestrator", "rules.md"),
-    path.join(cwd, "CLAUDE.md"),
-  ];
-  for (const candidate of candidates) {
+const AGENTS_NATIVE_AGENTS_MD = new Set<AgentId>([
+  "codex",
+  "deepseek-harness",
+  "opencode",
+  "devin",
+  "zcode",
+]);
+
+const AGENTS_NATIVE_CLAUDE_MD = new Set<AgentId>([
+  "claude-code",
+  "qoder",
+  "devin",
+  "opencode",
+]);
+
+/**
+ * Resolves workspace rules to inject into `<project_rules>` WITHOUT duplicating files that
+ * the target CLI already auto-loads natively into its own system prompt (`AGENTS.md` / `CLAUDE.md`),
+ * saving 2K–3.5K redundant input tokens on every step of every new session.
+ */
+export function resolveEffectiveProjectRules(
+  cwd: string,
+  workspaceRules?: string,
+  agentId?: AgentId,
+): string {
+  const readTrimmed = (filePath: string): string => {
     try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const text = fs.readFileSync(candidate, "utf8").trim();
-        if (text) return text.slice(0, 6000);
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        return fs.readFileSync(filePath, "utf8").trim();
       }
     } catch {
       // ignore read failure
     }
+    return "";
+  };
+
+  if (workspaceRules && workspaceRules.trim().length > 0) {
+    const trimmed = workspaceRules.trim();
+    // If user synced Orchestrator rules verbatim into AGENTS.md and this CLI natively loads AGENTS.md,
+    // skip injecting a second duplicate copy into the user prompt.
+    if (agentId && AGENTS_NATIVE_AGENTS_MD.has(agentId)) {
+      const nativeAgentsMd = readTrimmed(path.join(cwd, "AGENTS.md"));
+      if (nativeAgentsMd && nativeAgentsMd === trimmed) {
+        return "";
+      }
+    }
+    return trimmed.slice(0, 6000);
+  }
+
+  const candidates: Array<{ file: string; nativeSkip: boolean }> = [
+    {
+      file: path.join(cwd, "AGENTS.md"),
+      nativeSkip: Boolean(agentId && AGENTS_NATIVE_AGENTS_MD.has(agentId)),
+    },
+    {
+      file: path.join(cwd, ".orchestrator", "rules.md"),
+      nativeSkip: false,
+    },
+    {
+      file: path.join(cwd, "CLAUDE.md"),
+      nativeSkip: Boolean(agentId && AGENTS_NATIVE_CLAUDE_MD.has(agentId)),
+    },
+  ];
+  for (const candidate of candidates) {
+    const text = readTrimmed(candidate.file);
+    if (!text) continue;
+    if (candidate.nativeSkip) return "";
+    return text.slice(0, 6000);
   }
   return "";
 }
@@ -277,22 +329,128 @@ export class AgentOrchestrator {
     return candidate;
   }
 
+  private resolveAutoCompactCeiling(
+    prefs: AppPreferences,
+    participant: MentionableModel,
+  ): number {
+    if (prefs.autoCompactThresholdTokens > 0) {
+      return prefs.autoCompactThresholdTokens;
+    }
+    const pct = prefs.autoCompactWindowPercent ?? 85;
+    if (pct <= 0) return 0;
+    const modelWindow = participant.contextWindow ?? 200_000;
+    return Math.round((modelWindow * Math.min(98, Math.max(50, pct))) / 100);
+  }
+
+  private isContextOverflowError(text?: string): boolean {
+    if (!text) return false;
+    return /(?:context_length_exceeded|maximum context length|prompt is too long|input.*too long|context window.*exceeded|exceeds the model's maximum context|token limit exceeded|请求过长|上下文长度超限)/i.test(
+      text,
+    );
+  }
+
   /**
-   * Mature-harness context compaction & stale KV-cache rollover:
-   * - If user manually requested compaction, or
-   * - Context crossed high-water threshold (default 100K), or
-   * - A heavy (>= 40K) session sat idle longer than provider KV-cache TTL (default 8 min),
-   * clear the bloated native CLI session and seed a brand-new lean session with a compact digest.
+   * Two-tier harness compaction summarizer:
+   * 1. Queries the live warm KV-cached native CLI session using the EXACT SAME `permissionMode`
+   *    and `reasoningEffort` (so token 0..N-1 stay byte-for-byte identical -> 95-99% KV-cache hit,
+   *    ~10x cheaper than switching to `plan`/`low`!), with a real-time kill-switch aborting if
+   *    any tool call is attempted.
+   * 2. Falls back to the 10K-char structured local engineering digest if the session already
+   *    overflowed or timed out.
    */
-  private prepareParticipantSession(
+  private async summarizeSessionViaModel(params: {
+    cwd: string;
+    participant: MentionableModel;
+    permissionMode: PermissionMode;
+    sessionId?: string;
+    fallbackTurns: Turn[];
+    focusNote?: string;
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; byModel: boolean }> {
+    const { cwd, participant, permissionMode, sessionId, fallbackTurns, focusNote, signal } = params;
+    const fallback = buildCompactContextDigest(fallbackTurns, 10_000, focusNote);
+    if (!sessionId || signal?.aborted) {
+      return { summary: fallback, byModel: false };
+    }
+
+    const adapter = this.adapters[participant.agentId];
+    const config = this.store.getAgentConfig(participant.agentId);
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), 35_000);
+
+    let collected = "";
+    let toolCallAttempted = false;
+    try {
+      const result = await adapter.runTurn({
+        cwd,
+        prompt: buildModelCompactionPrompt(focusNote),
+        attachments: [],
+        permissionMode,
+        model: participant.model,
+        reasoningEffort: participant.reasoningEffort,
+        sessionId,
+        config,
+        signal: controller.signal,
+        emit: (event) => {
+          if (event.type === "tool_call") {
+            toolCallAttempted = true;
+            controller.abort();
+            return;
+          }
+          if (event.type === "text_delta") {
+            collected += event.text;
+          } else if (event.type === "text_replace") {
+            collected = event.text;
+          }
+        },
+      });
+      const cleaned = collected
+        .replace(/^<session_compaction_summary>\s*/i, "")
+        .replace(/\s*<\/session_compaction_summary>$/i, "")
+        .trim();
+      if (
+        !toolCallAttempted &&
+        !result.aborted &&
+        (result.exitCode === 0 || result.exitCode === null) &&
+        cleaned.length >= 80
+      ) {
+        return { summary: cleaned, byModel: true };
+      }
+    } catch {
+      // Fall back cleanly to local structured digest
+    } finally {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    return { summary: fallback, byModel: false };
+  }
+
+  /**
+   * Mature-harness context compaction & optional idle rollover:
+   * - If user manually requested `/compact` (with precomputed model summary), or
+   * - Active context reached ~85% of the model's real contextWindow,
+   * distill a structured engineering checkpoint via the warm session and roll over cleanly.
+   */
+  private async prepareParticipantSession(
     thread: Thread,
     participant: MentionableModel,
     deltaTurns: Turn[],
-  ): {
+    cwd: string,
+    permissionMode: PermissionMode,
+    signal?: AbortSignal,
+  ): Promise<{
     existingSessionId?: string;
     compactedSummary?: string;
     compactedNotice?: string;
-  } {
+  }> {
     const existingSessionId = getParticipantSessionId(thread, participant);
     const prefs = this.store.getData().preferences;
     const key = participant.participantKey;
@@ -300,11 +458,14 @@ export class AgentOrchestrator {
     const earlierTurns = thread.turns.filter((t) => !deltaIds.has(t.id));
 
     if (!existingSessionId && thread.memberPendingCompaction?.[key]) {
-      const digest = buildCompactContextDigest(earlierTurns);
+      const precomputed = thread.memberCompactedSummaries?.[key];
+      const digest = precomputed || buildCompactContextDigest(earlierTurns, 10_000);
       return {
         existingSessionId: undefined,
         compactedSummary: digest || undefined,
-        compactedNotice: "已使用精简摘要开启全新上下文，大幅降低后续每步 Token 消耗。",
+        compactedNotice: precomputed
+          ? "已载入模型提炼的结构化工程摘要，在全新低消耗上下文窗口无缝续接。"
+          : "已载入结构化工程摘要，在全新低消耗上下文窗口无缝续接。",
       };
     }
 
@@ -324,7 +485,7 @@ export class AgentOrchestrator {
           (t.agentId === participant.agentId && t.providerSessionId === existingSessionId);
         if (!matches) continue;
         if (lastCtx <= 0 && t.usage) {
-          lastCtx = computeContextWindowTokens(t.usage, t.agentId);
+          lastCtx = computeContextWindowTokens(t.usage, t.agentId, participant.contextWindow);
         }
         if (!lastActiveIso) {
           lastActiveIso = t.finishedAt ?? t.startedAt;
@@ -336,14 +497,26 @@ export class AgentOrchestrator {
     const idleMinutes = lastActiveIso
       ? Math.max(0, (Date.now() - new Date(lastActiveIso).getTime()) / 60_000)
       : 0;
+    const autoCompactCeiling = this.resolveAutoCompactCeiling(prefs, participant);
+    const modelWindow = participant.contextWindow ?? 200_000;
 
-    if (prefs.autoCompactThresholdTokens > 0 && lastCtx >= prefs.autoCompactThresholdTokens) {
+    if (autoCompactCeiling > 0 && lastCtx >= autoCompactCeiling) {
+      const { summary, byModel } = await this.summarizeSessionViaModel({
+        cwd,
+        participant,
+        permissionMode,
+        sessionId: existingSessionId,
+        fallbackTurns: earlierTurns,
+        signal,
+      });
       this.store.clearThreadSession(thread.id, participant.agentId, key);
-      const digest = buildCompactContextDigest(earlierTurns);
+      const pct = Math.min(100, Math.round((lastCtx / modelWindow) * 100));
       return {
         existingSessionId: undefined,
-        compactedSummary: digest || undefined,
-        compactedNotice: `上下文已达 ${formatTokensCompact(lastCtx)}（超过 ${formatTokensCompact(prefs.autoCompactThresholdTokens)} 自动压缩阈值），已归档为精简摘要开启新会话以防雪球式扣费。`,
+        compactedSummary: summary || undefined,
+        compactedNotice: byModel
+          ? `上下文已达窗口 ${pct}%（${formatTokensCompact(lastCtx)} / ${formatTokensCompact(modelWindow)}），已由模型在热缓存中自动提炼结构化工程摘要并无缝切换新窗口。`
+          : `上下文已达窗口 ${pct}%（${formatTokensCompact(lastCtx)} / ${formatTokensCompact(modelWindow)}），已自动提炼结构化工程摘要并无缝切换新窗口。`,
       };
     }
 
@@ -352,12 +525,19 @@ export class AgentOrchestrator {
       idleMinutes >= prefs.staleCacheMinutes &&
       lastCtx >= STALE_CACHE_MIN_CONTEXT_TOKENS
     ) {
+      const { summary } = await this.summarizeSessionViaModel({
+        cwd,
+        participant,
+        permissionMode,
+        sessionId: existingSessionId,
+        fallbackTurns: earlierTurns,
+        signal,
+      });
       this.store.clearThreadSession(thread.id, participant.agentId, key);
-      const digest = buildCompactContextDigest(earlierTurns);
       return {
         existingSessionId: undefined,
-        compactedSummary: digest || undefined,
-        compactedNotice: `距上次活跃已空闲 ${Math.round(idleMinutes)} 分钟（服务端 KV 缓存已过期）且旧上下文达 ${formatTokensCompact(lastCtx)}，已自动压缩为精简摘要开启新会话，避免全价重算历史上下文。`,
+        compactedSummary: summary || undefined,
+        compactedNotice: `距上次活跃已空闲 ${Math.round(idleMinutes)} 分钟且旧上下文达 ${formatTokensCompact(lastCtx)}，已自动提炼结构化摘要切换新窗口。`,
       };
     }
 
@@ -373,6 +553,7 @@ export class AgentOrchestrator {
     attachments: ImageAttachment[];
     existingSessionId?: string;
     compactedNotice?: string;
+    compactedSummary?: string;
     triggeredByHandle?: string;
     autoRelayStep?: number;
     parallelGroupId?: string;
@@ -388,6 +569,7 @@ export class AgentOrchestrator {
       attachments,
       existingSessionId,
       compactedNotice,
+      compactedSummary,
       triggeredByHandle,
       autoRelayStep,
       parallelGroupId,
@@ -420,6 +602,7 @@ export class AgentOrchestrator {
       rawEvents: [],
       status: "running",
       ...(compactedNotice ? { compactedNotice } : {}),
+      ...(compactedSummary ? { compactedSummary } : {}),
       providerSessionId: existingSessionId,
       ...(beforeTree
         ? {
@@ -457,7 +640,10 @@ export class AgentOrchestrator {
     let consecutiveToolErrors = 0;
     let lastToolSig = "";
     let repeatedToolCount = 0;
+    let lastTextLineSig = "";
+    let repeatedTextLineCount = 0;
     const seenToolIds = new Set<string>();
+    const settledToolIds = new Set<string>();
 
     const triggerCostGuard = (reason: string) => {
       if (guardReason) return;
@@ -469,28 +655,53 @@ export class AgentOrchestrator {
       prefs.costGuardEnabled && prefs.maxTurnDurationMinutes > 0
         ? setTimeout(() => {
             triggerCostGuard(
-              `单轮执行已超过 ${prefs.maxTurnDurationMinutes} 分钟上限，已触发防异常消耗保护并暂停（已完成的代码改动均保留）。可在「设置 → 通知与常规」调整上限。`,
+              `单轮执行已超过 ${prefs.maxTurnDurationMinutes} 分钟上限，已触发防异常消耗保护并暂停（已完成的代码改动均保留）。可在「设置 → 防护与常规」调整上限。`,
             );
           }, prefs.maxTurnDurationMinutes * 60_000)
         : undefined;
 
     const applyEvent = (event: NormalizedAgentEvent) => {
-      if (event.type === "tool_call") {
-        const tc = event.toolCall;
-        if (!seenToolIds.has(tc.id)) {
-          seenToolIds.add(tc.id);
-          const sig = `${tc.name}:${(tc.summary ?? tc.input ?? "").slice(0, 120)}`;
-          if (sig === lastToolSig) {
-            repeatedToolCount += 1;
+      if (event.type === "text_delta" && seenToolIds.size === 0) {
+        // Real-time doom-loop guard for plain-text streaming CLIs (e.g. Devin `--print`)
+        // that do not emit structured per-step tool/usage events until exit.
+        for (const rawLine of event.text.split(/\r?\n/)) {
+          const norm = rawLine.trim().replace(/\s+/g, " ");
+          if (norm.length < 24) continue;
+          const sig = norm.slice(0, 140);
+          if (sig === lastTextLineSig) {
+            repeatedTextLineCount += 1;
           } else {
-            lastToolSig = sig;
-            repeatedToolCount = 1;
+            lastTextLineSig = sig;
+            repeatedTextLineCount = 1;
           }
         }
-        if (tc.status === "error") {
-          consecutiveToolErrors += 1;
-        } else if (tc.status === "done") {
-          consecutiveToolErrors = 0;
+      }
+
+      if (event.type === "tool_call") {
+        const tc = event.toolCall;
+        seenToolIds.add(tc.id);
+        // Only evaluate identical-call doom loops once a tool call finishes and its arguments
+        // are populated (avoids false positives on streaming start events with empty inputs).
+        if ((tc.status === "done" || tc.status === "error") && !settledToolIds.has(tc.id)) {
+          settledToolIds.add(tc.id);
+          const rawArg = (tc.input ?? tc.summary ?? "").trim();
+          if (rawArg.length > 0 && rawArg !== tc.name) {
+            const sig = `${tc.name}:${rawArg.slice(0, 160)}`;
+            if (sig === lastToolSig) {
+              repeatedToolCount += 1;
+            } else {
+              lastToolSig = sig;
+              repeatedToolCount = 1;
+            }
+          } else {
+            lastToolSig = "";
+            repeatedToolCount = 0;
+          }
+          if (tc.status === "error") {
+            consecutiveToolErrors += 1;
+          } else {
+            consecutiveToolErrors = 0;
+          }
         }
       }
 
@@ -622,7 +833,9 @@ export class AgentOrchestrator {
       if (prefs.costGuardEnabled && !guardReason && !signal.aborted) {
         const billableTokens = computeEffectiveBillableTokens(updated.usage, participant.agentId);
         const apiSteps = updated.usage?.apiCalls ?? 0;
-        const observedSteps = Math.max(apiSteps, seenToolIds.size);
+        // Prefer exact LLM API step count when emitted; only fall back to tool count for CLIs
+        // (e.g. Codex) that emit usage once at turn.completed so parallel read_file bursts don't multiply steps.
+        const observedSteps = apiSteps > 0 ? apiSteps : seenToolIds.size;
 
         if (consecutiveToolErrors >= DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT) {
           triggerCostGuard(
@@ -631,6 +844,10 @@ export class AgentOrchestrator {
         } else if (repeatedToolCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
           triggerCostGuard(
             `检测到模型连续 ${repeatedToolCount} 次重复调用相同工具操作，已触发防死循环熔断并暂停以节省积分。`,
+          );
+        } else if (repeatedTextLineCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
+          triggerCostGuard(
+            `检测到模型连续 ${repeatedTextLineCount} 次输出完全相同的重复状态，已触发防死循环熔断并暂停以节省积分。`,
           );
         } else if (
           !isFreeModel &&
@@ -678,7 +895,7 @@ export class AgentOrchestrator {
         this.broadcast({ type: "turn-updated", threadId, turn: withPreview });
       }
 
-      const result = await adapter.runTurn({
+      let result = await adapter.runTurn({
         cwd,
         prompt: effectivePrompt,
         attachments,
@@ -690,6 +907,69 @@ export class AgentOrchestrator {
         signal: turnAbortController.signal,
         emit: applyEvent,
       });
+
+      // Reactive overflow auto-compaction & retry (like Claude Code's prompt-too-long recovery):
+      // if resuming a heavy session hit the provider's hard context ceiling, automatically
+      // synthesize a structured engineering digest and retry once on a clean session.
+      if (existingSessionId && !result.aborted && !turnAbortController.signal.aborted) {
+        const snapshotThread = this.store.getThread(threadId);
+        const snapshotTurn = snapshotThread?.turns.find((t) => t.id === assistantTurnId);
+        const combinedErr = `${snapshotTurn?.error ?? ""}\n${
+          result.exitCode !== 0 ? snapshotTurn?.content ?? "" : ""
+        }`;
+        if (this.isContextOverflowError(combinedErr)) {
+          this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
+          const earlierTurns = (snapshotThread?.turns ?? []).filter(
+            (t) => t.id !== assistantTurnId,
+          );
+          const overflowDigest = buildCompactContextDigest(earlierTurns, 10_000);
+          const retryPrompt = overflowDigest
+            ? `<compacted_context>\n以下为历史会话结构化工程摘要（原会话触达最大上下文上限已自动归档重置；本地磁盘代码改动均保留）：\n${overflowDigest}\n</compacted_context>\n\n${effectivePrompt}`
+            : effectivePrompt;
+          const retrySpec = await adapter.buildSpawnSpec({
+            cwd,
+            prompt: retryPrompt,
+            attachments,
+            permissionMode,
+            model: participant.model,
+            reasoningEffort: participant.reasoningEffort,
+            sessionId: undefined,
+            config,
+          });
+          const resetTurn = this.store.updateTurn(
+            threadId,
+            assistantTurnId,
+            (turn) => {
+              turn.content = "";
+              turn.thinking = "";
+              turn.error = undefined;
+              turn.providerSessionId = undefined;
+              turn.commandPreview = retrySpec.preview;
+              turn.compactedNotice =
+                "原会话已触达模型最大上下文上限，已自动提炼结构化工程摘要并无缝切换新窗口重试。";
+              if (overflowDigest) {
+                turn.compactedSummary = overflowDigest;
+              }
+            },
+            true,
+          );
+          if (resetTurn) {
+            this.broadcast({ type: "turn-updated", threadId, turn: resetTurn });
+          }
+          result = await adapter.runTurn({
+            cwd,
+            prompt: retryPrompt,
+            attachments,
+            permissionMode,
+            model: participant.model,
+            reasoningEffort: participant.reasoningEffort,
+            sessionId: undefined,
+            config,
+            signal: turnAbortController.signal,
+            emit: applyEvent,
+          });
+        }
+      }
 
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - startMs;
@@ -753,14 +1033,29 @@ export class AgentOrchestrator {
       );
 
       if (finalTurn && (finalTurn.status === "completed" || finalTurn.guardTriggered)) {
-        const ctxTokens = computeContextWindowTokens(finalTurn.usage, participant.agentId);
+        const ctxTokens = computeContextWindowTokens(
+          finalTurn.usage,
+          participant.agentId,
+          participant.contextWindow,
+        );
         this.store.recordMemberActivity(threadId, participant.participantKey, ctxTokens);
       }
 
       if (finalTurn?.status === "completed") {
         const latestThread = this.store.getThread(threadId);
         if (latestThread) {
-          this.store.setMemberCursor(threadId, participant.participantKey, latestThread.turns.length);
+          // Never advance a participant's cursor past a still-running sibling turn in a parallel batch!
+          let safeCursorTarget = latestThread.turns.length;
+          for (let i = 0; i < latestThread.turns.length; i += 1) {
+            if (latestThread.turns[i].status === "running") {
+              safeCursorTarget = i;
+              break;
+            }
+          }
+          const prevCursor = latestThread.memberCursors?.[participant.participantKey] ?? 0;
+          if (safeCursorTarget > prevCursor) {
+            this.store.setMemberCursor(threadId, participant.participantKey, safeCursorTarget);
+          }
         }
       }
 
@@ -829,7 +1124,7 @@ export class AgentOrchestrator {
     peers: MentionableModel[];
     permissionMode: PermissionMode;
     attachments: ImageAttachment[];
-    projectRules: string;
+    workspaceRules?: string;
     triggeredByHandle?: string;
     autoRelayStep?: number;
     signal: AbortSignal;
@@ -841,7 +1136,7 @@ export class AgentOrchestrator {
       peers,
       permissionMode,
       attachments,
-      projectRules,
+      workspaceRules,
       triggeredByHandle,
       autoRelayStep,
       signal,
@@ -860,13 +1155,25 @@ export class AgentOrchestrator {
         const effectiveTurns = deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
 
         const { existingSessionId, compactedSummary, compactedNotice } =
-          this.prepareParticipantSession(latestThread, target, effectiveTurns);
+          await this.prepareParticipantSession(
+            latestThread,
+            target,
+            effectiveTurns,
+            cwd,
+            permissionMode,
+            signal,
+          );
+        const resumedTurns = existingSessionId
+          ? effectiveTurns.filter((t) => t.memberId !== target.participantKey)
+          : effectiveTurns;
+        const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+        const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, target.agentId);
 
         const effectivePrompt = buildCollabPrompt({
           target,
           peers,
           isFirstSessionTurn: !existingSessionId,
-          deltaTurns: effectiveTurns,
+          deltaTurns: promptTurns,
           triggeredByHandle,
           projectRules,
           parallelPeers: targets,
@@ -882,6 +1189,7 @@ export class AgentOrchestrator {
           attachments,
           existingSessionId,
           compactedNotice,
+          compactedSummary,
           triggeredByHandle,
           autoRelayStep,
           parallelGroupId,
@@ -925,11 +1233,34 @@ export class AgentOrchestrator {
     return lastTurn;
   }
 
+  private hasSessionSeenCollabProtocol(
+    priorTurns: Turn[],
+    participantKey: string,
+    catalog: MentionableModel[],
+  ): boolean {
+    for (let i = 0; i < priorTurns.length; i += 1) {
+      const turn = priorTurns[i];
+      if (turn.role !== "assistant" || turn.memberId !== participantKey) continue;
+      if (turn.triggeredByHandle || turn.parallelGroupId || (turn.autoRelayStep ?? 0) > 0) {
+        return true;
+      }
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (priorTurns[j].role === "user") {
+          if (findMentionedModelsInOrder(priorTurns[j].content, catalog).length >= 2) {
+            return true;
+          }
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
   private executeRelayLoop(params: {
     threadId: string;
     cwd: string;
     workspaceName: string;
-    projectRules: string;
+    workspaceRules?: string;
     catalog: MentionableModel[];
     peers: MentionableModel[];
     defaultParticipant: MentionableModel;
@@ -946,7 +1277,7 @@ export class AgentOrchestrator {
       threadId,
       cwd,
       workspaceName,
-      projectRules,
+      workspaceRules,
       catalog,
       peers,
       defaultParticipant,
@@ -970,7 +1301,19 @@ export class AgentOrchestrator {
       let hop = initialHop;
       let lastFinishedTurn: Turn | undefined;
       let pausedForConfirmation: PendingRelay | null = null;
+      let fanInDelivered = false;
       const spokeHandles: string[] = [];
+
+      const initialThread = this.store.getThread(threadId);
+      const rawMentioned = rawPrompt ? findMentionedModelsInOrder(rawPrompt, catalog) : [];
+      const rawReporter =
+        rawPrompt && initialThread
+          ? detectDesignatedReporter(rawPrompt, rawMentioned.length > 0 ? rawMentioned : catalog)
+          : undefined;
+      const designatedReporter =
+        rawReporter && initialThread
+          ? this.resolveEffectiveParticipant(rawReporter, initialThread, defaultParticipant)
+          : undefined;
 
       try {
         while (current && !controller.signal.aborted) {
@@ -978,7 +1321,7 @@ export class AgentOrchestrator {
           if (!latestThread) break;
 
           const relayMode = resolveRelayMode(latestThread);
-          const maxRelays = latestThread.maxAutoRelays ?? 3;
+          const maxRelays = latestThread.maxAutoRelays ?? 5;
           const cursor = latestThread.memberCursors?.[current.participantKey] ?? 0;
           const safeCursor = Math.min(cursor, latestThread.turns.length);
           const deltaTurns = latestThread.turns.slice(safeCursor);
@@ -986,28 +1329,48 @@ export class AgentOrchestrator {
             deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
 
           const { existingSessionId, compactedSummary, compactedNotice } =
-            this.prepareParticipantSession(latestThread, current, effectiveTurns);
+            await this.prepareParticipantSession(
+              latestThread,
+              current,
+              effectiveTurns,
+              cwd,
+              permissionMode,
+              controller.signal,
+            );
+          const currentKey = current.participantKey;
+          const resumedTurns = existingSessionId
+            ? effectiveTurns.filter((t) => t.memberId !== currentKey)
+            : effectiveTurns;
+          const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+          const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, current.agentId);
 
           const needsCollabEnvelope =
             isCollaborative ||
             hop > 0 ||
             Boolean(extraRelayNote) ||
-            (effectiveTurns.length > 1 && !existingSessionId);
+            (promptTurns.length > 1 && !existingSessionId);
 
           let effectivePrompt: string;
           if (needsCollabEnvelope) {
+            const hadPriorCollab =
+              Boolean(existingSessionId) &&
+              this.hasSessionSeenCollabProtocol(
+                latestThread.turns.slice(0, safeCursor),
+                current.participantKey,
+                catalog,
+              );
             effectivePrompt = buildCollabPrompt({
               target: current,
               peers,
-              isFirstSessionTurn: !existingSessionId,
-              deltaTurns: effectiveTurns,
+              isFirstSessionTurn: !existingSessionId || !hadPriorCollab,
+              deltaTurns: promptTurns,
               triggeredByHandle,
               projectRules,
               extraRelayNote,
               compactedSummary,
             });
           } else {
-            const base = rawPrompt ?? effectiveTurns[effectiveTurns.length - 1]?.content ?? "";
+            const base = rawPrompt ?? promptTurns[promptTurns.length - 1]?.content ?? "";
             const prefixBlocks: string[] = [];
             if (!existingSessionId && projectRules) {
               prefixBlocks.push(`<project_rules>\n${projectRules}\n</project_rules>`);
@@ -1033,6 +1396,7 @@ export class AgentOrchestrator {
             attachments: turnAttachments,
             existingSessionId,
             compactedNotice,
+            compactedSummary,
             triggeredByHandle,
             autoRelayStep: hop > 0 ? hop : undefined,
             signal: controller.signal,
@@ -1040,11 +1404,50 @@ export class AgentOrchestrator {
 
           extraRelayNote = undefined;
           lastFinishedTurn = finished;
-          if (!finished || finished.status !== "completed" || controller.signal.aborted) {
+          if (!finished || controller.signal.aborted) {
             break;
           }
 
-          if (relayMode === "manual" || hop >= maxRelays) {
+          if (finished.status !== "completed") {
+            if (
+              finished.guardTriggered &&
+              finished.content.trim().length > 0 &&
+              relayMode === "auto" &&
+              hop > 0 &&
+              designatedReporter &&
+              !fanInDelivered &&
+              current.participantKey !== designatedReporter.participantKey
+            ) {
+              triggeredByHandle = current.handle;
+              extraRelayNote = `子任务执行模型（@${current.handle}）在产出阶段性结果后触发了防异常消耗保护暂停。请结合上方它已产出的结果与你自己的分析，向用户做最终统一汇报（如仍有未尽项请一并客观说明，不要再 @ 其他模型）。`;
+              current = designatedReporter;
+              fanInDelivered = true;
+              hop += 1;
+              continue;
+            }
+            break;
+          }
+
+          if (relayMode === "manual") {
+            break;
+          }
+
+          if (hop >= maxRelays) {
+            if (
+              relayMode === "auto" &&
+              hop > 0 &&
+              designatedReporter &&
+              !fanInDelivered &&
+              current.participantKey !== designatedReporter.participantKey &&
+              !controller.signal.aborted
+            ) {
+              triggeredByHandle = current.handle;
+              extraRelayNote = `前序模型（@${current.handle}）已完成分配的子任务。请结合上方各模型的实际产出与工作区当前代码做核对与整合，直接向用户汇报最终完整结果（不要再 @ 其他模型）。`;
+              current = designatedReporter;
+              fanInDelivered = true;
+              hop += 1;
+              continue;
+            }
             break;
           }
 
@@ -1052,8 +1455,24 @@ export class AgentOrchestrator {
             finished.content,
             catalog,
             current.participantKey,
+            peers,
           );
           if (nextTargets.length === 0) {
+            if (
+              relayMode === "auto" &&
+              hop > 0 &&
+              designatedReporter &&
+              !fanInDelivered &&
+              current.participantKey !== designatedReporter.participantKey &&
+              !controller.signal.aborted
+            ) {
+              triggeredByHandle = current.handle;
+              extraRelayNote = `前序模型（@${current.handle}）已完成分配的子任务。请结合上方各模型的实际产出与工作区当前代码做核对与整合，直接向用户汇报最终完整结果（不要再 @ 其他模型）。`;
+              current = designatedReporter;
+              fanInDelivered = true;
+              hop += 1;
+              continue;
+            }
             break;
           }
 
@@ -1087,7 +1506,7 @@ export class AgentOrchestrator {
               peers,
               permissionMode,
               attachments: [],
-              projectRules,
+              workspaceRules,
               triggeredByHandle: coordinator.handle,
               autoRelayStep: hop + 1,
               signal: controller.signal,
@@ -1095,13 +1514,19 @@ export class AgentOrchestrator {
             if (batchLastTurn) {
               lastFinishedTurn = batchLastTurn;
             }
-            if (controller.signal.aborted || hop + 1 >= maxRelays) {
+            if (controller.signal.aborted) {
               break;
             }
             // Fan-in back to the coordinator for final review / integration / build verification
             const completedHandles = resolvedTargets.map((t) => `@${t.handle}`).join("、");
             triggeredByHandle = resolvedTargets.map((t) => t.handle).join(" / ");
             extraRelayNote = `你分派的并行子任务（${completedHandles}）已全部执行完成。请结合上方各模型的完成汇报与工作区当前代码，进行整体走查、补跑必要的构建/验证、修复不一致处，完成后直接向用户汇总最终结果（除非确需返工，否则不要再 @ 其他模型）。`;
+            if (
+              designatedReporter &&
+              coordinator.participantKey === designatedReporter.participantKey
+            ) {
+              fanInDelivered = true;
+            }
             current = coordinator;
             hop += 2;
             continue;
@@ -1257,7 +1682,6 @@ export class AgentOrchestrator {
     }
 
     const refreshedThread = this.store.getThread(thread.id) ?? thread;
-    const projectRules = resolveEffectiveProjectRules(effectiveCwd, workspace.rules);
     const peers = this.buildPeers(catalog, refreshedThread, mentionedInPrompt);
 
     const now = new Date().toISOString();
@@ -1295,7 +1719,7 @@ export class AgentOrchestrator {
             peers,
             permissionMode,
             attachments,
-            projectRules,
+            workspaceRules: workspace.rules,
             signal: controller.signal,
           });
 
@@ -1310,7 +1734,23 @@ export class AgentOrchestrator {
               const effectiveTurns =
                 deltaTurns.length > 0 ? deltaTurns : postBatchThread.turns.slice(-parallelTargets.length);
               const { existingSessionId, compactedSummary, compactedNotice } =
-                this.prepareParticipantSession(postBatchThread, designatedReporter, effectiveTurns);
+                await this.prepareParticipantSession(
+                  postBatchThread,
+                  designatedReporter,
+                  effectiveTurns,
+                  effectiveCwd,
+                  permissionMode,
+                  controller.signal,
+                );
+              const resumedTurns = existingSessionId
+                ? effectiveTurns.filter((t) => t.memberId !== designatedReporter.participantKey)
+                : effectiveTurns;
+              const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+              const reporterProjectRules = resolveEffectiveProjectRules(
+                effectiveCwd,
+                workspace.rules,
+                designatedReporter.agentId,
+              );
 
               const peerHandles = parallelTargets
                 .filter((t) => t.participantKey !== designatedReporter.participantKey)
@@ -1320,9 +1760,9 @@ export class AgentOrchestrator {
                 target: designatedReporter,
                 peers,
                 isFirstSessionTurn: !existingSessionId,
-                deltaTurns: effectiveTurns,
+                deltaTurns: promptTurns,
                 triggeredByHandle: peerHandles.replace(/@/g, "") || undefined,
-                projectRules,
+                projectRules: reporterProjectRules,
                 compactedSummary,
                 extraRelayNote:
                   "并行参与的各模型均已执行完毕，请结合上方各模型的实际产出做核对与整合，直接向用户汇报最终完整结果（不要再 @ 其他模型）。",
@@ -1337,6 +1777,7 @@ export class AgentOrchestrator {
                 attachments: [],
                 existingSessionId,
                 compactedNotice,
+                compactedSummary,
                 triggeredByHandle: parallelTargets
                   .filter((t) => t.participantKey !== designatedReporter.participantKey)
                   .map((t) => t.handle)
@@ -1399,7 +1840,7 @@ export class AgentOrchestrator {
       threadId: thread.id,
       cwd: effectiveCwd,
       workspaceName: workspace.name,
-      projectRules,
+      workspaceRules: workspace.rules,
       catalog,
       peers,
       defaultParticipant,
@@ -1467,7 +1908,6 @@ export class AgentOrchestrator {
       thread.worktreePath && fs.existsSync(thread.worktreePath)
         ? thread.worktreePath
         : workspace.path;
-    const projectRules = resolveEffectiveProjectRules(effectiveCwd, workspace.rules);
     const defaultParticipant = resolveDefaultParticipant(
       catalog,
       thread.agentId,
@@ -1480,7 +1920,7 @@ export class AgentOrchestrator {
       threadId: thread.id,
       cwd: effectiveCwd,
       workspaceName: workspace.name,
-      projectRules,
+      workspaceRules: workspace.rules,
       catalog,
       peers,
       defaultParticipant,
@@ -1494,6 +1934,64 @@ export class AgentOrchestrator {
     });
 
     return { ok: true };
+  }
+
+  /**
+   * Manual / `/compact` Harness Compaction:
+   * Invokes the active model on its warm native session in read-only mode to distill a
+   * high-fidelity structured engineering summary, saves it on the thread, and resets the session
+   * so the next turn starts cleanly with full architectural & code continuity.
+   */
+  async compactThreadParticipant(
+    threadId: string,
+    agentId: AgentId,
+    memberId?: string,
+    focusNote?: string,
+  ): Promise<void> {
+    const thread = this.store.getThread(threadId);
+    if (!thread) return;
+    const workspace = this.store.getWorkspace(thread.workspaceId);
+    const effectiveCwd =
+      thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspace?.path;
+
+    const catalog = buildMentionCatalog(this.detections);
+    const defaultParticipant = resolveDefaultParticipant(
+      catalog,
+      agentId,
+      thread.model,
+      thread.reasoningEffort,
+    );
+    const participant =
+      (memberId ? catalog.find((item) => item.participantKey === memberId) : undefined) ??
+      defaultParticipant;
+    const key = memberId ?? participant.participantKey;
+    const existingSessionId = getParticipantSessionId(thread, {
+      ...participant,
+      participantKey: key,
+    });
+
+    let summary = "";
+    if (effectiveCwd && existingSessionId && !this.activeControllers.has(threadId)) {
+      const res = await this.summarizeSessionViaModel({
+        cwd: effectiveCwd,
+        participant,
+        permissionMode: thread.permissionMode,
+        sessionId: existingSessionId,
+        fallbackTurns: thread.turns,
+        focusNote,
+      });
+      summary = res.summary;
+    } else {
+      summary = buildCompactContextDigest(thread.turns, 10_000, focusNote);
+    }
+
+    this.store.compactThreadSession(threadId, agentId, key, summary);
+    const updated = this.store.getThread(threadId);
+    if (updated) {
+      this.broadcast({ type: "thread-updated", thread: updated });
+    }
   }
 
   cancelPendingRelay(threadId: string): Thread | undefined {

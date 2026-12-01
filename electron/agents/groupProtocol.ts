@@ -105,6 +105,63 @@ export function findMentionedModelsInOrder(
   return ordered;
 }
 
+const PLATFORM_SHORT_ALIASES: Record<string, string[]> = {
+  "deepseek-harness": ["deepseek", "dsh"],
+  zcode: ["zcode"],
+  codex: ["gpt", "codex"],
+  "claude-code": ["claude"],
+  opencode: ["opencode", "oc"],
+  qoder: ["qoder"],
+  devin: ["devin"],
+};
+
+/**
+ * When a thread has active participating `preferredPeers` (e.g. `DeepSeek/DeepSeek-V4.1-Flash-DeepSeek-API`),
+ * bind platform-level short aliases (`@DeepSeek`, `@dsh`, `@DeepSeek-V4.1-Flash`) to that active peer
+ * rather than `catalog`'s first profile (`indexInAgent === 0`, which might be an unused/unsigned-in profile).
+ */
+function prioritizeActivePeersInCatalog(
+  catalog: MentionableModel[],
+  preferredPeers?: MentionableModel[],
+): MentionableModel[] {
+  if (!preferredPeers || preferredPeers.length === 0) return catalog;
+
+  const peersByAgent = new Map<string, MentionableModel[]>();
+  for (const peer of preferredPeers) {
+    const list = peersByAgent.get(peer.agentId) ?? [];
+    if (!list.some((item) => item.participantKey === peer.participantKey)) {
+      list.push(peer);
+    }
+    peersByAgent.set(peer.agentId, list);
+  }
+
+  return catalog.map((item) => {
+    const agentPeers = peersByAgent.get(item.agentId);
+    if (!agentPeers || agentPeers.length !== 1) return item;
+
+    const activePeer = agentPeers[0];
+    const shortAliases = [
+      ...(PLATFORM_SHORT_ALIASES[item.agentId] ?? []),
+      AGENT_DESCRIPTORS[item.agentId].shortName,
+    ];
+    const cleanModelAlias = activePeer.modelName.trim().replace(/\s+/g, "-");
+
+    if (item.participantKey === activePeer.participantKey) {
+      const merged = new Set<string>([...item.aliases, ...shortAliases]);
+      if (cleanModelAlias) merged.add(cleanModelAlias);
+      return { ...item, aliases: Array.from(merged) };
+    }
+
+    const blockedLower = new Set(
+      [...shortAliases, cleanModelAlias].filter(Boolean).map((s) => s.toLowerCase()),
+    );
+    return {
+      ...item,
+      aliases: item.aliases.filter((alias) => !blockedLower.has(alias.toLowerCase())),
+    };
+  });
+}
+
 /**
  * Detects whether an assistant reply intentionally hands off to one or more available models.
  * Supports both single-target sequential handoff and multi-target parallel fan-out
@@ -115,8 +172,12 @@ export function extractAutoRelayTargets(
   replyText: string,
   catalog: MentionableModel[],
   currentParticipantKey: string,
+  preferredPeers?: MentionableModel[],
 ): MentionableModel[] {
-  const others = catalog.filter((item) => item.participantKey !== currentParticipantKey && item.ready);
+  const contextualCatalog = prioritizeActivePeersInCatalog(catalog, preferredPeers);
+  const others = contextualCatalog.filter(
+    (item) => item.participantKey !== currentParticipantKey && item.ready,
+  );
   if (others.length === 0) return [];
 
   const cleaned = stripCodeBlocks(replyText);
@@ -210,8 +271,9 @@ export function extractAutoRelayTarget(
   replyText: string,
   catalog: MentionableModel[],
   currentParticipantKey: string,
+  preferredPeers?: MentionableModel[],
 ): MentionableModel | undefined {
-  return extractAutoRelayTargets(replyText, catalog, currentParticipantKey)[0];
+  return extractAutoRelayTargets(replyText, catalog, currentParticipantKey, preferredPeers)[0];
 }
 
 function clipHeadTail(text: string, maxChars: number, headChars: number, tailChars: number): string {
@@ -247,25 +309,80 @@ function formatTurnForDelta(turn: Turn): string {
 }
 
 /**
- * Builds a compact, low-token digest of prior conversation turns when rolling over
- * a high-water (>= 100K) or stale-KV-cache session into a clean native CLI session.
+ * Builds the in-session Harness Compaction Prompt (modeled after Claude Code / OpenCode `/compact`).
+ * Runs inside the participant's warm KV-cached session in read-only plan mode before rolling over
+ * to a fresh session, preserving exact paths, symbols, decisions, and pending tasks.
  */
-export function buildCompactContextDigest(turns: Turn[], maxChars = 2400): string {
-  const meaningful = turns.filter((t) => t.content.trim().length > 0);
+export function buildModelCompactionPrompt(focusNote?: string): string {
+  const focusBlock = focusNote?.trim()
+    ? `\n\n【用户特别指定重点保留的内容】\n${focusNote.trim()}`
+    : "";
+  return [
+    "【系统上下文压缩指令 · Context Compaction】",
+    "当前会话上下文已接近窗口高水位。请**不要调用任何工具、不要执行命令、不要修改任何文件**，直接基于当前会话中你已掌握的全部记忆，输出一份高密度、结构化的工程状态交接摘要（Markdown 格式，控制在 600～1800 字以内），供新上下文窗口 100% 无缝续接：",
+    "",
+    "### 1. 用户目标与核心约束",
+    "- 原始需求、历次追问意图、UI/架构偏好与明确禁止事项。",
+    "### 2. 代码库关键认知",
+    "- 已确认的目录结构、核心模块职责、关键文件路径、类名/函数签名与数据流（保留精确标识符）。",
+    "### 3. 已完成改动与验证结论",
+    "- 已新建或修改的文件清单、核心改动点、已执行过的构建/测试/接口验证结果。",
+    "### 4. 关键决策与排坑记录",
+    "- 选择当前方案的原因、已排除的错误方向、环境或权限限制（避免后续重复踩坑）。",
+    "### 5. 当前进度与紧接下一步",
+    "- 当前停留在哪一步、尚未完成的事项与紧接下一步行动。",
+  ].join("\n") + focusBlock;
+}
+
+/**
+ * Builds a structured engineering state digest from local conversation turns + Git checkpoints
+ * (used as instant fallback when an old session already overflowed or cannot be queried).
+ */
+export function buildCompactContextDigest(
+  turns: Turn[],
+  maxChars = 10_000,
+  focusNote?: string,
+): string {
+  const meaningful = turns.filter((t) => t.content.trim().length > 0 || (t.checkpoint?.changedFiles ?? 0) > 0);
   if (meaningful.length === 0) return "";
 
   const lines: string[] = [];
-  const firstUser = meaningful.find((t) => t.role === "user");
-  if (firstUser) {
-    const goal = clipHeadTail(firstUser.content.trim().replace(/\s+/g, " "), 420, 300, 100);
-    lines.push(`- [原始目标] ${goal}`);
+  if (focusNote?.trim()) {
+    lines.push(`- [重点保留要求] ${focusNote.trim()}`);
   }
 
-  const recent = meaningful
-    .filter((t) => t.id !== firstUser?.id)
-    .slice(-6);
+  const userTurns = meaningful.filter((t) => t.role === "user");
+  if (userTurns.length > 0) {
+    const firstGoal = clipHeadTail(userTurns[0].content.trim().replace(/\s+/g, " "), 520, 380, 120);
+    lines.push(`- [原始目标] ${firstGoal}`);
+    if (userTurns.length > 1) {
+      const followUps = userTurns.slice(1).slice(-6);
+      for (const u of followUps) {
+        const clean = clipHeadTail(u.content.trim().replace(/\s+/g, " "), 360, 250, 90);
+        lines.push(`- [后续指令] ${clean}`);
+      }
+    }
+  }
 
-  for (const turn of recent) {
+  // Aggregate deduplicated modified file paths across the entire session
+  const touchedFiles = new Map<string, string>();
+  for (const turn of meaningful) {
+    for (const rawPath of turn.checkpoint?.changedPaths ?? []) {
+      const fileOnly = rawPath.split(" ")[0]?.trim();
+      if (fileOnly) touchedFiles.set(fileOnly, rawPath);
+    }
+  }
+  if (touchedFiles.size > 0) {
+    const fileSummary = Array.from(touchedFiles.values()).slice(0, 24).join("、");
+    lines.push(
+      `- [累计改动文件（共 ${touchedFiles.size} 个）] ${fileSummary}${touchedFiles.size > 24 ? " 等" : ""}`,
+    );
+  }
+
+  const assistantTurns = meaningful.filter((t) => t.role === "assistant").slice(-8);
+  for (let idx = 0; idx < assistantTurns.length; idx += 1) {
+    const turn = assistantTurns[idx];
+    const isLatestTwo = idx >= assistantTurns.length - 2;
     const speaker = getTurnSpeaker(turn);
     const changeTag =
       turn.checkpoint && turn.checkpoint.changedFiles > 0
@@ -275,12 +392,20 @@ export function buildCompactContextDigest(turns: Turn[], maxChars = 2400): strin
               : ""
           }）`
         : "";
-    const summary = clipHeadTail(turn.content.trim().replace(/\n{3,}/g, "\n\n"), 320, 200, 100);
+    const perTurnBudget = isLatestTwo ? 1100 : 560;
+    const summary = clipHeadTail(
+      turn.content.trim().replace(/\n{3,}/g, "\n\n"),
+      perTurnBudget,
+      Math.round(perTurnBudget * 0.65),
+      Math.round(perTurnBudget * 0.3),
+    );
     lines.push(`- [${speaker}]${changeTag} ${summary}`);
   }
 
   const joined = lines.join("\n");
-  return joined.length > maxChars ? `${joined.slice(0, maxChars - 24).trimEnd()}\n...(历史摘要已精简)` : joined;
+  return joined.length > maxChars
+    ? `${joined.slice(0, maxChars - 24).trimEnd()}\n...(历史摘要已精简)`
+    : joined;
 }
 
 export function extractHandoffNote(replyText: string): string {
@@ -325,7 +450,15 @@ export function buildCollabPrompt(input: {
     extraRelayNote,
     compactedSummary,
   } = input;
-  const deltaText = deltaTurns.map(formatTurnForDelta).join("\n\n");
+  const meaningfulDelta = deltaTurns.filter(
+    (t) =>
+      t.role === "user" ||
+      t.content.trim().length > 0 ||
+      (t.checkpoint?.changedFiles ?? 0) > 0,
+  );
+  const deltaText = (meaningfulDelta.length > 0 ? meaningfulDelta : deltaTurns)
+    .map(formatTurnForDelta)
+    .join("\n\n");
   const rulesBlock =
     isFirstSessionTurn && projectRules?.trim()
       ? `<project_rules>\n${projectRules.trim()}\n</project_rules>\n\n`
@@ -368,10 +501,10 @@ export function buildCollabPrompt(input: {
       peerList ? `可随时 @ 接力或并行分派的其他模型：${peerList}。` : "",
       "协作规则：",
       "1. 所有模型共享同一本地工作区，对方修改后的代码可直接读取或通过 git diff 查看。",
-      "2. 顺序交接：若需交给单个模型继续处理（如审查、测试、返工），请在回复【最后一行单独起一行】写 `@目标代号 简明任务说明`，系统会自动唤醒对方。",
+      "2. 顺序交接：若需交给单个模型继续处理（如分派子模块、审查、测试、返工），请在回复【最后一行单独起一行】写 `@目标代号 简明任务说明`，系统会自动唤醒对方（若用户指定由你在末尾统一汇报，请在交接说明中提醒对方完成后 `@${target.handle}` 交回汇总；严禁调用 `deepseek_task` 等外部桥接 MCP 或在终端内手动执行 `dsh` / `zcode` / `codex` / `devin` 备用入口，必须统一通过末尾 `@目标代号` 由宿主原生调度）。",
       "3. 并行分工：若你是统筹者并需要把多个独立子任务分派给多个模型并行执行，请【只完成分配给自己的那部分，切勿代替其他模型提前算出或编造它们的结果】，并在回复末尾连续多行分别写 `@模型A 子任务1`、`@模型B 子任务2`。系统会立即并行执行它们，并在全部完成后自动把真实结果交回给你做最终汇总汇报。",
       "4. 如果任务已完成或审查通过、需要向用户汇报最终结论，请直接向用户汇报，【不要】在回复末尾 @ 其他模型。",
-      "5. 成本与效率纪律：精准按需读写，严禁反复全量读同一文件、循环截图或死磕被拒命令（连续失败请直接说明）；改动后最多做一次最终构建/校验即可汇报。",
+      "5. 成本与效率纪律：严格对齐用户原始诉求的边界（例如用户只要求阅读/梳理代码结构时，切勿擅自加码要求下游模型跑全量构建、启停服务或跑集成测试）；精准按需读写，严禁反复全量读同一文件或死磕被拒命令（连续失败请直接说明）。",
       "</orchestrator_collab>",
     ]
       .filter(Boolean)

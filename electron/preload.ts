@@ -30,8 +30,8 @@ const api: OrchestratorApi = {
   deleteThread: (threadId) => ipcRenderer.invoke("orchestrator:delete-thread", threadId),
   clearThreadSession: (threadId, agentId, memberId) =>
     ipcRenderer.invoke("orchestrator:clear-thread-session", threadId, agentId, memberId),
-  compactThreadSession: (threadId, agentId, memberId) =>
-    ipcRenderer.invoke("orchestrator:compact-thread-session", threadId, agentId, memberId),
+  compactThreadSession: (threadId, agentId, memberId, focusNote) =>
+    ipcRenderer.invoke("orchestrator:compact-thread-session", threadId, agentId, memberId, focusNote),
 
   sendMessage: (input) => ipcRenderer.invoke("orchestrator:send-message", input),
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
@@ -67,6 +67,8 @@ const api: OrchestratorApi = {
   openInFinder: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-finder", targetPath),
   openInTerminal: (targetPath) => ipcRenderer.invoke("orchestrator:open-in-terminal", targetPath),
   openExternalUrl: (url) => ipcRenderer.invoke("orchestrator:open-external-url", url),
+  readLocalPath: (input) => ipcRenderer.invoke("orchestrator:read-local-path", input),
+  openLocalPath: (input) => ipcRenderer.invoke("orchestrator:open-local-path", input),
 
   getPreviewState: (workspacePath) =>
     ipcRenderer.invoke("orchestrator:preview-get-state", workspacePath),

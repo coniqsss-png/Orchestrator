@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Check, ShieldAlert, X } from "lucide-react";
 import { buildMentionCatalog } from "../../shared/catalog";
 import {
@@ -8,6 +8,7 @@ import {
   type PendingRelay,
   type ReasoningEffort,
 } from "../../shared/types";
+import { ModelLogoIcon } from "./ModelLogo";
 
 interface PendingRelayCardProps {
   pending: PendingRelay;
@@ -35,6 +36,12 @@ export function PendingRelayCard({
   const [extraNote, setExtraNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    setTargetKey(pending.toParticipantKey);
+    setEffort(pending.toEffort);
+    setExtraNote("");
+  }, [pending.createdAt, pending.toParticipantKey, pending.toEffort]);
+
   const selectedModel = useMemo(
     () => catalog.find((item) => item.participantKey === targetKey) ?? null,
     [catalog, targetKey],
@@ -61,11 +68,21 @@ export function PendingRelayCard({
           <ShieldAlert className="h-3.5 w-3.5 text-brand-600" />
           <span>交接确认 · 等待你放行</span>
         </div>
-        <div className="flex items-center gap-1.5 font-mono text-[11px] text-zinc-500">
-          <span>@{pending.fromHandle}</span>
+        <div className="flex items-center gap-1.5 text-[11.5px] text-zinc-500">
+          <span className="inline-flex items-center gap-1">
+            <ModelLogoIcon handle={pending.fromHandle} className="h-3.5 w-3.5" />
+            <span>@{pending.fromHandle}</span>
+          </span>
           <ArrowRight className="h-3 w-3 text-brand-500" />
-          <span className="font-semibold text-brand-700">
-            @{selectedModel?.handle ?? pending.toHandle}
+          <span className="inline-flex items-center gap-1 font-semibold text-brand-700">
+            <ModelLogoIcon
+              agentId={selectedModel?.agentId ?? pending.toAgentId}
+              model={selectedModel?.model ?? pending.toModel}
+              handle={selectedModel?.handle ?? pending.toHandle}
+              badge={selectedModel?.badge}
+              className="h-3.5 w-3.5"
+            />
+            <span>@{selectedModel?.handle ?? pending.toHandle}</span>
           </span>
         </div>
       </div>
@@ -87,7 +104,7 @@ export function PendingRelayCard({
               const nextModel = catalog.find((item) => item.participantKey === nextKey);
               setEffort(nextModel?.reasoningEffort ?? nextModel?.supportedEfforts[0]);
             }}
-            className="field px-2.5 py-1 font-mono text-[11.5px] font-medium text-zinc-900"
+            className="field px-2.5 py-1 text-[12px] font-medium text-zinc-900"
           >
             {catalog.map((item) => (
               <option key={item.participantKey} value={item.participantKey}>

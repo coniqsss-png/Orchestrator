@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, FileDiff, GitMerge, Loader2 } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
-import { cn, formatDuration, getAgentTone } from "../lib/utils";
+import { cn, formatDuration } from "../lib/utils";
+import type { FileLinkClickPayload } from "./MarkdownBlock";
 import { MessageTurn } from "./MessageTurn";
+import { ModelLogoIcon } from "./ModelLogo";
 
 interface CollaborationProcessDrawerProps {
   turns: Turn[];
@@ -11,6 +13,7 @@ interface CollaborationProcessDrawerProps {
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
+  onOpenFile?: (payload: FileLinkClickPayload) => void;
 }
 
 type DrawerChunk =
@@ -50,6 +53,7 @@ export function CollaborationProcessDrawer({
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
+  onOpenFile,
 }: CollaborationProcessDrawerProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
@@ -64,7 +68,10 @@ export function CollaborationProcessDrawer({
   const isRunning = runningTurns.length > 0;
 
   const participants = useMemo(() => {
-    const map = new Map<string, { handle: string; agentId?: AgentId; running: boolean }>();
+    const map = new Map<
+      string,
+      { handle: string; agentId?: AgentId; model?: string; running: boolean }
+    >();
     for (const turn of turns) {
       const handle =
         turn.memberHandle ||
@@ -73,6 +80,7 @@ export function CollaborationProcessDrawer({
       map.set(handle, {
         handle,
         agentId: turn.agentId,
+        model: turn.model ?? existing?.model,
         running: Boolean(existing?.running || turn.status === "running"),
       });
     }
@@ -139,15 +147,18 @@ export function CollaborationProcessDrawer({
             {participants.slice(0, 3).map((item) => (
               <span
                 key={item.handle}
-                className="inline-flex max-w-36 items-center gap-1 rounded-full bg-white px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 ring-1 ring-zinc-200/80 ring-inset"
+                className="inline-flex max-w-36 items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 ring-1 ring-zinc-200/80 ring-inset"
               >
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    item.running ? "animate-pulse bg-brand-500" : getAgentTone(item.agentId).dot,
-                  )}
+                <ModelLogoIcon
+                  agentId={item.agentId}
+                  model={item.model}
+                  handle={item.handle}
+                  className="h-3 w-3"
                 />
                 <span className="truncate">@{item.handle}</span>
+                {item.running && (
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-brand-500" />
+                )}
               </span>
             ))}
             {participants.length > 3 && (
@@ -201,6 +212,7 @@ export function CollaborationProcessDrawer({
                     onMentionHandle={onMentionHandle}
                     onRollbackCheckpoint={onRollbackCheckpoint}
                     onQuoteText={onQuoteText}
+                    onOpenFile={onOpenFile}
                   />
                 ))}
               </div>
@@ -214,6 +226,7 @@ export function CollaborationProcessDrawer({
                 onMentionHandle={onMentionHandle}
                 onRollbackCheckpoint={onRollbackCheckpoint}
                 onQuoteText={onQuoteText}
+                onOpenFile={onOpenFile}
               />
             ),
           )}

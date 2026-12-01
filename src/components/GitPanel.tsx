@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Check,
+  FileCode2,
   FolderOpen,
   GitBranch,
   GitMerge,
@@ -39,6 +40,7 @@ interface GitPanelProps {
   embedded?: boolean;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
   onQuoteDiff?: (prompt: string) => void;
+  onOpenFile?: (filePath: string) => void;
   onMergeWorktree?: () => Promise<void>;
   onRemoveWorktree?: () => Promise<void>;
 }
@@ -51,6 +53,7 @@ export function GitPanel({
   embedded = false,
   onClearSession,
   onQuoteDiff,
+  onOpenFile,
   onMergeWorktree,
   onRemoveWorktree,
 }: GitPanelProps) {
@@ -393,6 +396,17 @@ export function GitPanel({
               <div className="flex items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-1.5 text-[11px] text-zinc-700">
                 <span className="min-w-0 truncate font-mono">{selectedFile.path}</span>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {onOpenFile && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFile(selectedFile.path)}
+                      title="在内置文件预览器中打开完整文件"
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-white px-2 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:border-zinc-300 hover:text-zinc-950"
+                    >
+                      <FileCode2 className="h-2.5 w-2.5" />
+                      <span>查看文件</span>
+                    </button>
+                  )}
                   {onQuoteDiff && diffText && (
                     <button
                       type="button"

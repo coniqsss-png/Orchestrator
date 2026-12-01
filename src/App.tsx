@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   Columns2,
+  FileCode2,
   FolderPlus,
   GitBranch,
   Globe,
@@ -39,11 +40,14 @@ import {
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
+import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
+import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn } from "./components/MessageTurn";
+import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
-import { cn, getAgentMonogram, getAgentTone } from "./lib/utils";
+import { cn } from "./lib/utils";
 
 const TERMINAL_BUFFER_MAX = 80_000;
 const WEEKDAYS_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
@@ -80,11 +84,14 @@ export function App() {
   const [headerTitleDraft, setHeaderTitleDraft] = useState("");
   const [draftCommand, setDraftCommand] = useState<ComposerDraftCommand | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [compactingThreadId, setCompactingThreadId] = useState<string | null>(null);
+  const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const draftCounterRef = useRef(1);
+  const fileCmdCounterRef = useRef(1);
 
   const api = window.orchestrator;
 
@@ -210,7 +217,7 @@ export function App() {
   const participantHandles = useMemo(() => {
     if (!activeThread) return [];
     const seen = new Set<string>();
-    const list: Array<{ handle: string; agentId?: AgentId; running: boolean }> = [];
+    const list: Array<{ handle: string; agentId?: AgentId; model?: string; running: boolean }> = [];
     for (const turn of activeThread.turns) {
       if (turn.role === "assistant" && turn.memberHandle) {
         if (!seen.has(turn.memberHandle)) {
@@ -218,11 +225,15 @@ export function App() {
           list.push({
             handle: turn.memberHandle,
             agentId: turn.agentId,
+            model: turn.model,
             running: turn.status === "running",
           });
-        } else if (turn.status === "running") {
+        } else {
           const existing = list.find((item) => item.handle === turn.memberHandle);
-          if (existing) existing.running = true;
+          if (existing) {
+            if (!existing.model && turn.model) existing.model = turn.model;
+            if (turn.status === "running") existing.running = true;
+          }
         }
       }
     }
@@ -338,6 +349,38 @@ export function App() {
     });
   }, []);
 
+  const dispatchFileQuoteInsert = useCallback((filePath: string) => {
+    const clean = filePath.trim().replace(/^#/, "");
+    if (!clean) return;
+    setDraftCommand({
+      id: draftCounterRef.current++,
+      mode: "insertText",
+      value: `#${clean}`,
+    });
+  }, []);
+
+  const handleOpenFileLink = useCallback(
+    (payload: FileLinkClickPayload) => {
+      if (payload.openExternal && api) {
+        void api.openLocalPath({
+          targetPath: payload.path,
+          cwd: effectiveCwd,
+          hintPaths: payload.hintPaths,
+          line: payload.line,
+          endLine: payload.endLine,
+        });
+        return;
+      }
+      setWorkbenchTab("files");
+      setWorkbenchOpen(true);
+      setFileOpenCommand({
+        id: fileCmdCounterRef.current++,
+        payload,
+      });
+    },
+    [api, effectiveCwd],
+  );
+
   const dispatchAttachImage = useCallback((attachment: ImageAttachment) => {
     setDraftCommand({
       id: draftCounterRef.current++,
@@ -388,6 +431,9 @@ export function App() {
       } else if (event.key === "\\" && !event.shiftKey) {
         event.preventDefault();
         setWorkbenchOpen((prev) => !prev);
+      } else if (key === "e" && event.shiftKey) {
+        event.preventDefault();
+        openOrToggleWorkbenchTab("files");
       } else if (key === "g" && event.shiftKey) {
         event.preventDefault();
         openOrToggleWorkbenchTab("changes");
@@ -701,11 +747,29 @@ export function App() {
     setState(nextState);
   };
 
-  const handleCompactSession = async (agentId: AgentId, participantKey?: string) => {
-    if (!activeThread) return;
-    const nextState = await api.compactThreadSession(activeThread.id, agentId, participantKey);
-    setState(nextState);
-    setBannerMessage("已压缩当前模型上下文：下一条消息将携带精简摘要开启干净的低消耗会话。");
+  const handleCompactSession = async (
+    agentId: AgentId,
+    participantKey?: string,
+    focusNote?: string,
+  ) => {
+    if (!activeThread || !api) return;
+    const threadId = activeThread.id;
+    setCompactingThreadId(threadId);
+    setBannerMessage("正在由当前模型提炼结构化工程状态摘要，请稍候…");
+    try {
+      const nextState = await api.compactThreadSession(
+        threadId,
+        agentId,
+        participantKey,
+        focusNote,
+      );
+      setState(nextState);
+      setBannerMessage(
+        "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。",
+      );
+    } finally {
+      setCompactingThreadId((prev) => (prev === threadId ? null : prev));
+    }
   };
 
   const commitHeaderTitle = () => {
@@ -825,19 +889,22 @@ export function App() {
                             onClick={() => dispatchMentionInsert(item.handle)}
                             title={`点击在输入框插入 @${item.handle}`}
                             className={cn(
-                              "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10.5px] ring-1 transition ring-inset",
+                              "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 transition ring-inset",
                               item.running
                                 ? "bg-brand-50 text-brand-700 ring-brand-100"
-                                : "bg-white text-zinc-500 ring-zinc-200 hover:text-zinc-900 hover:ring-zinc-300",
+                                : "bg-white text-zinc-600 ring-zinc-200 hover:text-zinc-900 hover:ring-zinc-300",
                             )}
                           >
-                            <span
-                              className={cn(
-                                "h-1.5 w-1.5 rounded-full",
-                                item.running ? "animate-pulse bg-brand-500" : getAgentTone(item.agentId).dot,
-                              )}
+                            <ModelLogoIcon
+                              agentId={item.agentId}
+                              model={item.model}
+                              handle={item.handle}
+                              className="h-3 w-3"
                             />
                             <span className="max-w-32 truncate">@{item.handle}</span>
+                            {item.running && (
+                              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-brand-500" />
+                            )}
                           </button>
                         ))}
                       </div>
@@ -848,6 +915,21 @@ export function App() {
 
               {/* Whisper-Quiet Right Workbench Controls */}
               <div className="no-drag flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => openOrToggleWorkbenchTab("files")}
+                  title="内置文件预览器 (⌘⇧E)"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    workbenchOpen && workbenchTab === "files"
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  <FileCode2 className="h-4 w-4" />
+                  {!isEmptyThread && <span className="hidden @[640px]:inline">文件</span>}
+                </button>
+
                 <button
                   type="button"
                   onClick={() => openOrToggleWorkbenchTab("preview")}
@@ -975,9 +1057,15 @@ export function App() {
                     onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
                     onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
                     onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
+                    autoCompactWindowPercent={
+                      preferences.costGuardEnabled
+                        ? (preferences.autoCompactWindowPercent ?? 85)
+                        : 0
+                    }
                     autoCompactThresholdTokens={
                       preferences.costGuardEnabled ? preferences.autoCompactThresholdTokens : 0
                     }
+                    compacting={compactingThreadId === activeThread.id}
                     onCompactSession={handleCompactSession}
                     onClearSession={handleClearSession}
                     onOpenSettings={() => setShowSettings(true)}
@@ -1003,6 +1091,7 @@ export function App() {
                           onMentionHandle={dispatchMentionInsert}
                           onRollbackCheckpoint={handleRollbackCheckpoint}
                           onQuoteText={dispatchDraftReplace}
+                          onOpenFile={handleOpenFileLink}
                         />
                       ) : block.kind === "parallel-compare" ? (
                         <div key={block.groupId} className="space-y-2.5">
@@ -1050,6 +1139,7 @@ export function App() {
                                       onMentionHandle={dispatchMentionInsert}
                                       onRollbackCheckpoint={handleRollbackCheckpoint}
                                       onQuoteText={dispatchDraftReplace}
+                                      onOpenFile={handleOpenFileLink}
                                       onAdoptParallel={
                                         block.allowAdopt
                                           ? (handle) =>
@@ -1075,6 +1165,7 @@ export function App() {
                             onMentionHandle={dispatchMentionInsert}
                             onRollbackCheckpoint={handleRollbackCheckpoint}
                             onQuoteText={dispatchDraftReplace}
+                            onOpenFile={handleOpenFileLink}
                           />
                         </div>
                       ),
@@ -1130,9 +1221,15 @@ export function App() {
                   onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
                   onOpenPreview={() => openOrToggleWorkbenchTab("preview")}
                   onOpenTerminal={() => openOrToggleWorkbenchTab("terminal")}
+                  autoCompactWindowPercent={
+                    preferences.costGuardEnabled
+                      ? (preferences.autoCompactWindowPercent ?? 85)
+                      : 0
+                  }
                   autoCompactThresholdTokens={
                     preferences.costGuardEnabled ? preferences.autoCompactThresholdTokens : 0
                   }
+                  compacting={compactingThreadId === activeThread.id}
                   onCompactSession={handleCompactSession}
                   onClearSession={handleClearSession}
                   onOpenSettings={() => setShowSettings(true)}
@@ -1186,16 +1283,7 @@ export function App() {
                         className="flex items-center justify-between rounded-xl px-3.5 py-3 text-xs transition hover:bg-white"
                       >
                         <div className="flex items-center gap-3">
-                          <span
-                            className={cn(
-                              "flex h-8 w-8 items-center justify-center rounded-[10px] font-mono text-[10.5px] font-bold",
-                              ready
-                                ? getAgentTone(id).avatar
-                                : "border border-zinc-200 bg-zinc-50 text-zinc-400",
-                            )}
-                          >
-                            {getAgentMonogram(id)}
-                          </span>
+                          <ModelLogoAvatar agentId={id} size="lg" muted={!ready} />
                           <div>
                             <div className="text-[13px] font-medium text-zinc-900">{desc.name}</div>
                             <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
@@ -1277,6 +1365,7 @@ export function App() {
           terminalRunning={terminalRunning}
           gitChangeCount={gitChangeCount}
           refreshSignal={gitRefreshTick}
+          fileOpenCommand={fileOpenCommand}
           onChangeTab={setWorkbenchTab}
           onUpdatePreviewState={(nextState) =>
             setPreviewStates((prev) => ({
@@ -1290,6 +1379,8 @@ export function App() {
           onTerminalClear={handleTerminalClear}
           onAttachScreenshot={dispatchAttachImage}
           onSendErrorToComposer={dispatchDraftReplace}
+          onQuoteFileRef={dispatchFileQuoteInsert}
+          onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
           onMentionHandle={dispatchMentionInsert}
           onChangeMemberEffort={handleChangeMemberEffort}
           onSaveWorkspaceRules={handleSaveWorkspaceRules}
