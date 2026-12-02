@@ -12,6 +12,8 @@ import {
   type AgentDetection,
   type AgentId,
   type AppPreferences,
+  type DispatchMode,
+  type GroupChatMode,
   type ImageAttachment,
   type PendingRelay,
   type PermissionMode,
@@ -36,10 +38,16 @@ import { DevinAdapter } from "./devinAdapter";
 import {
   buildCollabPrompt,
   buildCompactContextDigest,
+  buildGroupChatPrompt,
   buildModelCompactionPrompt,
   extractAutoRelayTargets,
+  extractGroupNextSpeakers,
   extractHandoffNote,
   findMentionedModelsInOrder,
+  hasBroadcastAllMention,
+  isCasualGroupMessage,
+  isGroupPauseCue,
+  pickNextGroupSpeaker,
 } from "./groupProtocol";
 import { OpenCodeAdapter } from "./openCodeAdapter";
 import { QoderAdapter } from "./qoderAdapter";
@@ -189,11 +197,25 @@ const STALE_CACHE_MIN_CONTEXT_TOKENS = 40_000;
 const DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT = 5;
 const DOOM_LOOP_REPEATED_CALL_LIMIT = 6;
 
+interface PendingGroupSteer {
+  prompt: string;
+  attachments: ImageAttachment[];
+  permissionMode: PermissionMode;
+  dispatchMode?: DispatchMode;
+}
+
+interface ResolvedGroupMember {
+  participant: MentionableModel;
+  role?: string;
+}
+
 export class AgentOrchestrator {
   private readonly store: LocalStore;
   private readonly gitService?: GitService;
   private readonly adapters: Record<AgentId, AgentAdapter>;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeStepControllers = new Map<string, AbortController>();
+  private readonly pendingGroupSteers = new Map<string, PendingGroupSteer>();
   private readonly listeners = new Set<(event: StreamEvent) => void>();
   private readonly runEndListeners = new Set<(summary: RunNotificationSummary) => void>();
   private detections: Record<AgentId, AgentDetection>;
@@ -548,6 +570,7 @@ export class AgentOrchestrator {
     threadId: string;
     cwd: string;
     participant: MentionableModel;
+    memberRole?: string;
     permissionMode: PermissionMode;
     effectivePrompt: string;
     attachments: ImageAttachment[];
@@ -564,6 +587,7 @@ export class AgentOrchestrator {
       threadId,
       cwd,
       participant,
+      memberRole,
       permissionMode,
       effectivePrompt,
       attachments,
@@ -590,6 +614,7 @@ export class AgentOrchestrator {
       agentId: participant.agentId,
       memberId: participant.participantKey,
       memberHandle: participant.handle,
+      ...(memberRole?.trim() ? { memberRole: memberRole.trim() } : {}),
       triggeredByHandle,
       autoRelayStep,
       parallelGroupId,
@@ -599,7 +624,6 @@ export class AgentOrchestrator {
       content: "",
       thinking: "",
       toolCalls: [],
-      rawEvents: [],
       status: "running",
       ...(compactedNotice ? { compactedNotice } : {}),
       ...(compactedSummary ? { compactedSummary } : {}),
@@ -624,7 +648,6 @@ export class AgentOrchestrator {
     const prefs = this.store.getData().preferences;
     const isFreeModel = participant.badge?.toLowerCase() === "free";
     const startMs = Date.now();
-    let lastBroadcastAt = 0;
 
     // Dedicated per-turn AbortController linked to thread AbortSignal so Cost Guard
     // can pause a single runaway turn (even inside a parallel batch) cleanly.
@@ -661,6 +684,11 @@ export class AgentOrchestrator {
         : undefined;
 
     const applyEvent = (event: NormalizedAgentEvent) => {
+      if (event.type === "raw") {
+        // Raw stdout/stderr chunks are never rendered in the UI; skipping storage & IPC
+        // eliminates megabytes of dead state.json bloat and avoids structuredClone churn.
+        return;
+      }
       if (event.type === "text_delta" && seenToolIds.size === 0) {
         // Real-time doom-loop guard for plain-text streaming CLIs (e.g. Devin `--print`)
         // that do not emit structured per-step tool/usage events until exit.
@@ -806,16 +834,6 @@ export class AgentOrchestrator {
               }
               break;
             }
-            case "raw": {
-              const rawList = turn.rawEvents ?? [];
-              rawList.push({
-                timestamp: new Date().toISOString(),
-                stream: event.stream,
-                raw: event.raw,
-              });
-              turn.rawEvents = rawList;
-              break;
-            }
             case "error":
               turn.error = turn.error ? `${turn.error}\n${event.message}` : event.message;
               break;
@@ -864,11 +882,7 @@ export class AgentOrchestrator {
         }
       }
 
-      const nowMs = Date.now();
-      if (event.type !== "raw" || nowMs - lastBroadcastAt > 120) {
-        lastBroadcastAt = nowMs;
-        this.broadcast({ type: "turn-updated", threadId, turn: updated });
-      }
+      this.broadcast({ type: "turn-updated", threadId, turn: updated });
     };
 
     try {
@@ -1044,9 +1058,18 @@ export class AgentOrchestrator {
       if (finalTurn?.status === "completed") {
         const latestThread = this.store.getThread(threadId);
         if (latestThread) {
-          // Never advance a participant's cursor past a still-running sibling turn in a parallel batch!
+          // Never advance a participant's cursor past a still-running sibling turn OR past its own
+          // parallel batch start (since parallel siblings ran concurrently and haven't read each other's outputs yet).
           let safeCursorTarget = latestThread.turns.length;
-          for (let i = 0; i < latestThread.turns.length; i += 1) {
+          if (parallelGroupId) {
+            const batchStartIdx = latestThread.turns.findIndex(
+              (item) => item.parallelGroupId === parallelGroupId,
+            );
+            if (batchStartIdx >= 0) {
+              safeCursorTarget = Math.min(safeCursorTarget, batchStartIdx);
+            }
+          }
+          for (let i = 0; i < safeCursorTarget; i += 1) {
             if (latestThread.turns[i].status === "running") {
               safeCursorTarget = i;
               break;
@@ -1618,6 +1641,39 @@ export class AgentOrchestrator {
       return { ok: false, error: "消息不能为空。" };
     }
     if (this.activeControllers.has(input.threadId)) {
+      const activeThread = this.store.getThread(input.threadId);
+      if (activeThread?.mode === "group") {
+        // Live user steering inside an active Group Chat: append immediately to timeline
+        // and queue (or immediately interrupt current speaker) so AIs react to the user right away!
+        const steerPermissionMode = input.permissionMode ?? activeThread.permissionMode;
+        const now = new Date().toISOString();
+        const userTurn: Turn = {
+          id: `turn_${randomUUID().slice(0, 10)}`,
+          role: "user",
+          content: promptText,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          status: "completed",
+          startedAt: now,
+          finishedAt: now,
+        };
+        this.store.appendTurn(activeThread.id, userTurn);
+        this.broadcast({ type: "turn-started", threadId: activeThread.id, turn: userTurn });
+
+        const existingSteer = this.pendingGroupSteers.get(activeThread.id);
+        this.pendingGroupSteers.set(activeThread.id, {
+          prompt: existingSteer ? `${existingSteer.prompt}\n${promptText}` : promptText,
+          attachments: existingSteer
+            ? [...existingSteer.attachments, ...attachments]
+            : attachments,
+          permissionMode: steerPermissionMode,
+          dispatchMode: input.dispatchMode ?? existingSteer?.dispatchMode,
+        });
+
+        if (input.interrupt) {
+          this.activeStepControllers.get(activeThread.id)?.abort();
+        }
+        return { ok: true };
+      }
       return { ok: false, error: "当前会话已有正在运行的任务，请等待完成或点击停止。" };
     }
 
@@ -1628,6 +1684,20 @@ export class AgentOrchestrator {
     const workspace = this.store.getWorkspace(thread.workspaceId);
     if (!workspace) {
       return { ok: false, error: "关联的工作区目录不存在。" };
+    }
+
+    // Group Chat Thread dedicated dispatch path
+    if (thread.mode === "group") {
+      return this.sendGroupMessage({
+        thread,
+        workspaceName: workspace.name,
+        workspacePath: workspace.path,
+        workspaceRules: workspace.rules,
+        promptText,
+        attachments,
+        permissionMode: input.permissionMode ?? thread.permissionMode,
+        dispatchMode: input.dispatchMode,
+      });
     }
 
     // Clear any stale pending relay when user sends a new message
@@ -2002,7 +2072,927 @@ export class AgentOrchestrator {
     return updated;
   }
 
+  private resolveGroupRoster(thread: Thread, catalog: MentionableModel[]): ResolvedGroupMember[] {
+    const members = thread.members ?? [];
+    const resolved: ResolvedGroupMember[] = [];
+    const seen = new Set<string>();
+
+    for (const member of members) {
+      if (seen.has(member.id)) continue;
+      seen.add(member.id);
+
+      const matched =
+        catalog.find((item) => item.participantKey === member.id) ??
+        catalog.find(
+          (item) => item.agentId === member.agentId && item.model === member.model,
+        );
+      const savedEffort = thread.memberEfforts?.[member.id] ?? member.reasoningEffort;
+
+      if (matched) {
+        const eff =
+          savedEffort && matched.supportedEfforts.includes(savedEffort)
+            ? savedEffort
+            : matched.reasoningEffort;
+        resolved.push({
+          participant: {
+            ...matched,
+            handle: member.handle.trim() || matched.handle,
+            reasoningEffort: eff,
+          },
+          role: member.role.trim() || undefined,
+        });
+      } else {
+        const det = this.detections[member.agentId];
+        resolved.push({
+          participant: {
+            participantKey: member.id,
+            handle: member.handle.trim() || member.model || member.agentId,
+            aliases: [],
+            agentId: member.agentId,
+            model: member.model,
+            modelName: member.model || member.agentId,
+            reasoningEffort: savedEffort,
+            supportedEfforts: [],
+            ready: det?.status === "ready",
+          },
+          role: member.role.trim() || undefined,
+        });
+      }
+    }
+
+    return resolved;
+  }
+
+  private async runGroupParallelBatch(params: {
+    threadId: string;
+    cwd: string;
+    targets: ResolvedGroupMember[];
+    roster: ResolvedGroupMember[];
+    groupTitle: string;
+    groupMode: GroupChatMode;
+    groupTopic?: string;
+    permissionMode: PermissionMode;
+    attachments: ImageAttachment[];
+    workspaceRules?: string;
+    triggeredByHandle?: string;
+    floorNote?: string;
+    signal: AbortSignal;
+  }): Promise<Turn[]> {
+    const {
+      threadId,
+      cwd,
+      targets,
+      roster,
+      groupTitle,
+      groupMode,
+      groupTopic,
+      permissionMode,
+      attachments,
+      workspaceRules,
+      triggeredByHandle,
+      floorNote,
+      signal,
+    } = params;
+    const latestThread = this.store.getThread(threadId);
+    if (!latestThread || targets.length === 0) return [];
+
+    const parallelGroupId = `pg_${randomUUID().slice(0, 8)}`;
+    const beforeTree = this.gitService ? await this.gitService.captureCheckpointTree(cwd) : null;
+    const parallelParticipants = targets.map((t) => t.participant);
+
+    const results = await Promise.all(
+      targets.map(async ({ participant, role }) => {
+        const cursor = latestThread.memberCursors?.[participant.participantKey] ?? 0;
+        const safeCursor = Math.min(cursor, latestThread.turns.length);
+        const deltaTurns = latestThread.turns.slice(safeCursor);
+        const effectiveTurns = deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
+
+        const { existingSessionId, compactedSummary, compactedNotice } =
+          await this.prepareParticipantSession(
+            latestThread,
+            participant,
+            effectiveTurns,
+            cwd,
+            permissionMode,
+            signal,
+          );
+        const resumedTurns = existingSessionId
+          ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
+          : effectiveTurns;
+        const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+        const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, participant.agentId);
+
+        const effectivePrompt = buildGroupChatPrompt({
+          groupTitle,
+          groupMode,
+          groupTopic,
+          target: participant,
+          targetRole: role,
+          roster,
+          isFirstSessionTurn: !existingSessionId,
+          deltaTurns: promptTurns,
+          triggeredByHandle,
+          projectRules,
+          compactedSummary,
+          floorNote,
+          parallelPeers: parallelParticipants,
+        });
+
+        return this.runSingleTurn({
+          threadId,
+          cwd,
+          participant,
+          memberRole: role,
+          permissionMode,
+          effectivePrompt,
+          attachments,
+          existingSessionId,
+          compactedNotice,
+          compactedSummary,
+          triggeredByHandle,
+          parallelGroupId,
+          skipCheckpoint: true,
+          signal,
+        });
+      }),
+    );
+
+    const finishedTurns = results.filter((t): t is Turn => Boolean(t));
+    const lastTurn = finishedTurns[finishedTurns.length - 1];
+    if (beforeTree && this.gitService && lastTurn) {
+      const afterTree = await this.gitService.captureCheckpointTree(cwd);
+      if (afterTree && afterTree !== beforeTree) {
+        const stats = await this.gitService.computeCheckpointStats(cwd, beforeTree, afterTree);
+        if (stats.changedFiles > 0) {
+          const patched = this.store.updateTurn(
+            threadId,
+            lastTurn.id,
+            (turn) => {
+              turn.checkpoint = {
+                beforeTree,
+                afterTree,
+                changedFiles: stats.changedFiles,
+                insertions: stats.insertions,
+                deletions: stats.deletions,
+                changedPaths: stats.changedPaths,
+              };
+            },
+            true,
+          );
+          if (patched) {
+            finishedTurns[finishedTurns.length - 1] = patched;
+            this.broadcast({ type: "turn-updated", threadId, turn: patched });
+          }
+        }
+      }
+    }
+    return finishedTurns;
+  }
+
+  private async sendGroupMessage(params: {
+    thread: Thread;
+    workspaceName: string;
+    workspacePath: string;
+    workspaceRules?: string;
+    promptText: string;
+    attachments: ImageAttachment[];
+    permissionMode: PermissionMode;
+    dispatchMode?: DispatchMode;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const {
+      thread,
+      workspaceName,
+      workspacePath,
+      workspaceRules,
+      promptText,
+      attachments,
+      permissionMode,
+      dispatchMode,
+    } = params;
+
+    const catalog = buildMentionCatalog(this.detections);
+    const fullRoster = this.resolveGroupRoster(thread, catalog);
+    const readyRoster = fullRoster.filter((item) => item.participant.ready);
+    if (readyRoster.length === 0) {
+      return {
+        ok: false,
+        error: "当前群聊没有已就绪的 AI 成员，请点击顶部「管理群聊」添加已就绪的模型。",
+      };
+    }
+
+    if (permissionMode !== thread.permissionMode) {
+      this.store.updateThreadSettings(thread.id, { permissionMode });
+    }
+
+    const now = new Date().toISOString();
+    const userTurn: Turn = {
+      id: `turn_${randomUUID().slice(0, 10)}`,
+      role: "user",
+      content: promptText,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      status: "completed",
+      startedAt: now,
+      finishedAt: now,
+    };
+    this.store.appendTurn(thread.id, userTurn);
+    this.broadcast({ type: "turn-started", threadId: thread.id, turn: userTurn });
+
+    const effectiveCwd =
+      thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspacePath;
+
+    this.executeGroupChatLoop({
+      threadId: thread.id,
+      cwd: effectiveCwd,
+      workspaceName,
+      workspaceRules,
+      initialPrompt: promptText,
+      initialAttachments: attachments,
+      initialPermissionMode: permissionMode,
+      initialDispatchMode: dispatchMode,
+    });
+
+    return { ok: true };
+  }
+
+  async continueGroupChat(
+    threadId: string,
+    extraRounds?: number,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (this.activeControllers.has(threadId)) {
+      return { ok: false, error: "群聊正在对话中。" };
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread || thread.mode !== "group") {
+      return { ok: false, error: "当前会话不是群聊。" };
+    }
+    const workspace = this.store.getWorkspace(thread.workspaceId);
+    if (!workspace) {
+      return { ok: false, error: "关联的工作区不存在。" };
+    }
+    const catalog = buildMentionCatalog(this.detections);
+    const readyRoster = this.resolveGroupRoster(thread, catalog).filter((m) => m.participant.ready);
+    if (readyRoster.length === 0) {
+      return { ok: false, error: "当前群聊没有已就绪的 AI 成员。" };
+    }
+
+    // Start with the next member after whoever spoke last so AIs naturally pick up the thread
+    const lastAssistant = [...thread.turns].reverse().find((t) => t.role === "assistant");
+    const lastIdx = lastAssistant?.memberId
+      ? readyRoster.findIndex((m) => m.participant.participantKey === lastAssistant.memberId)
+      : -1;
+    const nextStart = readyRoster[(lastIdx + 1) % readyRoster.length];
+
+    const effectiveCwd =
+      thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspace.path;
+
+    this.executeGroupChatLoop({
+      threadId: thread.id,
+      cwd: effectiveCwd,
+      workspaceName: workspace.name,
+      workspaceRules: workspace.rules,
+      initialPermissionMode: thread.permissionMode,
+      continueFromMemberKey: nextStart.participant.participantKey,
+      overrideMaxRounds:
+        extraRounds !== undefined
+          ? extraRounds
+          : thread.groupMaxRounds === 0
+            ? 0
+            : Math.max(2, Math.min(readyRoster.length, thread.groupMaxRounds ?? 6)),
+    });
+
+    return { ok: true };
+  }
+
+  private executeGroupChatLoop(params: {
+    threadId: string;
+    cwd: string;
+    workspaceName: string;
+    workspaceRules?: string;
+    initialPrompt?: string;
+    initialAttachments?: ImageAttachment[];
+    initialPermissionMode: PermissionMode;
+    initialDispatchMode?: DispatchMode;
+    continueFromMemberKey?: string;
+    overrideMaxRounds?: number;
+  }): void {
+    const {
+      threadId,
+      cwd,
+      workspaceName,
+      workspaceRules,
+      initialPrompt,
+      initialAttachments = [],
+      initialPermissionMode,
+      initialDispatchMode,
+      continueFromMemberKey,
+      overrideMaxRounds,
+    } = params;
+
+    const controller = new AbortController();
+    this.activeControllers.set(threadId, controller);
+
+    const makeStepController = (): { stepController: AbortController; dispose: () => void } => {
+      const stepController = new AbortController();
+      const onParentAbort = () => stepController.abort();
+      if (controller.signal.aborted) {
+        stepController.abort();
+      } else {
+        controller.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      this.activeStepControllers.set(threadId, stepController);
+      return {
+        stepController,
+        dispose: () => {
+          controller.signal.removeEventListener("abort", onParentAbort);
+          if (this.activeStepControllers.get(threadId) === stepController) {
+            this.activeStepControllers.delete(threadId);
+          }
+        },
+      };
+    };
+
+    void (async () => {
+      let lastFinishedTurn: Turn | undefined;
+      const spokeHandles: string[] = [];
+
+      let activePrompt: string | undefined = initialPrompt;
+      let activeAttachments: ImageAttachment[] = initialAttachments;
+      let activePermissionMode: PermissionMode = initialPermissionMode;
+      let activeDispatchMode: DispatchMode | undefined = initialDispatchMode;
+      let activeContinueKey: string | undefined = continueFromMemberKey;
+      let activeMaxRoundsOverride: number | undefined = overrideMaxRounds;
+
+      try {
+        // Outer wave loop: each wave handles either the initial prompt/continue OR a live user interjection
+        waveLoop: while (!controller.signal.aborted) {
+          const waveThread = this.store.getThread(threadId);
+          if (!waveThread) break;
+
+          const catalog = buildMentionCatalog(this.detections);
+          const fullRoster = this.resolveGroupRoster(waveThread, catalog);
+          const readyRoster = fullRoster.filter((m) => m.participant.ready);
+          if (readyRoster.length === 0) break;
+
+          const readyParticipants = readyRoster.map((m) => m.participant);
+          const rosterByKey = new Map<string, ResolvedGroupMember>(
+            readyRoster.map((m) => [m.participant.participantKey, m]),
+          );
+          const groupMode: GroupChatMode = waveThread.groupMode ?? "free";
+          const waveOverrideMaxRounds = activeMaxRoundsOverride;
+          const rawWaveMaxRounds = waveOverrideMaxRounds ?? waveThread.groupMaxRounds ?? 6;
+          const maxRounds =
+            rawWaveMaxRounds <= 0 ? Number.POSITIVE_INFINITY : Math.min(50, Math.floor(rawWaveMaxRounds));
+          activeMaxRoundsOverride = undefined;
+
+          // Match user @mentions against group members first, then any ready catalog model
+          const mentionedInRoster = activePrompt
+            ? findMentionedModelsInOrder(activePrompt, readyParticipants)
+            : [];
+          const mentionedAnywhere =
+            activePrompt && mentionedInRoster.length === 0
+              ? findMentionedModelsInOrder(activePrompt, catalog).filter((item) => item.ready)
+              : [];
+          const mentioned = mentionedInRoster.length > 0 ? mentionedInRoster : mentionedAnywhere;
+
+          for (const item of mentioned) {
+            if (item.explicitEffort && item.reasoningEffort) {
+              this.store.setMemberEffort(threadId, item.participantKey, item.reasoningEffort);
+            }
+          }
+
+          const isBroadcastAll = Boolean(activePrompt && hasBroadcastAllMention(activePrompt));
+          const isCasualWave = Boolean(
+            !activeContinueKey &&
+              activePrompt &&
+              activeAttachments.length === 0 &&
+              isCasualGroupMessage(activePrompt),
+          );
+          const hasExplicitUserTargets = mentioned.length > 0 && !isBroadcastAll;
+          const allowPostParallelCrossTalk = Boolean(
+            !activeContinueKey && !isCasualWave && groupMode === "free",
+          );
+          const postParallelReactedKeys = new Set<string>();
+          const casualFloorNote =
+            "用户只是简短打招呼或寒暄，请自然简短回应 1–2 句话即可；严禁调用工具、扫描本地仓库、分析项目结构、预设分工或在末尾强行 @用户 催促布置任务。";
+          const crossTalkFloorNote =
+            "群里其他成员刚才也发了各自观点（见上方最新群聊记录）。请像真实群聊一样直接用 @对方代号 点名互动：针对他们刚提到的具体观点回应、指出分歧、补充反例或向某位成员追问（简短自然 3–5 句即可，别重复你刚才说过的话）；如觉得已经聊透或需要用户拍板则在末尾 @用户。";
+
+          // Unified group-chat turn loop supporting both concurrent batches (`currentBatch.length > 1`)
+          // and sequential conversational turns (`currentBatch.length === 1`).
+          const spokenCounts = new Map<string, number>();
+          let spokenInWave = 0;
+          let pendingQueue: ResolvedGroupMember[] = [];
+          let currentBatch: ResolvedGroupMember[] = [];
+          let triggeredByHandle: string | undefined;
+          let floorNote: string | undefined;
+          let attachForFirstStep = activeAttachments;
+
+          if (activeContinueKey) {
+            currentBatch = [rosterByKey.get(activeContinueKey) ?? readyRoster[0]];
+            floorNote =
+              "用户点击了「继续讨论」，请承接上面的对话自然往下聊或补充新视角；如前面只是寒暄或暂无具体任务，简短自然回应即可，不要强行翻看代码库。";
+            activeContinueKey = undefined;
+          } else if (
+            isBroadcastAll ||
+            (groupMode === "broadcast" && mentioned.length === 0) ||
+            (groupMode === "free" && mentioned.length === 0 && readyRoster.length > 1)
+          ) {
+            // Launch all ready group members concurrently for immediate parallel response
+            currentBatch = readyRoster;
+            if (isCasualWave) {
+              floorNote = casualFloorNote;
+            }
+          } else if (mentioned.length >= 2 && activeDispatchMode !== "relay") {
+            currentBatch = mentioned.map(
+              (m) => rosterByKey.get(m.participantKey) ?? { participant: m, role: undefined },
+            );
+            if (isCasualWave) {
+              floorNote = casualFloorNote;
+            }
+          } else if (mentioned.length > 0) {
+            const resolvedMentioned = mentioned.map(
+              (m) => rosterByKey.get(m.participantKey) ?? { participant: m, role: undefined },
+            );
+            currentBatch = [resolvedMentioned[0]];
+            pendingQueue = resolvedMentioned.slice(1);
+            if (isCasualWave) {
+              floorNote = casualFloorNote;
+            }
+          } else {
+            currentBatch = [readyRoster[0]];
+            if (isCasualWave) {
+              floorNote = casualFloorNote;
+            }
+          }
+
+          while (currentBatch.length > 0 && !controller.signal.aborted) {
+            const latestThread = this.store.getThread(threadId);
+            if (!latestThread) break waveLoop;
+
+            const latestCatalog = buildMentionCatalog(this.detections);
+            const latestRoster = this.resolveGroupRoster(latestThread, latestCatalog).filter(
+              (m) => m.participant.ready,
+            );
+            const latestReadyParticipants = latestRoster.map((m) => m.participant);
+            const latestRosterByKey = new Map<string, ResolvedGroupMember>(
+              latestRoster.map((m) => [m.participant.participantKey, m]),
+            );
+            const liveGroupMode: GroupChatMode = latestThread.groupMode ?? groupMode;
+            const rawLiveMaxRounds = waveOverrideMaxRounds ?? latestThread.groupMaxRounds;
+            const liveMaxRounds =
+              rawLiveMaxRounds === undefined
+                ? maxRounds
+                : rawLiveMaxRounds <= 0
+                  ? Number.POSITIVE_INFINITY
+                  : Math.min(50, Math.floor(rawLiveMaxRounds));
+
+            // Refresh effort/role in case user updated member settings mid-chat
+            const freshBatch = currentBatch.map(
+              (m) => latestRosterByKey.get(m.participant.participantKey) ?? m,
+            );
+            const stepAttachments = attachForFirstStep;
+            attachForFirstStep = [];
+
+            for (const member of freshBatch) {
+              spokeHandles.push(`@${member.participant.handle}`);
+            }
+
+            const { stepController, dispose } = makeStepController();
+            let finishedTurns: Turn[] = [];
+            try {
+              if (freshBatch.length > 1) {
+                finishedTurns = await this.runGroupParallelBatch({
+                  threadId,
+                  cwd,
+                  targets: freshBatch,
+                  roster: latestRoster.length > 0 ? latestRoster : readyRoster,
+                  groupTitle: latestThread.title,
+                  groupMode: liveGroupMode,
+                  groupTopic: latestThread.groupTopic,
+                  permissionMode: activePermissionMode,
+                  attachments: stepAttachments,
+                  workspaceRules,
+                  triggeredByHandle,
+                  floorNote,
+                  signal: stepController.signal,
+                });
+              } else {
+                const freshCurrent = freshBatch[0];
+                const participant = freshCurrent.participant;
+                const cursor = latestThread.memberCursors?.[participant.participantKey] ?? 0;
+                const safeCursor = Math.min(cursor, latestThread.turns.length);
+                const deltaTurns = latestThread.turns.slice(safeCursor);
+                const effectiveTurns =
+                  deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
+
+                const { existingSessionId, compactedSummary, compactedNotice } =
+                  await this.prepareParticipantSession(
+                    latestThread,
+                    participant,
+                    effectiveTurns,
+                    cwd,
+                    activePermissionMode,
+                    controller.signal,
+                  );
+                const resumedTurns = existingSessionId
+                  ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
+                  : effectiveTurns;
+                const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+                const projectRules = resolveEffectiveProjectRules(
+                  cwd,
+                  workspaceRules,
+                  participant.agentId,
+                );
+
+                const effectivePrompt = buildGroupChatPrompt({
+                  groupTitle: latestThread.title,
+                  groupMode: liveGroupMode,
+                  groupTopic: latestThread.groupTopic,
+                  target: participant,
+                  targetRole: freshCurrent.role,
+                  roster: latestRoster.length > 0 ? latestRoster : readyRoster,
+                  isFirstSessionTurn: !existingSessionId,
+                  deltaTurns: promptTurns,
+                  triggeredByHandle,
+                  projectRules,
+                  compactedSummary,
+                  floorNote,
+                });
+
+                const finished = await this.runSingleTurn({
+                  threadId,
+                  cwd,
+                  participant,
+                  memberRole: freshCurrent.role,
+                  permissionMode: activePermissionMode,
+                  effectivePrompt,
+                  attachments: stepAttachments,
+                  existingSessionId,
+                  compactedNotice,
+                  compactedSummary,
+                  triggeredByHandle,
+                  autoRelayStep: spokenInWave > 0 ? spokenInWave : undefined,
+                  signal: stepController.signal,
+                });
+                if (finished) finishedTurns = [finished];
+              }
+            } finally {
+              dispose();
+            }
+
+            floorNote = undefined;
+            if (finishedTurns.length > 0) {
+              lastFinishedTurn = finishedTurns[finishedTurns.length - 1];
+            }
+            if (controller.signal.aborted) break waveLoop;
+
+            // Priority 1: Live user interjection (either queued or interrupted current speaker/batch)
+            const queuedSteer = this.pendingGroupSteers.get(threadId);
+            if (queuedSteer) {
+              this.pendingGroupSteers.delete(threadId);
+              activePrompt = queuedSteer.prompt;
+              activeAttachments = queuedSteer.attachments;
+              activePermissionMode = queuedSteer.permissionMode;
+              activeDispatchMode = queuedSteer.dispatchMode;
+              activeContinueKey = undefined;
+              continue waveLoop;
+            }
+
+            const completedTurns = finishedTurns.filter((t) => t.status === "completed");
+            if (completedTurns.length === 0) {
+              break waveLoop;
+            }
+
+            for (const turn of completedTurns) {
+              spokenInWave += 1;
+              if (turn.memberId) {
+                spokenCounts.set(turn.memberId, (spokenCounts.get(turn.memberId) ?? 0) + 1);
+              }
+            }
+
+            const remainingBudget = liveMaxRounds - spokenInWave;
+            if (remainingBudget <= 0) {
+              break waveLoop;
+            }
+
+            // Broadcast mode always pauses cleanly after one parallel wave
+            if (liveGroupMode === "broadcast") {
+              break waveLoop;
+            }
+
+            // Casual greeting wave that already ran all members in parallel finishes immediately
+            if (isCasualWave && freshBatch.length > 1) {
+              break waveLoop;
+            }
+
+            // Priority 2: Remaining explicitly @mentioned members from a sequential user prompt
+            if (pendingQueue.length > 0) {
+              const nextExplicit = pendingQueue.shift()!;
+              const lastCompleted = completedTurns[completedTurns.length - 1];
+              triggeredByHandle = isCasualWave ? undefined : lastCompleted.memberHandle;
+              floorNote = isCasualWave ? casualFloorNote : undefined;
+              currentBatch = [nextExplicit];
+              continue;
+            }
+
+            // Priority 3: Check explicit @peer addressing across completed turn(s)
+            // When 2+ distinct peers are addressed, execute them in parallel!
+            if (!isCasualWave) {
+              const addressedPeers: ResolvedGroupMember[] = [];
+              const seenAddressed = new Set<string>();
+              let addressingHandle: string | undefined;
+
+              for (const turn of completedTurns) {
+                if (!turn.memberId || isGroupPauseCue(turn.content)) continue;
+                const targets = extractGroupNextSpeakers(
+                  turn.content,
+                  latestReadyParticipants,
+                  turn.memberId,
+                );
+                for (const target of targets) {
+                  if (target.participantKey === turn.memberId) continue;
+                  if (seenAddressed.has(target.participantKey)) continue;
+                  seenAddressed.add(target.participantKey);
+                  addressedPeers.push(
+                    latestRosterByKey.get(target.participantKey) ?? {
+                      participant: target,
+                      role: undefined,
+                    },
+                  );
+                  if (!addressingHandle) addressingHandle = turn.memberHandle;
+                }
+              }
+
+              if (addressedPeers.length > 0) {
+                const cappedPeers = addressedPeers.slice(0, remainingBudget);
+                triggeredByHandle = addressingHandle;
+                currentBatch = cappedPeers;
+                for (const t of completedTurns) {
+                  if (t.memberId) postParallelReactedKeys.add(t.memberId);
+                }
+                continue;
+              }
+            }
+
+            // Priority 4: Post-parallel-batch automatic AI-to-AI interaction in `free` mode
+            if (freshBatch.length > 1) {
+              const anyPauseCue = completedTurns.some((t) => isGroupPauseCue(t.content));
+              if (anyPauseCue || isCasualWave || hasExplicitUserTargets) {
+                break waveLoop;
+              }
+
+              // Check if any parallel reply asked a non-user-directed open technical question
+              let openQuestionNext: ResolvedGroupMember | undefined;
+              let questionFromHandle: string | undefined;
+              for (const turn of completedTurns) {
+                if (!turn.memberId) continue;
+                const picked = pickNextGroupSpeaker({
+                  roster: latestReadyParticipants,
+                  currentKey: turn.memberId,
+                  spokenCounts,
+                  mode: liveGroupMode,
+                  lastReplyText: turn.content,
+                  casualWave: false,
+                  restrictAutoUnspoken: false,
+                });
+                if (picked?.reason === "open-question") {
+                  openQuestionNext =
+                    latestRosterByKey.get(picked.next.participantKey) ?? {
+                      participant: picked.next,
+                      role: undefined,
+                    };
+                  questionFromHandle = turn.memberHandle;
+                  break;
+                }
+              }
+
+              if (openQuestionNext) {
+                triggeredByHandle = questionFromHandle;
+                currentBatch = [openQuestionNext];
+                postParallelReactedKeys.add(openQuestionNext.participant.participantKey);
+                continue;
+              }
+
+              // In `free` mode, after the parallel opening burst, automatically launch an interactive
+              // cross-talk turn so members read and directly respond to each other's viewpoints!
+              if (allowPostParallelCrossTalk && postParallelReactedKeys.size === 0 && latestRoster.length > 1) {
+                const firstReactor = latestRoster[0];
+                postParallelReactedKeys.add(firstReactor.participant.participantKey);
+                triggeredByHandle = undefined;
+                floorNote = crossTalkFloorNote;
+                currentBatch = [firstReactor];
+                continue;
+              }
+
+              break waveLoop;
+            }
+
+            // Priority 5: Standard sequential turn routing (round-robin or ongoing free debate)
+            const finished = completedTurns[0];
+            const currentKey = finished.memberId ?? freshBatch[0].participant.participantKey;
+            const picked = pickNextGroupSpeaker({
+              roster: latestReadyParticipants,
+              currentKey,
+              spokenCounts,
+              mode: liveGroupMode,
+              lastReplyText: finished.content,
+              casualWave: isCasualWave,
+              restrictAutoUnspoken: hasExplicitUserTargets,
+            });
+
+            if (!picked) {
+              // If the first post-parallel reactor responded without a pause cue or explicit @peer,
+              // give one more peer a chance to chime back in so the discussion has real back-and-forth!
+              if (
+                allowPostParallelCrossTalk &&
+                !isCasualWave &&
+                !hasExplicitUserTargets &&
+                liveGroupMode === "free" &&
+                postParallelReactedKeys.size === 1 &&
+                !isGroupPauseCue(finished.content) &&
+                latestRoster.length > 1
+              ) {
+                const nextReactor = latestRoster.find(
+                  (m) =>
+                    m.participant.participantKey !== currentKey &&
+                    !postParallelReactedKeys.has(m.participant.participantKey),
+                );
+                if (nextReactor) {
+                  postParallelReactedKeys.add(nextReactor.participant.participantKey);
+                  triggeredByHandle = finished.memberHandle;
+                  floorNote = crossTalkFloorNote;
+                  currentBatch = [nextReactor];
+                  continue;
+                }
+              }
+              break waveLoop;
+            }
+
+            triggeredByHandle = isCasualWave ? undefined : finished.memberHandle;
+            if (isCasualWave) {
+              floorNote = casualFloorNote;
+            } else if (picked.reason === "unspoken") {
+              floorNote =
+                "轮到你发言。请贴合用户实际说的内容和前面的群聊自然接话；如无需额外展开，简短回应即可。";
+            } else if (picked.reason === "round-robin") {
+              floorNote = "轮到你顺次发言，请结合前面的群聊自然回应。";
+            }
+            currentBatch = [
+              latestRosterByKey.get(picked.next.participantKey) ?? {
+                participant: picked.next,
+                role: undefined,
+              },
+            ];
+          }
+
+          break;
+        }
+      } finally {
+        this.activeControllers.delete(threadId);
+        this.activeStepControllers.delete(threadId);
+        this.pendingGroupSteers.delete(threadId);
+        const updatedThread = this.store.getThread(threadId);
+        if (lastFinishedTurn && updatedThread) {
+          this.broadcast({
+            type: "turn-finished",
+            threadId,
+            turn: lastFinishedTurn,
+            thread: updatedThread,
+          });
+          if (!controller.signal.aborted) {
+            this.notifyRunComplete({
+              threadId,
+              workspaceName,
+              title: updatedThread.title,
+              kind: lastFinishedTurn.status === "error" ? "error" : "completed",
+              detail:
+                spokeHandles.length > 0
+                  ? `群聊本轮已完成（${Array.from(new Set(spokeHandles)).join(" · ")}）`
+                  : "群聊已暂停，等待你的下一步指令",
+            });
+          }
+        }
+      }
+    })();
+  }
+
+  async retryTurn(
+    threadId: string,
+    turnId: string,
+    options?: { rollbackCode?: boolean },
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (this.activeControllers.has(threadId)) {
+      return { ok: false, error: "当前会话正在运行中，请先停止后再重试。" };
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      return { ok: false, error: "会话不存在。" };
+    }
+    const targetIdx = thread.turns.findIndex((item) => item.id === turnId);
+    if (targetIdx < 0) {
+      return { ok: false, error: "未找到指定的消息轮次。" };
+    }
+    let userIdx = -1;
+    for (let i = targetIdx; i >= 0; i -= 1) {
+      if (thread.turns[i].role === "user") {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx < 0) {
+      return { ok: false, error: "未找到触发该回复的用户消息，无法重试。" };
+    }
+    const sourceUserTurn = thread.turns[userIdx];
+    return this.rerunFromUserTurn(thread, userIdx, sourceUserTurn.content, options);
+  }
+
+  async editAndResendTurn(
+    threadId: string,
+    userTurnId: string,
+    newPrompt: string,
+    options?: { rollbackCode?: boolean },
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (this.activeControllers.has(threadId)) {
+      return { ok: false, error: "当前会话正在运行中，请先停止后再编辑重发。" };
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      return { ok: false, error: "会话不存在。" };
+    }
+    const userIdx = thread.turns.findIndex((item) => item.id === userTurnId);
+    if (userIdx < 0 || thread.turns[userIdx].role !== "user") {
+      return { ok: false, error: "未找到要编辑的用户消息。" };
+    }
+    const sourceUserTurn = thread.turns[userIdx];
+    const trimmed = newPrompt.trim();
+    if (!trimmed && (!sourceUserTurn.attachments || sourceUserTurn.attachments.length === 0)) {
+      return { ok: false, error: "消息内容不能为空。" };
+    }
+    return this.rerunFromUserTurn(thread, userIdx, trimmed, options);
+  }
+
+  private async rerunFromUserTurn(
+    thread: Thread,
+    userIdx: number,
+    promptToRun: string,
+    options?: { rollbackCode?: boolean },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const workspace = this.store.getWorkspace(thread.workspaceId);
+    if (!workspace) {
+      return { ok: false, error: "关联的工作区目录不存在。" };
+    }
+    const effectiveCwd =
+      thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspace.path;
+
+    const sourceUserTurn = thread.turns[userIdx];
+    const discardedTurns = thread.turns.slice(userIdx);
+
+    if (options?.rollbackCode && this.gitService) {
+      const earliestCheckpointTurn = discardedTurns.find(
+        (turn) =>
+          turn.checkpoint?.beforeTree &&
+          !turn.checkpoint.rolledBackAt &&
+          (turn.checkpoint.changedFiles > 0 || Boolean(turn.checkpoint.afterTree)),
+      );
+      if (earliestCheckpointTurn?.checkpoint?.beforeTree) {
+        const rb = await this.gitService.rollbackToTree(
+          effectiveCwd,
+          earliestCheckpointTurn.checkpoint.beforeTree,
+        );
+        if (!rb.ok) {
+          return { ok: false, error: rb.error ?? "代码回滚失败，已取消重发。" };
+        }
+      }
+    }
+
+    const firstDiscardedAssistant = discardedTurns.find((turn) => turn.role === "assistant");
+    const wasParallelCompare =
+      thread.mode !== "group" && Boolean(firstDiscardedAssistant?.parallelGroupId);
+
+    const truncated = this.store.truncateThreadFromIndex(thread.id, userIdx);
+    if (!truncated) {
+      return { ok: false, error: "截断会话历史失败。" };
+    }
+    this.broadcast({ type: "thread-updated", thread: truncated.thread });
+
+    return this.sendMessage({
+      threadId: thread.id,
+      prompt: promptToRun,
+      attachments: sourceUserTurn.attachments,
+      permissionMode: truncated.thread.permissionMode,
+      ...(wasParallelCompare ? { dispatchMode: "parallel" as DispatchMode } : {}),
+    });
+  }
+
   abortThread(threadId: string): void {
+    this.pendingGroupSteers.delete(threadId);
+    this.activeStepControllers.get(threadId)?.abort();
     const controller = this.activeControllers.get(threadId);
     if (controller) {
       controller.abort();
@@ -2010,6 +3000,11 @@ export class AgentOrchestrator {
   }
 
   abortAll(): void {
+    this.pendingGroupSteers.clear();
+    for (const stepCtrl of this.activeStepControllers.values()) {
+      stepCtrl.abort();
+    }
+    this.activeStepControllers.clear();
     for (const controller of this.activeControllers.values()) {
       controller.abort();
     }

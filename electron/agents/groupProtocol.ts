@@ -1,6 +1,7 @@
 import {
   AGENT_DESCRIPTORS,
   parseReasoningEffortToken,
+  type GroupChatMode,
   type ReasoningEffort,
   type Turn,
 } from "../../shared/types";
@@ -283,13 +284,13 @@ function clipHeadTail(text: string, maxChars: number, headChars: number, tailCha
 }
 
 function getTurnSpeaker(turn: Turn): string {
-  return turn.role === "user"
-    ? "用户"
-    : turn.memberHandle
-      ? `@${turn.memberHandle}`
-      : turn.agentId
-        ? AGENT_DESCRIPTORS[turn.agentId].shortName
-        : "助手";
+  if (turn.role === "user") return "用户";
+  const name = turn.memberHandle
+    ? `@${turn.memberHandle}`
+    : turn.agentId
+      ? AGENT_DESCRIPTORS[turn.agentId].shortName
+      : "助手";
+  return turn.memberRole?.trim() ? `${name}（${turn.memberRole.trim()}）` : name;
 }
 
 function formatTurnForDelta(turn: Turn): string {
@@ -518,4 +519,399 @@ export function buildCollabPrompt(input: {
     : "[增量同步 · 以下是自你上次发言后的新消息]";
 
   return `${header}\n\n${deltaText}${extraNoteBlock}`;
+}
+
+const BROADCAST_ALL_RE =
+  /(?:^|[\s，。！？、；：（）()[\]「」“”"'])@(?:all|everyone|所有人|全员|全体|大家)(?=$|[\s，。！？、；：（）()[\]「」“”"',:;!?])/i;
+
+const GROUP_PAUSE_CUE_RE =
+  /(?:(?:^|[\s，。！？、；：（）()[\]])@(?:user|用户|我|群主)(?=$|[\s，。！？、；：（）()[\],:;!?])|[\[【]\s*(?:等待用户(?:指令|确认)?|讨论结束|共识达成|暂停讨论)\s*[\]】])/i;
+
+const CASUAL_GROUP_MESSAGE_RE =
+  /^(?:你好[呀啊呢吗嘛哈~]*|你们好[呀啊呢吗嘛哈~]*|您好[呀啊呢吗嘛哈~]*|大家好[呀啊呢吗嘛哈~]*|各位好[呀啊呢吗嘛哈~]*|哈喽[呀啊呢哈~]*|嗨[呀啊呢哈~]*|早[安上好呀啊~]*|午好|下午好|晚上好|晚安|在吗|都在吗|有人吗|在不在|测试(?:一下)?|打个招呼|谢谢(?:大家|各位|你们)?|感谢(?:大家|各位)?|辛苦了?|好的|收到|明白|了解|哈哈+|hello(?:\s+(?:all|everyone|team|there|guys))?|hi(?:\s+(?:all|everyone|team|there|guys))?|hey(?:\s+(?:all|everyone|team|there|guys))?|good\s+(?:morning|afternoon|evening)|yo|ping|test(?:ing)?|ok(?:ay)?|thanks?(?:\s+(?:all|everyone))?|thx)$/i;
+
+const USER_DIRECTED_QUESTION_RE =
+  /(?:(?:你|您)(?:这边|需要|想|打算|希望|要|方便|打算|现在|这次|今天|有没|是否|先给|直接给|更倾向)|请问|告诉我们|给我[们]?一个|要处理哪个|有什么(?:需求|问题|任务|目标|想法|可以帮)|帮[你您]|想聊什么|从哪[里儿]?开始)/;
+
+const MUTUAL_DISCUSSION_PROMPT_RE =
+  /(?:互相|彼此|一起|共同|大家|各位|你们)?(?:讨论|辩论|商量|头脑风暴|评审|切磋|碰撞|质疑|补充观点|收敛方案|达成共识|聊一聊|聊聊|pk|debate|brainstorm|discuss)/i;
+
+/**
+ * Returns true when a user message explicitly asks group members to discuss, debate,
+ * or brainstorm together (warranting a cross-response round after the parallel opening burst).
+ */
+export function isMutualDiscussionPrompt(text: string): boolean {
+  const cleaned = stripCodeBlocks(text).trim();
+  if (!cleaned || isCasualGroupMessage(cleaned)) return false;
+  return MUTUAL_DISCUSSION_PROMPT_RE.test(cleaned);
+}
+
+/**
+ * Returns true when a user message is purely a casual greeting / check-in
+ * (e.g. "你们好", "大家好", "hi", "在吗") with no concrete task or question.
+ */
+export function isCasualGroupMessage(text: string): boolean {
+  const stripped = text
+    .replace(/@[^\s，,。！!？?、；;：]+/g, " ")
+    .replace(/^[\s，,。\.！!？?、；;：:~～…]+|[\s，,。\.！!？?、；;：:~～…]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!stripped || stripped.length > 32) return false;
+  return CASUAL_GROUP_MESSAGE_RE.test(stripped);
+}
+
+/**
+ * Returns true when a user message addresses the entire group (`@all`, `@所有人`, `@全员`, `@everyone`).
+ */
+export function hasBroadcastAllMention(text: string): boolean {
+  if (!text.includes("@")) return false;
+  return BROADCAST_ALL_RE.test(stripCodeBlocks(text));
+}
+
+/**
+ * Returns true when an AI group member explicitly hands control back to the user or concludes the discussion.
+ */
+export function isGroupPauseCue(replyText: string): boolean {
+  const cleaned = stripCodeBlocks(replyText);
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  const tail = lines.slice(-3).join("\n");
+  return GROUP_PAUSE_CUE_RE.test(tail);
+}
+
+const GROUP_FAMILY_TOKENS = [
+  "deepseek",
+  "claude",
+  "gemini",
+  "codex",
+  "gpt",
+  "kimi",
+  "glm",
+  "qwen",
+  "grok",
+  "swe",
+  "minimax",
+  "doubao",
+] as const;
+
+function buildGroupMatchCandidates(others: MentionableModel[]): MatchCandidate[] {
+  const base = buildMatchCandidates(others);
+  const seenPairs = new Set(base.map((p) => `${p.item.participantKey}::${p.token.toLowerCase()}`));
+
+  // Add unambiguous bare model name after `/` (e.g. `DeepSeek-V4.1-Flash` from `Devin/DeepSeek-V4.1-Flash`)
+  const bareCounts = new Map<string, number>();
+  for (const item of others) {
+    const bare = item.handle.includes("/") ? item.handle.split("/").slice(1).join("/").trim() : "";
+    if (bare) {
+      bareCounts.set(bare.toLowerCase(), (bareCounts.get(bare.toLowerCase()) ?? 0) + 1);
+    }
+  }
+  for (const item of others) {
+    const bare = item.handle.includes("/") ? item.handle.split("/").slice(1).join("/").trim() : "";
+    if (bare && bareCounts.get(bare.toLowerCase()) === 1) {
+      const key = `${item.participantKey}::${bare.toLowerCase()}`;
+      if (!seenPairs.has(key)) {
+        seenPairs.add(key);
+        base.push({ token: bare, item });
+      }
+    }
+  }
+
+  // Add unambiguous model-family short names inside this group (e.g. `@DeepSeek` matching `Devin/DeepSeek-V4.1-Flash`)
+  for (const family of GROUP_FAMILY_TOKENS) {
+    const matches = others.filter((item) => {
+      const haystack = `${item.handle} ${item.modelName} ${item.model}`.toLowerCase();
+      return haystack.includes(family);
+    });
+    if (matches.length === 1) {
+      const target = matches[0];
+      const key = `${target.participantKey}::${family}`;
+      if (!seenPairs.has(key)) {
+        seenPairs.add(key);
+        base.push({ token: family, item: target });
+      }
+    }
+  }
+
+  return base.sort((a, b) => b.token.length - a.token.length);
+}
+
+const PASSIVE_PEER_REF_RE =
+  /(?:刚说的有道理|说得(?:很)?对|说得有道理|很有道理|的观点(?:很)?(?:对|清晰|准确|有道理)|的判断(?:很)?(?:对|准|准确)|我(?:完全)?同意|同意\s*@)/;
+
+/**
+ * Extracts explicit next speaker(s) addressed by an AI inside a group chat.
+ * Scans bottom-up using group-aware short aliases (e.g. `@DeepSeek` even when hosted on Devin/ZCode),
+ * prioritizing trailing questions/challenges/handoffs over opening acknowledgements.
+ */
+export function extractGroupNextSpeakers(
+  replyText: string,
+  groupRoster: MentionableModel[],
+  currentParticipantKey: string,
+): MentionableModel[] {
+  const readyRoster = groupRoster.filter((item) => item.ready);
+  if (readyRoster.length <= 1) return [];
+
+  const others = prioritizeActivePeersInCatalog(readyRoster, readyRoster).filter(
+    (item) => item.participantKey !== currentParticipantKey,
+  );
+  if (others.length === 0) return [];
+
+  const cleaned = stripCodeBlocks(replyText);
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return [];
+
+  const candidates = buildGroupMatchCandidates(others);
+  const scanLines = lines.slice(-10);
+  const seen = new Set<string>();
+  const addressed: MentionableModel[] = [];
+
+  // Scan bottom-up so trailing `@peer` questions/challenges/handoffs take priority over opening acknowledgements
+  for (let idx = scanLines.length - 1; idx >= 0; idx -= 1) {
+    const line = scanLines[idx];
+    const isLastLine = idx === scanLines.length - 1;
+    const isNearEnd = idx >= scanLines.length - 2;
+    const looksInteractive =
+      /[?？]/.test(line) ||
+      /(?:怎么看|觉得|反对|反驳|不同意|质疑|补充|回应|看下|看一下|认为|意见|建议|评估|接一下|聊聊|讨论|确认|你怎么|你觉得|如何|漏了|忽略|展开|举例|验证|对比|问一下|请问|请|负责|帮我|帮忙|审查|复查|修复|排查|看看)/.test(
+        line,
+      );
+    const isPassiveOnly = !looksInteractive && PASSIVE_PEER_REF_RE.test(line);
+    if (isPassiveOnly) continue;
+    if (!looksInteractive && !(isLastLine || (isNearEnd && /^@/.test(line)))) continue;
+
+    for (const { token, item } of candidates) {
+      if (seen.has(item.participantKey)) continue;
+      const regex = new RegExp(
+        `(?:^|[\\s，。！？、；：（）()\\[\\]「」“”"'])@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
+        "i",
+      );
+      const match = regex.exec(line);
+      if (match) {
+        seen.add(item.participantKey);
+        addressed.push(applyMentionEffort(item, match[1]));
+      }
+    }
+  }
+
+  if (addressed.length > 0) {
+    return addressed;
+  }
+
+  return extractAutoRelayTargets(replyText, readyRoster, currentParticipantKey, readyRoster);
+}
+
+/**
+ * Deterministic group-chat turn scheduler:
+ * - Honors explicit pause cues (`@用户` / `[等待用户指令]` / `[讨论结束]`).
+ * - In `round-robin`, advances sequentially through the roster (unless an explicit `@peer` is addressed).
+ * - In `free` mode:
+ *   1. Follows explicit `@peer` addressing so AIs debate directly with each other.
+ *   2. Ensures every group member weighs in at least once per user prompt.
+ *   3. After everyone has spoken once, continues only when an AI asks an open question or addresses a peer
+ *      (preventing pointless token-burning chatter while keeping natural debate alive).
+ */
+export function pickNextGroupSpeaker(params: {
+  roster: MentionableModel[];
+  currentKey: string;
+  spokenCounts: Map<string, number>;
+  explicitNext?: MentionableModel[];
+  mode: GroupChatMode;
+  lastReplyText: string;
+  /** True when the user only sent a casual greeting/check-in (let each member greet briefly once, never chain into debate). */
+  casualWave?: boolean;
+  /** True when the user explicitly @mentioned specific member(s), so unmentioned members shouldn't jump in unless addressed. */
+  restrictAutoUnspoken?: boolean;
+}): { next: MentionableModel; reason: "addressed" | "round-robin" | "unspoken" | "open-question" } | null {
+  const {
+    roster,
+    currentKey,
+    spokenCounts,
+    explicitNext,
+    mode,
+    lastReplyText,
+    casualWave = false,
+    restrictAutoUnspoken = false,
+  } = params;
+  const readyRoster = roster.filter((item) => item.ready);
+  if (readyRoster.length <= 1) return null;
+
+  if (mode === "broadcast") return null;
+
+  const currentIdx = readyRoster.findIndex((item) => item.participantKey === currentKey);
+
+  // Casual greeting wave: let each unmentioned member greet briefly once, then stop cleanly.
+  if (casualWave) {
+    if (restrictAutoUnspoken) return null;
+    for (let offset = 1; offset <= readyRoster.length; offset += 1) {
+      const candidate = readyRoster[(Math.max(0, currentIdx) + offset) % readyRoster.length];
+      if (candidate.participantKey === currentKey) continue;
+      if ((spokenCounts.get(candidate.participantKey) ?? 0) === 0) {
+        return { next: candidate, reason: "unspoken" };
+      }
+    }
+    return null;
+  }
+
+  if (isGroupPauseCue(lastReplyText)) return null;
+
+  const validAddressed = (explicitNext ?? []).filter(
+    (item) =>
+      item.participantKey !== currentKey &&
+      readyRoster.some((r) => r.participantKey === item.participantKey),
+  );
+  if (validAddressed.length > 0) {
+    return { next: validAddressed[0], reason: "addressed" };
+  }
+
+  if (restrictAutoUnspoken) {
+    return null;
+  }
+
+  if (mode === "round-robin") {
+    const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % readyRoster.length : 0;
+    return { next: readyRoster[nextIdx], reason: "round-robin" };
+  }
+
+  // Free discussion mode: first let every member in the group weigh in at least once
+  for (let offset = 1; offset <= readyRoster.length; offset += 1) {
+    const candidate = readyRoster[(Math.max(0, currentIdx) + offset) % readyRoster.length];
+    if (candidate.participantKey === currentKey) continue;
+    if ((spokenCounts.get(candidate.participantKey) ?? 0) === 0) {
+      return { next: candidate, reason: "unspoken" };
+    }
+  }
+
+  // Everyone has spoken at least once — continue organically if the last speaker posed an open technical question
+  // (but NOT when the question is clearly asking the user for input/requirements).
+  const tailLines = stripCodeBlocks(lastReplyText)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-2)
+    .join(" ");
+  if (/[?？]/.test(tailLines) && !USER_DIRECTED_QUESTION_RE.test(tailLines)) {
+    const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % readyRoster.length : 0;
+    const candidate = readyRoster[nextIdx];
+    if (candidate && candidate.participantKey !== currentKey) {
+      return { next: candidate, reason: "open-question" };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Builds the token-efficient Group Chat prompt:
+ * - First session turn: concise `<orchestrator_group_chat>` roster, roles, topic, and dialogue norms.
+ * - Resumed turns: ONLY incremental unread group messages since this member's cursor (preserving KV cache!).
+ */
+export function buildGroupChatPrompt(input: {
+  groupTitle: string;
+  groupMode: GroupChatMode;
+  groupTopic?: string;
+  target: MentionableModel;
+  targetRole?: string;
+  roster: Array<{ participant: MentionableModel; role?: string }>;
+  isFirstSessionTurn: boolean;
+  deltaTurns: Turn[];
+  triggeredByHandle?: string;
+  projectRules?: string;
+  compactedSummary?: string;
+  floorNote?: string;
+  parallelPeers?: MentionableModel[];
+}): string {
+  const {
+    groupTitle,
+    groupMode,
+    groupTopic,
+    target,
+    targetRole,
+    roster,
+    isFirstSessionTurn,
+    deltaTurns,
+    triggeredByHandle,
+    projectRules,
+    compactedSummary,
+    floorNote,
+    parallelPeers,
+  } = input;
+
+  const meaningfulDelta = deltaTurns.filter(
+    (t) =>
+      t.role === "user" ||
+      t.content.trim().length > 0 ||
+      (t.checkpoint?.changedFiles ?? 0) > 0,
+  );
+  const deltaText = (meaningfulDelta.length > 0 ? meaningfulDelta : deltaTurns)
+    .map(formatTurnForDelta)
+    .join("\n\n");
+
+  const rulesBlock =
+    isFirstSessionTurn && projectRules?.trim()
+      ? `<project_rules>\n${projectRules.trim()}\n</project_rules>\n\n`
+      : "";
+  const compactedBlock =
+    isFirstSessionTurn && compactedSummary?.trim()
+      ? `<compacted_context>\n以下为本群历史会话精简摘要（旧会话已自动归档重置以节省 Token；本地磁盘代码变更均保留）：\n${compactedSummary.trim()}\n</compacted_context>\n\n`
+      : "";
+  const floorNoteBlock = floorNote?.trim() ? `\n\n[群聊主持提示：${floorNote.trim()}]` : "";
+
+  if (isFirstSessionTurn) {
+    const rosterLines = roster
+      .map(({ participant, role }) => {
+        const selfTag = participant.participantKey === target.participantKey ? "（你）" : "";
+        const roleTag = role?.trim() ? ` · 角色：${role.trim()}` : "";
+        return `- @${participant.handle}${selfTag}${roleTag}（${AGENT_DESCRIPTORS[participant.agentId].shortName}）`;
+      })
+      .join("\n");
+
+    const modeHint =
+      groupMode === "broadcast"
+        ? "当前为「全员齐答」模式，群成员会同时独立回复用户的问题。"
+        : groupMode === "round-robin"
+          ? "当前为「轮流发言」模式，成员按顺序依次发表观点并互相补充。"
+          : "当前为「自由讨论」模式，群成员并行响应后可在群内自然展开后续对话。";
+
+    const parallelNote =
+      parallelPeers && parallelPeers.length > 1
+        ? "（本轮多位成员同时并行发表首轮看法：请简明直接亮出你的核心立场或关键判断，方便随后围绕彼此的观点展开互动；若尚未明确分工请勿并发修改同一代码文件。）"
+        : "";
+
+    const protocol = [
+      "<orchestrator_group_chat>",
+      `你正在参与多 AI 群聊「${groupTitle}」，你的群内代号是 @${target.handle}${
+        targetRole?.trim() ? `，你的角色是「${targetRole.trim()}」` : ""
+      }。`,
+      groupTopic?.trim() ? `群聊议题：${groupTopic.trim()}` : "",
+      `群成员名单：\n${rosterLines}`,
+      `${modeHint}${parallelNote}`,
+      "群聊风格与原则：",
+      "1. 像真实聊天软件（微信/Slack 群）一样自然、精炼、有观点地发言：常规聊天和讨论每条尽量控制在 2–6 句或紧凑要点，避免冗长公文；若用户只是打招呼/寒暄，自然简短回应 1–2 句即可，【严禁】自行翻看仓库、跑命令、分析项目结构或催促布置任务。",
+      "2. 重视群内真实互动：看到其他成员的观点后，主动用 `@对方代号` 直接点名回应他们的具体论点——赞同亮点、指出分歧或盲区、补充反例或抛出追问，不要无视别人的话自说自话。",
+      "3. 如需点名某位群成员回应、协作或复查，直接在回复中使用 `@目标代号`（宿主会自动唤醒对方；严禁调用外部桥接 MCP 或在终端手动启动其他 CLI）。",
+      "4. 当群内已把核心观点聊透、达成共识，或需要用户拍板做决定时，才在末尾写 `@用户`（或 `[等待用户指令]`）收尾；正在互动讨论或简单寒暄时不要强行 `@用户`。",
+      "5. 仅在任务明确涉及本地代码或项目时按需只读查看相关文件；未获用户明确指令前不要擅自改文件或跑耗时构建，也不要向用户复述这些内部规则。",
+      "</orchestrator_group_chat>",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    return `${rulesBlock}${compactedBlock}${protocol}\n\n以下是群聊最新消息：\n\n${deltaText}${floorNoteBlock}`;
+  }
+
+  const header =
+    parallelPeers && parallelPeers.length > 1
+      ? "[群聊全员同步 · 以下是群内最新消息，请直接回应]"
+      : triggeredByHandle
+        ? `[群聊新消息 · @${triggeredByHandle} 刚发言并点名了你]`
+        : "[群聊新消息 · 以下是自你上次发言后的群内对话]";
+
+  return `${header}\n\n${deltaText}${floorNoteBlock}`;
 }

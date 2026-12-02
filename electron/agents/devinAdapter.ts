@@ -277,20 +277,26 @@ export function parseDevinExportJson(raw: string): {
   usage?: UsageStats;
 } {
   try {
+    type DevinStepMetrics = {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      cached_tokens?: number;
+      cache_read_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
     const parsed = JSON.parse(raw) as {
       session_id?: string;
       final_metrics?: {
         total_prompt_tokens?: number;
         total_completion_tokens?: number;
         total_cached_tokens?: number;
+        total_cache_read_tokens?: number;
         total_steps?: number;
       };
       steps?: Array<{
-        metrics?: {
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          cached_tokens?: number;
-        };
+        source?: string;
+        role?: string;
+        metrics?: DevinStepMetrics;
       }>;
     };
     const sessionId =
@@ -298,21 +304,68 @@ export function parseDevinExportJson(raw: string): {
         ? parsed.session_id.trim()
         : undefined;
 
+    const readCached = (m?: DevinStepMetrics): number | undefined => {
+      if (!m) return undefined;
+      if (typeof m.cached_tokens === "number") return m.cached_tokens;
+      if (typeof m.cache_read_tokens === "number") return m.cache_read_tokens;
+      if (typeof m.cache_read_input_tokens === "number") return m.cache_read_input_tokens;
+      return undefined;
+    };
+
     const fm = parsed.final_metrics;
-    const stepsWithMetrics = (parsed.steps ?? []).filter((s) => s?.metrics);
+    const allSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
+
+    // On `--resume`, Devin's ATIF `--export` includes every previous turn in `steps` and
+    // accumulates all turns into `final_metrics`. Slice from the latest `source === "user"`
+    // boundary so each Orchestrator turn records accurate per-turn usage (no cross-turn double counting).
+    let lastUserIdx = -1;
+    for (let i = allSteps.length - 1; i >= 0; i -= 1) {
+      const step = allSteps[i];
+      if (step?.source === "user" || step?.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnSteps = lastUserIdx >= 0 ? allSteps.slice(lastUserIdx + 1) : allSteps;
+    const stepsWithMetrics = turnSteps.filter((s) => Boolean(s?.metrics));
+    const hasStepMetrics = stepsWithMetrics.length > 0;
     const lastMetrics = stepsWithMetrics[stepsWithMetrics.length - 1]?.metrics;
 
-    const lastPrompt = lastMetrics?.prompt_tokens ?? fm?.total_prompt_tokens;
-    const lastCompletion = lastMetrics?.completion_tokens ?? fm?.total_completion_tokens;
-    const lastCached = lastMetrics?.cached_tokens ?? fm?.total_cached_tokens;
+    // Some Devin model backends (e.g. SWE-2.1) omit `cached_tokens` per step while `final_metrics`
+    // fills `total_cached_tokens: 0`. Only emit cache telemetry when steps actually report it.
+    const hasExplicitStepCache = stepsWithMetrics.some((s) => readCached(s.metrics) !== undefined);
+
+    const lastPrompt = lastMetrics?.prompt_tokens ?? (hasStepMetrics ? undefined : fm?.total_prompt_tokens);
+    const lastCompletion =
+      lastMetrics?.completion_tokens ?? (hasStepMetrics ? undefined : fm?.total_completion_tokens);
+    const lastCached = hasStepMetrics
+      ? hasExplicitStepCache
+        ? (readCached(lastMetrics) ?? 0)
+        : undefined
+      : (fm?.total_cached_tokens ?? fm?.total_cache_read_tokens);
     const lastTotal =
       lastPrompt !== undefined || lastCompletion !== undefined
         ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
         : undefined;
 
-    const cumPrompt = fm?.total_prompt_tokens;
-    const cumCompletion = fm?.total_completion_tokens;
-    const cumCached = fm?.total_cached_tokens;
+    let cumPrompt: number | undefined;
+    let cumCompletion: number | undefined;
+    let cumCached: number | undefined;
+    if (hasStepMetrics) {
+      cumPrompt = stepsWithMetrics.reduce((sum, s) => sum + (s.metrics?.prompt_tokens ?? 0), 0);
+      cumCompletion = stepsWithMetrics.reduce(
+        (sum, s) => sum + (s.metrics?.completion_tokens ?? 0),
+        0,
+      );
+      if (hasExplicitStepCache) {
+        cumCached = stepsWithMetrics.reduce((sum, s) => sum + (readCached(s.metrics) ?? 0), 0);
+      }
+    } else if (fm) {
+      cumPrompt = fm.total_prompt_tokens;
+      cumCompletion = fm.total_completion_tokens;
+      cumCached = fm.total_cached_tokens ?? fm.total_cache_read_tokens;
+    }
+
     const cumTotal =
       cumPrompt !== undefined || cumCompletion !== undefined
         ? (cumPrompt ?? 0) + (cumCompletion ?? 0)
@@ -329,7 +382,7 @@ export function parseDevinExportJson(raw: string): {
             ...(cumCompletion !== undefined ? { cumulativeOutputTokens: cumCompletion } : {}),
             ...(cumCached !== undefined ? { cumulativeCacheReadTokens: cumCached } : {}),
             ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
-            ...(stepsWithMetrics.length > 0 ? { apiCalls: stepsWithMetrics.length } : {}),
+            ...(hasStepMetrics ? { apiCalls: stepsWithMetrics.length } : {}),
           }
         : undefined;
 

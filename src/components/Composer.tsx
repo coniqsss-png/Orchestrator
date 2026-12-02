@@ -15,7 +15,11 @@ import {
   Check,
   ChevronDown,
   Columns2,
+  FileCode2,
   FileText,
+  Folder,
+  FolderPlus,
+  GitBranch,
   Globe,
   Hash,
   Plus,
@@ -23,29 +27,34 @@ import {
   Slash,
   Square,
   Terminal,
+  Users,
   X,
+  Zap,
 } from "lucide-react";
 import { buildMentionCatalog, makeParticipantKey, type MentionableModel } from "../../shared/catalog";
 import { inferSmartDispatchMode } from "../../shared/dispatch";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
+  GROUP_CHAT_MODE_LABELS,
   parseReasoningEffortToken,
   PERMISSION_MODE_LABELS,
   REASONING_EFFORT_LABELS,
   type AgentDetection,
   type AgentId,
   type DispatchMode,
+  type GroupChatMode,
   type ImageAttachment,
   type PermissionMode,
   type ReasoningEffort,
   type RelayMode,
   type SlashCommand,
   type Thread,
+  type Workspace,
 } from "../../shared/types";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
-import { ModelLogoIcon } from "./ModelLogo";
+import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 import { ModelPicker, resolveActiveModelOption } from "./ModelPicker";
 
 export type ComposerDraftCommand =
@@ -62,6 +71,7 @@ export type ComposerDraftCommand =
 
 interface ComposerProps {
   thread: Thread;
+  workspaces: Workspace[];
   workspaceName: string;
   effectiveCwd: string;
   gitBranch?: string;
@@ -78,6 +88,7 @@ interface ComposerProps {
     prompt: string,
     attachments: ImageAttachment[],
     dispatchMode: DispatchMode,
+    options?: { interrupt?: boolean },
   ) => Promise<void>;
   onAbort: () => Promise<void>;
   onSelectModel: (selection: {
@@ -87,7 +98,13 @@ interface ComposerProps {
   }) => Promise<void>;
   onChangePermissionMode: (mode: PermissionMode) => Promise<void>;
   onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
+  onChangeWorkspace?: (workspaceId: string) => Promise<void>;
+  onAddWorkspace?: () => void;
   onCycleRelayMode: () => void;
+  onOpenManageGroup?: () => void;
+  onCycleGroupMode?: () => Promise<void>;
+  onCycleGroupMaxRounds?: () => Promise<void>;
+  onOpenFiles?: () => void;
   onOpenChanges: () => void;
   onOpenPreview: () => void;
   onOpenTerminal: () => void;
@@ -293,6 +310,7 @@ function PermissionModePicker({
 
 export function Composer({
   thread,
+  workspaces,
   workspaceName,
   effectiveCwd,
   gitBranch,
@@ -310,7 +328,13 @@ export function Composer({
   onSelectModel,
   onChangePermissionMode,
   onChangeMemberEffort,
+  onChangeWorkspace,
+  onAddWorkspace,
   onCycleRelayMode,
+  onOpenManageGroup,
+  onCycleGroupMode,
+  onCycleGroupMaxRounds,
+  onOpenFiles,
   onOpenChanges,
   onOpenPreview,
   onOpenTerminal,
@@ -343,6 +367,7 @@ export function Composer({
   const [slashIndex, setSlashIndex] = useState(0);
 
   const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [popoverMaxHeight, setPopoverMaxHeight] = useState(320);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -350,9 +375,37 @@ export function Composer({
   const fileMenuRef = useRef<HTMLDivElement>(null);
   const slashMenuRef = useRef<HTMLDivElement>(null);
   const pipelineBarRef = useRef<HTMLDivElement>(null);
+  const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    if (!workspaceMenuOpen) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (!workspaceMenuRef.current?.contains(event.target as Node)) {
+        setWorkspaceMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, [workspaceMenuOpen]);
+
   const api = window.orchestrator;
+  const isGroupChat = thread.mode === "group";
+  const inputLocked = isRunning && !isGroupChat;
+  const groupMembers = thread.members ?? [];
+  const groupMemberIds = useMemo(() => new Set(groupMembers.map((m) => m.id)), [groupMembers]);
+  const groupRoleById = useMemo(
+    () => new Map(groupMembers.map((m) => [m.id, m.role])),
+    [groupMembers],
+  );
+  const groupMode: GroupChatMode = thread.groupMode ?? "free";
+  const groupMaxRounds = thread.groupMaxRounds ?? 6;
+  const hasReadyGroupMember = useMemo(
+    () =>
+      groupMembers.some((m) => detections[m.agentId]?.status === "ready"),
+    [groupMembers, detections],
+  );
+
   const descriptor = AGENT_DESCRIPTORS[thread.agentId];
   const detection = detections[thread.agentId];
   const activeModel = useMemo(
@@ -669,7 +722,7 @@ export function Composer({
 
   const triggerHashButton = () => {
     const el = textareaRef.current;
-    if (!el || isRunning) return;
+    if (!el || inputLocked) return;
     ensureWorkspaceFilesLoaded();
     const cursor = el.selectionStart ?? text.length;
     const prefix = text.slice(0, cursor);
@@ -741,7 +794,7 @@ export function Composer({
 
   const triggerAtButton = () => {
     const el = textareaRef.current;
-    if (!el || isRunning) return;
+    if (!el || inputLocked) return;
     const cursor = el.selectionStart ?? text.length;
     const prefix = text.slice(0, cursor);
     const suffix = text.slice(cursor);
@@ -823,7 +876,7 @@ export function Composer({
   };
 
   const handlePickImages = async () => {
-    if (!api || isRunning) return;
+    if (!api || inputLocked) return;
     setAttachmentError(null);
     const picked = await api.pickImages();
     if (picked.length > 0) {
@@ -867,12 +920,12 @@ export function Composer({
     }
   };
 
-  const submit = async () => {
+  const submit = async (interrupt = false) => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || isRunning || sending || compacting) return;
+    if ((!trimmed && attachments.length === 0) || inputLocked || sending || compacting) return;
 
     const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(trimmed);
-    if (compactMatch && attachments.length === 0) {
+    if (compactMatch && attachments.length === 0 && !isRunning) {
       setSending(true);
       setSlashQuery(null);
       setMentionQuery(null);
@@ -898,7 +951,7 @@ export function Composer({
     const effectiveDispatchMode: DispatchMode =
       draftMentions.length >= 2 ? dispatchMode : "relay";
     try {
-      await onSend(trimmed, attachments, effectiveDispatchMode);
+      await onSend(trimmed, attachments, effectiveDispatchMode, interrupt ? { interrupt: true } : undefined);
       setText("");
       setAttachments([]);
       setDispatchMode("parallel");
@@ -913,8 +966,31 @@ export function Composer({
       ? flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0]
       : null;
 
+  const showBroadcastAllOption = Boolean(
+    isGroupChat &&
+      mentionQuery &&
+      (!mentionQuery.query.trim() ||
+        "all所有人全员".includes(mentionQuery.query.trim().toLowerCase())),
+  );
+
+  const insertBroadcastAllMention = () => {
+    if (!mentionQuery) return;
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? text.length;
+    const prefix = text.slice(0, mentionQuery.start);
+    const suffix = text.slice(cursor);
+    setText(`${prefix}@all ${suffix}`);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      if (!el) return;
+      const pos = prefix.length + 5;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
   const anyInputPopoverOpen =
-    Boolean(mentionQuery && groupedMentionCandidates.length > 0) ||
+    Boolean(mentionQuery && (groupedMentionCandidates.length > 0 || showBroadcastAllOption)) ||
     Boolean(fileQuery) ||
     Boolean(slashQuery !== null && slashCandidates.length > 0);
 
@@ -980,6 +1056,19 @@ export function Composer({
       if (event.key === "Escape") {
         event.preventDefault();
         setFileQuery(null);
+        return;
+      }
+    }
+
+    if (mentionQuery && flatOrderedCandidates.length === 0 && showBroadcastAllOption) {
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        insertBroadcastAllMention();
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
         return;
       }
     }
@@ -1058,7 +1147,8 @@ export function Composer({
 
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void submit();
+      const shouldInterrupt = Boolean(isGroupChat && isRunning && (event.metaKey || event.ctrlKey));
+      void submit(shouldInterrupt);
     }
   };
 
@@ -1076,11 +1166,18 @@ export function Composer({
         "relative z-30",
         centered
           ? "w-full"
-          : "bg-gradient-to-t from-white via-white to-white/0 px-6 pt-3 pb-4",
+          : isGroupChat
+            ? "border-t border-zinc-200/75 bg-white px-6 pt-3 pb-4"
+            : "bg-gradient-to-t from-white via-white to-white/0 px-6 pt-3 pb-4",
       )}
     >
-      <div className={cn("relative mx-auto", centered ? "max-w-[660px]" : "max-w-[740px]")}>
-        {!hasExplicitMention && detection.status !== "ready" && (
+      <div
+        className={cn(
+          "relative mx-auto",
+          centered ? "max-w-[660px]" : isGroupChat ? "max-w-[780px]" : "max-w-[740px]",
+        )}
+      >
+        {!isGroupChat && !hasExplicitMention && detection.status !== "ready" && (
           <div className="animate-fade-in mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
             <span>
               {descriptor.name} 未就绪：{detection.detail}
@@ -1092,6 +1189,21 @@ export function Composer({
             >
               配置
             </button>
+          </div>
+        )}
+
+        {isGroupChat && !hasReadyGroupMember && (
+          <div className="animate-fade-in mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
+            <span>当前群聊暂无已就绪的 AI 成员，请添加可用模型后再开始对话。</span>
+            {onOpenManageGroup && (
+              <button
+                type="button"
+                onClick={onOpenManageGroup}
+                className="shrink-0 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 shadow-card transition hover:bg-zinc-50"
+              >
+                管理成员
+              </button>
+            )}
           </div>
         )}
 
@@ -1212,7 +1324,7 @@ export function Composer({
           )}
 
           {/* @ Mention Autocomplete Popover with Inline Thinking Effort Strip */}
-          {mentionQuery && groupedMentionCandidates.length > 0 && (
+          {mentionQuery && (groupedMentionCandidates.length > 0 || showBroadcastAllOption) && (
             <div
               ref={mentionMenuRef}
               style={{ maxHeight: `${popoverMaxHeight}px` }}
@@ -1222,6 +1334,42 @@ export function Composer({
               )}
             >
               <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {showBroadcastAllOption && (
+                    <div
+                      className={cn(
+                        groupedMentionCandidates.length > 0 && "mb-1.5 border-b border-zinc-100 pb-1.5",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          insertBroadcastAllMention();
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                          flatOrderedCandidates.length === 0
+                            ? "bg-brand-50/80"
+                            : "hover:bg-brand-50/70",
+                        )}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-brand-50 text-brand-600 ring-1 ring-brand-200/70 ring-inset">
+                            <Users className="h-3 w-3" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold text-zinc-900">
+                              @all · 全体群成员
+                            </div>
+                            <div className="text-[10.5px] text-zinc-400">
+                              同时通知全部 {groupMembers.length} 位 AI 并行回复
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  )}
+
                 {groupedMentionCandidates.map((group, groupIdx) => (
                   <div
                     key={group.agentId}
@@ -1269,8 +1417,15 @@ export function Composer({
                                 className="h-4 w-4"
                               />
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-[13px] font-medium text-zinc-900">
-                                  {item.modelName}
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-[13px] font-medium text-zinc-900">
+                                    {item.modelName}
+                                  </span>
+                                  {isGroupChat && groupMemberIds.has(item.participantKey) && (
+                                    <span className="shrink-0 rounded bg-brand-50 px-1 py-0 text-[10px] font-medium text-brand-700">
+                                      {groupRoleById.get(item.participantKey)?.trim() || "群成员"}
+                                    </span>
+                                  )}
                                 </div>
                                 {metaParts.length > 0 && (
                                   <div className="mt-0.5 truncate text-[11px] text-zinc-400">
@@ -1393,7 +1548,9 @@ export function Composer({
                   </span>
                 ))}
               </div>
-              <span className="text-[10.5px] text-zinc-400">点击右下角停止</span>
+              <span className="text-[10.5px] text-zinc-400">
+                {isGroupChat ? "可直接输入指令插话 · ⌘Enter 立即打断" : "点击右下角停止"}
+              </span>
             </div>
           )}
 
@@ -1596,11 +1753,17 @@ export function Composer({
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
             placeholder={
-              centered
-                ? "今天我能为您做些什么？"
-                : "输入任务，@ 呼唤模型，# 引用文件，/ 快捷配方…"
+              isGroupChat
+                ? isRunning
+                  ? "AI 们正在群聊中… 可直接输入指令插话（Enter 下轮生效 · ⌘Enter 立即打断）"
+                  : centered
+                    ? "抛出议题或任务，让群里的 AI 们开始直接对话（支持 @指定成员 或 @all）…"
+                    : "在群聊内下达指令、@指定成员、@all 全员响应，或 # 引用文件…"
+                : centered
+                  ? "今天我能为您做些什么？"
+                  : "输入任务，@ 呼唤模型，# 引用文件，/ 快捷配方…"
             }
-            disabled={isRunning}
+            disabled={inputLocked}
             className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus-visible:outline-none disabled:opacity-60"
           />
 
@@ -1608,7 +1771,7 @@ export function Composer({
             <div className="flex min-w-0 items-center gap-0.5">
               <button
                 type="button"
-                disabled={isRunning}
+                disabled={inputLocked}
                 onClick={() => void handlePickImages()}
                 title="添加图片（也支持 Cmd+V 粘贴或拖拽）"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
@@ -1618,9 +1781,9 @@ export function Composer({
 
               <button
                 type="button"
-                disabled={isRunning}
+                disabled={inputLocked}
                 onClick={triggerAtButton}
-                title="随时 @ 呼唤其他智能体/模型协作"
+                title={isGroupChat ? "@ 点名群成员或 @all 全体" : "随时 @ 呼唤其他智能体/模型协作"}
                 className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50"
               >
                 <AtSign className="h-3.5 w-3.5" />
@@ -1628,7 +1791,7 @@ export function Composer({
 
               <button
                 type="button"
-                disabled={isRunning}
+                disabled={inputLocked}
                 onClick={triggerHashButton}
                 title="输入 # 快速搜索并引用项目文件"
                 className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50 @[520px]:inline-flex"
@@ -1638,7 +1801,7 @@ export function Composer({
 
               <button
                 type="button"
-                disabled={isRunning}
+                disabled={inputLocked}
                 onClick={() => {
                   setText("/");
                   setSlashQuery("");
@@ -1659,7 +1822,7 @@ export function Composer({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              {!centered && (
+              {!centered && !isGroupChat && (
                 <ContextWindowIndicator
                   thread={thread}
                   activeModel={activeModel}
@@ -1674,22 +1837,49 @@ export function Composer({
               )}
 
               {isRunning ? (
-                <button
-                  type="button"
-                  onClick={() => void onAbort()}
-                  title="停止当前执行与后续接力"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition hover:bg-zinc-700"
-                >
-                  <Square className="h-3 w-3 fill-current" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {isGroupChat && (text.trim().length > 0 || attachments.length > 0) && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void submit(true)}
+                        title="立即打断当前发言 AI 并执行你的指令 (⌘Enter)"
+                        className="inline-flex h-8 items-center gap-1 rounded-full bg-amber-500 px-2.5 text-[11.5px] font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
+                      >
+                        <Zap className="h-3 w-3 fill-current" />
+                        <span>立即插话</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void submit(false)}
+                        title="发送插话（当前 AI 说完后立即执行，Enter）"
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition hover:bg-brand-700 disabled:opacity-50"
+                      >
+                        <ArrowUp className="h-4 w-4" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void onAbort()}
+                    title={isGroupChat ? "暂停群聊讨论" : "停止当前执行与后续接力"}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition hover:bg-zinc-700"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
-                  onClick={() => void submit()}
+                  onClick={() => void submit(false)}
                   disabled={
                     (!text.trim() && attachments.length === 0) ||
                     sending ||
-                    (!hasExplicitMention && detection.status !== "ready")
+                    (isGroupChat
+                      ? !hasReadyGroupMember
+                      : !hasExplicitMention && detection.status !== "ready")
                   }
                   title="发送（Enter）"
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
@@ -1714,25 +1904,147 @@ export function Composer({
           )}
         >
           <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onOpenChanges}
-              title="打开工作区变更与 Git Diff (⌘⇧G)"
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-normal text-zinc-700 transition hover:bg-zinc-100 hover:text-zinc-950"
-            >
-              <span className="max-w-36 truncate">{workspaceName}</span>
-              {gitBranch && (
-                <span className="hidden max-w-24 truncate text-[12px] text-zinc-400 @[560px]:inline">
-                  {gitBranch}
-                </span>
+            <div ref={workspaceMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setWorkspaceMenuOpen((prev) => !prev)}
+                title={`当前工作区：${effectiveCwd || workspaceName}（点击切换工作区）`}
+                className={cn(
+                  "inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-normal transition",
+                  workspaceMenuOpen
+                    ? "bg-zinc-100 text-zinc-950"
+                    : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950",
+                )}
+              >
+                <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                <span className="max-w-36 truncate">{workspaceName}</span>
+                {gitBranch && (
+                  <span className="hidden max-w-24 truncate text-[12px] text-zinc-400 @[560px]:inline">
+                    {gitBranch}
+                  </span>
+                )}
+                {gitChangeCount > 0 && (
+                  <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0 font-mono text-[10.5px] whitespace-nowrap text-zinc-600 tabular-nums">
+                    {gitChangeCount}
+                  </span>
+                )}
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform",
+                    workspaceMenuOpen && "rotate-180",
+                  )}
+                />
+              </button>
+
+              {workspaceMenuOpen && (
+                <div
+                  className={cn(
+                    "animate-pop-in absolute left-0 z-50 w-72 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+                    centered ? "top-full mt-2" : "bottom-full mb-2",
+                  )}
+                >
+                  <div className="flex items-center justify-between px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">
+                    <span>{isRunning ? "当前工作区（运行中不可切换）" : "切换工作区目录"}</span>
+                    <span className="tabular-nums">{workspaces.length} 个项目</span>
+                  </div>
+
+                  <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                    {workspaces.map((ws) => {
+                      const active = ws.id === thread.workspaceId;
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          disabled={isRunning && !active}
+                          onClick={() => {
+                            setWorkspaceMenuOpen(false);
+                            if (!active && onChangeWorkspace) {
+                              void onChangeWorkspace(ws.id);
+                            }
+                          }}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                            active
+                              ? "bg-brand-50/75 text-zinc-900"
+                              : "text-zinc-700 hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45",
+                          )}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <Folder
+                              className={cn(
+                                "h-3.5 w-3.5 shrink-0",
+                                active ? "text-brand-600" : "text-zinc-400",
+                              )}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[12.5px] font-medium">{ws.name}</div>
+                              <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                                {ws.path}
+                              </div>
+                            </div>
+                          </div>
+                          {active && <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="my-1.5 border-t border-zinc-100" />
+
+                  <div className="space-y-0.5">
+                    {onAddWorkspace && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => {
+                          setWorkspaceMenuOpen(false);
+                          onAddWorkspace();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45"
+                      >
+                        <FolderPlus className="h-3.5 w-3.5 text-brand-600" />
+                        <span>选择新的本地项目目录…</span>
+                      </button>
+                    )}
+
+                    {onOpenFiles && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWorkspaceMenuOpen(false);
+                          onOpenFiles();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition hover:bg-zinc-100/80 hover:text-zinc-950"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>查看工作区文件</span>
+                      </button>
+                    )}
+
+                    {(gitBranch || gitChangeCount > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWorkspaceMenuOpen(false);
+                          onOpenChanges();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition hover:bg-zinc-100/80 hover:text-zinc-950"
+                      >
+                        <span className="flex items-center gap-2">
+                          <GitBranch className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>查看 Git 变更</span>
+                        </span>
+                        {gitChangeCount > 0 && (
+                          <span className="rounded-full bg-brand-50 px-1.5 py-0 font-mono text-[10.5px] font-semibold text-brand-700 tabular-nums">
+                            {gitChangeCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
-              {gitChangeCount > 0 && (
-                <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0 font-mono text-[10.5px] whitespace-nowrap text-zinc-600 tabular-nums">
-                  {gitChangeCount}
-                </span>
-              )}
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-            </button>
+            </div>
 
             {!centered && (
               <div className="hidden items-center gap-0.5 @[680px]:flex">
@@ -1761,47 +2073,97 @@ export function Composer({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            <ModelPicker
-              thread={thread}
-              detections={detections}
-              disabled={isRunning}
-              align="right"
-              direction={centered ? "down" : "up"}
-              onSelect={onSelectModel}
-              onOpenSettings={onOpenSettings}
-            />
+            {isGroupChat ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenManageGroup}
+                  title="管理群聊成员与角色"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] text-zinc-700 transition hover:bg-zinc-100 hover:text-zinc-950"
+                >
+                  <div className="flex items-center -space-x-1">
+                    {groupMembers.slice(0, 3).map((m) => (
+                      <ModelLogoAvatar
+                        key={m.id}
+                        agentId={m.agentId}
+                        model={m.model}
+                        handle={m.handle}
+                        size="xs"
+                        shape="circle"
+                        className="ring-1 ring-white"
+                      />
+                    ))}
+                  </div>
+                  <span>{groupMembers.length} 位 AI</span>
+                </button>
+
+                {onCycleGroupMode && (
+                  <button
+                    type="button"
+                    onClick={() => void onCycleGroupMode()}
+                    title={`${GROUP_CHAT_MODE_LABELS[groupMode].label}：${GROUP_CHAT_MODE_LABELS[groupMode].description}（点击切换）`}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950"
+                  >
+                    <span>{GROUP_CHAT_MODE_LABELS[groupMode].shortLabel}</span>
+                  </button>
+                )}
+
+                {onCycleGroupMaxRounds && groupMode !== "broadcast" && (
+                  <button
+                    type="button"
+                    onClick={() => void onCycleGroupMaxRounds()}
+                    title="点击切换单次自动对话上限（4 / 6 / 8 / 12 轮 / 不限）；用于防止 AI 无限互聊消耗 token"
+                    className="hidden items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-normal whitespace-nowrap text-zinc-400 tabular-nums transition hover:bg-zinc-100 hover:text-zinc-900 @[560px]:inline-flex"
+                  >
+                    <span>{groupMaxRounds <= 0 ? "不限轮数" : `上限 ${groupMaxRounds} 轮`}</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <ModelPicker
+                thread={thread}
+                detections={detections}
+                disabled={isRunning}
+                align="right"
+                direction={centered ? "down" : "up"}
+                onSelect={onSelectModel}
+                onOpenSettings={onOpenSettings}
+              />
+            )}
 
             <div className="hidden @[500px]:block">
               <PermissionModePicker
                 modes={descriptor.supportedModes}
                 value={thread.permissionMode}
-                disabled={isRunning}
+                disabled={isRunning && !isGroupChat}
                 align="right"
                 direction={centered ? "down" : "up"}
                 onChange={onChangePermissionMode}
               />
             </div>
 
-            <button
-              type="button"
-              onClick={onCycleRelayMode}
-              title={
-                relayMode === "auto"
-                  ? "自动接力：模型末尾 @ 其他模型时自动唤醒下一棒（点击切换为「交接确认」）"
-                  : relayMode === "confirm"
-                    ? "交接确认：模型请求交接前先暂停等你确认或补充说明（点击切换为「手动」）"
-                    : "手动模式：不自动接力（点击切换为「自动接力」）"
-              }
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
-            >
-              <span>
-                {relayMode === "auto"
-                  ? "自动"
-                  : relayMode === "confirm"
-                    ? "确认"
-                    : "手动"}
-              </span>
-            </button>
+            {!isGroupChat && (
+              <button
+                type="button"
+                onClick={onCycleRelayMode}
+                title={
+                  relayMode === "auto"
+                    ? "自动接力：模型末尾 @ 其他模型时自动唤醒下一棒（点击切换为「交接确认」）"
+                    : relayMode === "confirm"
+                      ? "交接确认：模型请求交接前先暂停等你确认或补充说明（点击切换为「手动」）"
+                      : "手动模式：不自动接力（点击切换为「自动接力」）"
+                }
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+              >
+                <span>
+                  {relayMode === "auto"
+                    ? "自动"
+                    : relayMode === "confirm"
+                      ? "确认"
+                      : "手动"}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </div>

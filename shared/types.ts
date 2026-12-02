@@ -210,6 +210,31 @@ export type RelayMode = "auto" | "confirm" | "manual";
 
 export type DispatchMode = "relay" | "parallel";
 
+export type ThreadMode = "chat" | "group";
+
+export type GroupChatMode = "free" | "round-robin" | "broadcast";
+
+export const GROUP_CHAT_MODE_LABELS: Record<
+  GroupChatMode,
+  { label: string; shortLabel: string; description: string }
+> = {
+  free: {
+    label: "自由讨论",
+    shortLabel: "自由讨论",
+    description: "全员并行响应后可在群内自由 @ 接力互聊，达成共识或达到上限后暂停",
+  },
+  "round-robin": {
+    label: "轮流发言",
+    shortLabel: "轮流发言",
+    description: "按群成员顺序逐个轮流发言，后一位都能看到前面成员的观点",
+  },
+  broadcast: {
+    label: "全员齐答",
+    shortLabel: "全员齐答",
+    description: "你的每条消息同时发给全体群成员并行独立回复，一轮即停",
+  },
+};
+
 export interface PendingRelay {
   fromHandle: string;
   toParticipantKey: string;
@@ -297,6 +322,7 @@ export interface Turn {
   agentId?: AgentId;
   memberId?: string;
   memberHandle?: string;
+  memberRole?: string;
   triggeredByHandle?: string;
   autoRelayStep?: number;
   parallelGroupId?: string;
@@ -327,11 +353,15 @@ export interface Thread {
   id: string;
   workspaceId: string;
   title: string;
+  mode?: ThreadMode;
   agentId: AgentId;
   permissionMode: PermissionMode;
   model: string;
   reasoningEffort?: ReasoningEffort;
   members?: ThreadMember[];
+  groupMode?: GroupChatMode;
+  groupTopic?: string;
+  groupMaxRounds?: number;
   autoRelayEnabled?: boolean;
   relayMode?: RelayMode;
   maxAutoRelays?: number;
@@ -445,6 +475,18 @@ export interface SendMessageInput {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   dispatchMode?: DispatchMode;
+  /** In a running group chat, immediately abort the current speaker and execute this user command next. */
+  interrupt?: boolean;
+}
+
+export interface CreateGroupThreadInput {
+  workspaceId: string;
+  title: string;
+  members: ThreadMember[];
+  groupMode?: GroupChatMode;
+  groupTopic?: string;
+  groupMaxRounds?: number;
+  permissionMode?: PermissionMode;
 }
 
 export interface LocalFileEntry {
@@ -492,6 +534,43 @@ export interface LocalFileOpenResult {
   error?: string;
 }
 
+export interface LocalFileWriteRequest {
+  targetPath: string;
+  cwd?: string;
+  content: string;
+}
+
+export interface LocalFileWriteResult {
+  ok: boolean;
+  resolvedPath?: string;
+  sizeBytes?: number;
+  lineCount?: number;
+  error?: string;
+}
+
+export interface WorkspaceSearchRequest {
+  cwd: string;
+  query: string;
+  caseSensitive?: boolean;
+  maxResults?: number;
+}
+
+export interface WorkspaceSearchMatch {
+  filePath: string;
+  relativePath: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface WorkspaceSearchResult {
+  ok: boolean;
+  matches: WorkspaceSearchMatch[];
+  truncated?: boolean;
+  engine?: "rg" | "node";
+  error?: string;
+}
+
 export interface OrchestratorApi {
   getState(): Promise<AppStateSnapshot>;
   rescanAgents(): Promise<Record<AgentId, AgentDetection>>;
@@ -506,6 +585,7 @@ export interface OrchestratorApi {
   saveClipboardImage(dataUrl: string, name?: string): Promise<ImageAttachment>;
 
   createThread(workspaceId: string, agentId?: AgentId): Promise<{ state: AppStateSnapshot; thread: Thread }>;
+  createGroupThread(input: CreateGroupThreadInput): Promise<{ state: AppStateSnapshot; thread: Thread }>;
   createWorktreeThread(
     workspaceId: string,
     branchHint?: string,
@@ -522,11 +602,17 @@ export interface OrchestratorApi {
     patch: Partial<
       Pick<
         Thread,
+        | "workspaceId"
+        | "title"
+        | "mode"
         | "agentId"
         | "permissionMode"
         | "model"
         | "reasoningEffort"
         | "members"
+        | "groupMode"
+        | "groupTopic"
+        | "groupMaxRounds"
         | "memberEfforts"
         | "autoRelayEnabled"
         | "relayMode"
@@ -544,6 +630,25 @@ export interface OrchestratorApi {
   ): Promise<AppStateSnapshot>;
 
   sendMessage(input: SendMessageInput): Promise<{ ok: boolean; error?: string }>;
+  retryTurn(
+    threadId: string,
+    turnId: string,
+    options?: { rollbackCode?: boolean },
+  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+  editAndResendTurn(
+    threadId: string,
+    userTurnId: string,
+    newPrompt: string,
+    options?: { rollbackCode?: boolean },
+  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+  forkThread(
+    threadId: string,
+    upToTurnId: string,
+  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot; thread?: Thread }>;
+  exportThreadMarkdown(
+    threadId: string,
+  ): Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string }>;
+  continueGroupChat(threadId: string, extraRounds?: number): Promise<{ ok: boolean; error?: string }>;
   abortRun(threadId: string): Promise<void>;
   confirmPendingRelay(input: {
     threadId: string;
@@ -587,6 +692,8 @@ export interface OrchestratorApi {
   openExternalUrl(url: string): Promise<void>;
   readLocalPath(input: LocalFileRequest): Promise<LocalFilePreviewResult>;
   openLocalPath(input: LocalFileOpenRequest): Promise<LocalFileOpenResult>;
+  writeLocalFile(input: LocalFileWriteRequest): Promise<LocalFileWriteResult>;
+  searchWorkspaceContent(input: WorkspaceSearchRequest): Promise<WorkspaceSearchResult>;
 
   getPreviewState(workspacePath: string): Promise<PreviewWorkspaceState>;
   startPreviewServer(input: {

@@ -1,27 +1,35 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell, webContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, Notification, shell, webContents } from "electron";
 import {
   AGENT_ORDER,
   type AgentConfig,
   type AgentId,
   type AppPreferences,
   type AppStateSnapshot,
+  type CreateGroupThreadInput,
   type LocalFileOpenRequest,
   type LocalFileRequest,
+  type LocalFileWriteRequest,
   type ReasoningEffort,
   type SendMessageInput,
   type SlashCommand,
   type StreamEvent,
   type Thread,
+  type WorkspaceSearchRequest,
 } from "../shared/types";
 import { AgentOrchestrator } from "./agents/registry";
 import { AttachmentStore } from "./attachments/AttachmentStore";
-import { openLocalTarget, readLocalTarget } from "./files/LocalFileService";
+import {
+  openLocalTarget,
+  readLocalTarget,
+  searchWorkspaceContent,
+  writeLocalFile,
+} from "./files/LocalFileService";
 import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
-import { LocalStore } from "./store/LocalStore";
+import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
 import { TerminalService } from "./terminal/TerminalService";
 
 const store = new LocalStore();
@@ -95,7 +103,21 @@ function showDesktopNotificationIfUnfocused(summary: {
   notification.show();
 }
 
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, "../../build/icon.png"),
+    path.resolve(process.resourcesPath || "", "icon.png"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 function createMainWindow(): BrowserWindow {
+  const appIconPath = resolveAppIconPath();
   const win = new BrowserWindow({
     width: 1380,
     height: 880,
@@ -103,6 +125,7 @@ function createMainWindow(): BrowserWindow {
     minHeight: 620,
     backgroundColor: "#ffffff",
     title: "Orchestrator",
+    ...(appIconPath ? { icon: appIconPath } : {}),
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     trafficLightPosition: process.platform === "darwin" ? { x: 16, y: 18 } : undefined,
     webPreferences: {
@@ -231,6 +254,14 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    "orchestrator:create-group-thread",
+    async (_event, input: CreateGroupThreadInput) => {
+      const thread = store.createGroupThread(input);
+      return { state: buildStateSnapshot(), thread };
+    },
+  );
+
+  ipcMain.handle(
     "orchestrator:create-worktree-thread",
     async (_event, workspaceId: string, branchHint?: string) => {
       const workspace = store.getWorkspace(workspaceId);
@@ -303,11 +334,17 @@ function registerIpcHandlers(): void {
       patch: Partial<
         Pick<
           Thread,
+          | "workspaceId"
+          | "title"
+          | "mode"
           | "agentId"
           | "permissionMode"
           | "model"
           | "reasoningEffort"
           | "members"
+          | "groupMode"
+          | "groupTopic"
+          | "groupMaxRounds"
           | "memberEfforts"
           | "autoRelayEnabled"
           | "relayMode"
@@ -351,6 +388,86 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("orchestrator:send-message", async (_event, input: SendMessageInput) =>
     orchestrator.sendMessage(input),
+  );
+
+  ipcMain.handle(
+    "orchestrator:retry-turn",
+    async (_event, threadId: string, turnId: string, options?: { rollbackCode?: boolean }) => {
+      const result = await orchestrator.retryTurn(threadId, turnId, options);
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:edit-and-resend-turn",
+    async (
+      _event,
+      threadId: string,
+      userTurnId: string,
+      newPrompt: string,
+      options?: { rollbackCode?: boolean },
+    ) => {
+      const result = await orchestrator.editAndResendTurn(threadId, userTurnId, newPrompt, options);
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:fork-thread",
+    async (_event, threadId: string, upToTurnId: string) => {
+      const forked = store.forkThread(threadId, upToTurnId);
+      if (!forked) {
+        return { ok: false, error: "未找到要分叉的会话或消息轮次。" };
+      }
+      return { ok: true, thread: forked, state: buildStateSnapshot() };
+    },
+  );
+
+  ipcMain.handle("orchestrator:export-thread-markdown", async (_event, threadId: string) => {
+    const thread = store.getThread(threadId);
+    if (!thread) {
+      return { ok: false, error: "会话不存在。" };
+    }
+    const workspace = store.getWorkspace(thread.workspaceId);
+    const markdown = formatThreadAsMarkdown(thread, workspace?.name);
+    const safeName =
+      thread.title
+        .replace(/[\\/:*?"<>|]/g, "-")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 60) || "orchestrator-chat";
+    const defaultPath = workspace
+      ? path.join(workspace.path, `${safeName}.md`)
+      : `${safeName}.md`;
+
+    const focused = BrowserWindow.getFocusedWindow();
+    const saveOptions: Electron.SaveDialogOptions = {
+      title: "导出对话为 Markdown",
+      defaultPath,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    };
+    const dialogResult = focused
+      ? await dialog.showSaveDialog(focused, saveOptions)
+      : await dialog.showSaveDialog(saveOptions);
+
+    if (dialogResult.canceled || !dialogResult.filePath) {
+      return { ok: false, canceled: true };
+    }
+    try {
+      fs.writeFileSync(dialogResult.filePath, markdown, "utf8");
+      return { ok: true, filePath: dialogResult.filePath };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "写入 Markdown 文件失败",
+      };
+    }
+  });
+
+  ipcMain.handle(
+    "orchestrator:continue-group-chat",
+    async (_event, threadId: string, extraRounds?: number) =>
+      orchestrator.continueGroupChat(threadId, extraRounds),
   );
 
   ipcMain.handle("orchestrator:abort-run", async (_event, threadId: string) => {
@@ -499,6 +616,15 @@ function registerIpcHandlers(): void {
     openLocalTarget(input),
   );
 
+  ipcMain.handle("orchestrator:write-local-file", async (_event, input: LocalFileWriteRequest) =>
+    writeLocalFile(input),
+  );
+
+  ipcMain.handle(
+    "orchestrator:search-workspace-content",
+    async (_event, input: WorkspaceSearchRequest) => searchWorkspaceContent(input),
+  );
+
   ipcMain.handle("orchestrator:preview-get-state", async (_event, workspacePath: string) =>
     previewService.getState(workspacePath),
   );
@@ -545,6 +671,15 @@ function registerIpcHandlers(): void {
 app.setName("Orchestrator");
 
 app.whenReady().then(() => {
+  if (process.platform === "darwin" && !app.isPackaged) {
+    const devIconPath = resolveAppIconPath();
+    if (devIconPath) {
+      const iconImg = nativeImage.createFromPath(devIconPath);
+      if (!iconImg.isEmpty()) {
+        app.dock?.setIcon(iconImg);
+      }
+    }
+  }
   registerIpcHandlers();
   orchestrator.subscribe(broadcastToRenderers);
   orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);

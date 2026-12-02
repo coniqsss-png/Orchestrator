@@ -1,0 +1,342 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
+import {
+  formatThreadAsMarkdown,
+  LocalStore,
+  sanitizeTurnForStorage,
+} from "../electron/store/LocalStore";
+import type { Turn } from "../shared/types";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("P0 Storage Slimming & Sanitization", () => {
+  it("strips rawEvents and truncates oversized tool payloads and thinking", () => {
+    const turn: Turn = {
+      id: "turn_1",
+      role: "assistant",
+      agentId: "codex",
+      content: "Done.",
+      thinking: "x".repeat(30_000),
+      toolCalls: [
+        {
+          id: "tc_1",
+          name: "read_file",
+          status: "done",
+          input: "i".repeat(5_000),
+          output: "o".repeat(12_000),
+        },
+      ],
+      rawEvents: [
+        { timestamp: "2026-12-02T00:00:00Z", stream: "stdout", raw: "huge raw payload" },
+      ],
+      status: "completed",
+      startedAt: "2026-12-02T00:00:00Z",
+    };
+
+    const mutated = sanitizeTurnForStorage(turn);
+    expect(mutated).toBe(true);
+    expect(turn.rawEvents).toBeUndefined();
+    expect(turn.thinking!.length).toBeLessThan(24_200);
+    expect(turn.thinking).toContain("已截断");
+    expect(turn.toolCalls![0].input!.length).toBeLessThan(2_600);
+    expect(turn.toolCalls![0].output!.length).toBeLessThan(4_200);
+  });
+
+  it("auto-compacts legacy pretty-printed bloated state.json on startup", () => {
+    const dir = makeTempDir("orch-store-slim-");
+    const stateFile = path.join(dir, "state.json");
+
+    // Seed a legacy pretty-printed store with huge rawEvents + tool outputs
+    const initialStore = new LocalStore(stateFile);
+    const ws = initialStore.addWorkspace(dir);
+    const thread = initialStore.createThread(ws.id, "codex");
+
+    const rawData = initialStore.getData();
+    const t = rawData.threads.find((item) => item.id === thread.id)!;
+    t.turns.push({
+      id: "turn_bloated",
+      role: "assistant",
+      agentId: "codex",
+      content: "hello",
+      toolCalls: [
+        {
+          id: "tc_big",
+          name: "bash",
+          status: "done",
+          output: "line\n".repeat(10_000),
+        },
+      ],
+      rawEvents: Array.from({ length: 80 }, (_, idx) => ({
+        timestamp: "2026-12-02T00:00:00Z",
+        stream: "stdout" as const,
+        raw: `raw-${idx}-${"a".repeat(500)}`,
+      })),
+      status: "completed",
+      startedAt: "2026-12-02T00:00:00Z",
+    });
+
+    // Write as legacy pretty-printed JSON
+    fs.writeFileSync(stateFile, `${JSON.stringify(rawData, null, 2)}\n`, "utf8");
+    const legacyBytes = fs.statSync(stateFile).size;
+    expect(legacyBytes).toBeGreaterThan(80_000);
+
+    // Reloading should sanitize and rewrite compact JSON automatically
+    const reloaded = new LocalStore(stateFile);
+    const slimBytes = fs.statSync(stateFile).size;
+    const savedRaw = fs.readFileSync(stateFile, "utf8");
+
+    expect(slimBytes).toBeLessThan(legacyBytes * 0.25);
+    expect(savedRaw.includes('\n  "version"')).toBe(false);
+    const reloadedTurn = reloaded.getThread(thread.id)!.turns[0];
+    expect(reloadedTurn.rawEvents).toBeUndefined();
+    expect(reloadedTurn.toolCalls![0].output!.length).toBeLessThan(4_200);
+  });
+});
+
+describe("P0 Thread Fork, Truncate & Markdown Export", () => {
+  it("forks a thread up to a specific turn with fresh IDs and cleared CLI sessions", () => {
+    const dir = makeTempDir("orch-fork-");
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "codex");
+
+    store.appendTurn(thread.id, {
+      id: "u1",
+      role: "user",
+      content: "第一步需求",
+      status: "completed",
+      startedAt: "2026-12-02T10:00:00Z",
+    });
+    store.appendTurn(thread.id, {
+      id: "a1",
+      role: "assistant",
+      agentId: "codex",
+      memberId: "codex::gpt-5",
+      memberHandle: "Codex/GPT-5",
+      providerSessionId: "sess_abc",
+      content: "第一步方案",
+      status: "completed",
+      startedAt: "2026-12-02T10:00:05Z",
+    });
+    store.appendTurn(thread.id, {
+      id: "u2",
+      role: "user",
+      content: "第二步追问",
+      status: "completed",
+      startedAt: "2026-12-02T10:01:00Z",
+    });
+    store.setProviderSessionId(thread.id, "codex", "sess_abc", "codex::gpt-5");
+    store.setMemberCursor(thread.id, "codex::gpt-5", 3);
+
+    const forked = store.forkThread(thread.id, "a1");
+    expect(forked).not.toBeNull();
+    expect(forked!.id).not.toBe(thread.id);
+    expect(forked!.title).toMatch(/· 分叉$/);
+    expect(forked!.turns).toHaveLength(2);
+    expect(forked!.turns[0].id).not.toBe("u1");
+    expect(forked!.turns[1].id).not.toBe("a1");
+    expect(forked!.turns[1].providerSessionId).toBeUndefined();
+    expect(forked!.providerSessionIds).toEqual({});
+    expect(forked!.memberSessionIds).toEqual({});
+    expect(forked!.memberCursors).toEqual({});
+
+    // Re-forking should not stack "· 分叉 · 分叉"
+    const forkedAgain = store.forkThread(forked!.id, forked!.turns[1].id);
+    expect(forkedAgain!.title.endsWith("· 分叉 · 分叉")).toBe(false);
+
+    // Original thread remains completely intact
+    const original = store.getThread(thread.id)!;
+    expect(original.turns).toHaveLength(3);
+    expect(original.memberSessionIds?.["codex::gpt-5"]).toBe("sess_abc");
+  });
+
+  it("truncates turns from a given index and resets stale CLI sessions", () => {
+    const dir = makeTempDir("orch-truncate-");
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "deepseek-harness");
+
+    store.appendTurn(thread.id, {
+      id: "u1",
+      role: "user",
+      content: "Q1",
+      status: "completed",
+      startedAt: "2026-12-02T10:00:00Z",
+    });
+    store.appendTurn(thread.id, {
+      id: "a1",
+      role: "assistant",
+      agentId: "deepseek-harness",
+      content: "A1",
+      status: "completed",
+      startedAt: "2026-12-02T10:00:02Z",
+    });
+    store.appendTurn(thread.id, {
+      id: "u2",
+      role: "user",
+      content: "Q2",
+      status: "completed",
+      startedAt: "2026-12-02T10:01:00Z",
+    });
+    store.appendTurn(thread.id, {
+      id: "a2",
+      role: "assistant",
+      agentId: "deepseek-harness",
+      content: "A2",
+      status: "completed",
+      startedAt: "2026-12-02T10:01:02Z",
+    });
+    store.setProviderSessionId(thread.id, "deepseek-harness", "sess_dsh", "deepseek-harness::v4");
+    store.setMemberCursor(thread.id, "deepseek-harness::v4", 4);
+
+    const truncated = store.truncateThreadFromIndex(thread.id, 2);
+    expect(truncated).not.toBeNull();
+    expect(truncated!.removedTurns.map((t) => t.id)).toEqual(["u2", "a2"]);
+    expect(truncated!.thread.turns.map((t) => t.id)).toEqual(["u1", "a1"]);
+    expect(truncated!.thread.providerSessionIds).toEqual({});
+    expect(truncated!.thread.memberSessionIds).toEqual({});
+    expect(truncated!.thread.memberCursors).toEqual({});
+  });
+
+  it("formats group and single threads cleanly as Markdown", () => {
+    const dir = makeTempDir("orch-md-");
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const group = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "架构评审群",
+      groupTopic: "重构数据层",
+      members: [
+        {
+          id: "codex::gpt-5",
+          agentId: "codex",
+          model: "gpt-5",
+          handle: "Codex/GPT-5",
+          role: "架构师",
+        },
+      ],
+    });
+    store.appendTurn(group.id, {
+      id: "u1",
+      role: "user",
+      content: "请给出重构方案",
+      status: "completed",
+      startedAt: "2026-12-02T12:00:00Z",
+    });
+    store.appendTurn(group.id, {
+      id: "a1",
+      role: "assistant",
+      agentId: "codex",
+      memberHandle: "Codex/GPT-5",
+      memberRole: "架构师",
+      triggeredByHandle: "DeepSeek",
+      content: "建议拆分为存储层与视图层。",
+      toolCalls: [{ id: "t1", name: "read_file", status: "done", summary: "src/App.tsx" }],
+      durationMs: 2400,
+      status: "completed",
+      startedAt: "2026-12-02T12:00:03Z",
+    });
+
+    const md = formatThreadAsMarkdown(store.getThread(group.id)!, "my-repo");
+    expect(md).toContain("# 架构评审群");
+    expect(md).toContain("- **工作区**: my-repo");
+    expect(md).toContain("- **模式**: AI 群聊");
+    expect(md).toContain("- **议题**: 重构数据层");
+    expect(md).toContain("## 用户");
+    expect(md).toContain("请给出重构方案");
+    expect(md).toContain("## @Codex/GPT-5 (架构师 · 2.4s");
+    expect(md).toContain("> ↩ 回复 @DeepSeek");
+    expect(md).toContain("工具调用记录（1 项）");
+  });
+});
+
+describe("P0 Local File Editing & Full-Repo Content Search", () => {
+  it("writes UTF-8 file changes atomically and rejects directories", () => {
+    const dir = makeTempDir("orch-write-");
+    const target = path.join(dir, "demo.ts");
+    fs.writeFileSync(target, "export const count = 1;\n", "utf8");
+
+    const okRes = writeLocalFile({
+      targetPath: "demo.ts",
+      cwd: dir,
+      content: "export const count = 42;\nexport const label = '中文';\n",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.lineCount).toBe(3);
+    expect(fs.readFileSync(target, "utf8")).toContain("export const count = 42;");
+    expect(fs.readFileSync(target, "utf8")).toContain("中文");
+
+    const dirRes = writeLocalFile({
+      targetPath: dir,
+      cwd: dir,
+      content: "nope",
+    });
+    expect(dirRes.ok).toBe(false);
+    expect(dirRes.error).toContain("目录");
+  });
+
+  it("searches workspace content across nested files while skipping node_modules and binaries", async () => {
+    const dir = makeTempDir("orch-search-");
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "node_modules", "pkg"), { recursive: true });
+    fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, "src", "alpha.ts"),
+      "const foo = 1;\nexport function OrchestratorNeedle() {\n  return 'orchestratorneedle';\n}\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "node_modules", "pkg", "ignored.js"),
+      "const OrchestratorNeedle = true;\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, ".git", "HEAD"),
+      "OrchestratorNeedle\n",
+      "utf8",
+    );
+    // Binary file containing NUL byte + matching ASCII text
+    fs.writeFileSync(
+      path.join(dir, "src", "bin.dat"),
+      Buffer.from([0x00, 0x01, ...Buffer.from("OrchestratorNeedle")]),
+    );
+
+    const insensitive = await searchWorkspaceContent({
+      cwd: dir,
+      query: "orchestratorneedle",
+      caseSensitive: false,
+    });
+    expect(insensitive.ok).toBe(true);
+    expect(insensitive.matches).toHaveLength(2);
+    expect(insensitive.matches.every((m) => m.relativePath === "src/alpha.ts")).toBe(true);
+    expect(insensitive.matches.map((m) => m.line)).toEqual([2, 3]);
+
+    const sensitive = await searchWorkspaceContent({
+      cwd: dir,
+      query: "OrchestratorNeedle",
+      caseSensitive: true,
+    });
+    expect(sensitive.ok).toBe(true);
+    expect(sensitive.matches).toHaveLength(1);
+    expect(sensitive.matches[0].line).toBe(2);
+  });
+});

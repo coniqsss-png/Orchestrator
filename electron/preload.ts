@@ -18,6 +18,7 @@ const api: OrchestratorApi = {
 
   createThread: (workspaceId, agentId) =>
     ipcRenderer.invoke("orchestrator:create-thread", workspaceId, agentId),
+  createGroupThread: (input) => ipcRenderer.invoke("orchestrator:create-group-thread", input),
   createWorktreeThread: (workspaceId, branchHint) =>
     ipcRenderer.invoke("orchestrator:create-worktree-thread", workspaceId, branchHint),
   mergeWorktreeThread: (threadId) =>
@@ -34,6 +35,16 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:compact-thread-session", threadId, agentId, memberId, focusNote),
 
   sendMessage: (input) => ipcRenderer.invoke("orchestrator:send-message", input),
+  retryTurn: (threadId, turnId, options) =>
+    ipcRenderer.invoke("orchestrator:retry-turn", threadId, turnId, options),
+  editAndResendTurn: (threadId, userTurnId, newPrompt, options) =>
+    ipcRenderer.invoke("orchestrator:edit-and-resend-turn", threadId, userTurnId, newPrompt, options),
+  forkThread: (threadId, upToTurnId) =>
+    ipcRenderer.invoke("orchestrator:fork-thread", threadId, upToTurnId),
+  exportThreadMarkdown: (threadId) =>
+    ipcRenderer.invoke("orchestrator:export-thread-markdown", threadId),
+  continueGroupChat: (threadId, extraRounds) =>
+    ipcRenderer.invoke("orchestrator:continue-group-chat", threadId, extraRounds),
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
   confirmPendingRelay: (input) => ipcRenderer.invoke("orchestrator:confirm-pending-relay", input),
   cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
@@ -69,6 +80,9 @@ const api: OrchestratorApi = {
   openExternalUrl: (url) => ipcRenderer.invoke("orchestrator:open-external-url", url),
   readLocalPath: (input) => ipcRenderer.invoke("orchestrator:read-local-path", input),
   openLocalPath: (input) => ipcRenderer.invoke("orchestrator:open-local-path", input),
+  writeLocalFile: (input) => ipcRenderer.invoke("orchestrator:write-local-file", input),
+  searchWorkspaceContent: (input) =>
+    ipcRenderer.invoke("orchestrator:search-workspace-content", input),
 
   getPreviewState: (workspacePath) =>
     ipcRenderer.invoke("orchestrator:preview-get-state", workspacePath),

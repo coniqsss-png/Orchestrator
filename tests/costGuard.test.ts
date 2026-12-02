@@ -120,6 +120,23 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(coldTurn?.isLowCache).toBe(true);
     expect(coldTurn?.hitRate).toBeCloseTo(0.125, 3);
 
+    // When a backend omits cached-token telemetry altogether (e.g. Devin SWE-2.1),
+    // computeCacheHitStats returns null instead of fabricating a misleading 0% / low-cache alert
+    expect(
+      computeCacheHitStats(
+        {
+          inputTokens: 13_012,
+          outputTokens: 14,
+          totalTokens: 13_026,
+          cumulativeInputTokens: 25_923,
+          cumulativeOutputTokens: 62,
+          cumulativeTotalTokens: 25_985,
+          apiCalls: 3,
+        },
+        "devin",
+      ),
+    ).toBeNull();
+
     // Thread-level aggregation
     const turns: Turn[] = [
       {

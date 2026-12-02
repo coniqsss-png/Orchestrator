@@ -10,10 +10,12 @@ interface CollaborationProcessDrawerProps {
   turns: Turn[];
   defaultExpanded?: boolean;
   effectiveCwd?: string;
+  disabledActions?: boolean;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
+  onForkThread?: (turnId: string) => Promise<void>;
 }
 
 type DrawerChunk =
@@ -50,10 +52,12 @@ export function CollaborationProcessDrawer({
   turns,
   defaultExpanded = false,
   effectiveCwd,
+  disabledActions = false,
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
   onOpenFile,
+  onForkThread,
 }: CollaborationProcessDrawerProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
@@ -209,10 +213,12 @@ export function CollaborationProcessDrawer({
                     effectiveCwd={effectiveCwd}
                     compactParallel
                     suppressRelayBanner
+                    disabledActions={disabledActions}
                     onMentionHandle={onMentionHandle}
                     onRollbackCheckpoint={onRollbackCheckpoint}
                     onQuoteText={onQuoteText}
                     onOpenFile={onOpenFile}
+                    onForkThread={onForkThread}
                   />
                 ))}
               </div>
@@ -223,10 +229,12 @@ export function CollaborationProcessDrawer({
                 previousTurnRole={chunk.prevRole}
                 effectiveCwd={effectiveCwd}
                 suppressRelayBanner
+                disabledActions={disabledActions}
                 onMentionHandle={onMentionHandle}
                 onRollbackCheckpoint={onRollbackCheckpoint}
                 onQuoteText={onQuoteText}
                 onOpenFile={onOpenFile}
+                onForkThread={onForkThread}
               />
             ),
           )}

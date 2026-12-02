@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Folder,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -14,6 +15,7 @@ import {
   Settings,
   Terminal,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -36,6 +38,7 @@ interface SidebarProps {
   scanning: boolean;
   onSelectThread: (threadId: string) => void;
   onCreateThread: (workspaceId: string) => void;
+  onOpenCreateGroup: (workspaceId: string) => void;
   onCreateWorktreeThread: (workspaceId: string) => void;
   onDeleteThread: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => void;
@@ -44,6 +47,27 @@ interface SidebarProps {
   onRescanAgents: () => void;
   onOpenSettings: () => void;
   onCollapse: () => void;
+}
+
+function findThreadSearchSnippet(thread: Thread, lowerQuery: string): string | null {
+  if (!lowerQuery) return null;
+  if (thread.groupTopic && thread.groupTopic.toLowerCase().includes(lowerQuery)) {
+    const compact = thread.groupTopic.replace(/\s+/g, " ").trim();
+    return compact.length > 56 ? `${compact.slice(0, 56)}…` : compact;
+  }
+  for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
+    const raw = thread.turns[i].content;
+    if (!raw) continue;
+    const compact = raw.replace(/\s+/g, " ").trim();
+    const idx = compact.toLowerCase().indexOf(lowerQuery);
+    if (idx < 0) continue;
+    const start = Math.max(0, idx - 16);
+    const end = Math.min(compact.length, idx + lowerQuery.length + 34);
+    const prefix = start > 0 ? "…" : "";
+    const suffix = end < compact.length ? "…" : "";
+    return `${prefix}${compact.slice(start, end)}${suffix}`;
+  }
+  return null;
 }
 
 export function Sidebar({
@@ -55,6 +79,7 @@ export function Sidebar({
   scanning,
   onSelectThread,
   onCreateThread,
+  onOpenCreateGroup,
   onCreateWorktreeThread,
   onDeleteThread,
   onRenameThread,
@@ -66,6 +91,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [groupsCollapsed, setGroupsCollapsed] = useState(false);
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
@@ -80,6 +106,26 @@ export function Sidebar({
   const readyCount = enabledAgents.filter((id) => detections[id].status === "ready").length;
   const quickWorkspaceId =
     threads.find((thread) => thread.id === activeThreadId)?.workspaceId ?? workspaces[0]?.id ?? null;
+  const workspaceById = new Map(workspaces.map((ws) => [ws.id, ws]));
+  const threadSnippetMap = new Map<string, string>();
+  if (lowerQuery) {
+    for (const thread of threads) {
+      const snippet = findThreadSearchSnippet(thread, lowerQuery);
+      if (snippet) threadSnippetMap.set(thread.id, snippet);
+    }
+  }
+  const matchedGroupThreads = threads
+    .filter((thread) => {
+      if (thread.mode !== "group") return false;
+      if (!lowerQuery) return true;
+      const wsName = workspaceById.get(thread.workspaceId)?.name ?? "";
+      return (
+        thread.title.toLowerCase().includes(lowerQuery) ||
+        wsName.toLowerCase().includes(lowerQuery) ||
+        threadSnippetMap.has(thread.id)
+      );
+    })
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 
   useEffect(() => {
     if (!menuWorkspaceId) return;
@@ -142,11 +188,23 @@ export function Sidebar({
           type="button"
           onClick={() => (quickWorkspaceId ? onCreateThread(quickWorkspaceId) : onAddWorkspace())}
           title={quickWorkspaceId ? "在当前项目新建会话 (⌘N)" : "选择本地项目目录"}
-          className="mb-1.5 flex w-full items-center gap-2.5 rounded-[10px] bg-black/[0.065] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-900 transition hover:bg-black/[0.1]"
+          className="mb-1 flex w-full items-center gap-2.5 rounded-[10px] bg-black/[0.065] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-900 transition hover:bg-black/[0.1]"
         >
           <Plus className="h-4 w-4 shrink-0 text-zinc-700" />
           <span className="flex-1">新建</span>
         </button>
+
+        {quickWorkspaceId && (
+          <button
+            type="button"
+            onClick={() => onOpenCreateGroup(quickWorkspaceId)}
+            title="在当前项目新建多 AI 群聊"
+            className="mb-1 flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-800 transition hover:bg-black/[0.05]"
+          >
+            <Users className="h-4 w-4 shrink-0 text-brand-600" />
+            <span className="flex-1">新建群聊</span>
+          </button>
+        )}
 
         {searchOpen ? (
           <div className="relative my-0.5">
@@ -162,7 +220,7 @@ export function Sidebar({
                   setSearchOpen(false);
                 }
               }}
-              placeholder="搜索会话…"
+              placeholder="搜索标题或聊天记录…"
               className="w-full rounded-[10px] border border-zinc-300/80 bg-white py-1.5 pr-7 pl-8 text-[13px] text-zinc-900 placeholder:text-zinc-400 focus:border-brand-400 focus:outline-none"
             />
             <button
@@ -207,7 +265,7 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Recent Threads Grouped by Project */}
+      {/* Dedicated AI Group Chats Section + Workspace Single-Chat List */}
       <div className="flex-1 space-y-3 overflow-y-auto px-2.5 pb-3">
         {workspaces.length === 0 ? (
           <div className="rounded-xl border border-dashed border-zinc-300/80 bg-white/60 p-4 text-center">
@@ -222,29 +280,210 @@ export function Sidebar({
             </button>
           </div>
         ) : (
-          workspaces.map((workspace) => {
-            const matchedThreads = threads.filter((thread) => {
-              if (thread.workspaceId !== workspace.id) return false;
-              if (!lowerQuery) return true;
-              return (
-                thread.title.toLowerCase().includes(lowerQuery) ||
-                workspace.name.toLowerCase().includes(lowerQuery)
+          <>
+            {/* Section 1: Dedicated AI Group Chats */}
+            {matchedGroupThreads.length > 0 && (
+              <div className="space-y-0.5">
+                <div className="group flex items-center justify-between gap-1 px-2 py-1">
+                  <button
+                    type="button"
+                    onClick={() => setGroupsCollapsed((prev) => !prev)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-semibold tracking-wide text-brand-700 transition hover:text-brand-800"
+                  >
+                    <Users className="h-3.5 w-3.5 shrink-0 text-brand-500" />
+                    <span className="truncate">AI 群聊</span>
+                    <span className="rounded-full bg-brand-50 px-1.5 py-0 font-mono text-[10px] font-medium text-brand-700 tabular-nums">
+                      {matchedGroupThreads.length}
+                    </span>
+                    {!lowerQuery && groupsCollapsed ? (
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                    )}
+                  </button>
+                  {quickWorkspaceId && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setGroupsCollapsed(false);
+                        onOpenCreateGroup(quickWorkspaceId);
+                      }}
+                      title="新建 AI 群聊"
+                      className="rounded-md p-1 text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {(lowerQuery || !groupsCollapsed) && (
+                  <div className="space-y-0.5">
+                    {matchedGroupThreads.map((thread) => {
+                      const active = thread.id === activeThreadId;
+                      const running = runningSet.has(thread.id);
+                      const ws = workspaceById.get(thread.workspaceId);
+
+                      return (
+                        <div
+                          key={thread.id}
+                          onClick={() => onSelectThread(thread.id)}
+                          onDoubleClick={() => {
+                            setEditingThreadId(thread.id);
+                            setEditingTitle(thread.title);
+                          }}
+                          className={cn(
+                            "group flex cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-[7px] transition",
+                            active
+                              ? "bg-white text-zinc-950 shadow-card ring-1 ring-zinc-200/80 ring-inset"
+                              : "text-zinc-800 hover:bg-black/[0.045] hover:text-zinc-950",
+                          )}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              {running ? (
+                                <span className="relative flex h-1.5 w-1.5 shrink-0">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-60" />
+                                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
+                                </span>
+                              ) : (
+                                <Users className="h-3.5 w-3.5 shrink-0 text-brand-500/85" />
+                              )}
+                              {editingThreadId === thread.id ? (
+                                <input
+                                  autoFocus
+                                  value={editingTitle}
+                                  onClick={(event) => event.stopPropagation()}
+                                  onChange={(event) => setEditingTitle(event.target.value)}
+                                  onBlur={() => commitRename(thread.id)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") commitRename(thread.id);
+                                    if (event.key === "Escape") setEditingThreadId(null);
+                                  }}
+                                  className="field w-full px-1.5 py-0.5 text-xs text-zinc-900"
+                                />
+                              ) : (
+                                <span
+                                  className={cn(
+                                    "truncate text-[13px]",
+                                    active ? "font-semibold" : "font-medium",
+                                  )}
+                                >
+                                  {thread.title}
+                                </span>
+                              )}
+                            </div>
+
+                            {editingThreadId !== thread.id && (
+                              <div className="mt-0.5 flex items-center gap-1.5 pl-5 text-[10.5px] text-zinc-400">
+                                {ws && (
+                                  <span
+                                    title={ws.path}
+                                    className="inline-flex min-w-0 items-center gap-1 truncate"
+                                  >
+                                    <Folder className="h-2.5 w-2.5 shrink-0" />
+                                    <span className="truncate">{ws.name}</span>
+                                  </span>
+                                )}
+                                {thread.members && thread.members.length > 0 && (
+                                  <span className="shrink-0 tabular-nums">
+                                    · {thread.members.length} 位 AI
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {editingThreadId !== thread.id && lowerQuery && threadSnippetMap.get(thread.id) && (
+                              <div className="mt-0.5 truncate pl-5 text-[11px] text-zinc-500">
+                                {threadSnippetMap.get(thread.id)}
+                              </div>
+                            )}
+                          </div>
+
+                          {editingThreadId !== thread.id && (
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {thread.members && thread.members.length > 0 && (
+                                <div className="flex items-center -space-x-1 group-hover:hidden">
+                                  {thread.members.slice(0, 3).map((m) => (
+                                    <ModelLogoAvatar
+                                      key={m.id}
+                                      agentId={m.agentId}
+                                      model={m.model}
+                                      handle={m.handle}
+                                      size="xs"
+                                      shape="circle"
+                                      className={active ? "ring-1 ring-white" : "ring-1 ring-sidebar"}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                              <div className="hidden items-center gap-0.5 group-hover:flex">
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setEditingThreadId(thread.id);
+                                    setEditingTitle(thread.title);
+                                  }}
+                                  title="重命名群聊"
+                                  className="rounded p-0.5 text-zinc-400 transition hover:bg-black/[0.07] hover:text-zinc-900"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    onDeleteThread(thread.id);
+                                  }}
+                                  title="删除群聊"
+                                  className="rounded p-0.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="pt-2">
+                  <div className="border-t border-zinc-200/80 pt-2.5 px-2 text-[11px] font-medium tracking-wide text-zinc-400">
+                    工作区单聊
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Section 2: Workspace Single-Chat Threads */}
+            {workspaces.map((workspace) => {
+              const matchedThreads = threads.filter((thread) => {
+                if (thread.mode === "group") return false;
+                if (thread.workspaceId !== workspace.id) return false;
+                if (!lowerQuery) return true;
+                return (
+                  thread.title.toLowerCase().includes(lowerQuery) ||
+                  workspace.name.toLowerCase().includes(lowerQuery) ||
+                  threadSnippetMap.has(thread.id)
+                );
+              });
+
+              if (lowerQuery && matchedThreads.length === 0) {
+                return null;
+              }
+
+              const sortedThreads = [...matchedThreads].sort(
+                (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
               );
-            });
 
-            if (lowerQuery && matchedThreads.length === 0) {
-              return null;
-            }
+              const isCollapsed = !lowerQuery && Boolean(collapsedWorkspaces[workspace.id]);
+              const menuOpen = menuWorkspaceId === workspace.id;
 
-            const sortedThreads = [...matchedThreads].sort(
-              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-            );
-
-            const isCollapsed = !lowerQuery && Boolean(collapsedWorkspaces[workspace.id]);
-            const menuOpen = menuWorkspaceId === workspace.id;
-
-            return (
-              <div key={workspace.id} className="space-y-0.5">
+              return (
+                <div key={workspace.id} className="space-y-0.5">
                 <div className="group relative flex items-center justify-between gap-1 px-2 py-1">
                   <button
                     type="button"
@@ -291,6 +530,18 @@ export function Sidebar({
                       ref={menuRef}
                       className="animate-pop-in absolute top-full right-1 z-30 mt-1 w-48 rounded-xl border border-zinc-200/80 bg-white p-1 shadow-pop"
                     >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuWorkspaceId(null);
+                          setCollapsedWorkspaces((prev) => ({ ...prev, [workspace.id]: false }));
+                          onOpenCreateGroup(workspace.id);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-800 transition hover:bg-zinc-100"
+                      >
+                        <Users className="h-3.5 w-3.5 text-brand-500" />
+                        <span>新建 AI 群聊</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -373,12 +624,14 @@ export function Sidebar({
                             )}
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-2">
-                              {running && (
+                              {running ? (
                                 <span className="relative flex h-1.5 w-1.5 shrink-0">
                                   <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-60" />
                                   <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
                                 </span>
-                              )}
+                              ) : thread.mode === "group" ? (
+                                <Users className="h-3.5 w-3.5 shrink-0 text-brand-500/90" />
+                              ) : null}
                               {editingThreadId === thread.id ? (
                                 <input
                                   autoFocus
@@ -393,12 +646,34 @@ export function Sidebar({
                                   className="field w-full px-1.5 py-0.5 text-xs text-zinc-900"
                                 />
                               ) : (
-                                <span className="truncate">{thread.title}</span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate">{thread.title}</div>
+                                  {lowerQuery && threadSnippetMap.get(thread.id) && (
+                                    <div className="mt-0.5 truncate text-[11px] font-normal text-zinc-500">
+                                      {threadSnippetMap.get(thread.id)}
+                                    </div>
+                                  )}
+                                </div>
                               )}
                             </div>
 
                             {editingThreadId !== thread.id && (
                               <div className="flex shrink-0 items-center gap-0.5">
+                                {thread.mode === "group" && thread.members && thread.members.length > 0 && (
+                                  <div className="flex items-center -space-x-1 group-hover:hidden">
+                                    {thread.members.slice(0, 3).map((m) => (
+                                      <ModelLogoAvatar
+                                        key={m.id}
+                                        agentId={m.agentId}
+                                        model={m.model}
+                                        handle={m.handle}
+                                        size="xs"
+                                        shape="circle"
+                                        className="ring-1 ring-sidebar"
+                                      />
+                                    ))}
+                                  </div>
+                                )}
                                 {thread.worktreeBranch && (
                                   <span
                                     title={`Worktree: ${thread.worktreeBranch}`}
@@ -442,7 +717,8 @@ export function Sidebar({
                 )}
               </div>
             );
-          })
+          })}
+          </>
         )}
       </div>
 

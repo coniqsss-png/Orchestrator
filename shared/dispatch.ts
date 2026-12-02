@@ -208,14 +208,26 @@ export type ConversationRenderBlock =
 
 /**
  * Organizes a thread's turns into user-centric render blocks:
- * - Single-model turns render directly.
- * - Genuine parallel proposal comparisons render side-by-side with optional "Adopt" buttons.
- * - Multi-model coordinated / relay / designated-reporter exchanges fold all intermediate
- *   model turns into a collapsible `collab-process` block and present ONLY the designated
- *   model's final report directly by default.
+ * - In group chat threads (`isGroupChat: true`), ALL turns render chronologically in a single
+ *   IM-style vertical chat stream (even concurrent parallel replies appear as individual chat
+ *   bubbles rather than narrow multi-column comparison grids, and nothing is hidden in drawers).
+ * - In normal threads, single-model turns render directly, genuine parallel proposal comparisons render
+ *   side-by-side, and coordinated relay exchanges fold intermediate turns into `collab-process`.
  */
-export function buildConversationRenderBlocks(turns: Turn[]): ConversationRenderBlock[] {
+export function buildConversationRenderBlocks(
+  turns: Turn[],
+  options?: { isGroupChat?: boolean },
+): ConversationRenderBlock[] {
   const blocks: ConversationRenderBlock[] = [];
+  if (options?.isGroupChat) {
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      const prevRole = i > 0 ? turns[i - 1]?.role : undefined;
+      blocks.push({ kind: "single", turn, prevRole, isFinalReport: false });
+    }
+    return blocks;
+  }
+
   let i = 0;
 
   while (i < turns.length) {

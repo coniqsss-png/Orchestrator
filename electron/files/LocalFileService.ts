@@ -2,9 +2,15 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { shell } from "electron";
 import type { LocalFileOpenRequest, LocalFileOpenResult } from "../../shared/types";
-import { readLocalTarget, resolveLocalTargetPath, safeExists } from "./localPathResolver";
+import {
+  readLocalTarget,
+  resolveLocalTargetPath,
+  safeExists,
+  searchWorkspaceContent,
+  writeLocalFile,
+} from "./localPathResolver";
 
-export { readLocalTarget, resolveLocalTargetPath };
+export { readLocalTarget, resolveLocalTargetPath, searchWorkspaceContent, writeLocalFile };
 
 interface EditorCandidate {
   name: string;

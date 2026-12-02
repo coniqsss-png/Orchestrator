@@ -46,6 +46,8 @@ interface WorkbenchPanelProps {
   gitChangeCount: number;
   refreshSignal: number;
   fileOpenCommand?: FileViewerOpenCommand | null;
+  searchFocusSignal?: number;
+  onFileSaved?: () => void;
   onChangeTab: (tab: WorkbenchTab) => void;
   onUpdatePreviewState: (state: PreviewWorkspaceState) => void;
   onTerminalStart: () => Promise<void>;
@@ -77,6 +79,8 @@ export function WorkbenchPanel({
   gitChangeCount,
   refreshSignal,
   fileOpenCommand,
+  searchFocusSignal,
+  onFileSaved,
   onChangeTab,
   onUpdatePreviewState,
   onTerminalStart,
@@ -337,7 +341,9 @@ export function WorkbenchPanel({
           workspaceName={workspace.name}
           openCommand={fileOpenCommand}
           refreshSignal={refreshSignal}
+          searchFocusSignal={searchFocusSignal}
           onQuoteFileRef={onQuoteFileRef}
+          onFileSaved={onFileSaved}
         />
       </div>
 

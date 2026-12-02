@@ -409,6 +409,43 @@ describe("CLI argument builders", () => {
       apiCalls: 2,
     });
 
+    // Resumed Devin export slices strictly from the latest `source: "user"` turn boundary
+    // and omits `cacheReadTokens` when the model backend (e.g. SWE-2.1) does not report `cached_tokens`
+    const resumedSweExport = parseDevinExportJson(
+      JSON.stringify({
+        session_id: "telling-bench",
+        final_metrics: {
+          total_prompt_tokens: 25876,
+          total_completion_tokens: 70,
+          total_cached_tokens: 512,
+        },
+        steps: [
+          { step_id: 1, source: "system" },
+          { step_id: 2, source: "user" },
+          {
+            step_id: 3,
+            source: "agent",
+            metrics: { prompt_tokens: 12905, completion_tokens: 41, cached_tokens: 512 },
+          },
+          { step_id: 4, source: "user" },
+          {
+            step_id: 5,
+            source: "agent",
+            metrics: { prompt_tokens: 12971, completion_tokens: 29 },
+          },
+        ],
+      }),
+    );
+    expect(resumedSweExport.usage).toEqual({
+      inputTokens: 12971,
+      outputTokens: 29,
+      totalTokens: 13000,
+      cumulativeInputTokens: 12971,
+      cumulativeOutputTokens: 29,
+      cumulativeTotalTokens: 13000,
+      apiCalls: 1,
+    });
+
     const claudeArgs = buildClaudeCodeArgs({
       prompt: "audit auth",
       attachments: [SAMPLE_IMAGE],

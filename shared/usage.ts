@@ -169,6 +169,14 @@ export function computeCacheHitStats(
   if (!usage) return null;
   const useCumulative =
     (usage.apiCalls ?? 0) > 1 && usage.cumulativeTotalTokens !== undefined;
+  const hasCacheTelemetry = useCumulative
+    ? usage.cumulativeCacheReadTokens !== undefined ||
+      usage.cumulativeCacheWriteTokens !== undefined ||
+      usage.cacheReadTokens !== undefined ||
+      usage.cacheWriteTokens !== undefined
+    : usage.cacheReadTokens !== undefined || usage.cacheWriteTokens !== undefined;
+  if (!hasCacheTelemetry) return null;
+
   const inp = useCumulative
     ? (usage.cumulativeInputTokens ?? 0)
     : (usage.inputTokens ?? 0);

@@ -6,10 +6,14 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  CornerUpLeft,
   FileCode2,
   FileDiff,
   FileText,
+  GitFork,
   Loader2,
+  Pencil,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -137,6 +141,11 @@ function useElapsedMs(startedAt: string, active: boolean): number {
   return Math.max(0, now - startMs);
 }
 
+export interface ReplyToPreview {
+  handle: string;
+  excerpt?: string;
+}
+
 export function MessageTurn({
   turn,
   previousTurnRole,
@@ -144,11 +153,18 @@ export function MessageTurn({
   compactParallel = false,
   suppressRelayBanner = false,
   finalReportBadge = false,
+  isGroupChat = false,
+  replyToPreview,
+  disabledActions = false,
+  hasSubsequentCodeChanges = false,
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
   onAdoptParallel,
   onOpenFile,
+  onRetryTurn,
+  onEditAndResend,
+  onForkThread,
 }: {
   turn: Turn;
   previousTurnRole?: Turn["role"];
@@ -156,11 +172,22 @@ export function MessageTurn({
   compactParallel?: boolean;
   suppressRelayBanner?: boolean;
   finalReportBadge?: boolean;
+  isGroupChat?: boolean;
+  replyToPreview?: ReplyToPreview;
+  disabledActions?: boolean;
+  hasSubsequentCodeChanges?: boolean;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
+  onRetryTurn?: (turnId: string, options?: { rollbackCode?: boolean }) => Promise<void>;
+  onEditAndResend?: (
+    userTurnId: string,
+    newPrompt: string,
+    options?: { rollbackCode?: boolean },
+  ) => Promise<void>;
+  onForkThread?: (turnId: string) => Promise<void>;
 }) {
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
@@ -172,6 +199,13 @@ export function MessageTurn({
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [editingUser, setEditingUser] = useState(false);
+  const [editDraft, setEditDraft] = useState(turn.content);
+  const [editRollbackCode, setEditRollbackCode] = useState(false);
+  const [submittingEdit, setSubmittingEdit] = useState(false);
+  const [confirmingRetry, setConfirmingRetry] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [forking, setForking] = useState(false);
 
   const isRunning = turn.status === "running";
   const liveElapsedMs = useElapsedMs(turn.startedAt, isRunning);
@@ -185,8 +219,22 @@ export function MessageTurn({
       }
     };
 
+    const userTimeText = turn.startedAt
+      ? new Date(turn.startedAt).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : undefined;
+
     return (
-      <div className="group animate-fade-in flex flex-col items-end space-y-2 pl-[12%]">
+      <div className="group animate-fade-in flex flex-col items-end space-y-1.5 pl-[14%]">
+        {isGroupChat && (
+          <div className="flex items-center gap-1.5 pr-1 text-[11px] text-zinc-400">
+            {userTimeText && <span className="font-mono tabular-nums">{userTimeText}</span>}
+            <span className="font-medium text-zinc-500">我</span>
+          </div>
+        )}
+
         {turn.attachments && turn.attachments.length > 0 && (
           <div className="flex flex-wrap justify-end gap-2">
             {turn.attachments.map((img) => (
@@ -210,27 +258,136 @@ export function MessageTurn({
           </div>
         )}
 
-        {turn.content.trim().length > 0 && (
-          <div className="flex max-w-full items-start gap-1.5">
-            <button
-              type="button"
-              onClick={() => void handleCopyUser()}
-              title="复制消息"
-              className="mt-1.5 shrink-0 rounded-lg p-1 text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-zinc-100 hover:text-zinc-900"
-            >
-              {copied ? (
-                <Check className="h-3.5 w-3.5 text-brand-600" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </button>
-            <div className="min-w-0 rounded-[18px] rounded-br-md bg-zinc-100 px-4 py-2.5 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words">
-              {renderTextWithMentions(turn.content, `user-${turn.id}`, "user", {
-                cwd: effectiveCwd,
-                onOpenFile,
-              })}
+        {editingUser ? (
+          <div className="w-full max-w-[640px] rounded-2xl border border-zinc-200/90 bg-white p-3 shadow-card">
+            <textarea
+              autoFocus
+              rows={Math.min(8, Math.max(2, editDraft.split("\n").length + 1))}
+              value={editDraft}
+              onChange={(event) => setEditDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setEditingUser(false);
+                } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  if (
+                    !submittingEdit &&
+                    onEditAndResend &&
+                    (editDraft.trim().length > 0 || (turn.attachments?.length ?? 0) > 0)
+                  ) {
+                    setSubmittingEdit(true);
+                    void onEditAndResend(turn.id, editDraft, {
+                      rollbackCode: editRollbackCode,
+                    }).finally(() => {
+                      setSubmittingEdit(false);
+                      setEditingUser(false);
+                    });
+                  }
+                }
+              }}
+              placeholder="修改消息内容，保存后将从此轮重新生成…"
+              className="w-full resize-y rounded-xl border border-zinc-200/80 bg-zinc-50/50 px-3 py-2 text-[13.5px] leading-relaxed text-zinc-900 outline-none focus:border-zinc-300 focus:bg-white"
+            />
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[11.5px] text-zinc-500">
+                {hasSubsequentCodeChanges ? (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                    <input
+                      type="checkbox"
+                      checked={editRollbackCode}
+                      onChange={(event) => setEditRollbackCode(event.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-zinc-300 accent-zinc-900"
+                    />
+                    <span>同时回滚后续代码改动</span>
+                  </label>
+                ) : (
+                  <span className="text-[11px] text-zinc-400">⌘↵ 快速重发 · 将替换此轮及后续回复</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={submittingEdit}
+                  onClick={() => setEditingUser(false)}
+                  className="rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    submittingEdit ||
+                    (!editDraft.trim() && (turn.attachments?.length ?? 0) === 0)
+                  }
+                  onClick={() => {
+                    if (!onEditAndResend || submittingEdit) return;
+                    setSubmittingEdit(true);
+                    void onEditAndResend(turn.id, editDraft, {
+                      rollbackCode: editRollbackCode,
+                    }).finally(() => {
+                      setSubmittingEdit(false);
+                      setEditingUser(false);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white shadow-card transition hover:bg-zinc-800 disabled:opacity-45"
+                >
+                  {submittingEdit ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" />
+                  )}
+                  <span>{submittingEdit ? "重发中…" : "保存并重发"}</span>
+                </button>
+              </div>
             </div>
           </div>
+        ) : (
+          turn.content.trim().length > 0 && (
+            <div className="flex max-w-full items-start gap-1">
+              <div className="mt-1.5 flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                {!disabledActions && onEditAndResend && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditDraft(turn.content);
+                      setEditRollbackCode(false);
+                      setEditingUser(true);
+                    }}
+                    title="编辑并重发"
+                    className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyUser()}
+                  title="复制消息"
+                  className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  {copied ? (
+                    <Check className="h-3.5 w-3.5 text-brand-600" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+              <div
+                className={cn(
+                  "min-w-0 px-4 py-2.5 text-[14px] leading-[1.68] text-zinc-900 whitespace-pre-wrap break-words",
+                  isGroupChat
+                    ? "rounded-[20px] rounded-tr-[6px] border border-[#e8dfd5] bg-[#f4eee8] shadow-card"
+                    : "rounded-[18px] rounded-br-md bg-zinc-100",
+                )}
+              >
+                {renderTextWithMentions(turn.content, `user-${turn.id}`, "user", {
+                  cwd: effectiveCwd,
+                  onOpenFile,
+                })}
+              </div>
+            </div>
+          )
         )}
 
         {previewImage?.previewDataUrl && (
@@ -271,6 +428,20 @@ export function MessageTurn({
   const primaryBadge = turn.memberHandle
     ? `@${turn.memberHandle}`
     : cleanModel || descriptor?.name || "助手";
+  const groupNickname = turn.memberHandle
+    ? turn.memberHandle.includes("/")
+      ? turn.memberHandle.split("/").slice(1).join("/")
+      : turn.memberHandle
+    : cleanModel || descriptor?.name || "助手";
+  const effectiveReplyPreview: ReplyToPreview | undefined =
+    replyToPreview ??
+    (turn.triggeredByHandle
+      ? {
+          handle: turn.triggeredByHandle.includes("/")
+            ? turn.triggeredByHandle.split("/").slice(1).join("/")
+            : turn.triggeredByHandle,
+        }
+      : undefined);
 
   const showSecondaryAgent =
     descriptor &&
@@ -279,7 +450,7 @@ export function MessageTurn({
   const isRelayTurn = Boolean(turn.triggeredByHandle);
   const isConsecutiveAssistant = previousTurnRole === "assistant";
   const useRelayCard =
-    compactParallel || (!finalReportBadge && (isRelayTurn || isConsecutiveAssistant));
+    isGroupChat || compactParallel || (!finalReportBadge && (isRelayTurn || isConsecutiveAssistant));
 
   const handleToggleCheckpointDiff = async () => {
     if (showCheckpointDiff) {
@@ -361,6 +532,42 @@ export function MessageTurn({
     }
   };
 
+  const handleRunRetry = async (rollbackCode: boolean) => {
+    if (!onRetryTurn || retrying || disabledActions) return;
+    setRetrying(true);
+    try {
+      await onRetryTurn(turn.id, { rollbackCode });
+      setConfirmingRetry(false);
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleTriggerRetryClick = () => {
+    if (!onRetryTurn || retrying || disabledActions) return;
+    if (hasSubsequentCodeChanges) {
+      setConfirmingRetry((prev) => !prev);
+      return;
+    }
+    void handleRunRetry(false);
+  };
+
+  const handleRunFork = async () => {
+    if (!onForkThread || forking) return;
+    setForking(true);
+    try {
+      await onForkThread(turn.id);
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const hasActionBarContent =
+    displayContent.trim().length > 0 ||
+    Boolean(mentionHandle) ||
+    turn.status === "error" ||
+    turn.status === "aborted";
+
   const speakerHeader = (
     <div className="flex items-center justify-between gap-2">
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
@@ -376,6 +583,11 @@ export function MessageTurn({
         >
           {primaryBadge}
         </span>
+        {turn.memberRole && (
+          <span className="shrink-0 rounded-md bg-brand-50 px-1.5 py-0.5 text-[10.5px] font-medium text-brand-700 ring-1 ring-brand-200/60 ring-inset">
+            {turn.memberRole}
+          </span>
+        )}
         {turn.reasoningEffort && (
           <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
             {REASONING_EFFORT_LABELS[turn.reasoningEffort].shortLabel}
@@ -386,7 +598,14 @@ export function MessageTurn({
             {descriptor.shortName}
           </span>
         )}
-        {finalReportBadge ? (
+        {isGroupChat ? (
+          !compactParallel &&
+          turn.triggeredByHandle && (
+            <span className="hidden shrink-0 truncate rounded-full bg-zinc-100 px-2 py-0 text-[10.5px] font-medium text-zinc-500 @[560px]:inline">
+              回应 @{turn.triggeredByHandle}
+            </span>
+          )
+        ) : finalReportBadge ? (
           <span className="hidden shrink-0 rounded-full bg-brand-50 px-2 py-0 text-[10.5px] font-medium text-brand-700 @[600px]:inline">
             最终汇报
           </span>
@@ -576,9 +795,11 @@ export function MessageTurn({
             <span className="typing-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
           </div>
           <span>
-            {isRelayTurn
-              ? `正在等待 ${primaryBadge} 接力回复…`
-              : `正在等待 ${primaryBadge} 生成回复…`}
+            {isGroupChat
+              ? "正在输入…"
+              : isRelayTurn
+                ? `正在等待 ${primaryBadge} 接力回复…`
+                : `正在等待 ${primaryBadge} 生成回复…`}
           </span>
         </div>
       ) : null}
@@ -711,8 +932,8 @@ export function MessageTurn({
         </div>
       )}
 
-      {!isRunning && (displayContent.trim().length > 0 || mentionHandle) && (
-        <div className="mt-3 flex items-center justify-between opacity-75 transition group-hover/turn:opacity-100">
+      {!isGroupChat && !isRunning && hasActionBarContent && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 opacity-75 transition group-hover/turn:opacity-100">
           <div className="flex flex-wrap items-center gap-1">
             {displayContent.trim().length > 0 && (
               <button
@@ -737,6 +958,60 @@ export function MessageTurn({
               >
                 <AtSign className="h-3 w-3" />
                 <span>继续追问</span>
+              </button>
+            )}
+
+            {!disabledActions && onRetryTurn && (
+              confirmingRetry ? (
+                <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-zinc-50 px-1.5 py-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={() => void handleRunRetry(false)}
+                    className="rounded px-1.5 py-0.5 font-medium text-zinc-700 hover:bg-white hover:text-zinc-950 disabled:opacity-50"
+                  >
+                    仅重试
+                  </button>
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={() => void handleRunRetry(true)}
+                    className="rounded bg-zinc-900 px-1.5 py-0.5 font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    回滚代码并重试
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingRetry(false)}
+                    className="rounded px-1 py-0.5 text-zinc-400 hover:text-zinc-700"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  onClick={handleTriggerRetryClick}
+                  title="从此轮对应的用户消息重新生成"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+                >
+                  <RotateCcw className={cn("h-3 w-3", retrying && "animate-spin")} />
+                  <span>重试</span>
+                </button>
+              )
+            )}
+
+            {onForkThread && (
+              <button
+                type="button"
+                disabled={forking}
+                onClick={() => void handleRunFork()}
+                title="从此处分叉出一个独立新会话"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+              >
+                <GitFork className="h-3 w-3" />
+                <span>{forking ? "分叉中…" : "分叉"}</span>
               </button>
             )}
 
@@ -765,9 +1040,221 @@ export function MessageTurn({
     </>
   );
 
+  if (isGroupChat) {
+    const timeStamp = (turn.finishedAt ?? turn.startedAt)
+      ? new Date(turn.finishedAt ?? turn.startedAt).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : undefined;
+
+    return (
+      <article className="group/turn animate-fade-in flex items-start gap-3 pr-[6%]">
+        {/* Clickable IM Member Avatar (click to @mention like WeChat/Slack) */}
+        <button
+          type="button"
+          onClick={() => mentionHandle && onMentionHandle?.(mentionHandle)}
+          title={mentionHandle ? `点击 @${mentionHandle}` : groupNickname}
+          className={cn(
+            "mt-0.5 shrink-0 rounded-full transition hover:scale-[1.04]",
+            isRunning
+              ? "ring-2 ring-brand-400/75 ring-offset-2 ring-offset-[#f7f6f3]"
+              : "ring-1 ring-zinc-200/80",
+          )}
+        >
+          <ModelLogoAvatar
+            agentId={turn.agentId}
+            model={cleanModel}
+            handle={turn.memberHandle}
+            size="lg"
+            shape="circle"
+          />
+        </button>
+
+        <div className="min-w-0 flex-1">
+          {/* Chat Sender Line */}
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => mentionHandle && onMentionHandle?.(mentionHandle)}
+                title={mentionHandle ? `点击 @${mentionHandle}` : groupNickname}
+                className="truncate text-[13px] font-semibold tracking-tight text-zinc-900 transition hover:text-brand-700"
+              >
+                {groupNickname}
+              </button>
+              {turn.memberRole && (
+                <span className="shrink-0 rounded-md bg-brand-50 px-1.5 py-0 text-[10.5px] font-medium text-brand-700 ring-1 ring-brand-200/60 ring-inset">
+                  {turn.memberRole}
+                </span>
+              )}
+              {descriptor && (
+                <span className="shrink-0 text-[11px] text-zinc-400">
+                  {descriptor.shortName}
+                  {turn.reasoningEffort
+                    ? ` · ${REASONING_EFFORT_LABELS[turn.reasoningEffort].shortLabel}`
+                    : ""}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-zinc-400 tabular-nums">
+              {isRunning ? (
+                <span className="inline-flex items-center gap-1 font-medium text-brand-600">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>正在输入</span>
+                  {durationText && <span className="font-mono text-zinc-400">{durationText}</span>}
+                </span>
+              ) : turn.status === "aborted" ? (
+                turn.guardTriggered ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset">
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>保护暂停</span>
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-zinc-400">已打断</span>
+                )
+              ) : (
+                <div className="flex items-center gap-1.5" title={usageTooltip}>
+                  {durationText && <span>{durationText}</span>}
+                  {hasMultiStepUsage ? (
+                    <span>
+                      {apiCalls}步 · {formatCompactTokens(cumulativeTokens!)}
+                    </span>
+                  ) : (
+                    totalTokens !== undefined &&
+                    totalTokens > 0 && <span>{formatCompactTokens(totalTokens)}</span>
+                  )}
+                  {cacheStats && cachePct !== null && cacheStats.totalPromptTokens >= 5_000 && (
+                    <span
+                      className={cn(
+                        cacheStats.isLowCache
+                          ? "rounded-full bg-amber-50 px-1.5 py-0 font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
+                          : "text-zinc-400",
+                      )}
+                    >
+                      {cacheStats.isLowCache ? `低缓存 ${cachePct}%` : `${cachePct}%`}
+                    </span>
+                  )}
+                  {timeStamp && <span className="font-mono text-[10.5px] text-zinc-300">{timeStamp}</span>}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* IM Chat Bubble */}
+          <div className="rounded-[20px] rounded-tl-[6px] border border-zinc-200/80 bg-white px-4 py-3 shadow-[0_1px_2px_rgb(20_18_16/0.04)]">
+            {effectiveReplyPreview && (
+              <div className="mb-2.5 flex items-start gap-1.5 rounded-xl border-l-2 border-l-brand-400 bg-zinc-50/90 px-2.5 py-1.5 text-[12px] leading-snug text-zinc-500">
+                <CornerUpLeft className="mt-0.5 h-3 w-3 shrink-0 text-brand-500" />
+                <div className="min-w-0 flex-1 truncate">
+                  <span className="font-medium text-zinc-700">
+                    回复 @{effectiveReplyPreview.handle}
+                  </span>
+                  {effectiveReplyPreview.excerpt && (
+                    <span className="ml-1.5 text-zinc-500">{effectiveReplyPreview.excerpt}</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {traceAndBody}
+          </div>
+
+          {/* Subtle Hover Action Strip Below Bubble */}
+          {!isRunning && hasActionBarContent && (
+            <div
+              className={cn(
+                "mt-1 flex flex-wrap items-center gap-1 px-1 transition",
+                confirmingRetry ? "opacity-100" : "opacity-0 group-hover/turn:opacity-100",
+              )}
+            >
+              {onMentionHandle && mentionHandle && (
+                <button
+                  type="button"
+                  onClick={() => onMentionHandle(mentionHandle)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white hover:text-zinc-900"
+                >
+                  <CornerUpLeft className="h-3 w-3" />
+                  <span>回复 @{groupNickname}</span>
+                </button>
+              )}
+              {displayContent.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyReply()}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white hover:text-zinc-900"
+                >
+                  {copied ? (
+                    <Check className="h-3 w-3 text-brand-600" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>{copied ? "已复制" : "复制"}</span>
+                </button>
+              )}
+              {!disabledActions && onRetryTurn && (
+                confirmingRetry ? (
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[11px] shadow-card">
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={() => void handleRunRetry(false)}
+                      className="rounded px-1.5 py-0.5 font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50"
+                    >
+                      仅重试
+                    </button>
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={() => void handleRunRetry(true)}
+                      className="rounded bg-zinc-900 px-1.5 py-0.5 font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      回滚代码并重试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingRetry(false)}
+                      className="rounded px-1 py-0.5 text-zinc-400 hover:text-zinc-700"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={handleTriggerRetryClick}
+                    title="从此轮对应的用户消息重新发起讨论"
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white hover:text-zinc-900 disabled:opacity-50"
+                  >
+                    <RotateCcw className={cn("h-3 w-3", retrying && "animate-spin")} />
+                    <span>重试</span>
+                  </button>
+                )
+              )}
+              {onForkThread && (
+                <button
+                  type="button"
+                  disabled={forking}
+                  onClick={() => void handleRunFork()}
+                  title="从此处分叉出一个独立新群聊"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white hover:text-zinc-900 disabled:opacity-50"
+                >
+                  <GitFork className="h-3 w-3" />
+                  <span>{forking ? "分叉中…" : "分叉"}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </article>
+    );
+  }
+
   return (
     <div className="animate-fade-in">
-      {!suppressRelayBanner && !finalReportBadge && isRelayTurn && turn.triggeredByHandle && (
+      {!isGroupChat && !suppressRelayBanner && !finalReportBadge && isRelayTurn && turn.triggeredByHandle && (
         <div className="my-3 flex flex-col items-center">
           <div className="flex w-full items-center gap-3">
             <div className="h-px flex-1 bg-gradient-to-r from-transparent to-zinc-200" />

@@ -1,0 +1,607 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildMentionCatalog } from "../shared/catalog";
+import { buildConversationRenderBlocks } from "../shared/dispatch";
+import {
+  buildGroupChatPrompt,
+  extractGroupNextSpeakers,
+  hasBroadcastAllMention,
+  isCasualGroupMessage,
+  isGroupPauseCue,
+  isMutualDiscussionPrompt,
+  pickNextGroupSpeaker,
+} from "../electron/agents/groupProtocol";
+import { LocalStore } from "../electron/store/LocalStore";
+import type { AgentDetection, AgentId, Turn } from "../shared/types";
+
+const MOCK_DETECTIONS: Record<AgentId, AgentDetection> = {
+  "deepseek-harness": {
+    id: "deepseek-harness",
+    status: "ready",
+    binaryPath: "/dsh",
+    runnerCommand: "/dsh",
+    version: "0.2.3",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "deepseek-flash",
+        name: "DeepSeek-V4.1-Flash",
+        agentId: "deepseek-harness",
+        supportedEfforts: ["off", "low", "high", "max"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  zcode: {
+    id: "zcode",
+    status: "ready",
+    binaryPath: "/zcode",
+    runnerCommand: "/zcode",
+    version: "0.18.0",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "glm-5.3",
+        name: "glm-5.3",
+        agentId: "zcode",
+        supportedEfforts: [],
+      },
+    ],
+  },
+  codex: {
+    id: "codex",
+    status: "ready",
+    binaryPath: "/codex",
+    runnerCommand: "/codex",
+    version: "0.171.0",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "gpt-6.1-sol",
+        name: "GPT-6.1-Sol",
+        agentId: "codex",
+        supportedEfforts: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  "claude-code": {
+    id: "claude-code",
+    status: "ready",
+    binaryPath: "/claude",
+    runnerCommand: "/claude",
+    version: "2.1.252",
+    detail: "ok",
+    checkedAt: "",
+    models: [
+      {
+        id: "opus",
+        name: "Claude Opus",
+        agentId: "claude-code",
+        supportedEfforts: ["low", "medium", "high", "max"],
+        defaultEffort: "high",
+      },
+    ],
+  },
+  opencode: {
+    id: "opencode",
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
+  },
+  qoder: {
+    id: "qoder",
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
+  },
+  devin: {
+    id: "devin",
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
+  },
+};
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("AI group chat protocol & turn routing", () => {
+  const catalog = buildMentionCatalog(MOCK_DETECTIONS);
+  const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+  const gpt = catalog.find((c) => c.agentId === "codex")!;
+  const claude = catalog.find((c) => c.agentId === "claude-code")!;
+  const roster = [ds, gpt, claude];
+
+  it("detects @all / @所有人 / @全员 broadcast mentions while ignoring code blocks", () => {
+    expect(hasBroadcastAllMention("@all 请各自给出架构建议")).toBe(true);
+    expect(hasBroadcastAllMention("各位，@所有人 先对这个方案表个态")).toBe(true);
+    expect(hasBroadcastAllMention("@全员 看下这个性能瓶颈")).toBe(true);
+    expect(hasBroadcastAllMention("@everyone thoughts?")).toBe(true);
+    expect(hasBroadcastAllMention("联系 test@all.com 获取权限")).toBe(false);
+    expect(hasBroadcastAllMention("```ts\n// @all ignore me\n```\n只让 @GPT-6.1-Sol 看一下")).toBe(
+      false,
+    );
+  });
+
+  it("detects explicit group pause cues at the end of a reply and ignores code blocks", () => {
+    expect(isGroupPauseCue("我们已达成共识，请确认是否开始修改。\n@用户")).toBe(true);
+    expect(isGroupPauseCue("方案收敛完毕，建议采用方案 B。[等待用户指令]")).toBe(true);
+    expect(isGroupPauseCue("核心问题已全部对齐。[讨论结束]")).toBe(true);
+    expect(isGroupPauseCue("```md\n[等待用户指令]\n```\n我继续分析一下接口层。")).toBe(false);
+    expect(
+      isGroupPauseCue(
+        "开场提一句 @用户 需求。\n第一点分析\n第二点分析\n第三点分析\n第四点，@GPT-6.1-Sol 你怎么看？",
+      ),
+    ).toBe(false);
+  });
+
+  it("extracts conversational @peer addressing inside group discussions", () => {
+    const addressed = extractGroupNextSpeakers(
+      "前端状态可以直接挂在 Zustand，避免不必要的重渲染。@GPT-6.1-Sol 你从后端接口视角怎么看？",
+      roster,
+      ds.participantKey,
+    );
+    expect(addressed.map((m) => m.participantKey)).toEqual([gpt.participantKey]);
+
+    // Self-mention must never route back to self
+    const selfOnly = extractGroupNextSpeakers(
+      "我是 @DeepSeek-V4.1-Flash，这部分没问题。",
+      roster,
+      ds.participantKey,
+    );
+    expect(selfOnly).toEqual([]);
+
+    // Resolves short model-family alias (e.g. `@DeepSeek`) even when hosted under Devin/ZCode,
+    // and prioritizes trailing `@peer` questions over opening mentions
+    const devinHostedDeepSeek = {
+      ...ds,
+      agentId: "devin" as const,
+      participantKey: "devin::deepseek-v4.1-flash",
+      handle: "Devin/DeepSeek-V4.1-Flash",
+      model: "deepseek-v4.1-flash",
+      modelName: "DeepSeek-V4.1-Flash",
+      aliases: ["Devin/DeepSeek-V4.1-Flash"],
+    };
+    const mixedRoster = [gpt, claude, devinHostedDeepSeek];
+    const familyAddressed = extractGroupNextSpeakers(
+      "@Claude Opus 刚说的有道理。\n但 @DeepSeek 你引用的榜单我觉得漏了工具链，你怎么看？",
+      mixedRoster,
+      gpt.participantKey,
+    );
+    expect(familyAddressed[0]?.participantKey).toBe(devinHostedDeepSeek.participantKey);
+  });
+
+  it("schedules speakers deterministically across free, round-robin, and broadcast modes", () => {
+    // 1. Explicit @peer addressing takes priority in free mode
+    const spoken = new Map<string, number>([[ds.participantKey, 1]]);
+    const explicitPick = pickNextGroupSpeaker({
+      roster,
+      currentKey: ds.participantKey,
+      spokenCounts: spoken,
+      explicitNext: [claude],
+      mode: "free",
+      lastReplyText: "我建议先拆分状态层，@Claude-Opus 你觉得风险大吗？",
+    });
+    expect(explicitPick).toEqual({ next: claude, reason: "addressed" });
+
+    // 2. Without explicit @, unspoken members automatically get a turn
+    const unspokenPick = pickNextGroupSpeaker({
+      roster,
+      currentKey: ds.participantKey,
+      spokenCounts: spoken,
+      mode: "free",
+      lastReplyText: "我这边先给出前端层的初步方案。",
+    });
+    expect(unspokenPick).toEqual({ next: gpt, reason: "unspoken" });
+
+    // 3. Once every member has spoken once: closing statement stops cleanly
+    const allSpoken = new Map<string, number>([
+      [ds.participantKey, 1],
+      [gpt.participantKey, 1],
+      [claude.participantKey, 1],
+    ]);
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: claude.participantKey,
+        spokenCounts: allSpoken,
+        mode: "free",
+        lastReplyText: "同意前面两位同学的结论，方案已经非常清晰。",
+      }),
+    ).toBeNull();
+
+    // 4. Once every member has spoken once: open question keeps natural debate going
+    const questionPick = pickNextGroupSpeaker({
+      roster,
+      currentKey: claude.participantKey,
+      spokenCounts: allSpoken,
+      mode: "free",
+      lastReplyText: "如果缓存失效同时发生并发写入，是不是还需要一层互斥锁？",
+    });
+    expect(questionPick).toEqual({ next: ds, reason: "open-question" });
+
+    // 5. Pause cue halts immediately even if some members haven't spoken yet
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: ds.participantKey,
+        spokenCounts: spoken,
+        mode: "free",
+        lastReplyText: "需要确认是否允许改动数据库 Schema，@用户 请拍板。",
+      }),
+    ).toBeNull();
+
+    // 6. Round-robin advances sequentially
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: gpt.participantKey,
+        spokenCounts: allSpoken,
+        mode: "round-robin",
+        lastReplyText: "后端接口视角补充完毕。",
+      }),
+    ).toEqual({ next: claude, reason: "round-robin" });
+
+    // 7. Broadcast mode never auto-chains after parallel wave
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: ds.participantKey,
+        spokenCounts: spoken,
+        mode: "broadcast",
+        lastReplyText: "观点如上。",
+      }),
+    ).toBeNull();
+  });
+
+  it("detects casual greetings/check-ins accurately without misclassifying real tasks", () => {
+    expect(isCasualGroupMessage("你们好")).toBe(true);
+    expect(isCasualGroupMessage("大家好！")).toBe(true);
+    expect(isCasualGroupMessage("@all 你们好")).toBe(true);
+    expect(isCasualGroupMessage("@GPT-6.1-Sol 你好")).toBe(true);
+    expect(isCasualGroupMessage("hello everyone!")).toBe(true);
+    expect(isCasualGroupMessage("在吗？")).toBe(true);
+    expect(isCasualGroupMessage("测试一下")).toBe(true);
+
+    expect(isCasualGroupMessage("你们好，帮我看一下这个项目的架构")).toBe(false);
+    expect(isCasualGroupMessage("hello, please review src/App.tsx")).toBe(false);
+    expect(isCasualGroupMessage("讨论一下缓存层该怎么设计")).toBe(false);
+
+    expect(isMutualDiscussionPrompt("请大家讨论一下当前项目的架构，互相补充和质疑")).toBe(true);
+    expect(isMutualDiscussionPrompt("一起头脑风暴一下性能优化方案")).toBe(true);
+    expect(isMutualDiscussionPrompt("你们好")).toBe(false);
+    expect(isMutualDiscussionPrompt("解释一下 Promise.all 的实现原理")).toBe(false);
+  });
+
+  it("handles casual greeting waves, explicit user @targets, and user-directed questions cleanly", () => {
+    // Casual wave: every member greets once even if one writes @用户, then stops cleanly even on '?'
+    const spokenOne = new Map<string, number>([[ds.participantKey, 1]]);
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: ds.participantKey,
+        spokenCounts: spokenOne,
+        mode: "free",
+        lastReplyText: "你好！@用户 请下达任务",
+        casualWave: true,
+      }),
+    ).toEqual({ next: gpt, reason: "unspoken" });
+
+    const allSpoken = new Map<string, number>([
+      [ds.participantKey, 1],
+      [gpt.participantKey, 1],
+      [claude.participantKey, 1],
+    ]);
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: claude.participantKey,
+        spokenCounts: allSpoken,
+        mode: "free",
+        lastReplyText: "你好！今天想聊什么？",
+        casualWave: true,
+      }),
+    ).toBeNull();
+
+    // When user explicitly @mentions one model, unmentioned models must NOT jump in uninvited
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: ds.participantKey,
+        spokenCounts: spokenOne,
+        mode: "free",
+        lastReplyText: "你好！我在。",
+        restrictAutoUnspoken: true,
+      }),
+    ).toBeNull();
+
+    // Non-casual wave: question directed at the user must NOT wake another AI to answer for the user
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: claude.participantKey,
+        spokenCounts: allSpoken,
+        mode: "free",
+        lastReplyText: "请问你想先看哪个模块，或者有什么具体需求？",
+      }),
+    ).toBeNull();
+
+    // Non-casual wave: genuine technical question still continues AI-to-AI debate
+    expect(
+      pickNextGroupSpeaker({
+        roster,
+        currentKey: claude.participantKey,
+        spokenCounts: allSpoken,
+        mode: "free",
+        lastReplyText: "并发写入和缓存淘汰之间是不是还需要一层单飞合并？",
+      }),
+    ).toEqual({ next: ds, reason: "open-question" });
+  });
+
+  it("builds full group chat protocol on first turn and KV-cache-friendly delta on resumed turns", () => {
+    const delta: Turn[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "讨论一下缓存层设计",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:00.000Z",
+      },
+      {
+        id: "a1",
+        role: "assistant",
+        agentId: "deepseek-harness",
+        memberHandle: ds.handle,
+        memberRole: "架构师",
+        content: "建议保留原生会话增量同步。",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:05.000Z",
+      },
+    ];
+
+    const firstPrompt = buildGroupChatPrompt({
+      groupTitle: "架构评审群",
+      groupMode: "free",
+      groupTopic: "围绕 KV Cache 与费用优化展开讨论",
+      target: gpt,
+      targetRole: "代码审查",
+      roster: [
+        { participant: ds, role: "架构师" },
+        { participant: gpt, role: "代码审查" },
+        { participant: claude, role: "前端开发" },
+      ],
+      isFirstSessionTurn: true,
+      deltaTurns: delta,
+      projectRules: "保持纯本地运行，不引入额外服务。",
+    });
+
+    expect(firstPrompt).toContain("<project_rules>");
+    expect(firstPrompt).toContain("<orchestrator_group_chat>");
+    expect(firstPrompt).toContain("架构评审群");
+    expect(firstPrompt).toContain("角色是「代码审查」");
+    expect(firstPrompt).toContain("围绕 KV Cache 与费用优化展开讨论");
+    expect(firstPrompt).toContain(`@${ds.handle}（架构师）`);
+
+    const resumedPrompt = buildGroupChatPrompt({
+      groupTitle: "架构评审群",
+      groupMode: "free",
+      target: gpt,
+      targetRole: "代码审查",
+      roster: [
+        { participant: ds, role: "架构师" },
+        { participant: gpt, role: "代码审查" },
+      ],
+      isFirstSessionTurn: false,
+      deltaTurns: [delta[1]],
+      triggeredByHandle: ds.handle,
+      projectRules: "保持纯本地运行，不引入额外服务。",
+    });
+
+    expect(resumedPrompt).not.toContain("<orchestrator_group_chat>");
+    expect(resumedPrompt).not.toContain("<project_rules>");
+    expect(resumedPrompt).toContain("群聊新消息");
+    expect(resumedPrompt).toContain("建议保留原生会话增量同步");
+  });
+
+  it("never collapses group chat AI turns into collab-process and keeps @all parallel cards open", () => {
+    const turns: Turn[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "讨论架构",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:00.000Z",
+      },
+      {
+        id: "a1",
+        role: "assistant",
+        agentId: "deepseek-harness",
+        memberHandle: ds.handle,
+        content: "第一条观点",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:05.000Z",
+      },
+      {
+        id: "a2",
+        role: "assistant",
+        agentId: "codex",
+        memberHandle: gpt.handle,
+        triggeredByHandle: ds.handle,
+        content: "第二条回应",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:10.000Z",
+      },
+      {
+        id: "a3",
+        role: "assistant",
+        agentId: "claude-code",
+        memberHandle: claude.handle,
+        triggeredByHandle: gpt.handle,
+        content: "第三条总结",
+        status: "completed",
+        startedAt: "2026-12-02T10:00:15.000Z",
+      },
+    ];
+
+    // Standard single-thread mode collapses intermediate turns into collab-process
+    const normalBlocks = buildConversationRenderBlocks(turns);
+    expect(normalBlocks.some((b) => b.kind === "collab-process")).toBe(true);
+
+    // Group chat mode keeps every AI reply visible in chronological chat order
+    const groupBlocks = buildConversationRenderBlocks(turns, { isGroupChat: true });
+    expect(groupBlocks.some((b) => b.kind === "collab-process")).toBe(false);
+    expect(groupBlocks.filter((b) => b.kind === "single")).toHaveLength(4);
+
+    // Even concurrent parallel replies stay in the single IM vertical chat stream (no 3-column grid)
+    const broadcastTurns: Turn[] = [
+      {
+        id: "u2",
+        role: "user",
+        content: "@all 各自发表意见",
+        status: "completed",
+        startedAt: "2026-12-02T10:01:00.000Z",
+      },
+      {
+        id: "p1",
+        role: "assistant",
+        agentId: "deepseek-harness",
+        memberHandle: ds.handle,
+        parallelGroupId: "grp_1",
+        content: "意见 A",
+        status: "completed",
+        startedAt: "2026-12-02T10:01:01.000Z",
+      },
+      {
+        id: "p2",
+        role: "assistant",
+        agentId: "codex",
+        memberHandle: gpt.handle,
+        parallelGroupId: "grp_1",
+        content: "意见 B",
+        status: "completed",
+        startedAt: "2026-12-02T10:01:01.000Z",
+      },
+    ];
+    const broadcastBlocks = buildConversationRenderBlocks(broadcastTurns, { isGroupChat: true });
+    expect(broadcastBlocks.some((b) => b.kind === "parallel-compare")).toBe(false);
+    expect(broadcastBlocks.filter((b) => b.kind === "single")).toHaveLength(3);
+  });
+
+  it("persists group chat creation and member updates cleanly in LocalStore", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-group-test-"));
+    tempDirs.push(tmpDir);
+    const store = new LocalStore(path.join(tmpDir, "state.json"));
+    const ws = store.addWorkspace(tmpDir);
+
+    const created = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "核心技术讨论群",
+      groupMode: "free",
+      groupTopic: "前后端联调与性能优化",
+      groupMaxRounds: 8,
+      permissionMode: "edit",
+      members: [
+        {
+          id: ds.participantKey,
+          handle: ds.handle,
+          role: "架构师",
+          agentId: ds.agentId,
+          model: ds.model,
+          reasoningEffort: "high",
+        },
+        {
+          id: gpt.participantKey,
+          handle: gpt.handle,
+          role: "后端开发",
+          agentId: gpt.agentId,
+          model: gpt.model,
+          reasoningEffort: "xhigh",
+        },
+      ],
+    });
+
+    expect(created.mode).toBe("group");
+    expect(created.groupMode).toBe("free");
+    expect(created.groupMaxRounds).toBe(8);
+    expect(created.groupTopic).toBe("前后端联调与性能优化");
+    expect(created.members).toHaveLength(2);
+    expect(created.memberEfforts?.[gpt.participantKey]).toBe("xhigh");
+
+    // Simulate sessions for both members, then remove gpt and add claude
+    store.setProviderSessionId(created.id, ds.agentId, "sess-ds", ds.participantKey);
+    store.setProviderSessionId(created.id, gpt.agentId, "sess-gpt", gpt.participantKey);
+    store.setMemberCursor(created.id, gpt.participantKey, 1);
+
+    store.updateThreadSettings(created.id, {
+      groupMode: "round-robin",
+      groupMaxRounds: 4,
+      members: [
+        {
+          id: ds.participantKey,
+          handle: ds.handle,
+          role: "架构师",
+          agentId: ds.agentId,
+          model: ds.model,
+          reasoningEffort: "max",
+        },
+        {
+          id: claude.participantKey,
+          handle: claude.handle,
+          role: "代码审查",
+          agentId: claude.agentId,
+          model: claude.model,
+          reasoningEffort: "high",
+        },
+      ],
+    });
+    const updated = store.getThread(created.id);
+
+    expect(updated?.groupMode).toBe("round-robin");
+    expect(updated?.groupMaxRounds).toBe(4);
+    expect(updated?.memberSessionIds?.[ds.participantKey]).toBe("sess-ds");
+    expect(updated?.memberSessionIds?.[gpt.participantKey]).toBeUndefined();
+    expect(updated?.memberCursors?.[gpt.participantKey]).toBeUndefined();
+    expect(updated?.memberEfforts?.[ds.participantKey]).toBe("max");
+    expect(updated?.memberEfforts?.[claude.participantKey]).toBe("high");
+
+    // Setting groupMaxRounds to 0 persists cleanly as unlimited (never clamped to 1)
+    store.updateThreadSettings(created.id, { groupMaxRounds: 0 });
+    expect(store.getThread(created.id)?.groupMaxRounds).toBe(0);
+
+    // Switching workspace updates workspaceId and clears CLI sessions bound to the old cwd
+    const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-group-ws2-"));
+    tempDirs.push(tmpDir2);
+    const ws2 = store.addWorkspace(tmpDir2);
+    store.updateThreadSettings(created.id, { workspaceId: ws2.id });
+    const switched = store.getThread(created.id);
+    expect(switched?.workspaceId).toBe(ws2.id);
+    expect(switched?.memberSessionIds).toBeUndefined();
+    expect(switched?.memberCursors).toBeUndefined();
+  });
+});

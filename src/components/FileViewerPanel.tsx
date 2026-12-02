@@ -17,12 +17,18 @@ import {
   Hash,
   Loader2,
   PanelLeft,
+  Pencil,
   RefreshCw,
+  Save,
   Search,
   WrapText,
   X,
 } from "lucide-react";
-import type { LocalFileEntry, LocalFilePreviewResult } from "../../shared/types";
+import type {
+  LocalFileEntry,
+  LocalFilePreviewResult,
+  WorkspaceSearchMatch,
+} from "../../shared/types";
 import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
 import { cn, copyToClipboard } from "../lib/utils";
 import { MarkdownBlock, type FileLinkClickPayload } from "./MarkdownBlock";
@@ -48,7 +54,9 @@ interface FileViewerPanelProps {
   workspaceName: string;
   openCommand?: FileViewerOpenCommand | null;
   refreshSignal: number;
+  searchFocusSignal?: number;
   onQuoteFileRef: (text: string) => void;
+  onFileSaved?: () => void;
 }
 
 const HIDDEN_TREE_NAMES = new Set([
@@ -165,10 +173,19 @@ export function FileViewerPanel({
   workspaceName,
   openCommand,
   refreshSignal,
+  searchFocusSignal = 0,
   onQuoteFileRef,
+  onFileSaved,
 }: FileViewerPanelProps) {
   const [treeOpen, setTreeOpen] = useState(true);
+  const [leftMode, setLeftMode] = useState<"tree" | "search">("tree");
   const [treeSearch, setTreeSearch] = useState("");
+  const [repoQuery, setRepoQuery] = useState("");
+  const [repoCaseSensitive, setRepoCaseSensitive] = useState(false);
+  const [repoMatches, setRepoMatches] = useState<WorkspaceSearchMatch[]>([]);
+  const [repoSearching, setRepoSearching] = useState(false);
+  const [repoTruncated, setRepoTruncated] = useState(false);
+  const [repoSearchError, setRepoSearchError] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [treeEntriesByDir, setTreeEntriesByDir] = useState<Record<string, LocalFileEntry[]>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
@@ -186,6 +203,11 @@ export function FileViewerPanel({
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [scrollRequestTick, setScrollRequestTick] = useState(0);
 
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editContent, setEditContent] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatchIdx, setFindMatchIdx] = useState(0);
@@ -195,8 +217,11 @@ export function FileViewerPanel({
   const [openFeedback, setOpenFeedback] = useState<string | null>(null);
 
   const lastCommandIdRef = useRef<number | null>(null);
+  const repoSearchSeqRef = useRef(0);
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const findInputRef = useRef<HTMLInputElement>(null);
+  const repoSearchInputRef = useRef<HTMLInputElement>(null);
+  const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
   const api = window.orchestrator;
@@ -229,8 +254,12 @@ export function FileViewerPanel({
     setExpandedDirs(effectiveCwd ? { [effectiveCwd]: true } : {});
     setWorkspaceFiles([]);
     setTreeSearch("");
+    setRepoMatches([]);
+    setRepoSearchError(null);
     setTabs([]);
     setActiveTabId(null);
+    setEditingTabId(null);
+    setSaveError(null);
     setErrorBanner(null);
     setSelectedRange(null);
     if (!api || !effectiveCwd) return;
@@ -364,13 +393,68 @@ export function FileViewerPanel({
     void openTarget(openCommand.payload);
   }, [openCommand, openTarget]);
 
+  // Focus full-repo search input when triggered via Cmd+Shift+F
+  useEffect(() => {
+    if (searchFocusSignal === 0) return;
+    setTreeOpen(true);
+    setLeftMode("search");
+    requestAnimationFrame(() => {
+      repoSearchInputRef.current?.focus();
+      repoSearchInputRef.current?.select();
+    });
+  }, [searchFocusSignal]);
+
+  // Debounced full-repo content search
+  useEffect(() => {
+    if (leftMode !== "search" || !api || !effectiveCwd) return;
+    const trimmed = repoQuery.trim();
+    if (!trimmed) {
+      setRepoMatches([]);
+      setRepoTruncated(false);
+      setRepoSearchError(null);
+      setRepoSearching(false);
+      return;
+    }
+
+    const seq = ++repoSearchSeqRef.current;
+    setRepoSearching(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchWorkspaceContent({
+          cwd: effectiveCwd,
+          query: trimmed,
+          caseSensitive: repoCaseSensitive,
+          maxResults: 160,
+        })
+        .then((res) => {
+          if (repoSearchSeqRef.current !== seq) return;
+          if (!res.ok) {
+            setRepoMatches([]);
+            setRepoSearchError(res.error ?? "搜索失败");
+            setRepoTruncated(false);
+          } else {
+            setRepoMatches(res.matches);
+            setRepoTruncated(Boolean(res.truncated));
+            setRepoSearchError(null);
+          }
+        })
+        .finally(() => {
+          if (repoSearchSeqRef.current === seq) {
+            setRepoSearching(false);
+          }
+        });
+    }, 200);
+
+    return () => window.clearTimeout(timer);
+  }, [api, effectiveCwd, leftMode, repoQuery, repoCaseSensitive]);
+
   // Silently refresh active file + workspace files when an agent completes edits
   useEffect(() => {
     if (refreshSignal === 0 || !api || !effectiveCwd) return;
     void api.listWorkspaceFiles(effectiveCwd).then((files) => {
       setWorkspaceFiles(files);
     });
-    if (activeTab) {
+    if (activeTab && editingTabId !== activeTab.id) {
       void openTarget(
         {
           path: activeTab.resolvedPath,
@@ -384,12 +468,12 @@ export function FileViewerPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSignal]);
 
-  // Cmd+F inside File Viewer triggers in-file search
+  // Cmd+F (without Shift) inside File Viewer triggers in-file search
   useEffect(() => {
     const el = panelRef.current;
     if (!el) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "f") {
         if (el.contains(document.activeElement)) {
           event.preventDefault();
           setFindOpen(true);
@@ -475,6 +559,80 @@ export function FileViewerPanel({
     return scored.slice(0, 60).map((s) => s.file);
   }, [treeSearch, workspaceFiles]);
 
+  // Group full-repo search matches by relative file path
+  const groupedRepoMatches = useMemo(() => {
+    const map = new Map<string, WorkspaceSearchMatch[]>();
+    for (const m of repoMatches) {
+      const list = map.get(m.relativePath);
+      if (list) list.push(m);
+      else map.set(m.relativePath, [m]);
+    }
+    return Array.from(map.entries());
+  }, [repoMatches]);
+
+  const isEditingActive = Boolean(activeTab && editingTabId === activeTab.id);
+  const isEditDirty = Boolean(
+    isEditingActive && activeTab && editContent !== (activeTab.data.content ?? ""),
+  );
+  const canEditActiveFile = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      !activeTab.data.binary &&
+      !activeTab.data.truncated,
+  );
+
+  const handleEnterEditMode = () => {
+    if (!activeTab || !canEditActiveFile) return;
+    setEditingTabId(activeTab.id);
+    setEditContent(activeTab.data.content ?? "");
+    setViewMode("source");
+    setPrettyJson(false);
+    setSaveError(null);
+    requestAnimationFrame(() => editorTextareaRef.current?.focus());
+  };
+
+  const handleExitEditMode = () => {
+    setEditingTabId(null);
+    setSaveError(null);
+  };
+
+  const handleSaveFile = useCallback(async () => {
+    if (!api || !activeTab || editingTabId !== activeTab.id || savingFile) return;
+    setSavingFile(true);
+    setSaveError(null);
+    try {
+      const res = await api.writeLocalFile({
+        targetPath: activeTab.resolvedPath,
+        cwd: effectiveCwd,
+        content: editContent,
+      });
+      if (!res.ok) {
+        setSaveError(res.error ?? "保存文件失败");
+        return;
+      }
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.id === activeTab.id
+            ? {
+                ...tab,
+                data: {
+                  ...tab.data,
+                  content: editContent,
+                  sizeBytes: res.sizeBytes ?? tab.data.sizeBytes,
+                  lineCount: res.lineCount ?? tab.data.lineCount,
+                },
+              }
+            : tab,
+        ),
+      );
+      setOpenFeedback("已保存");
+      setTimeout(() => setOpenFeedback(null), 1800);
+      onFileSaved?.();
+    } finally {
+      setSavingFile(false);
+    }
+  }, [api, activeTab, editingTabId, savingFile, effectiveCwd, editContent, onFileSaved]);
+
   const handleToggleDir = (dirPath: string) => {
     const nextExpanded = !expandedDirs[dirPath];
     setExpandedDirs((prev) => ({ ...prev, [dirPath]: nextExpanded }));
@@ -484,6 +642,10 @@ export function FileViewerPanel({
   };
 
   const handleCloseTab = (tabId: string) => {
+    if (editingTabId === tabId) {
+      setEditingTabId(null);
+      setSaveError(null);
+    }
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
       const next = prev.filter((t) => t.id !== tabId);
@@ -674,96 +836,250 @@ export function FileViewerPanel({
 
   return (
     <div ref={panelRef} tabIndex={-1} className="flex min-h-0 flex-1 overflow-hidden bg-white outline-none">
-      {/* Left Collapsible Workspace File Explorer */}
+      {/* Left Collapsible Workspace File Explorer / Full-Repo Content Search */}
       {treeOpen && (
-        <div className="flex w-[205px] shrink-0 flex-col border-r border-zinc-200/70 bg-zinc-50/55">
-          <div className="flex items-center justify-between gap-1.5 border-b border-zinc-200/60 px-2.5 py-2">
-            <span className="truncate text-[11.5px] font-semibold text-zinc-700" title={effectiveCwd}>
-              {workspaceName}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                void loadDirectoryEntries(effectiveCwd);
-                if (api && effectiveCwd) {
-                  void api.listWorkspaceFiles(effectiveCwd).then(setWorkspaceFiles);
-                }
-              }}
-              title="刷新文件树"
-              className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-          </div>
-
-          <div className="border-b border-zinc-200/50 px-2 py-1.5">
-            <div className="relative flex items-center">
-              <Search className="pointer-events-none absolute left-2 h-3 w-3 text-zinc-400" />
-              <input
-                type="text"
-                value={treeSearch}
-                onChange={(event) => setTreeSearch(event.target.value)}
-                placeholder="快速检索文件…"
-                className="h-6.5 w-full rounded-lg bg-white pr-5 pl-6 text-[11.5px] text-zinc-800 ring-1 ring-zinc-200/80 transition ring-inset placeholder:text-zinc-400 focus:ring-brand-400 focus:outline-none"
-              />
-              {treeSearch && (
-                <button
-                  type="button"
-                  onClick={() => setTreeSearch("")}
-                  className="absolute right-1.5 text-zinc-400 hover:text-zinc-700"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
+        <div className="flex w-[224px] shrink-0 flex-col border-r border-zinc-200/70 bg-zinc-50/55">
+          <div className="flex items-center justify-between gap-1.5 border-b border-zinc-200/60 px-2 py-1.5">
+            <div className="inline-flex items-center rounded-lg bg-zinc-200/55 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setLeftMode("tree")}
+                className={cn(
+                  "rounded-md px-2 py-0.5 font-medium transition",
+                  leftMode === "tree"
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-500 hover:text-zinc-900",
+                )}
+              >
+                文件
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLeftMode("search");
+                  requestAnimationFrame(() => repoSearchInputRef.current?.focus());
+                }}
+                title="全仓库文本内容检索 (⌘⇧F)"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition",
+                  leftMode === "search"
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-500 hover:text-zinc-900",
+                )}
+              >
+                <Search className="h-2.5 w-2.5" />
+                <span>全文搜索</span>
+              </button>
             </div>
+
+            {leftMode === "tree" && (
+              <button
+                type="button"
+                onClick={() => {
+                  void loadDirectoryEntries(effectiveCwd);
+                  if (api && effectiveCwd) {
+                    void api.listWorkspaceFiles(effectiveCwd).then(setWorkspaceFiles);
+                  }
+                }}
+                title={`刷新 ${workspaceName} 文件树`}
+                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+            )}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-            {treeSearch.trim() ? (
-              searchResults.length === 0 ? (
-                <div className="px-2 py-6 text-center text-[11.5px] text-zinc-400">
-                  未找到匹配文件
+          {leftMode === "tree" ? (
+            <>
+              <div className="border-b border-zinc-200/50 px-2 py-1.5">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2 h-3 w-3 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={treeSearch}
+                    onChange={(event) => setTreeSearch(event.target.value)}
+                    placeholder="快速检索文件名…"
+                    className="h-6.5 w-full rounded-lg bg-white pr-5 pl-6 text-[11.5px] text-zinc-800 ring-1 ring-zinc-200/80 transition ring-inset placeholder:text-zinc-400 focus:ring-brand-400 focus:outline-none"
+                  />
+                  {treeSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setTreeSearch("")}
+                      className="absolute right-1.5 text-zinc-400 hover:text-zinc-700"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
                 </div>
-              ) : (
-                <div className="space-y-0.5">
-                  {searchResults.map((relPath) => {
-                    const base = relPath.split("/").pop() ?? relPath;
-                    const dir = relPath.includes("/")
-                      ? relPath.slice(0, relPath.lastIndexOf("/"))
-                      : "";
-                    const full = effectiveCwd ? `${effectiveCwd}/${relPath}` : relPath;
-                    const isActive = activeTab?.resolvedPath === full;
-                    return (
-                      <button
-                        key={relPath}
-                        type="button"
-                        onClick={() => void openTarget({ path: relPath, label: relPath })}
-                        title={relPath}
-                        className={cn(
-                          "flex w-full items-start gap-1.5 rounded-lg px-2 py-1.5 text-left transition",
-                          isActive
-                            ? "bg-brand-50/90 text-brand-700"
-                            : "text-zinc-700 hover:bg-zinc-100/80 hover:text-zinc-950",
-                        )}
-                      >
-                        <span className="mt-0.5">{getFileIcon(base, false)}</span>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[12px] font-medium">{base}</div>
-                          {dir && (
-                            <div className="truncate font-mono text-[10px] text-zinc-400">
-                              {dir}
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+                {treeSearch.trim() ? (
+                  searchResults.length === 0 ? (
+                    <div className="px-2 py-6 text-center text-[11.5px] text-zinc-400">
+                      未找到匹配文件
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {searchResults.map((relPath) => {
+                        const base = relPath.split("/").pop() ?? relPath;
+                        const dir = relPath.includes("/")
+                          ? relPath.slice(0, relPath.lastIndexOf("/"))
+                          : "";
+                        const full = effectiveCwd ? `${effectiveCwd}/${relPath}` : relPath;
+                        const isActive = activeTab?.resolvedPath === full;
+                        return (
+                          <button
+                            key={relPath}
+                            type="button"
+                            onClick={() => void openTarget({ path: relPath, label: relPath })}
+                            title={relPath}
+                            className={cn(
+                              "flex w-full items-start gap-1.5 rounded-lg px-2 py-1.5 text-left transition",
+                              isActive
+                                ? "bg-brand-50/90 text-brand-700"
+                                : "text-zinc-700 hover:bg-zinc-100/80 hover:text-zinc-950",
+                            )}
+                          >
+                            <span className="mt-0.5">{getFileIcon(base, false)}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[12px] font-medium">{base}</div>
+                              {dir && (
+                                <div className="truncate font-mono text-[10px] text-zinc-400">
+                                  {dir}
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : effectiveCwd ? (
+                  renderTreeNodes(effectiveCwd, 0)
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="space-y-1.5 border-b border-zinc-200/50 px-2 py-1.5">
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2 h-3 w-3 text-zinc-400" />
+                  <input
+                    ref={repoSearchInputRef}
+                    type="text"
+                    value={repoQuery}
+                    onChange={(event) => setRepoQuery(event.target.value)}
+                    placeholder="搜索仓库代码内容… (⌘⇧F)"
+                    className="h-7 w-full rounded-lg bg-white pr-12 pl-6 text-[11.5px] text-zinc-800 ring-1 ring-zinc-200/80 transition ring-inset placeholder:text-zinc-400 focus:ring-brand-400 focus:outline-none"
+                  />
+                  <div className="absolute right-1 flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setRepoCaseSensitive((prev) => !prev)}
+                      title="区分大小写"
+                      className={cn(
+                        "rounded px-1 py-0.5 font-mono text-[10px] font-semibold transition",
+                        repoCaseSensitive
+                          ? "bg-brand-100 text-brand-700"
+                          : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700",
+                      )}
+                    >
+                      Aa
+                    </button>
+                    {repoQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setRepoQuery("")}
+                        className="rounded p-0.5 text-zinc-400 hover:text-zinc-700"
+                      >
+                        <X className="h-3 w-3" />
                       </button>
-                    );
-                  })}
+                    )}
+                  </div>
                 </div>
-              )
-            ) : effectiveCwd ? (
-              renderTreeNodes(effectiveCwd, 0)
-            ) : null}
-          </div>
+                {repoQuery.trim() && (
+                  <div className="flex items-center justify-between px-0.5 text-[10.5px] text-zinc-400">
+                    <span>
+                      {repoSearching
+                        ? "搜索中…"
+                        : `${repoMatches.length} 处匹配 · ${groupedRepoMatches.length} 个文件${repoTruncated ? "（已截断）" : ""}`}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+                {repoSearchError ? (
+                  <div className="px-2 py-4 text-center text-[11.5px] text-rose-500">
+                    {repoSearchError}
+                  </div>
+                ) : !repoQuery.trim() ? (
+                  <div className="px-2 py-8 text-center text-[11.5px] leading-relaxed text-zinc-400">
+                    输入关键词搜索整个 <span className="font-medium text-zinc-600">{workspaceName}</span> 仓库内容，点击结果直接跳转定位到行号。
+                  </div>
+                ) : repoSearching && repoMatches.length === 0 ? (
+                  <div className="flex items-center justify-center gap-1.5 py-8 text-[11.5px] text-zinc-400">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+                    <span>正在检索…</span>
+                  </div>
+                ) : groupedRepoMatches.length === 0 ? (
+                  <div className="px-2 py-8 text-center text-[11.5px] text-zinc-400">
+                    未找到包含「{repoQuery.trim()}」的代码
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {groupedRepoMatches.map(([relPath, fileMatches]) => {
+                      const base = relPath.split("/").pop() ?? relPath;
+                      const dir = relPath.includes("/")
+                        ? relPath.slice(0, relPath.lastIndexOf("/"))
+                        : "";
+                      return (
+                        <div key={relPath} className="space-y-0.5">
+                          <div
+                            title={relPath}
+                            className="flex items-center gap-1.5 px-1.5 py-0.5 text-[11px] font-semibold text-zinc-700"
+                          >
+                            {getFileIcon(base, false)}
+                            <span className="truncate">{base}</span>
+                            {dir && (
+                              <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] font-normal text-zinc-400">
+                                {dir}
+                              </span>
+                            )}
+                            <span className="shrink-0 rounded-full bg-zinc-200/70 px-1.5 font-mono text-[9.5px] text-zinc-500 tabular-nums">
+                              {fileMatches.length}
+                            </span>
+                          </div>
+                          {fileMatches.map((m, idx) => (
+                            <button
+                              key={`${m.line}-${m.column}-${idx}`}
+                              type="button"
+                              onClick={() =>
+                                void openTarget({
+                                  path: m.filePath,
+                                  label: m.relativePath,
+                                  line: m.line,
+                                })
+                              }
+                              className="flex w-full items-start gap-1.5 rounded-lg px-2 py-1 text-left transition hover:bg-zinc-200/50"
+                            >
+                              <span className="w-7 shrink-0 pt-0.5 text-right font-mono text-[10px] text-brand-600 tabular-nums">
+                                L{m.line}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-600">
+                                {m.preview.trim()}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -804,6 +1120,10 @@ export function FileViewerPanel({
                     <button
                       type="button"
                       onClick={() => {
+                        if (editingTabId && editingTabId !== tab.id) {
+                          setEditingTabId(null);
+                          setSaveError(null);
+                        }
                         setActiveTabId(tab.id);
                         setErrorBanner(null);
                         setSelectedRange(
@@ -815,6 +1135,9 @@ export function FileViewerPanel({
                     >
                       {getFileIcon(tab.name, tab.kind === "directory")}
                       <span className="truncate">{tab.name}</span>
+                      {editingTabId === tab.id && isEditDirty && (
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
+                      )}
                     </button>
                     <button
                       type="button"
@@ -872,7 +1195,45 @@ export function FileViewerPanel({
                 </span>
               )}
 
-              {(canToggleMarkdownPreview || canToggleSvgPreview) && (
+              {canEditActiveFile && (
+                isEditingActive ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={savingFile || !isEditDirty}
+                      onClick={() => void handleSaveFile()}
+                      title="保存文件 (⌘S)"
+                      className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-zinc-800 disabled:opacity-45"
+                    >
+                      {savingFile ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Save className="h-3 w-3" />
+                      )}
+                      <span>{savingFile ? "保存中" : "保存"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExitEditMode}
+                      className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                    >
+                      {isEditDirty ? "放弃" : "完成"}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleEnterEditMode}
+                    title="直接在工作台内编辑此文件 (支持 ⌘S 保存)"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>编辑</span>
+                  </button>
+                )
+              )}
+
+              {(canToggleMarkdownPreview || canToggleSvgPreview) && !isEditingActive && (
                 <div className="inline-flex items-center rounded-lg bg-zinc-100 p-0.5 text-[11px]">
                   <button
                     type="button"
@@ -1222,6 +1583,44 @@ export function FileViewerPanel({
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>使用默认应用打开</span>
               </button>
+            </div>
+          ) : isEditingActive ? (
+            <div className="flex h-full flex-col">
+              <div className="flex shrink-0 items-center justify-between border-b border-zinc-100 bg-brand-50/40 px-3.5 py-1 text-[11px] text-zinc-600">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-brand-700">
+                    编辑模式{isEditDirty ? " · 有未保存改动" : " · 已同步"}
+                  </span>
+                  <span className="text-zinc-400">⌘S 保存 · Tab 缩进 2 空格</span>
+                </div>
+                {saveError && <span className="text-rose-600">{saveError}</span>}
+              </div>
+              <textarea
+                ref={editorTextareaRef}
+                value={editContent}
+                spellCheck={false}
+                onChange={(event) => setEditContent(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+                    event.preventDefault();
+                    void handleSaveFile();
+                  } else if (event.key === "Tab") {
+                    event.preventDefault();
+                    const el = event.currentTarget;
+                    const start = el.selectionStart;
+                    const end = el.selectionEnd;
+                    const nextVal = `${editContent.slice(0, start)}  ${editContent.slice(end)}`;
+                    setEditContent(nextVal);
+                    requestAnimationFrame(() => {
+                      el.selectionStart = el.selectionEnd = start + 2;
+                    });
+                  } else if (event.key === "Escape" && !isEditDirty) {
+                    event.preventDefault();
+                    handleExitEditMode();
+                  }
+                }}
+                className="min-h-0 flex-1 resize-none bg-white p-4 font-mono text-[12.5px] leading-[1.68] text-zinc-900 outline-none"
+              />
             </div>
           ) : canToggleMarkdownPreview && viewMode === "preview" ? (
             <div className="mx-auto max-w-[720px] px-6 py-5">

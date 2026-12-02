@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,11 @@ import type {
   LocalFileEntry,
   LocalFilePreviewResult,
   LocalFileRequest,
+  LocalFileWriteRequest,
+  LocalFileWriteResult,
+  WorkspaceSearchMatch,
+  WorkspaceSearchRequest,
+  WorkspaceSearchResult,
 } from "../../shared/types";
 
 const MAX_READ_BYTES = 256 * 1024;
@@ -426,4 +432,293 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
       displayPath,
     };
   }
+}
+
+const MAX_WRITE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES = 512 * 1024;
+const DEFAULT_MAX_SEARCH_RESULTS = 160;
+const RG_CANDIDATES = ["rg", "/opt/homebrew/bin/rg", "/usr/local/bin/rg"];
+
+export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResult {
+  const resolved = resolveLocalTargetPath(input.targetPath, input.cwd);
+  if (!resolved) {
+    return {
+      ok: false,
+      error: `未找到目标文件：${input.targetPath}`,
+    };
+  }
+
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        resolvedPath: resolved,
+        error: "仅支持保存普通文本文件，无法覆盖目录。",
+      };
+    }
+
+    const buf = Buffer.from(input.content, "utf8");
+    if (buf.byteLength > MAX_WRITE_BYTES) {
+      return {
+        ok: false,
+        resolvedPath: resolved,
+        error: "文件内容超过 2MB 上限，请使用外部编辑器修改。",
+      };
+    }
+
+    const tmpPath = `${resolved}.${process.pid}.orch.tmp`;
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, resolved);
+
+    return {
+      ok: true,
+      resolvedPath: resolved,
+      sizeBytes: buf.byteLength,
+      lineCount: input.content.split(/\r?\n/).length,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      resolvedPath: resolved,
+      error: error instanceof Error ? error.message : "保存文件失败",
+    };
+  }
+}
+
+function findRgBinary(): string | null {
+  for (const candidate of RG_CANDIDATES) {
+    if (candidate === "rg") {
+      return candidate;
+    }
+    if (safeExists(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function searchWithRipgrep(
+  cwd: string,
+  query: string,
+  caseSensitive: boolean,
+  maxResults: number,
+): Promise<WorkspaceSearchResult | null> {
+  const candidates = RG_CANDIDATES.filter((bin) => bin === "rg" || safeExists(bin));
+  const args = [
+    "--json",
+    "--fixed-strings",
+    "--line-number",
+    "--column",
+    "--max-count",
+    "20",
+    "--max-filesize",
+    "512K",
+    "--no-heading",
+  ];
+  if (!caseSensitive) {
+    args.push("--ignore-case");
+  }
+  for (const dir of IGNORED_DIRS) {
+    args.push("--glob", `!${dir}/**`);
+  }
+  args.push("--", query, ".");
+
+  for (const bin of candidates) {
+    const result = await new Promise<{ available: boolean; stdout: string; error?: string }>(
+      (resolve) => {
+        execFile(
+          bin,
+          args,
+          { cwd, maxBuffer: 6 * 1024 * 1024, timeout: 8_000 },
+          (error, stdout) => {
+            if (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (code === "ENOENT") {
+                resolve({ available: false, stdout: "" });
+                return;
+              }
+              // Exit code 1 means "no matches found" in ripgrep
+              if ((error as { code?: number }).code === 1) {
+                resolve({ available: true, stdout: stdout ?? "" });
+                return;
+              }
+              // Exit code 2 may still have partial stdout on unreadable dirs
+              if (stdout && stdout.trim().length > 0) {
+                resolve({ available: true, stdout });
+                return;
+              }
+              resolve({ available: false, stdout: "", error: error.message });
+              return;
+            }
+            resolve({ available: true, stdout: stdout ?? "" });
+          },
+        );
+      },
+    );
+
+    if (!result.available) continue;
+
+    const matches: WorkspaceSearchMatch[] = [];
+    let truncated = false;
+    for (const rawLine of result.stdout.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue;
+      try {
+        const parsed = JSON.parse(rawLine) as {
+          type?: string;
+          data?: {
+            path?: { text?: string };
+            lines?: { text?: string };
+            line_number?: number;
+            submatches?: Array<{ start?: number }>;
+          };
+        };
+        if (parsed.type !== "match" || !parsed.data?.path?.text) continue;
+        if (matches.length >= maxResults) {
+          truncated = true;
+          break;
+        }
+        const rel = parsed.data.path.text.replace(/^\.\//, "");
+        const fullPath = path.resolve(cwd, rel);
+        const line = parsed.data.line_number ?? 1;
+        const col = (parsed.data.submatches?.[0]?.start ?? 0) + 1;
+        const preview = (parsed.data.lines?.text ?? "").replace(/\r?\n$/, "").slice(0, 240);
+        matches.push({
+          filePath: fullPath,
+          relativePath: rel.replace(/\\/g, "/"),
+          line,
+          column: col,
+          preview,
+        });
+      } catch {
+        // Ignore malformed JSON line
+      }
+    }
+
+    return {
+      ok: true,
+      matches,
+      truncated,
+      engine: "rg",
+    };
+  }
+
+  return null;
+}
+
+function searchWithNodeFallback(
+  cwd: string,
+  query: string,
+  caseSensitive: boolean,
+  maxResults: number,
+): WorkspaceSearchResult {
+  const root = path.resolve(cwd);
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const matches: WorkspaceSearchMatch[] = [];
+  let truncated = false;
+  const queue: string[] = [root];
+  let visitedFiles = 0;
+  const MAX_VISITED_FILES = 4000;
+
+  while (queue.length > 0 && !truncated && visitedFiles < MAX_VISITED_FILES) {
+    const dir = queue.shift()!;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const dirent of dirents) {
+      if (truncated || visitedFiles >= MAX_VISITED_FILES) break;
+      const fullPath = path.join(dir, dirent.name);
+      if (dirent.isDirectory()) {
+        if (!IGNORED_DIRS.has(dirent.name) && dirent.name !== ".DS_Store") {
+          queue.push(fullPath);
+        }
+        continue;
+      }
+      if (!dirent.isFile()) continue;
+      visitedFiles += 1;
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.size === 0 || stat.size > MAX_SEARCH_FILE_BYTES) continue;
+
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(fullPath);
+      } catch {
+        continue;
+      }
+
+      // Skip binary files containing NUL bytes in first 4KB
+      const checkLen = Math.min(buf.length, 4096);
+      let isBinary = false;
+      for (let i = 0; i < checkLen; i += 1) {
+        if (buf[i] === 0) {
+          isBinary = true;
+          break;
+        }
+      }
+      if (isBinary) continue;
+
+      const text = buf.toString("utf8");
+      const lines = text.split(/\r?\n/);
+      const relPath = path.relative(root, fullPath).replace(/\\/g, "/");
+      let fileMatches = 0;
+
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const lineText = lines[idx];
+        const haystack = caseSensitive ? lineText : lineText.toLowerCase();
+        const colIdx = haystack.indexOf(needle);
+        if (colIdx >= 0) {
+          matches.push({
+            filePath: fullPath,
+            relativePath: relPath,
+            line: idx + 1,
+            column: colIdx + 1,
+            preview: lineText.slice(0, 240),
+          });
+          fileMatches += 1;
+          if (matches.length >= maxResults) {
+            truncated = true;
+            break;
+          }
+          if (fileMatches >= 20) break;
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    matches,
+    truncated: truncated || visitedFiles >= MAX_VISITED_FILES,
+    engine: "node",
+  };
+}
+
+export async function searchWorkspaceContent(
+  input: WorkspaceSearchRequest,
+): Promise<WorkspaceSearchResult> {
+  const query = input.query.trim();
+  if (!query) {
+    return { ok: true, matches: [] };
+  }
+  const cwd = path.resolve(input.cwd);
+  if (!safeExists(cwd)) {
+    return { ok: false, matches: [], error: `工作区目录不存在：${input.cwd}` };
+  }
+  const maxResults = Math.min(Math.max(input.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS, 1), 500);
+  const caseSensitive = Boolean(input.caseSensitive);
+
+  if (findRgBinary()) {
+    const rgResult = await searchWithRipgrep(cwd, query, caseSensitive, maxResults);
+    if (rgResult) return rgResult;
+  }
+
+  return searchWithNodeFallback(cwd, query, caseSensitive, maxResults);
 }
