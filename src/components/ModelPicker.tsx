@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Search, Settings, X } from "lucide-react";
 import {
   AGENT_DESCRIPTORS,
@@ -29,7 +29,7 @@ interface ModelPickerProps {
 
 function getModelsForAgent(agentId: AgentId, detections: Record<AgentId, AgentDetection>): ModelOption[] {
   const det = detections[agentId];
-  if (det.models && det.models.length > 0) {
+  if (det?.models && det.models.length > 0) {
     return det.models;
   }
   return [
@@ -43,7 +43,7 @@ function getModelsForAgent(agentId: AgentId, detections: Record<AgentId, AgentDe
 }
 
 export function resolveActiveModelOption(
-  thread: Thread,
+  thread: Pick<Thread, "agentId" | "model">,
   detections: Record<AgentId, AgentDetection>,
 ): ModelOption {
   const models = getModelsForAgent(thread.agentId, detections);
@@ -54,8 +54,27 @@ export function resolveActiveModelOption(
   const byExact = models.find((item) => item.id === normalizedModel);
   if (byExact) return byExact;
 
-  const byName = models.find((item) => item.name === normalizedModel);
-  if (byName) return byName;
+  // Antigravity groups effort-suffixed CLI IDs (e.g. `claude-opus-5-5-high`) under family IDs
+  if (thread.agentId === "antigravity" && normalizedModel) {
+    const strippedEffort = normalizedModel.replace(/-(?:low|medium|high|xhigh|max)$/i, "");
+    if (strippedEffort !== normalizedModel) {
+      const byFamily = models.find(
+        (item) => item.id.toLowerCase() === strippedEffort.toLowerCase(),
+      );
+      if (byFamily) return byFamily;
+    }
+  }
+
+  const lower = normalizedModel.toLowerCase();
+  if (lower) {
+    const byIdCi = models.find((item) => item.id.toLowerCase() === lower);
+    if (byIdCi) return byIdCi;
+
+    const byName = models.find(
+      (item) => item.name === normalizedModel || item.name.toLowerCase() === lower,
+    );
+    if (byName) return byName;
+  }
 
   if (models[0]) return models[0];
 
@@ -67,7 +86,7 @@ export function resolveActiveModelOption(
   };
 }
 
-export function ModelPicker({
+export const ModelPicker = memo(function ModelPicker({
   thread,
   detections,
   disabled,
@@ -87,8 +106,8 @@ export function ModelPicker({
   const containerRef = useRef<HTMLDivElement>(null);
 
   const activeOption = useMemo(
-    () => resolveActiveModelOption(thread, detections),
-    [thread, detections],
+    () => resolveActiveModelOption({ agentId: thread.agentId, model: thread.model }, detections),
+    [thread.agentId, thread.model, detections],
   );
   const activeAgentDescriptor = AGENT_DESCRIPTORS[thread.agentId];
 
@@ -107,7 +126,7 @@ export function ModelPicker({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing) {
         setOpen(false);
       }
     };
@@ -149,8 +168,8 @@ export function ModelPicker({
   }, [open, direction, align]);
 
   const { visibleAgents, unreadyCount } = useMemo(() => {
-    const enabled = AGENT_ORDER.filter((id) => detections[id].status !== "disabled");
-    const ready = enabled.filter((id) => detections[id].status === "ready");
+    const enabled = AGENT_ORDER.filter((id) => detections[id]?.status !== "disabled");
+    const ready = enabled.filter((id) => detections[id]?.status === "ready");
     if (ready.length > 0) {
       return {
         visibleAgents: ready,
@@ -166,7 +185,7 @@ export function ModelPicker({
   const effectiveFocusedAgent = visibleAgents.includes(focusedAgent)
     ? focusedAgent
     : visibleAgents[0] ?? thread.agentId;
-  const activeAgentDisabled = detections[thread.agentId].status === "disabled";
+  const activeAgentDisabled = detections[thread.agentId]?.status === "disabled";
 
   const modelKey = (item: ModelOption) => `${item.agentId}:${item.id}`;
   const allAgentModels =
@@ -181,13 +200,13 @@ export function ModelPicker({
       )
     : allAgentModels;
 
-  const hoveredModel = allAgentModels.find((item) => modelKey(item) === hoveredModelKey) ?? null;
+  const hoveredModel = agentModels.find((item) => modelKey(item) === hoveredModelKey) ?? null;
   const selectedInAgent =
-    allAgentModels.find(
+    agentModels.find(
       (item) => item.agentId === activeOption.agentId && item.id === activeOption.id,
     ) ?? null;
   const effortTargetModel =
-    hoveredModel ?? selectedInAgent ?? agentModels[0] ?? allAgentModels[0] ?? null;
+    hoveredModel ?? selectedInAgent ?? agentModels[0] ?? null;
 
   const getShownEffort = (item: ModelOption): ReasoningEffort | undefined => {
     if (item.supportedEfforts.length === 0) return undefined;
@@ -209,11 +228,15 @@ export function ModelPicker({
         : undefined;
 
     setOpen(false);
-    await onSelect({
-      agentId: item.agentId,
-      model: item.id,
-      reasoningEffort: resolvedEffort,
-    });
+    try {
+      await onSelect({
+        agentId: item.agentId,
+        model: item.id,
+        reasoningEffort: resolvedEffort,
+      });
+    } catch {
+      // Error surfaced by parent banner
+    }
   };
 
   return (
@@ -506,4 +529,4 @@ export function ModelPicker({
       )}
     </div>
   );
-}
+});

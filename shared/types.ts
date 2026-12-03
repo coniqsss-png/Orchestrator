@@ -5,7 +5,8 @@ export type AgentId =
   | "claude-code"
   | "opencode"
   | "qoder"
-  | "devin";
+  | "devin"
+  | "antigravity";
 
 export type PermissionMode = "default" | "edit" | "full-auto" | "plan";
 
@@ -147,6 +148,17 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     defaultBinaryHint: "~/.local/bin/devin",
     supportsModelOverride: true,
   },
+  antigravity: {
+    id: "antigravity",
+    name: "Antigravity",
+    shortName: "Antigravity",
+    accentColor: "#18181b",
+    tagline: "Google Antigravity 官方 CLI（agy -p --output-format stream-json + 沙箱与会话恢复）",
+    supportedModes: ["default", "edit", "full-auto", "plan"],
+    installHint: "安装官方 Google Antigravity CLI（agy）并完成本机登录后点击重新检测，详见 https://antigravity.google/docs/cli/reference.md",
+    defaultBinaryHint: "~/.local/bin/agy",
+    supportsModelOverride: true,
+  },
 };
 
 export const AGENT_ORDER: AgentId[] = [
@@ -154,6 +166,7 @@ export const AGENT_ORDER: AgentId[] = [
   "zcode",
   "codex",
   "claude-code",
+  "antigravity",
   "opencode",
   "qoder",
   "devin",
@@ -771,6 +784,15 @@ export function createDefaultAgentConfigs(): Record<AgentId, AgentConfig> {
       envVars: {},
     },
     devin: {
+      enabled: true,
+      binaryPath: "",
+      defaultMode: "edit",
+      model: "",
+      defaultEffort: "high",
+      extraArgs: "",
+      envVars: {},
+    },
+    antigravity: {
       enabled: true,
       binaryPath: "",
       defaultMode: "edit",

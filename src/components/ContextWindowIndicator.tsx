@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, RotateCcw, Sparkles } from "lucide-react";
 import type { AgentId, ModelOption, Thread, UsageStats } from "../../shared/types";
 import {
@@ -49,7 +49,7 @@ function recoverLegacyUsage(content: string): UsageStats | undefined {
   }
 }
 
-export function ContextWindowIndicator({
+export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   thread,
   activeModel,
   activeParticipantKey,
@@ -348,7 +348,7 @@ export function ContextWindowIndicator({
                   disabled={disabled || compacting}
                   onClick={() => {
                     setOpen(false);
-                    void onCompactSession();
+                    void onCompactSession().catch(() => {});
                   }}
                   className={cn(
                     "flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium shadow-card transition disabled:opacity-50",
@@ -371,7 +371,7 @@ export function ContextWindowIndicator({
                 disabled={disabled}
                 onClick={() => {
                   setOpen(false);
-                  void onClearSession();
+                  void onClearSession().catch(() => {});
                 }}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
               >
@@ -384,4 +384,4 @@ export function ContextWindowIndicator({
       )}
     </div>
   );
-}
+});

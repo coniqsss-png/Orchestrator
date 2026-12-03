@@ -46,9 +46,11 @@ export function PendingRelayCard({
     () => catalog.find((item) => item.participantKey === targetKey) ?? null,
     [catalog, targetKey],
   );
+  const hasTargetInCatalog = Boolean(selectedModel);
   const supportedEfforts = selectedModel?.supportedEfforts ?? pending.supportedEfforts;
 
   const handleConfirm = async () => {
+    if (submitting) return;
     setSubmitting(true);
     try {
       await onConfirm({
@@ -56,6 +58,20 @@ export function PendingRelayCard({
         overrideParticipantKey: targetKey,
         overrideEffort: effort,
       });
+    } catch {
+      // Error surfaced by parent banner
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await onCancel();
+    } catch {
+      // Error surfaced by parent banner
     } finally {
       setSubmitting(false);
     }
@@ -106,6 +122,9 @@ export function PendingRelayCard({
             }}
             className="field px-2.5 py-1 text-[12px] font-medium text-zinc-900"
           >
+            {!hasTargetInCatalog && (
+              <option value={pending.toParticipantKey}>@{pending.toHandle}（未就绪）</option>
+            )}
             {catalog.map((item) => (
               <option key={item.participantKey} value={item.participantKey}>
                 @{item.handle}
@@ -149,7 +168,7 @@ export function PendingRelayCard({
           <button
             type="button"
             disabled={submitting}
-            onClick={() => void onCancel()}
+            onClick={() => void handleCancel()}
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
           >
             <X className="h-3.5 w-3.5" />

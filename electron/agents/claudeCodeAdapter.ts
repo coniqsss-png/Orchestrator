@@ -10,6 +10,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -121,13 +122,14 @@ export function buildClaudeCodeArgs(options: {
   }
 
   let effectivePrompt = options.prompt;
-  if (options.attachments && options.attachments.length > 0) {
-    const dirs = Array.from(new Set(options.attachments.map((att) => path.dirname(att.path))));
+  const validAttachments = (options.attachments ?? []).filter((att) => att.path.trim().length > 0);
+  if (validAttachments.length > 0) {
+    const dirs = Array.from(new Set(validAttachments.map((att) => path.dirname(att.path.trim()))));
     for (const dir of dirs) {
       args.push("--add-dir", dir);
     }
-    const imageList = options.attachments
-      .map((att, idx) => `${idx + 1}. ${att.path}`)
+    const imageList = validAttachments
+      .map((att, idx) => `${idx + 1}. ${att.path.trim()}`)
       .join("\n");
     effectivePrompt = `${options.prompt}\n\n[用户附带了本地图片文件，请使用 Read 工具查看以下路径：]\n${imageList}`;
   }
@@ -141,9 +143,11 @@ export function buildClaudeCodeArgs(options: {
 }
 
 function resolveClaudeBinary(config: AgentConfig): string | null {
-  const configured = config.binaryPath.trim();
-  if (configured && isExecutableFile(configured)) {
-    return configured;
+  const configured = expandHomePath(config.binaryPath);
+  if (configured) {
+    if (isExecutableFile(configured)) return configured;
+    const configuredOnPath = findInPath(configured);
+    if (configuredOnPath) return configuredOnPath;
   }
 
   const fromPath = findInPath("claude");

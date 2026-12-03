@@ -125,4 +125,87 @@ describe("GitService checkpoints, file listing & worktrees", () => {
       expect(fs.existsSync(created.worktreePath!)).toBe(false);
     }
   });
+
+  it("handles CJK/spaced filenames, renames, unborn-HEAD unstage, argument guards, and file-to-dir rollback", async () => {
+    // 1. Unborn-HEAD unstageFile falls back cleanly without throwing
+    const freshRepo = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-git-unborn-"));
+    tempDirs.push(freshRepo);
+    execFileSync("git", ["init", "-b", "main"], { cwd: freshRepo, stdio: "ignore" });
+    fs.writeFileSync(path.join(freshRepo, "中文 文档.txt"), "hello\n", "utf8");
+    const staged = await git.stageFile(freshRepo, "中文 文档.txt");
+    expect(staged.files.some((f) => f.path === "中文 文档.txt" && f.staged)).toBe(true);
+    const unstaged = await git.unstageFile(freshRepo, "中文 文档.txt");
+    expect(unstaged.files.some((f) => f.path === "中文 文档.txt" && f.untracked)).toBe(true);
+
+    // 2. Rename & CJK filenames in getStatus (-z) and listWorkspaceFiles (-z)
+    const repo = createTempGitRepo();
+    fs.writeFileSync(path.join(repo, "说明 文档.md"), "内容\n", "utf8");
+    execFileSync("git", ["mv", "README.md", "README-NEW.md"], { cwd: repo, stdio: "ignore" });
+    const status = await git.getStatus(repo);
+    expect(status.files.some((f) => f.path === "README-NEW.md" && f.indexStatus === "R")).toBe(true);
+    expect(status.files.some((f) => f.path === "说明 文档.md" && f.untracked)).toBe(true);
+    const wsFiles = await git.listWorkspaceFiles(repo);
+    expect(wsFiles).toContain("说明 文档.md");
+    expect(wsFiles).toContain("README-NEW.md");
+
+    // 3. Leading-dash argument & invalid SHA guards
+    expect(await git.getCheckpointDiff(repo, "--output=/tmp/should-not-write")).toContain("无效");
+    const badRollback = await git.rollbackToTree(repo, "--all");
+    expect(badRollback.ok).toBe(false);
+    const missingShaRollback = await git.rollbackToTree(repo, "0".repeat(40));
+    expect(missingShaRollback.ok).toBe(false);
+    const badBranchMerge = await git.mergeWorktree(repo, "--strategy=ours");
+    expect(badBranchMerge.ok).toBe(false);
+
+    // 4. getDiff refuses sibling-directory prefix traversal, symlink escape, and binary untracked text dumps
+    const siblingDir = `${repo}-secret`;
+    fs.mkdirSync(siblingDir, { recursive: true });
+    tempDirs.push(siblingDir);
+    fs.writeFileSync(path.join(siblingDir, ".env"), "SECRET=1\n", "utf8");
+    const traversalDiff = await git.getDiff(repo, `../${path.basename(siblingDir)}/.env`, false);
+    expect(traversalDiff).not.toContain("SECRET=1");
+    fs.symlinkSync(path.join(siblingDir, ".env"), path.join(repo, "escape.env"));
+    const symlinkDiff = await git.getDiff(repo, "escape.env", false);
+    expect(symlinkDiff).toBe("");
+    fs.rmSync(path.join(repo, "escape.env"));
+
+    fs.writeFileSync(path.join(repo, "bin.dat"), Buffer.from([0x00, 0x01, 0x02]));
+    const binaryDiff = await git.getDiff(repo, "bin.dat", false);
+    expect(binaryDiff).toContain("Binary files");
+
+    // 5. Rollback cleanly recovers file -> directory type change
+    const beforeTree = await git.captureCheckpointTree(repo);
+    expect(beforeTree).toBeTruthy();
+    fs.rmSync(path.join(repo, "src", "app.ts"));
+    fs.mkdirSync(path.join(repo, "src", "app.ts"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "app.ts", "nested.ts"), "export {};\n", "utf8");
+    const rb = await git.rollbackToTree(repo, beforeTree!);
+    expect(rb.ok).toBe(true);
+    expect(fs.statSync(path.join(repo, "src", "app.ts")).isFile()).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "src", "app.ts"), "utf8")).toBe(
+      "export const version = 1;\n",
+    );
+
+    // 6. Managed worktree lifecycle + refusal to rm -rf unmanaged directories
+    const customWorktreeBase = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-wt-base-"));
+    tempDirs.push(customWorktreeBase);
+    const scopedGit = new GitService(customWorktreeBase);
+
+    const unmanagedDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-unmanaged-"));
+    tempDirs.push(unmanagedDir);
+    fs.writeFileSync(path.join(unmanagedDir, "keep.txt"), "safe", "utf8");
+    const refuseRemove = await scopedGit.removeWorktree(repo, unmanagedDir);
+    expect(refuseRemove.ok).toBe(false);
+    expect(fs.existsSync(path.join(unmanagedDir, "keep.txt"))).toBe(true);
+
+    const wt = await scopedGit.createWorktree(repo, "sandbox-wt");
+    expect(wt.ok).toBe(true);
+    fs.writeFileSync(path.join(wt.worktreePath!, "wt-file.ts"), "export const wt = 1;\n", "utf8");
+    const merged = await scopedGit.mergeWorktree(repo, wt.branch!, wt.worktreePath!);
+    expect(merged.ok).toBe(true);
+    expect(fs.existsSync(path.join(repo, "wt-file.ts"))).toBe(true);
+    const cleaned = await scopedGit.removeWorktree(repo, wt.worktreePath!, wt.branch!);
+    expect(cleaned.ok).toBe(true);
+    expect(fs.existsSync(wt.worktreePath!)).toBe(false);
+  });
 });

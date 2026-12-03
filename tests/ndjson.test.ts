@@ -222,4 +222,187 @@ describe("normalizeAgentLine", () => {
       usage: { inputTokens: 300, outputTokens: 80, totalTokens: 500, cacheReadTokens: 100 },
     });
   });
+
+  it("parses official Antigravity CLI stream-json events, tool calls, and per-step uncached/cached usage without double-counting resumed result totals", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("antigravity", (events) => received.push(...events));
+    parser.push(
+      '{"event":"init","conversation_id":"conv_agy_1","init":{"model":"gemini-4-carbon-medium","cwd":"/tmp"}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":2,"state":"DONE","step_type":"user_input"}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":10827,"output_tokens":244,"thinking_tokens":186,"cache_read_tokens":0,"total_tokens":11071}}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"},"output":"package.json"}}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":6,"state":"ACTIVE","step_type":"agent_response","text_delta":"10"}}\n',
+    );
+    parser.push(
+      '{"event":"step_update","step_update":{"conversation_id":"conv_agy_1","step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"\\n","usage":{"input_tokens":3107,"output_tokens":636,"thinking_tokens":630,"cache_read_tokens":8778,"total_tokens":3743}}}\n',
+    );
+    // Conversation-cumulative `result.usage` from `--resume` must NOT duplicate per-step usage
+    parser.push(
+      '{"event":"result","result":{"conversation_id":"conv_agy_1","status":"SUCCESS","response":"10\\n","num_turns":2,"usage":{"input_tokens":23726,"output_tokens":885,"cache_read_tokens":8778,"total_tokens":24611}}}\n',
+    );
+    parser.flush();
+
+    expect(received).toContainEqual({ type: "session", sessionId: "conv_agy_1" });
+    expect(received).toContainEqual({
+      type: "tool_call",
+      toolCall: {
+        id: "agy_step_5",
+        name: "run_command",
+        summary: "ls -la",
+        input: '{\n  "CommandLine": "ls -la"\n}',
+        output: undefined,
+        status: "running",
+      },
+    });
+    expect(received).toContainEqual({
+      type: "tool_call",
+      toolCall: {
+        id: "agy_step_5",
+        name: "run_command",
+        summary: "ls -la",
+        input: '{\n  "CommandLine": "ls -la"\n}',
+        output: "package.json",
+        status: "done",
+      },
+    });
+    expect(received).toContainEqual({ type: "text_delta", text: "10" });
+    expect(received).toContainEqual({ type: "text_replace", text: "10" });
+
+    const usages = received.filter((e) => e.type === "usage");
+    expect(usages).toEqual([
+      {
+        type: "usage",
+        usage: { inputTokens: 10827, outputTokens: 244, cacheReadTokens: 0, totalTokens: 11071 },
+      },
+      {
+        type: "usage",
+        usage: { inputTokens: 3107, outputTokens: 636, cacheReadTokens: 8778, totalTokens: 12521 },
+      },
+    ]);
+  });
+
+  it("preserves Markdown blank lines and JSON code blocks for plain-text Devin streams without swallowing or misparsing them", () => {
+    const received: NormalizedAgentEvent[] = [];
+    const parser = new AgentStdoutParser("devin", (events) => received.push(...events));
+    parser.push('First paragraph.\n\n```json\n{\n  "response": "fake overwrite",\n  "type": "error",\n  "message": "fake err"\n}\n```\n\nSecond paragraph.');
+    parser.flush();
+
+    expect(received.some((e) => e.type === "error")).toBe(false);
+    expect(received.some((e) => e.type === "text_replace")).toBe(false);
+    const combined = received
+      .filter((e): e is Extract<NormalizedAgentEvent, { type: "text_delta" }> => e.type === "text_delta")
+      .map((e) => e.text)
+      .join("");
+    expect(combined).toContain("First paragraph.\n\n```json\n");
+    expect(combined).toContain('"response": "fake overwrite"');
+    expect(combined).toContain("```\n\nSecond paragraph.");
+  });
+
+  it("does not fall through to generic JSON parsing on skipped Claude assistant frames and bails on unclosed JSON quotes", () => {
+    // 1. Claude Code assistant frame with only text (skipAssistantTextBlocks=true) and seen msg.id must NOT emit text_replace/thinking
+    const claudeEvents: NormalizedAgentEvent[] = [];
+    const claudeParser = new AgentStdoutParser("claude-code", (events) => claudeEvents.push(...events));
+    claudeParser.push(
+      '{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":5},"content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"a.ts"}}]}}\n',
+    );
+    claudeParser.push(
+      '{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":5},"content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"streamed already"}]}}\n',
+    );
+    claudeParser.flush();
+    expect(claudeEvents.filter((e) => e.type === "text_replace")).toEqual([]);
+    expect(claudeEvents.filter((e) => e.type === "thinking_delta")).toEqual([]);
+    expect(claudeEvents.filter((e) => e.type === "usage")).toHaveLength(1);
+
+    // 2. Unclosed quote on a `{` line bails out to plain text immediately instead of buffering forever
+    const zcodeEvents: NormalizedAgentEvent[] = [];
+    const zcodeParser = new AgentStdoutParser("zcode", (events) => zcodeEvents.push(...events));
+    zcodeParser.push('{"unclosed string\nnext plain line\n');
+    expect(zcodeEvents.filter((e) => e.type === "text_delta")).toHaveLength(2);
+  });
+
+  it("handles uncached-input usage totals, Antigravity interim/duplicate step usage, Codex failed MCP calls, and generic error payloads", () => {
+    // DeepSeek Harness camelCase usage without totalTokens includes cacheReadTokens
+    const dshUsageEvents = normalizeAgentLine(
+      "deepseek-harness",
+      JSON.stringify({
+        type: "step_usage",
+        usage: { inputTokens: 160, outputTokens: 616, cacheReadTokens: 73_600 },
+      }),
+    );
+    expect(dshUsageEvents).toContainEqual({
+      type: "usage",
+      usage: { inputTokens: 160, outputTokens: 616, cacheReadTokens: 73_600, totalTokens: 74_376 },
+    });
+
+    // Generic top-level error object without `type: "error"` is surfaced cleanly
+    const errEvents = normalizeAgentLine(
+      "zcode",
+      JSON.stringify({ error: { message: "Quota exceeded" } }),
+    );
+    expect(errEvents).toContainEqual({ type: "error", message: "Quota exceeded" });
+
+    // Codex failed MCP tool call emits status: "error" and preserves error output
+    const codexFailed = normalizeAgentLine(
+      "codex",
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "mcp_1",
+          type: "mcp_tool_call",
+          tool: "fetch_docs",
+          status: "failed",
+          error: "connection refused",
+        },
+      }),
+    );
+    expect(codexFailed).toEqual([
+      {
+        type: "tool_call",
+        toolCall: {
+          id: "mcp_1",
+          name: "fetch_docs",
+          summary: "fetch_docs",
+          input: undefined,
+          output: "connection refused",
+          status: "error",
+        },
+      },
+    ]);
+
+    // Antigravity skips ACTIVE interim usage and deduplicates duplicate DONE step_index usage
+    const agyEvents: NormalizedAgentEvent[] = [];
+    const agyParser = new AgentStdoutParser("antigravity", (evs) => agyEvents.push(...evs));
+    agyParser.push(
+      '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"hi","usage":{"input_tokens":100,"output_tokens":10}}}\n',
+    );
+    agyParser.push(
+      '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":50,"cache_read_tokens":200}}}\n',
+    );
+    agyParser.push(
+      '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":50,"cache_read_tokens":200}}}\n',
+    );
+    agyParser.push(
+      '{"event":"result","result":{"status":"ERROR","error":{"message":"rate limit"}}}\n',
+    );
+    agyParser.flush();
+
+    expect(agyEvents.filter((e) => e.type === "usage")).toEqual([
+      {
+        type: "usage",
+        usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 200, totalTokens: 350 },
+      },
+    ]);
+    expect(agyEvents).toContainEqual({ type: "error", message: "rate limit" });
+  });
 });

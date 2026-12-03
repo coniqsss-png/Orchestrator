@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -301,8 +303,11 @@ export function parseDesktopDshPatch(yaml: string): ParsedDesktopDshConfig {
   return result;
 }
 
-function loadDesktopDshConfig(): ParsedDesktopDshConfig {
-  const dshHome = process.env.DSH_HOME?.trim() || path.join(os.homedir(), ".dsh");
+function loadDesktopDshConfig(config?: AgentConfig): ParsedDesktopDshConfig {
+  const dshHome =
+    config?.envVars?.DSH_HOME?.trim() ||
+    process.env.DSH_HOME?.trim() ||
+    path.join(os.homedir(), ".dsh");
   const desktopPatchPath = path.join(dshHome, "profiles", "desktop", "cordis.patch.yml");
   if (!isReadableFile(desktopPatchPath)) {
     return { customModels: [] };
@@ -314,8 +319,8 @@ function loadDesktopDshConfig(): ParsedDesktopDshConfig {
   }
 }
 
-function discoverDeepSeekModels(_config: AgentConfig): ModelOption[] {
-  const desktop = loadDesktopDshConfig();
+function discoverDeepSeekModels(config: AgentConfig): ModelOption[] {
+  const desktop = loadDesktopDshConfig(config);
   // Always use dsh's built-in `deepseek-official` (DeepSeek API via `@deepseek-ai/dsh-llm-deepseek-api-key`
   // + local credentials store). `deepseek-account` is disabled in `dsh --profile headless` and fails with
   // `ACCOUNT_SIGN_IN_REQUIRED`.
@@ -389,6 +394,13 @@ export function mapDeepSeekEffort(
   }
 }
 
+function formatYamlScalar(value: string): string {
+  if (/^[a-zA-Z0-9._/-]+$/.test(value)) {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
 function writeDeepSeekPatchFile(input: {
   provider: string;
   modelId: string;
@@ -420,21 +432,23 @@ function writeDeepSeekPatchFile(input: {
     "- op: set",
     "  id: agent-default-model",
     "  config:",
-    `    provider: ${input.provider}`,
-    `    model: ${input.modelId}`,
+    `    provider: ${formatYamlScalar(input.provider)}`,
+    `    model: ${formatYamlScalar(input.modelId)}`,
   ];
   if (input.effort) {
     modelLines.push(`    reasoningEffort: ${input.effort}`);
   }
   blocks.push(modelLines.join("\n"));
 
-  fs.writeFileSync(filePath, `${blocks.join("\n")}\n`, "utf8");
+  const tmpPath = path.join(dir, `.${safeName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+  fs.writeFileSync(tmpPath, `${blocks.join("\n")}\n`, "utf8");
+  fs.renameSync(tmpPath, filePath);
   return filePath;
 }
 
 function resolveDeepSeekHarnessBinary(config: AgentConfig): string | null {
   if (config.binaryPath.trim()) {
-    const manual = config.binaryPath.trim();
+    const manual = expandHomePath(config.binaryPath);
     if (isExecutableFile(manual)) return manual;
     return findInPath(manual);
   }
@@ -531,7 +545,7 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
       };
     }
 
-    const probe = await probeVersion(binary, ["--version"]);
+    const probe = await probeVersion(binary, ["--version"], config.envVars);
     if (probe.error) {
       return {
         id: this.id,
@@ -563,7 +577,7 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
       throw new Error("未找到 DeepSeek Harness (dsh) 可执行文件，请检查安装路径。");
     }
 
-    const desktop = loadDesktopDshConfig();
+    const desktop = loadDesktopDshConfig(input.config);
     const discovered = discoverDeepSeekModels(input.config);
     const preset = mapDeepSeekPermissionPreset(input.permissionMode);
 

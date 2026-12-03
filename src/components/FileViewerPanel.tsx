@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -29,7 +38,11 @@ import type {
   LocalFilePreviewResult,
   WorkspaceSearchMatch,
 } from "../../shared/types";
-import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
+import {
+  HIGHLIGHT_TOKEN_CLASSES,
+  tokenizeCodeLine,
+  type HighlightToken,
+} from "../lib/syntaxHighlight";
 import { cn, copyToClipboard } from "../lib/utils";
 import { MarkdownBlock, type FileLinkClickPayload } from "./MarkdownBlock";
 
@@ -49,14 +62,21 @@ interface ViewerTab {
   endLine?: number;
 }
 
+interface PendingUnsavedAction {
+  kind: "close" | "discard" | "reload";
+  tabId: string;
+}
+
 interface FileViewerPanelProps {
   effectiveCwd: string;
   workspaceName: string;
   openCommand?: FileViewerOpenCommand | null;
   refreshSignal: number;
   searchFocusSignal?: number;
+  active?: boolean;
   onQuoteFileRef: (text: string) => void;
   onFileSaved?: () => void;
+  onDirtyCountChange?: (count: number) => void;
 }
 
 const HIDDEN_TREE_NAMES = new Set([
@@ -69,11 +89,31 @@ const HIDDEN_TREE_NAMES = new Set([
   "__pycache__",
 ]);
 
+const MAX_OPEN_TABS = 12;
+// Guard against O(N^2) tokenization freezes on minified single-line bundles/JSON
+const MAX_HIGHLIGHT_LINE_LENGTH = 2000;
+const MAX_HIGHLIGHT_LINES = 2500;
+const MAX_LINE_DISPLAY_CHARS = 16_000;
+const MAX_MARKS_PER_LINE = 40;
+const LINE_CHUNK_SIZE = 100;
+
 function formatFileSize(bytes?: number): string {
   if (bytes === undefined || bytes < 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatFileError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return cleaned || fallback;
+}
+
+function isPathWithinRoot(resolvedPath: string, root: string): boolean {
+  const normRoot = root.replace(/\/+$/, "");
+  if (!normRoot) return false;
+  return resolvedPath === normRoot || resolvedPath.startsWith(`${normRoot}/`);
 }
 
 function getFileIcon(name: string, isDirectory: boolean, expanded = false) {
@@ -109,14 +149,59 @@ function isJsonFile(filePath: string, language?: string): boolean {
   return language === "json" || /\.json$/i.test(filePath);
 }
 
-function renderLineWithSearchHighlight(
+function renderTextWithMarks(text: string, needle: string, remainingBudget: { count: number }) {
+  if (!needle || remainingBudget.count <= 0) return text;
+  const lower = text.toLowerCase();
+  let foundAt = lower.indexOf(needle);
+  if (foundAt === -1) return text;
+
+  const chunks: Array<{ text: string; hit: boolean }> = [];
+  let cursor = 0;
+  while (foundAt !== -1 && remainingBudget.count > 0) {
+    if (foundAt > cursor) {
+      chunks.push({ text: text.slice(cursor, foundAt), hit: false });
+    }
+    chunks.push({ text: text.slice(foundAt, foundAt + needle.length), hit: true });
+    remainingBudget.count -= 1;
+    cursor = foundAt + needle.length;
+    foundAt = lower.indexOf(needle, cursor);
+  }
+  if (cursor < text.length) {
+    chunks.push({ text: text.slice(cursor), hit: false });
+  }
+  return chunks.map((chunk, cIdx) =>
+    chunk.hit ? (
+      <mark key={cIdx} className="rounded-[2px] bg-amber-200/90 px-0.5 text-zinc-950">
+        {chunk.text}
+      </mark>
+    ) : (
+      <span key={cIdx}>{chunk.text}</span>
+    ),
+  );
+}
+
+function renderLineContent(
   lineText: string,
-  language: string | undefined,
-  query: string,
+  tokens: HighlightToken[] | null,
+  needle: string,
 ) {
   if (!lineText) return " ";
-  const tokens = tokenizeCodeLine(lineText, language);
-  const needle = query.trim().toLowerCase();
+  const displayLine =
+    lineText.length > MAX_LINE_DISPLAY_CHARS
+      ? `${lineText.slice(0, MAX_LINE_DISPLAY_CHARS)} …（该行共 ${lineText.length} 字符，已截断展示）`
+      : lineText;
+
+  if (!tokens) {
+    if (!needle) {
+      return <span className={HIGHLIGHT_TOKEN_CLASSES.plain}>{displayLine}</span>;
+    }
+    const budget = { count: MAX_MARKS_PER_LINE };
+    return (
+      <span className={HIGHLIGHT_TOKEN_CLASSES.plain}>
+        {renderTextWithMarks(displayLine, needle, budget)}
+      </span>
+    );
+  }
 
   if (!needle) {
     return tokens.map((tok, idx) => (
@@ -126,47 +211,72 @@ function renderLineWithSearchHighlight(
     ));
   }
 
-  return tokens.map((tok, tokIdx) => {
-    const lower = tok.text.toLowerCase();
-    if (!lower.includes(needle)) {
-      return (
-        <span key={tokIdx} className={HIGHLIGHT_TOKEN_CLASSES[tok.kind]}>
-          {tok.text}
-        </span>
-      );
-    }
-    const chunks: Array<{ text: string; hit: boolean }> = [];
-    let cursor = 0;
-    let foundAt = lower.indexOf(needle, cursor);
-    while (foundAt !== -1) {
-      if (foundAt > cursor) {
-        chunks.push({ text: tok.text.slice(cursor, foundAt), hit: false });
-      }
-      chunks.push({ text: tok.text.slice(foundAt, foundAt + needle.length), hit: true });
-      cursor = foundAt + needle.length;
-      foundAt = lower.indexOf(needle, cursor);
-    }
-    if (cursor < tok.text.length) {
-      chunks.push({ text: tok.text.slice(cursor), hit: false });
-    }
-    return (
-      <span key={tokIdx} className={HIGHLIGHT_TOKEN_CLASSES[tok.kind]}>
-        {chunks.map((chunk, cIdx) =>
-          chunk.hit ? (
-            <mark
-              key={cIdx}
-              className="rounded-[2px] bg-amber-200/90 px-0.5 text-zinc-950"
-            >
-              {chunk.text}
-            </mark>
-          ) : (
-            <span key={cIdx}>{chunk.text}</span>
-          ),
-        )}
-      </span>
-    );
-  });
+  const budget = { count: MAX_MARKS_PER_LINE };
+  return tokens.map((tok, tokIdx) => (
+    <span key={tokIdx} className={HIGHLIGHT_TOKEN_CLASSES[tok.kind]}>
+      {renderTextWithMarks(tok.text, needle, budget)}
+    </span>
+  ));
 }
+
+interface CodeLineRowProps {
+  lineNo: number;
+  lineText: string;
+  tokens: HighlightToken[] | null;
+  searchNeedle: string;
+  isSelected: boolean;
+  isCurrentFindLine: boolean;
+  wordWrap: boolean;
+  onLineClick: (lineNo: number, shiftKey: boolean) => void;
+  registerLineRef: (lineNo: number, node: HTMLDivElement | null) => void;
+}
+
+const CodeLineRow = memo(function CodeLineRow({
+  lineNo,
+  lineText,
+  tokens,
+  searchNeedle,
+  isSelected,
+  isCurrentFindLine,
+  wordWrap,
+  onLineClick,
+  registerLineRef,
+}: CodeLineRowProps) {
+  return (
+    <div
+      ref={(node) => registerLineRef(lineNo, node)}
+      className={cn(
+        "flex pr-4",
+        !wordWrap && "min-w-max",
+        isSelected
+          ? "border-l-2 border-l-brand-500 bg-brand-50/75"
+          : isCurrentFindLine
+            ? "border-l-2 border-l-amber-400 bg-amber-50/70"
+            : "border-l-2 border-l-transparent hover:bg-zinc-50/80",
+      )}
+    >
+      <button
+        type="button"
+        onClick={(event) => onLineClick(lineNo, event.shiftKey)}
+        title="点击选中此行（按住 Shift 选中多行）"
+        className={cn(
+          "w-11 shrink-0 pr-3 text-right text-[11px] tabular-nums select-none transition hover:text-brand-600",
+          isSelected ? "font-semibold text-brand-600" : "text-zinc-300",
+        )}
+      >
+        {lineNo}
+      </button>
+      <span
+        className={cn(
+          "flex-1",
+          wordWrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
+        )}
+      >
+        {renderLineContent(lineText, tokens, searchNeedle)}
+      </span>
+    </div>
+  );
+});
 
 export function FileViewerPanel({
   effectiveCwd,
@@ -174,8 +284,10 @@ export function FileViewerPanel({
   openCommand,
   refreshSignal,
   searchFocusSignal = 0,
+  active = true,
   onQuoteFileRef,
   onFileSaved,
+  onDirtyCountChange,
 }: FileViewerPanelProps) {
   const [treeOpen, setTreeOpen] = useState(true);
   const [leftMode, setLeftMode] = useState<"tree" | "search">("tree");
@@ -196,17 +308,19 @@ export function FileViewerPanel({
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<"preview" | "source">("source");
+  const [viewModesByTabId, setViewModesByTabId] = useState<Record<string, "preview" | "source">>({});
   const [prettyJson, setPrettyJson] = useState(false);
   const [wordWrap, setWordWrap] = useState(false);
   const [imageZoom, setImageZoom] = useState<"fit" | "actual">("fit");
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [scrollRequestTick, setScrollRequestTick] = useState(0);
 
-  const [editingTabId, setEditingTabId] = useState<string | null>(null);
-  const [editContent, setEditContent] = useState("");
-  const [savingFile, setSavingFile] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  // Per-tab edit state so switching tabs preserves unsaved edits safely
+  const [editingTabIds, setEditingTabIds] = useState<Record<string, boolean>>({});
+  const [draftsByTabId, setDraftsByTabId] = useState<Record<string, string>>({});
+  const [savingTabIds, setSavingTabIds] = useState<Record<string, boolean>>({});
+  const [saveErrorsByTabId, setSaveErrorsByTabId] = useState<Record<string, string>>({});
+  const [pendingUnsavedAction, setPendingUnsavedAction] = useState<PendingUnsavedAction | null>(null);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -217,68 +331,163 @@ export function FileViewerPanel({
   const [openFeedback, setOpenFeedback] = useState<string | null>(null);
 
   const lastCommandIdRef = useRef<number | null>(null);
+  const workspaceEpochRef = useRef(0);
+  const openRequestSeqRef = useRef(0);
   const repoSearchSeqRef = useRef(0);
+  const savingTabsRef = useRef<Set<string>>(new Set());
+  const tabsRef = useRef(tabs);
+  const activeTabIdRef = useRef(activeTabId);
+  const draftsByTabIdRef = useRef(draftsByTabId);
+  const treeEntriesRef = useRef(treeEntriesByDir);
+  const expandedDirsRef = useRef(expandedDirs);
+  const pendingScrollLineRef = useRef<number | null>(null);
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const findInputRef = useRef<HTMLInputElement>(null);
   const repoSearchInputRef = useRef<HTMLInputElement>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const copiedPathTimerRef = useRef<number | null>(null);
+  const copiedCodeTimerRef = useRef<number | null>(null);
+  const onDirtyCountChangeRef = useRef(onDirtyCountChange);
+  const mountedRef = useRef(true);
+
+  tabsRef.current = tabs;
+  activeTabIdRef.current = activeTabId;
+  draftsByTabIdRef.current = draftsByTabId;
+  treeEntriesRef.current = treeEntriesByDir;
+  expandedDirsRef.current = expandedDirs;
+  onDirtyCountChangeRef.current = onDirtyCountChange;
 
   const api = window.orchestrator;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      workspaceEpochRef.current += 1;
+      openRequestSeqRef.current += 1;
+      repoSearchSeqRef.current += 1;
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+      if (copiedPathTimerRef.current !== null) window.clearTimeout(copiedPathTimerRef.current);
+      if (copiedCodeTimerRef.current !== null) window.clearTimeout(copiedCodeTimerRef.current);
+      onDirtyCountChangeRef.current?.(0);
+    };
+  }, []);
+
+  const showTimedFeedback = useCallback((message: string, durationMs = 1800) => {
+    setOpenFeedback(message);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = null;
+      if (mountedRef.current) setOpenFeedback(null);
+    }, durationMs);
+  }, []);
 
   const activeTab = useMemo(
     () => tabs.find((tab) => tab.id === activeTabId) ?? null,
     [tabs, activeTabId],
   );
 
-  // Load directory children lazily
+  const isTabDirty = useCallback(
+    (tab: ViewerTab): boolean =>
+      Object.prototype.hasOwnProperty.call(draftsByTabId, tab.id) &&
+      draftsByTabId[tab.id] !== (tab.data.content ?? ""),
+    [draftsByTabId],
+  );
+
+  const dirtyTabCount = useMemo(
+    () => tabs.reduce((acc, tab) => (isTabDirty(tab) ? acc + 1 : acc), 0),
+    [tabs, isTabDirty],
+  );
+
+  useEffect(() => {
+    onDirtyCountChange?.(dirtyTabCount);
+  }, [dirtyTabCount, onDirtyCountChange]);
+
+  // Load directory children lazily (guarded against workspace switches)
   const loadDirectoryEntries = useCallback(
     async (dirPath: string) => {
       if (!api || !dirPath) return;
+      const epoch = workspaceEpochRef.current;
+      const cwdSnapshot = effectiveCwd;
       setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
       try {
-        const res = await api.readLocalPath({ targetPath: dirPath, cwd: effectiveCwd });
+        const res = await api.readLocalPath({ targetPath: dirPath, cwd: cwdSnapshot });
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
         if (res.ok && res.kind === "directory" && res.entries) {
           setTreeEntriesByDir((prev) => ({ ...prev, [dirPath]: res.entries! }));
         }
+      } catch {
+        // ignore transient directory read error
       } finally {
-        setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        }
       }
     },
     [api, effectiveCwd],
   );
 
-  // Reset tree & reload root whenever workspace changes
+  // Reset tree, tabs, drafts & search whenever workspace changes
   useEffect(() => {
+    const epoch = ++workspaceEpochRef.current;
+    openRequestSeqRef.current += 1;
+    repoSearchSeqRef.current += 1;
+    savingTabsRef.current.clear();
+
     setTreeEntriesByDir({});
+    setLoadingDirs({});
     setExpandedDirs(effectiveCwd ? { [effectiveCwd]: true } : {});
     setWorkspaceFiles([]);
     setTreeSearch("");
+    setRepoQuery("");
     setRepoMatches([]);
+    setRepoTruncated(false);
     setRepoSearchError(null);
+    setRepoSearching(false);
     setTabs([]);
     setActiveTabId(null);
-    setEditingTabId(null);
-    setSaveError(null);
+    setLoadingTarget(null);
+    setViewModesByTabId({});
+    setEditingTabIds({});
+    setDraftsByTabId({});
+    setSavingTabIds({});
+    setSaveErrorsByTabId({});
+    setPendingUnsavedAction(null);
     setErrorBanner(null);
     setSelectedRange(null);
+    pendingScrollLineRef.current = null;
+    setFindOpen(false);
+    setFindQuery("");
+    setOpenFeedback(null);
+
     if (!api || !effectiveCwd) return;
     void loadDirectoryEntries(effectiveCwd);
-    void api.listWorkspaceFiles(effectiveCwd).then((files) => {
-      setWorkspaceFiles(files);
-    });
+    void api
+      .listWorkspaceFiles(effectiveCwd)
+      .then((files) => {
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setWorkspaceFiles(files);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
   }, [api, effectiveCwd, loadDirectoryEntries]);
 
   // Expand ancestor directories inside the tree when a file under cwd is opened
   const revealPathInTree = useCallback(
     (resolvedPath: string) => {
-      if (!effectiveCwd || !resolvedPath.startsWith(effectiveCwd)) return;
-      const rel = resolvedPath.slice(effectiveCwd.length).replace(/^\/+/, "");
+      if (!effectiveCwd || !isPathWithinRoot(resolvedPath, effectiveCwd)) return;
+      const normRoot = effectiveCwd.replace(/\/+$/, "");
+      const rel = resolvedPath.slice(normRoot.length).replace(/^\/+/, "");
       if (!rel) return;
       const parts = rel.split("/");
-      const dirsToExpand: string[] = [effectiveCwd];
-      let acc = effectiveCwd;
-      // Expand all parent folders (and the folder itself if last part is a dir)
+      const dirsToExpand: string[] = [normRoot];
+      let acc = normRoot;
       for (let i = 0; i < parts.length - 1; i += 1) {
         acc = `${acc}/${parts[i]}`;
         dirsToExpand.push(acc);
@@ -289,25 +498,30 @@ export function FileViewerPanel({
         return next;
       });
       for (const d of dirsToExpand) {
-        if (!treeEntriesByDir[d]) {
+        if (!treeEntriesRef.current[d]) {
           void loadDirectoryEntries(d);
         }
       }
     },
-    [effectiveCwd, treeEntriesByDir, loadDirectoryEntries],
+    [effectiveCwd, loadDirectoryEntries],
   );
 
-  // Open any file or directory target into a tab
+  // Open any file or directory target into a tab (sequence-guarded against stale async loads)
   const openTarget = useCallback(
     async (
       payload: FileLinkClickPayload,
-      options?: { silent?: boolean; keepViewMode?: boolean },
+      options?: { silent?: boolean; keepViewMode?: boolean; forceReplaceContent?: boolean },
     ) => {
       if (!api) return;
+      const epoch = workspaceEpochRef.current;
+      const reqSeq = options?.silent ? null : ++openRequestSeqRef.current;
+
       if (!options?.silent) {
         setLoadingTarget(payload.label || payload.path);
         setErrorBanner(null);
+        setPendingUnsavedAction(null);
       }
+
       try {
         const res = await api.readLocalPath({
           targetPath: payload.path,
@@ -316,6 +530,9 @@ export function FileViewerPanel({
           line: payload.line,
           endLine: payload.endLine,
         });
+
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
+        if (reqSeq !== null && openRequestSeqRef.current !== reqSeq) return;
 
         if (!res.ok) {
           if (!options?.silent) {
@@ -339,27 +556,81 @@ export function FileViewerPanel({
           endLine: payload.endLine,
         };
 
-        setTabs((prev) => {
-          const exists = prev.some((t) => t.id === tabId);
-          if (exists) {
+        if (options?.silent) {
+          // Silent background refresh: never hijack active tab, never resurrect closed tabs,
+          // and never clobber a tab that currently has unsaved user edits.
+          setTabs((prev) => {
+            const existing = prev.find((t) => t.id === tabId);
+            if (!existing) return prev;
+            const hasDraft =
+              Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, tabId) &&
+              draftsByTabIdRef.current[tabId] !== (existing.data.content ?? "");
+            if (hasDraft) return prev;
             return prev.map((t) => (t.id === tabId ? nextTab : t));
+          });
+          if (kind === "directory" && res.entries) {
+            setTreeEntriesByDir((prev) => ({ ...prev, [res.resolvedPath]: res.entries! }));
           }
-          // Cap open tabs to 12 to keep the tab strip clean
-          const trimmed = prev.length >= 12 ? prev.slice(prev.length - 11) : prev;
-          return [...trimmed, nextTab];
+          return;
+        }
+
+        if (options?.forceReplaceContent) {
+          setDraftsByTabId((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+            const next = { ...prev };
+            delete next[tabId];
+            return next;
+          });
+          setSaveErrorsByTabId((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+            const next = { ...prev };
+            delete next[tabId];
+            return next;
+          });
+        }
+
+        setTabs((prev) => {
+          const existing = prev.find((t) => t.id === tabId);
+          if (existing) {
+            const hasDraft =
+              !options?.forceReplaceContent &&
+              Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, tabId) &&
+              draftsByTabIdRef.current[tabId] !== (existing.data.content ?? "");
+            const mergedTab = hasDraft
+              ? { ...existing, line: payload.line, endLine: payload.endLine }
+              : nextTab;
+            return prev.map((t) => (t.id === tabId ? mergedTab : t));
+          }
+          if (prev.length < MAX_OPEN_TABS) {
+            return [...prev, nextTab];
+          }
+          // Evict oldest clean tab so dirty tabs with unsaved edits are never silently lost
+          const cleanIdx = prev.findIndex((t) => {
+            const draft = draftsByTabIdRef.current[t.id];
+            return draft === undefined || draft === (t.data.content ?? "");
+          });
+          if (cleanIdx === -1) {
+            return [...prev, nextTab];
+          }
+          return [...prev.slice(0, cleanIdx), ...prev.slice(cleanIdx + 1), nextTab];
         });
+
         setActiveTabId(tabId);
         setErrorBanner(null);
 
         if (!options?.keepViewMode) {
-          if (kind === "file" && (isMarkdownFile(res.resolvedPath, res.language) || isSvgFile(res.resolvedPath, res.mimeType))) {
-            // Default to rendered preview for Markdown & SVG unless jumping to a specific line
-            setViewMode(payload.line ? "source" : "preview");
-          } else {
-            setViewMode("source");
-          }
+          const defaultMode: "preview" | "source" =
+            kind === "file" &&
+            !payload.line &&
+            (isMarkdownFile(res.resolvedPath, res.language) ||
+              isSvgFile(res.resolvedPath, res.mimeType))
+              ? "preview"
+              : "source";
+          setViewModesByTabId((prev) => ({ ...prev, [tabId]: defaultMode }));
           setPrettyJson(false);
           setImageZoom("fit");
+        } else if (payload.line) {
+          setViewModesByTabId((prev) => ({ ...prev, [tabId]: "source" }));
         }
 
         if (payload.line) {
@@ -367,8 +638,10 @@ export function FileViewerPanel({
             start: payload.line,
             end: payload.endLine ?? payload.line,
           });
+          pendingScrollLineRef.current = payload.line;
           setScrollRequestTick((t) => t + 1);
-        } else if (!options?.silent) {
+        } else {
+          pendingScrollLineRef.current = null;
           setSelectedRange(null);
         }
 
@@ -377,8 +650,19 @@ export function FileViewerPanel({
           setTreeEntriesByDir((prev) => ({ ...prev, [res.resolvedPath]: res.entries! }));
           setExpandedDirs((prev) => ({ ...prev, [res.resolvedPath]: true }));
         }
-      } finally {
+      } catch (error) {
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
+        if (reqSeq !== null && openRequestSeqRef.current !== reqSeq) return;
         if (!options?.silent) {
+          setErrorBanner(formatFileError(error, `读取路径失败：${payload.path}`));
+        }
+      } finally {
+        if (
+          !options?.silent &&
+          mountedRef.current &&
+          workspaceEpochRef.current === epoch &&
+          openRequestSeqRef.current === reqSeq
+        ) {
           setLoadingTarget(null);
         }
       }
@@ -404,11 +688,17 @@ export function FileViewerPanel({
     });
   }, [searchFocusSignal]);
 
-  // Debounced full-repo content search
+  // Debounced full-repo content search with strict stale-response cancellation
   useEffect(() => {
-    if (leftMode !== "search" || !api || !effectiveCwd) return;
+    if (leftMode !== "search" || !api || !effectiveCwd) {
+      repoSearchSeqRef.current += 1;
+      setRepoSearching(false);
+      return;
+    }
+
     const trimmed = repoQuery.trim();
     if (!trimmed) {
+      repoSearchSeqRef.current += 1;
       setRepoMatches([]);
       setRepoTruncated(false);
       setRepoSearchError(null);
@@ -417,7 +707,10 @@ export function FileViewerPanel({
     }
 
     const seq = ++repoSearchSeqRef.current;
+    const epoch = workspaceEpochRef.current;
     setRepoSearching(true);
+    setRepoSearchError(null);
+
     const timer = window.setTimeout(() => {
       void api
         .searchWorkspaceContent({
@@ -427,7 +720,13 @@ export function FileViewerPanel({
           maxResults: 160,
         })
         .then((res) => {
-          if (repoSearchSeqRef.current !== seq) return;
+          if (
+            !mountedRef.current ||
+            repoSearchSeqRef.current !== seq ||
+            workspaceEpochRef.current !== epoch
+          ) {
+            return;
+          }
           if (!res.ok) {
             setRepoMatches([]);
             setRepoSearchError(res.error ?? "搜索失败");
@@ -438,55 +737,270 @@ export function FileViewerPanel({
             setRepoSearchError(null);
           }
         })
+        .catch((error) => {
+          if (
+            !mountedRef.current ||
+            repoSearchSeqRef.current !== seq ||
+            workspaceEpochRef.current !== epoch
+          ) {
+            return;
+          }
+          setRepoMatches([]);
+          setRepoTruncated(false);
+          setRepoSearchError(formatFileError(error, "搜索失败"));
+        })
         .finally(() => {
-          if (repoSearchSeqRef.current === seq) {
+          if (
+            mountedRef.current &&
+            repoSearchSeqRef.current === seq &&
+            workspaceEpochRef.current === epoch
+          ) {
             setRepoSearching(false);
           }
         });
     }, 200);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      repoSearchSeqRef.current += 1;
+    };
   }, [api, effectiveCwd, leftMode, repoQuery, repoCaseSensitive]);
 
-  // Silently refresh active file + workspace files when an agent completes edits
+  // Silently refresh active clean file + workspace files when an agent completes edits
   useEffect(() => {
     if (refreshSignal === 0 || !api || !effectiveCwd) return;
-    void api.listWorkspaceFiles(effectiveCwd).then((files) => {
-      setWorkspaceFiles(files);
-    });
-    if (activeTab && editingTabId !== activeTab.id) {
-      void openTarget(
-        {
-          path: activeTab.resolvedPath,
-          line: activeTab.line,
-          endLine: activeTab.endLine,
-        },
-        { silent: true, keepViewMode: true },
-      );
+    const epoch = workspaceEpochRef.current;
+    void api
+      .listWorkspaceFiles(effectiveCwd)
+      .then((files) => {
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setWorkspaceFiles(files);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
+    const currentActiveId = activeTabIdRef.current;
+    const currentTab = currentActiveId
+      ? tabsRef.current.find((t) => t.id === currentActiveId) ?? null
+      : null;
+    if (currentTab) {
+      const draft = draftsByTabIdRef.current[currentTab.id];
+      const hasUnsaved = draft !== undefined && draft !== (currentTab.data.content ?? "");
+      if (!hasUnsaved) {
+        void openTarget(
+          {
+            path: currentTab.resolvedPath,
+            line: currentTab.line,
+            endLine: currentTab.endLine,
+          },
+          { silent: true, keepViewMode: true },
+        );
+      }
     }
     void loadDirectoryEntries(effectiveCwd);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshSignal]);
+  }, [refreshSignal, api, effectiveCwd, openTarget, loadDirectoryEntries]);
 
-  // Cmd+F (without Shift) inside File Viewer triggers in-file search
+  const isEditingActive = Boolean(activeTab && editingTabIds[activeTab.id]);
+  const activeDraft = activeTab
+    ? Object.prototype.hasOwnProperty.call(draftsByTabId, activeTab.id)
+      ? draftsByTabId[activeTab.id]
+      : (activeTab.data.content ?? "")
+    : "";
+  const isEditDirty = Boolean(activeTab && isTabDirty(activeTab));
+  const savingActiveFile = Boolean(activeTab && savingTabIds[activeTab.id]);
+  const activeSaveError = activeTab ? saveErrorsByTabId[activeTab.id] ?? null : null;
+
+  const canEditActiveFile = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      !activeTab.data.binary &&
+      !activeTab.data.truncated,
+  );
+  const canToggleMarkdownPreview = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      !activeTab.data.binary &&
+      isMarkdownFile(activeTab.resolvedPath, activeTab.data.language),
+  );
+  const canToggleSvgPreview = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      activeTab.data.imageDataUrl &&
+      isSvgFile(activeTab.resolvedPath, activeTab.data.mimeType),
+  );
+  const canToggleJsonPretty = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      !activeTab.data.binary &&
+      isJsonFile(activeTab.resolvedPath, activeTab.data.language),
+  );
+  const isRasterImage = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      activeTab.data.binary &&
+      activeTab.data.imageDataUrl,
+  );
+
+  const activeViewMode: "preview" | "source" = activeTab
+    ? viewModesByTabId[activeTab.id] ?? "source"
+    : "source";
+
+  const isSourceView = Boolean(
+    activeTab &&
+      activeTab.kind === "file" &&
+      !activeTab.data.binary &&
+      !isEditingActive &&
+      !((canToggleMarkdownPreview || canToggleSvgPreview) && activeViewMode === "preview"),
+  );
+
+  const setActiveViewMode = useCallback(
+    (mode: "preview" | "source") => {
+      if (!activeTabIdRef.current) return;
+      const tabId = activeTabIdRef.current;
+      setViewModesByTabId((prev) => ({ ...prev, [tabId]: mode }));
+    },
+    [],
+  );
+
+  // Save file with synchronous re-entrancy lock & edit-during-save preservation
+  const handleSaveFile = useCallback(
+    async (explicitTabId?: string): Promise<boolean> => {
+      const targetTabId = explicitTabId ?? activeTabIdRef.current;
+      if (!api || !targetTabId) return false;
+      if (savingTabsRef.current.has(targetTabId)) return false;
+
+      const targetTab = tabsRef.current.find((t) => t.id === targetTabId);
+      if (!targetTab || targetTab.kind !== "file") return false;
+
+      const latestDraft = Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, targetTabId)
+        ? draftsByTabIdRef.current[targetTabId]
+        : (targetTab.data.content ?? "");
+
+      if (latestDraft === (targetTab.data.content ?? "")) {
+        // Already clean; ensure no stale draft entry remains
+        setDraftsByTabId((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
+          const next = { ...prev };
+          delete next[targetTabId];
+          return next;
+        });
+        return true;
+      }
+
+      const epoch = workspaceEpochRef.current;
+      const cwdSnapshot = effectiveCwd;
+      const contentToSave = latestDraft;
+
+      savingTabsRef.current.add(targetTabId);
+      setSavingTabIds((prev) => ({ ...prev, [targetTabId]: true }));
+      setSaveErrorsByTabId((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
+        const next = { ...prev };
+        delete next[targetTabId];
+        return next;
+      });
+
+      try {
+        const res = await api.writeLocalFile({
+          targetPath: targetTab.resolvedPath,
+          cwd: cwdSnapshot,
+          content: contentToSave,
+        });
+
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) {
+          return false;
+        }
+
+        if (!res.ok) {
+          setSaveErrorsByTabId((prev) => ({
+            ...prev,
+            [targetTabId]: res.error ?? "保存文件失败",
+          }));
+          return false;
+        }
+
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === targetTabId
+              ? {
+                  ...tab,
+                  data: {
+                    ...tab.data,
+                    content: contentToSave,
+                    sizeBytes: res.sizeBytes ?? tab.data.sizeBytes,
+                    lineCount: res.lineCount ?? tab.data.lineCount,
+                  },
+                }
+              : tab,
+          ),
+        );
+
+        // Preserve any newer edits typed while writeLocalFile was in flight!
+        setDraftsByTabId((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
+          if (prev[targetTabId] !== contentToSave) return prev;
+          const next = { ...prev };
+          delete next[targetTabId];
+          return next;
+        });
+
+        showTimedFeedback("已保存", 1800);
+        onFileSaved?.();
+        return true;
+      } catch (error) {
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setSaveErrorsByTabId((prev) => ({
+            ...prev,
+            [targetTabId]: formatFileError(error, "保存文件失败"),
+          }));
+        }
+        return false;
+      } finally {
+        savingTabsRef.current.delete(targetTabId);
+        if (mountedRef.current) {
+          setSavingTabIds((prev) => {
+            if (!prev[targetTabId]) return prev;
+            const next = { ...prev };
+            delete next[targetTabId];
+            return next;
+          });
+        }
+      }
+    },
+    [api, effectiveCwd, onFileSaved, showTimedFeedback],
+  );
+
+  // Panel keyboard shortcuts (Cmd+F for in-file search, Cmd+S for save anywhere in panel, Escape)
   useEffect(() => {
+    if (!active) return;
     const el = panelRef.current;
     if (!el) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "f") {
-        if (el.contains(document.activeElement)) {
+      if (!el.contains(document.activeElement)) return;
+      const lowerKey = event.key.toLowerCase();
+
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "s") {
+        if (isEditingActive && activeTabIdRef.current) {
+          event.preventDefault();
+          void handleSaveFile(activeTabIdRef.current);
+        }
+      } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "f") {
+        if (isSourceView) {
           event.preventDefault();
           setFindOpen(true);
           requestAnimationFrame(() => findInputRef.current?.focus());
         }
       } else if (event.key === "Escape" && findOpen) {
+        event.preventDefault();
         setFindOpen(false);
         setFindQuery("");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [findOpen]);
+  }, [active, findOpen, isEditingActive, isSourceView, handleSaveFile]);
 
   // Effective displayed text (supporting optional JSON pretty-print)
   const displayCodeText = useMemo(() => {
@@ -507,32 +1021,66 @@ export function FileViewerPanel({
     [displayCodeText],
   );
 
+  const activeLanguage = activeTab?.data.language;
+
+  // Memoize syntax tokenization independently of selection & in-file search query,
+  // with safety caps for huge / minified lines.
+  const tokenizedLines = useMemo(() => {
+    return codeLines.map((lineText, idx) => {
+      if (idx >= MAX_HIGHLIGHT_LINES || lineText.length > MAX_HIGHLIGHT_LINE_LENGTH) {
+        return null;
+      }
+      return tokenizeCodeLine(lineText, activeLanguage);
+    });
+  }, [codeLines, activeLanguage]);
+
+  const lineChunks = useMemo(() => {
+    const chunks: Array<{ startIdx: number; endIdx: number }> = [];
+    for (let i = 0; i < codeLines.length; i += LINE_CHUNK_SIZE) {
+      chunks.push({ startIdx: i, endIdx: Math.min(i + LINE_CHUNK_SIZE, codeLines.length) });
+    }
+    return chunks;
+  }, [codeLines.length]);
+
+  const deferredFindQuery = useDeferredValue(findQuery);
+  const effectiveFindNeedle = findOpen ? deferredFindQuery.trim().toLowerCase() : "";
+
   // In-file search matches (line numbers, 1-based)
   const findMatchedLines = useMemo(() => {
-    const q = findQuery.trim().toLowerCase();
-    if (!q || codeLines.length === 0) return [];
+    if (!effectiveFindNeedle || codeLines.length === 0) return [];
     const hits: number[] = [];
     for (let i = 0; i < codeLines.length; i += 1) {
-      if (codeLines[i].toLowerCase().includes(q)) {
+      if (codeLines[i].toLowerCase().includes(effectiveFindNeedle)) {
         hits.push(i + 1);
       }
     }
     return hits;
-  }, [codeLines, findQuery]);
+  }, [codeLines, effectiveFindNeedle]);
 
   useEffect(() => {
     setFindMatchIdx(0);
-  }, [findQuery, activeTabId]);
+    if (effectiveFindNeedle && findMatchedLines.length > 0 && isSourceView) {
+      const firstLine = findMatchedLines[0];
+      requestAnimationFrame(() => {
+        const row = lineRefs.current.get(firstLine);
+        row?.scrollIntoView({ block: "center", behavior: "auto" });
+      });
+    }
+  }, [effectiveFindNeedle, activeTabId, findMatchedLines, isSourceView]);
 
-  // Scroll to target line on openCommand or find navigation
+  // Scroll to target line only on explicit line-jump requests (not normal line-click selection)
   useEffect(() => {
-    const targetLine = selectedRange?.start;
-    if (!targetLine || viewMode !== "source") return;
-    requestAnimationFrame(() => {
+    const targetLine = pendingScrollLineRef.current;
+    if (scrollRequestTick === 0 || !targetLine || !isSourceView) return;
+    const raf = requestAnimationFrame(() => {
+      if (pendingScrollLineRef.current === targetLine) {
+        pendingScrollLineRef.current = null;
+      }
       const row = lineRefs.current.get(targetLine);
       row?.scrollIntoView({ block: "center", behavior: "auto" });
     });
-  }, [scrollRequestTick, activeTabId, viewMode, selectedRange?.start]);
+    return () => cancelAnimationFrame(raf);
+  }, [scrollRequestTick, activeTabId, isSourceView]);
 
   const jumpToFindMatch = (nextIdx: number) => {
     if (findMatchedLines.length === 0) return;
@@ -570,68 +1118,153 @@ export function FileViewerPanel({
     return Array.from(map.entries());
   }, [repoMatches]);
 
-  const isEditingActive = Boolean(activeTab && editingTabId === activeTab.id);
-  const isEditDirty = Boolean(
-    isEditingActive && activeTab && editContent !== (activeTab.data.content ?? ""),
-  );
-  const canEditActiveFile = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      !activeTab.data.binary &&
-      !activeTab.data.truncated,
-  );
-
   const handleEnterEditMode = () => {
     if (!activeTab || !canEditActiveFile) return;
-    setEditingTabId(activeTab.id);
-    setEditContent(activeTab.data.content ?? "");
-    setViewMode("source");
+    const tabId = activeTab.id;
+    setEditingTabIds((prev) => ({ ...prev, [tabId]: true }));
+    setDraftsByTabId((prev) =>
+      Object.prototype.hasOwnProperty.call(prev, tabId)
+        ? prev
+        : { ...prev, [tabId]: activeTab.data.content ?? "" },
+    );
+    setViewModesByTabId((prev) => ({ ...prev, [tabId]: "source" }));
     setPrettyJson(false);
-    setSaveError(null);
+    setFindOpen(false);
+    setPendingUnsavedAction(null);
+    setSaveErrorsByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
     requestAnimationFrame(() => editorTextareaRef.current?.focus());
   };
 
-  const handleExitEditMode = () => {
-    setEditingTabId(null);
-    setSaveError(null);
+  const forceExitEditMode = useCallback((tabId: string) => {
+    setEditingTabIds((prev) => {
+      if (!prev[tabId]) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setDraftsByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setSaveErrorsByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setPendingUnsavedAction((prev) => (prev?.tabId === tabId ? null : prev));
+  }, []);
+
+  const handleRequestExitEditMode = () => {
+    if (!activeTab) return;
+    if (isTabDirty(activeTab)) {
+      setPendingUnsavedAction({ kind: "discard", tabId: activeTab.id });
+      return;
+    }
+    forceExitEditMode(activeTab.id);
   };
 
-  const handleSaveFile = useCallback(async () => {
-    if (!api || !activeTab || editingTabId !== activeTab.id || savingFile) return;
-    setSavingFile(true);
-    setSaveError(null);
-    try {
-      const res = await api.writeLocalFile({
-        targetPath: activeTab.resolvedPath,
-        cwd: effectiveCwd,
-        content: editContent,
-      });
-      if (!res.ok) {
-        setSaveError(res.error ?? "保存文件失败");
-        return;
+  const forceCloseTab = useCallback((tabId: string) => {
+    setEditingTabIds((prev) => {
+      if (!prev[tabId]) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setDraftsByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setSaveErrorsByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setViewModesByTabId((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    setPendingUnsavedAction((prev) => (prev?.tabId === tabId ? null : prev));
+
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabIdRef.current === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveTabId(fallback ? fallback.id : null);
       }
-      setTabs((prev) =>
-        prev.map((tab) =>
-          tab.id === activeTab.id
-            ? {
-                ...tab,
-                data: {
-                  ...tab.data,
-                  content: editContent,
-                  sizeBytes: res.sizeBytes ?? tab.data.sizeBytes,
-                  lineCount: res.lineCount ?? tab.data.lineCount,
-                },
-              }
-            : tab,
-        ),
-      );
-      setOpenFeedback("已保存");
-      setTimeout(() => setOpenFeedback(null), 1800);
-      onFileSaved?.();
-    } finally {
-      setSavingFile(false);
+      return next;
+    });
+  }, []);
+
+  const handleRequestCloseTab = (tabId: string) => {
+    const target = tabs.find((t) => t.id === tabId);
+    if (target && isTabDirty(target)) {
+      setActiveTabId(tabId);
+      setPendingUnsavedAction({ kind: "close", tabId });
+      return;
     }
-  }, [api, activeTab, editingTabId, savingFile, effectiveCwd, editContent, onFileSaved]);
+    forceCloseTab(tabId);
+  };
+
+  const handleRequestReloadActive = () => {
+    if (!activeTab) return;
+    if (isTabDirty(activeTab)) {
+      setPendingUnsavedAction({ kind: "reload", tabId: activeTab.id });
+      return;
+    }
+    void openTarget(
+      {
+        path: activeTab.resolvedPath,
+        line: selectedRange?.start ?? activeTab.line,
+        endLine: selectedRange?.end ?? activeTab.endLine,
+      },
+      { keepViewMode: true },
+    );
+  };
+
+  const handleConfirmPendingAction = async (saveFirst: boolean) => {
+    if (!pendingUnsavedAction) return;
+    const { kind, tabId } = pendingUnsavedAction;
+
+    if (saveFirst) {
+      const saved = await handleSaveFile(tabId);
+      if (!saved) return; // keep banner & edit state open so user sees saveError
+    }
+
+    setPendingUnsavedAction(null);
+
+    if (kind === "close") {
+      forceCloseTab(tabId);
+    } else if (kind === "discard") {
+      forceExitEditMode(tabId);
+    } else if (kind === "reload") {
+      const target = tabsRef.current.find((t) => t.id === tabId);
+      forceExitEditMode(tabId);
+      if (target) {
+        void openTarget(
+          {
+            path: target.resolvedPath,
+            line: selectedRange?.start ?? target.line,
+            endLine: selectedRange?.end ?? target.endLine,
+          },
+          { keepViewMode: true, forceReplaceContent: true },
+        );
+      }
+    }
+  };
 
   const handleToggleDir = (dirPath: string) => {
     const nextExpanded = !expandedDirs[dirPath];
@@ -641,65 +1274,96 @@ export function FileViewerPanel({
     }
   };
 
-  const handleCloseTab = (tabId: string) => {
-    if (editingTabId === tabId) {
-      setEditingTabId(null);
-      setSaveError(null);
-    }
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTabId === tabId) {
-        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-        setActiveTabId(fallback ? fallback.id : null);
+  const handleRefreshTree = () => {
+    if (!api || !effectiveCwd) return;
+    const epoch = workspaceEpochRef.current;
+    const dirsToRefresh = new Set<string>([effectiveCwd]);
+    for (const [dir, isExp] of Object.entries(expandedDirsRef.current)) {
+      if (isExp && isPathWithinRoot(dir, effectiveCwd)) {
+        dirsToRefresh.add(dir);
       }
-      return next;
-    });
+    }
+    for (const dir of dirsToRefresh) {
+      void loadDirectoryEntries(dir);
+    }
+    void api
+      .listWorkspaceFiles(effectiveCwd)
+      .then((files) => {
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setWorkspaceFiles(files);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
   };
 
-  const handleLineClick = (lineNo: number, shiftKey: boolean) => {
-    if (shiftKey && selectedRange) {
-      setSelectedRange({
-        start: Math.min(selectedRange.start, lineNo),
-        end: Math.max(selectedRange.start, lineNo),
-      });
-    } else if (selectedRange && selectedRange.start === lineNo && selectedRange.end === lineNo) {
-      setSelectedRange(null);
-    } else {
-      setSelectedRange({ start: lineNo, end: lineNo });
-    }
-  };
+  const handleLineClick = useCallback((lineNo: number, shiftKey: boolean) => {
+    setSelectedRange((prev) => {
+      if (shiftKey && prev) {
+        return {
+          start: Math.min(prev.start, lineNo),
+          end: Math.max(prev.start, lineNo),
+        };
+      }
+      if (prev && prev.start === lineNo && prev.end === lineNo) {
+        return null;
+      }
+      return { start: lineNo, end: lineNo };
+    });
+  }, []);
+
+  const registerLineRef = useCallback((lineNo: number, node: HTMLDivElement | null) => {
+    if (node) lineRefs.current.set(lineNo, node);
+    else lineRefs.current.delete(lineNo);
+  }, []);
 
   const handleCopyPath = async () => {
     if (!activeTab) return;
     const ok = await copyToClipboard(activeTab.resolvedPath);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopiedPath(true);
-      setTimeout(() => setCopiedPath(false), 1500);
+      if (copiedPathTimerRef.current !== null) window.clearTimeout(copiedPathTimerRef.current);
+      copiedPathTimerRef.current = window.setTimeout(() => {
+        copiedPathTimerRef.current = null;
+        if (mountedRef.current) setCopiedPath(false);
+      }, 1500);
     }
   };
 
   const handleCopyCode = async () => {
     if (!displayCodeText) return;
     const ok = await copyToClipboard(displayCodeText);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 1500);
+      if (copiedCodeTimerRef.current !== null) window.clearTimeout(copiedCodeTimerRef.current);
+      copiedCodeTimerRef.current = window.setTimeout(() => {
+        copiedCodeTimerRef.current = null;
+        if (mountedRef.current) setCopiedCode(false);
+      }, 1500);
     }
   };
 
   const handleOpenExternal = async (revealInFinder = false) => {
     if (!api || !activeTab) return;
-    const res = await api.openLocalPath({
-      targetPath: activeTab.resolvedPath,
-      cwd: effectiveCwd,
-      line: selectedRange?.start ?? activeTab.line,
-      endLine: selectedRange?.end ?? activeTab.endLine,
-      revealInFinder,
-    });
-    if (res.ok) {
-      setOpenFeedback(res.openedWith ? `已在 ${res.openedWith} 打开` : "已打开");
-      setTimeout(() => setOpenFeedback(null), 2000);
+    try {
+      const res = await api.openLocalPath({
+        targetPath: activeTab.resolvedPath,
+        cwd: effectiveCwd,
+        line: selectedRange?.start ?? activeTab.line,
+        endLine: selectedRange?.end ?? activeTab.endLine,
+        revealInFinder,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        showTimedFeedback(res.openedWith ? `已在 ${res.openedWith} 打开` : "已打开", 2000);
+      } else {
+        setErrorBanner(res.error ?? "打开文件失败");
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setErrorBanner(formatFileError(error, "打开文件失败"));
+      }
     }
   };
 
@@ -721,13 +1385,14 @@ export function FileViewerPanel({
   const breadcrumbSegments = useMemo(() => {
     if (!activeTab) return [];
     const rel = activeTab.displayPath;
-    if (!effectiveCwd || !activeTab.resolvedPath.startsWith(effectiveCwd)) {
+    if (!effectiveCwd || !isPathWithinRoot(activeTab.resolvedPath, effectiveCwd)) {
       return [{ label: activeTab.displayPath, path: activeTab.resolvedPath, isLast: true }];
     }
+    const normRoot = effectiveCwd.replace(/\/+$/, "");
     const parts = rel.split("/").filter(Boolean);
     return parts.map((part, idx) => ({
       label: part,
-      path: `${effectiveCwd}/${parts.slice(0, idx + 1).join("/")}`,
+      path: `${normRoot}/${parts.slice(0, idx + 1).join("/")}`,
       isLast: idx === parts.length - 1,
     }));
   }, [activeTab, effectiveCwd]);
@@ -809,30 +1474,11 @@ export function FileViewerPanel({
     });
   };
 
-  const canToggleMarkdownPreview = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      !activeTab.data.binary &&
-      isMarkdownFile(activeTab.resolvedPath, activeTab.data.language),
-  );
-  const canToggleSvgPreview = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      activeTab.data.imageDataUrl &&
-      isSvgFile(activeTab.resolvedPath, activeTab.data.mimeType),
-  );
-  const canToggleJsonPretty = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      !activeTab.data.binary &&
-      isJsonFile(activeTab.resolvedPath, activeTab.data.language),
-  );
-  const isRasterImage = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      activeTab.data.binary &&
-      activeTab.data.imageDataUrl,
-  );
+  const pendingActionTab = pendingUnsavedAction
+    ? tabs.find((t) => t.id === pendingUnsavedAction.tabId) ?? null
+    : null;
+  const currentFindLineNo =
+    findMatchedLines.length > 0 ? findMatchedLines[findMatchIdx] ?? null : null;
 
   return (
     <div ref={panelRef} tabIndex={-1} className="flex min-h-0 flex-1 overflow-hidden bg-white outline-none">
@@ -875,12 +1521,7 @@ export function FileViewerPanel({
             {leftMode === "tree" && (
               <button
                 type="button"
-                onClick={() => {
-                  void loadDirectoryEntries(effectiveCwd);
-                  if (api && effectiveCwd) {
-                    void api.listWorkspaceFiles(effectiveCwd).then(setWorkspaceFiles);
-                  }
-                }}
+                onClick={handleRefreshTree}
                 title={`刷新 ${workspaceName} 文件树`}
                 className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
               >
@@ -926,7 +1567,8 @@ export function FileViewerPanel({
                         const dir = relPath.includes("/")
                           ? relPath.slice(0, relPath.lastIndexOf("/"))
                           : "";
-                        const full = effectiveCwd ? `${effectiveCwd}/${relPath}` : relPath;
+                        const normRoot = effectiveCwd.replace(/\/+$/, "");
+                        const full = normRoot ? `${normRoot}/${relPath}` : relPath;
                         const isActive = activeTab?.resolvedPath === full;
                         return (
                           <button
@@ -1084,7 +1726,7 @@ export function FileViewerPanel({
       )}
 
       {/* Right Main Preview Canvas */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-white">
+      <div className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-white">
         {/* Multi-File Tabs + Explorer Toggle Bar */}
         <div className="flex h-9 shrink-0 items-center gap-1 border-b border-zinc-200/70 bg-zinc-50/60 px-2">
           <button
@@ -1107,6 +1749,7 @@ export function FileViewerPanel({
             ) : (
               tabs.map((tab) => {
                 const isActive = tab.id === activeTabId;
+                const dirty = isTabDirty(tab);
                 return (
                   <div
                     key={tab.id}
@@ -1120,29 +1763,29 @@ export function FileViewerPanel({
                     <button
                       type="button"
                       onClick={() => {
-                        if (editingTabId && editingTabId !== tab.id) {
-                          setEditingTabId(null);
-                          setSaveError(null);
-                        }
                         setActiveTabId(tab.id);
                         setErrorBanner(null);
+                        setPendingUnsavedAction(null);
                         setSelectedRange(
                           tab.line ? { start: tab.line, end: tab.endLine ?? tab.line } : null,
                         );
                       }}
-                      title={tab.displayPath}
+                      title={dirty ? `${tab.displayPath}（有未保存改动）` : tab.displayPath}
                       className="flex min-w-0 items-center gap-1.5"
                     >
                       {getFileIcon(tab.name, tab.kind === "directory")}
                       <span className="truncate">{tab.name}</span>
-                      {editingTabId === tab.id && isEditDirty && (
-                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
+                      {dirty && (
+                        <span
+                          title="有未保存改动"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500"
+                        />
                       )}
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleCloseTab(tab.id)}
-                      title="关闭标签"
+                      onClick={() => handleRequestCloseTab(tab.id)}
+                      title={dirty ? "关闭标签（含未保存改动）" : "关闭标签"}
                       className="rounded p-0.5 text-zinc-400 opacity-60 transition hover:bg-zinc-100 hover:text-zinc-900 group-hover:opacity-100"
                     >
                       <X className="h-2.5 w-2.5" />
@@ -1200,21 +1843,21 @@ export function FileViewerPanel({
                   <div className="inline-flex items-center gap-1">
                     <button
                       type="button"
-                      disabled={savingFile || !isEditDirty}
-                      onClick={() => void handleSaveFile()}
+                      disabled={savingActiveFile || !isEditDirty}
+                      onClick={() => void handleSaveFile(activeTab.id)}
                       title="保存文件 (⌘S)"
                       className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-zinc-800 disabled:opacity-45"
                     >
-                      {savingFile ? (
+                      {savingActiveFile ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
                         <Save className="h-3 w-3" />
                       )}
-                      <span>{savingFile ? "保存中" : "保存"}</span>
+                      <span>{savingActiveFile ? "保存中" : "保存"}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={handleExitEditMode}
+                      onClick={handleRequestExitEditMode}
                       className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
                     >
                       {isEditDirty ? "放弃" : "完成"}
@@ -1237,10 +1880,10 @@ export function FileViewerPanel({
                 <div className="inline-flex items-center rounded-lg bg-zinc-100 p-0.5 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setViewMode("preview")}
+                    onClick={() => setActiveViewMode("preview")}
                     className={cn(
                       "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition",
-                      viewMode === "preview"
+                      activeViewMode === "preview"
                         ? "bg-white text-zinc-900 shadow-card"
                         : "text-zinc-500 hover:text-zinc-900",
                     )}
@@ -1250,10 +1893,10 @@ export function FileViewerPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setViewMode("source")}
+                    onClick={() => setActiveViewMode("source")}
                     className={cn(
                       "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium transition",
-                      viewMode === "source"
+                      activeViewMode === "source"
                         ? "bg-white text-zinc-900 shadow-card"
                         : "text-zinc-500 hover:text-zinc-900",
                     )}
@@ -1264,7 +1907,7 @@ export function FileViewerPanel({
                 </div>
               )}
 
-              {canToggleJsonPretty && (
+              {canToggleJsonPretty && !isEditingActive && (
                 <button
                   type="button"
                   onClick={() => setPrettyJson((prev) => !prev)}
@@ -1280,13 +1923,16 @@ export function FileViewerPanel({
                 </button>
               )}
 
-              {activeTab.kind === "file" && !activeTab.data.binary && viewMode === "source" && (
+              {isSourceView && (
                 <>
                   <button
                     type="button"
                     onClick={() => {
-                      setFindOpen((prev) => !prev);
-                      if (!findOpen) requestAnimationFrame(() => findInputRef.current?.focus());
+                      setFindOpen((prev) => {
+                        const next = !prev;
+                        if (next) requestAnimationFrame(() => findInputRef.current?.focus());
+                        return next;
+                      });
                     }}
                     title="文件内搜索 (⌘F)"
                     className={cn(
@@ -1356,16 +2002,7 @@ export function FileViewerPanel({
 
               <button
                 type="button"
-                onClick={() =>
-                  void openTarget(
-                    {
-                      path: activeTab.resolvedPath,
-                      line: selectedRange?.start ?? activeTab.line,
-                      endLine: selectedRange?.end ?? activeTab.endLine,
-                    },
-                    { keepViewMode: true },
-                  )
-                }
+                onClick={handleRequestReloadActive}
                 title="重新读取文件内容"
                 className="rounded-md p-1 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
               >
@@ -1394,8 +2031,58 @@ export function FileViewerPanel({
           </div>
         )}
 
+        {/* Inline Non-Blocking Unsaved Changes Confirmation Banner */}
+        {pendingUnsavedAction && pendingActionTab && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/85 px-3 py-2 text-[11.5px] text-amber-900">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span className="truncate">
+                「{pendingActionTab.name}」有未保存的改动，
+                {pendingUnsavedAction.kind === "close"
+                  ? "关闭标签将丢失这些改动。"
+                  : pendingUnsavedAction.kind === "reload"
+                    ? "重新读取将覆盖当前编辑内容。"
+                    : "确定要放弃未保存的改动吗？"}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {pendingUnsavedAction.kind !== "reload" && (
+                <button
+                  type="button"
+                  disabled={Boolean(savingTabIds[pendingUnsavedAction.tabId])}
+                  onClick={() => void handleConfirmPendingAction(true)}
+                  className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Save className="h-3 w-3" />
+                  <span>
+                    {pendingUnsavedAction.kind === "close" ? "保存并关闭" : "保存并退出"}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleConfirmPendingAction(false)}
+                className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50"
+              >
+                {pendingUnsavedAction.kind === "close"
+                  ? "放弃并关闭"
+                  : pendingUnsavedAction.kind === "reload"
+                    ? "放弃并重载"
+                    : "放弃改动"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingUnsavedAction(null)}
+                className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* In-File Search Bar */}
-        {findOpen && activeTab?.kind === "file" && !activeTab.data.binary && viewMode === "source" && (
+        {findOpen && isSourceView && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/70 px-3 py-1.5 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
@@ -1469,16 +2156,27 @@ export function FileViewerPanel({
               <div className="max-w-sm rounded-xl border border-amber-200/80 bg-amber-50/70 px-4 py-3 text-xs leading-relaxed text-amber-800">
                 {errorBanner}
               </div>
-              {effectiveCwd && (
-                <button
-                  type="button"
-                  onClick={() => void api?.openInFinder(effectiveCwd)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:bg-zinc-50 hover:text-zinc-950"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>在访达中打开当前工作区</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {activeTab && (
+                  <button
+                    type="button"
+                    onClick={() => setErrorBanner(null)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:bg-zinc-50 hover:text-zinc-950"
+                  >
+                    返回当前文件
+                  </button>
+                )}
+                {effectiveCwd && (
+                  <button
+                    type="button"
+                    onClick={() => void api?.openInFinder(effectiveCwd)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:bg-zinc-50 hover:text-zinc-950"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>在访达中打开当前工作区</span>
+                  </button>
+                )}
+              </div>
             </div>
           ) : !activeTab ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
@@ -1538,7 +2236,7 @@ export function FileViewerPanel({
                 </div>
               )}
             </div>
-          ) : isRasterImage || (canToggleSvgPreview && viewMode === "preview") ? (
+          ) : isRasterImage || (canToggleSvgPreview && activeViewMode === "preview") ? (
             <div className="flex min-h-full flex-col">
               <div className="flex items-center justify-between border-b border-zinc-100 bg-zinc-50/60 px-4 py-1.5 text-[11px] text-zinc-500">
                 <span>
@@ -1586,43 +2284,53 @@ export function FileViewerPanel({
             </div>
           ) : isEditingActive ? (
             <div className="flex h-full flex-col">
-              <div className="flex shrink-0 items-center justify-between border-b border-zinc-100 bg-brand-50/40 px-3.5 py-1 text-[11px] text-zinc-600">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-brand-50/40 px-3.5 py-1 text-[11px] text-zinc-600">
                 <div className="flex items-center gap-2">
                   <span className="font-medium text-brand-700">
                     编辑模式{isEditDirty ? " · 有未保存改动" : " · 已同步"}
                   </span>
                   <span className="text-zinc-400">⌘S 保存 · Tab 缩进 2 空格</span>
                 </div>
-                {saveError && <span className="text-rose-600">{saveError}</span>}
+                {activeSaveError && (
+                  <span className="truncate text-rose-600" title={activeSaveError}>
+                    {activeSaveError}
+                  </span>
+                )}
               </div>
               <textarea
                 ref={editorTextareaRef}
-                value={editContent}
+                value={activeDraft}
                 spellCheck={false}
-                onChange={(event) => setEditContent(event.target.value)}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  const tabId = activeTab.id;
+                  setDraftsByTabId((prev) => ({ ...prev, [tabId]: val }));
+                }}
                 onKeyDown={(event) => {
-                  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+                  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
                     event.preventDefault();
-                    void handleSaveFile();
+                    event.stopPropagation();
+                    void handleSaveFile(activeTab.id);
                   } else if (event.key === "Tab") {
                     event.preventDefault();
                     const el = event.currentTarget;
                     const start = el.selectionStart;
                     const end = el.selectionEnd;
-                    const nextVal = `${editContent.slice(0, start)}  ${editContent.slice(end)}`;
-                    setEditContent(nextVal);
+                    const nextVal = `${el.value.slice(0, start)}  ${el.value.slice(end)}`;
+                    const tabId = activeTab.id;
+                    setDraftsByTabId((prev) => ({ ...prev, [tabId]: nextVal }));
                     requestAnimationFrame(() => {
                       el.selectionStart = el.selectionEnd = start + 2;
                     });
                   } else if (event.key === "Escape" && !isEditDirty) {
                     event.preventDefault();
-                    handleExitEditMode();
+                    forceExitEditMode(activeTab.id);
                   }
                 }}
                 className="min-h-0 flex-1 resize-none bg-white p-4 font-mono text-[12.5px] leading-[1.68] text-zinc-900 outline-none"
               />
             </div>
-          ) : canToggleMarkdownPreview && viewMode === "preview" ? (
+          ) : canToggleMarkdownPreview && activeViewMode === "preview" ? (
             <div className="mx-auto max-w-[720px] px-6 py-5">
               <MarkdownBlock
                 content={activeTab.data.content ?? ""}
@@ -1668,59 +2376,45 @@ export function FileViewerPanel({
               </div>
 
               <div className="py-2 font-mono text-[12px] leading-[1.68]">
-                {codeLines.map((lineText, idx) => {
-                  const lineNo = idx + 1;
-                  const isSelected = Boolean(
-                    selectedRange &&
-                      lineNo >= selectedRange.start &&
-                      lineNo <= selectedRange.end,
-                  );
-                  const isCurrentFindLine =
-                    findMatchedLines.length > 0 && findMatchedLines[findMatchIdx] === lineNo;
+                {lineChunks.map((chunk) => (
+                  <div
+                    key={chunk.startIdx}
+                    style={
+                      lineChunks.length > 3
+                        ? {
+                            contentVisibility: "auto",
+                            containIntrinsicSize: `auto ${(chunk.endIdx - chunk.startIdx) * 20}px`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {codeLines.slice(chunk.startIdx, chunk.endIdx).map((lineText, offset) => {
+                      const idx = chunk.startIdx + offset;
+                      const lineNo = idx + 1;
+                      const isSelected = Boolean(
+                        selectedRange &&
+                          lineNo >= selectedRange.start &&
+                          lineNo <= selectedRange.end,
+                      );
+                      const isCurrentFindLine = currentFindLineNo === lineNo;
 
-                  return (
-                    <div
-                      key={lineNo}
-                      ref={(node) => {
-                        if (node) lineRefs.current.set(lineNo, node);
-                        else lineRefs.current.delete(lineNo);
-                      }}
-                      className={cn(
-                        "flex pr-4",
-                        !wordWrap && "min-w-max",
-                        isSelected
-                          ? "border-l-2 border-l-brand-500 bg-brand-50/75"
-                          : isCurrentFindLine
-                            ? "border-l-2 border-l-amber-400 bg-amber-50/70"
-                            : "border-l-2 border-l-transparent hover:bg-zinc-50/80",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={(event) => handleLineClick(lineNo, event.shiftKey)}
-                        title="点击选中此行（按住 Shift 选中多行）"
-                        className={cn(
-                          "w-11 shrink-0 pr-3 text-right text-[11px] tabular-nums select-none transition hover:text-brand-600",
-                          isSelected ? "font-semibold text-brand-600" : "text-zinc-300",
-                        )}
-                      >
-                        {lineNo}
-                      </button>
-                      <span
-                        className={cn(
-                          "flex-1",
-                          wordWrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
-                        )}
-                      >
-                        {renderLineWithSearchHighlight(
-                          lineText,
-                          activeTab.data.language,
-                          findOpen ? findQuery : "",
-                        )}
-                      </span>
-                    </div>
-                  );
-                })}
+                      return (
+                        <CodeLineRow
+                          key={lineNo}
+                          lineNo={lineNo}
+                          lineText={lineText}
+                          tokens={tokenizedLines[idx] ?? null}
+                          searchNeedle={effectiveFindNeedle}
+                          isSelected={isSelected}
+                          isCurrentFindLine={isCurrentFindLine}
+                          wordWrap={wordWrap}
+                          onLineClick={handleLineClick}
+                          registerLineRef={registerLineRef}
+                        />
+                      );
+                    })}
+                  </div>
+                ))}
               </div>
             </div>
           )}

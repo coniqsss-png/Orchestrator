@@ -11,6 +11,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -38,7 +39,10 @@ const FALLBACK_CODEX_MODELS: ModelOption[] = [
 ];
 
 function discoverCodexModels(config: AgentConfig): ModelOption[] {
-  const codexHome = config.envVars.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+  const codexHome =
+    config.envVars.CODEX_HOME?.trim() ||
+    process.env.CODEX_HOME?.trim() ||
+    path.join(os.homedir(), ".codex");
   // Prefer `models_cache.json` (active ChatGPT CLI account login) over legacy desktop caches
   const cacheCandidates = [
     path.join(codexHome, "models_cache.json"),
@@ -113,7 +117,7 @@ function discoverCodexModels(config: AgentConfig): ModelOption[] {
 
 function resolveCodexBinary(config: AgentConfig): string | null {
   if (config.binaryPath.trim()) {
-    const manual = config.binaryPath.trim();
+    const manual = expandHomePath(config.binaryPath);
     if (isExecutableFile(manual)) return manual;
     return findInPath(manual);
   }
@@ -231,7 +235,7 @@ export class CodexAdapter implements AgentAdapter {
       };
     }
 
-    const probe = await probeVersion(binary, ["--version"]);
+    const probe = await probeVersion(binary, ["--version"], config.envVars);
     if (probe.error) {
       return {
         id: this.id,
@@ -287,7 +291,10 @@ export class CodexAdapter implements AgentAdapter {
         ? requestedEffort
         : activeOption?.defaultEffort ?? "medium";
 
-    const codexHome = input.config.envVars.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+    const codexHome =
+      input.config.envVars.CODEX_HOME?.trim() ||
+      process.env.CODEX_HOME?.trim() ||
+      path.join(os.homedir(), ".codex");
     let hasDeepseekMcpBridge = false;
     try {
       const tomlPath = path.join(codexHome, "config.toml");

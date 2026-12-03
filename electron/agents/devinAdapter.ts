@@ -13,8 +13,10 @@ import type {
   ReasoningEffort,
   UsageStats,
 } from "../../shared/types";
+import { stripAnsi } from "../preview/PreviewService";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -122,9 +124,11 @@ export function parseDevinModelsJson(
 } {
   let parsed: { families?: RawDevinFamily[] } | null = null;
   try {
-    const startIdx = stdout.indexOf("{");
-    if (startIdx >= 0) {
-      parsed = JSON.parse(stdout.slice(startIdx)) as { families?: RawDevinFamily[] };
+    const cleaned = stripAnsi(stdout);
+    const startIdx = cleaned.indexOf("{");
+    const endIdx = cleaned.lastIndexOf("}");
+    if (startIdx >= 0 && endIdx > startIdx) {
+      parsed = JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as { families?: RawDevinFamily[] };
     }
   } catch {
     return { models: [], variantMap: {}, defaultUidMap: {} };
@@ -249,6 +253,12 @@ export function resolveDevinModelUid(
     if (effort === "max" && available.length > 0) {
       return familyVariants[available[available.length - 1]];
     }
+    if (effort === "xhigh" && available.length > 0) {
+      return familyVariants.max ?? familyVariants[available[available.length - 1]];
+    }
+    if (effort === "off" && available.length > 0) {
+      return familyVariants[available[0]];
+    }
     const fallbackEff = chooseDefaultEffort(available);
     if (fallbackEff && familyVariants[fallbackEff]) {
       return familyVariants[fallbackEff];
@@ -330,19 +340,27 @@ export function parseDevinExportJson(raw: string): {
     const stepsWithMetrics = turnSteps.filter((s) => Boolean(s?.metrics));
     const hasStepMetrics = stepsWithMetrics.length > 0;
     const lastMetrics = stepsWithMetrics[stepsWithMetrics.length - 1]?.metrics;
+    // Only fall back to session-wide `final_metrics` when `steps` has no user boundary
+    // (if the latest turn ended right after `source: "user"` with 0 agent steps, attributing
+    // `final_metrics` would double-count all earlier resumed turns!).
+    const canFallbackToFinalMetrics = !hasStepMetrics && lastUserIdx < 0;
 
     // Some Devin model backends (e.g. SWE-2.1) omit `cached_tokens` per step while `final_metrics`
     // fills `total_cached_tokens: 0`. Only emit cache telemetry when steps actually report it.
     const hasExplicitStepCache = stepsWithMetrics.some((s) => readCached(s.metrics) !== undefined);
 
-    const lastPrompt = lastMetrics?.prompt_tokens ?? (hasStepMetrics ? undefined : fm?.total_prompt_tokens);
+    const lastPrompt =
+      lastMetrics?.prompt_tokens ?? (canFallbackToFinalMetrics ? fm?.total_prompt_tokens : undefined);
     const lastCompletion =
-      lastMetrics?.completion_tokens ?? (hasStepMetrics ? undefined : fm?.total_completion_tokens);
+      lastMetrics?.completion_tokens ??
+      (canFallbackToFinalMetrics ? fm?.total_completion_tokens : undefined);
     const lastCached = hasStepMetrics
       ? hasExplicitStepCache
         ? (readCached(lastMetrics) ?? 0)
         : undefined
-      : (fm?.total_cached_tokens ?? fm?.total_cache_read_tokens);
+      : canFallbackToFinalMetrics
+        ? (fm?.total_cached_tokens ?? fm?.total_cache_read_tokens)
+        : undefined;
     const lastTotal =
       lastPrompt !== undefined || lastCompletion !== undefined
         ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
@@ -360,7 +378,7 @@ export function parseDevinExportJson(raw: string): {
       if (hasExplicitStepCache) {
         cumCached = stepsWithMetrics.reduce((sum, s) => sum + (readCached(s.metrics) ?? 0), 0);
       }
-    } else if (fm) {
+    } else if (canFallbackToFinalMetrics && fm) {
       cumPrompt = fm.total_prompt_tokens;
       cumCompletion = fm.total_completion_tokens;
       cumCached = fm.total_cached_tokens ?? fm.total_cache_read_tokens;
@@ -405,8 +423,9 @@ export function buildDevinArgs(options: {
   extraArgs?: string;
 }): string[] {
   let effectivePrompt = options.prompt;
-  if (options.attachments && options.attachments.length > 0) {
-    const list = options.attachments.map((att, idx) => `${idx + 1}. ${att.path}`).join("\n");
+  const validAttachments = (options.attachments ?? []).filter((att) => att.path.trim().length > 0);
+  if (validAttachments.length > 0) {
+    const list = validAttachments.map((att, idx) => `${idx + 1}. ${att.path.trim()}`).join("\n");
     effectivePrompt = `${options.prompt}\n\n[用户附带了本地图片文件，请直接查看以下路径：]\n${list}`;
   }
 
@@ -445,9 +464,11 @@ export function buildDevinArgs(options: {
 }
 
 function resolveDevinBinary(config: AgentConfig): string | null {
-  const configured = config.binaryPath.trim();
-  if (configured && isExecutableFile(configured)) {
-    return configured;
+  const configured = expandHomePath(config.binaryPath);
+  if (configured) {
+    if (isExecutableFile(configured)) return configured;
+    const configuredOnPath = findInPath(configured);
+    if (configuredOnPath) return configuredOnPath;
   }
 
   const fromPath = findInPath("devin");
@@ -605,15 +626,19 @@ export class DevinAdapter implements AgentAdapter {
 
     try {
       const result = await spawnStreamingCli(this.id, spec, input);
-      if (fs.existsSync(exportPath)) {
-        const raw = fs.readFileSync(exportPath, "utf8");
-        const exported = parseDevinExportJson(raw);
-        if (exported.sessionId) {
-          input.emit({ type: "session", sessionId: exported.sessionId });
+      try {
+        if (fs.existsSync(exportPath)) {
+          const raw = fs.readFileSync(exportPath, "utf8");
+          const exported = parseDevinExportJson(raw);
+          if (exported.sessionId) {
+            input.emit({ type: "session", sessionId: exported.sessionId });
+          }
+          if (exported.usage) {
+            input.emit({ type: "usage", usage: exported.usage });
+          }
         }
-        if (exported.usage) {
-          input.emit({ type: "usage", usage: exported.usage });
-        }
+      } catch {
+        // Ignore unreadable export file so completed turn output is preserved
       }
       return result;
     } finally {

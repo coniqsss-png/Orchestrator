@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Camera,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 import type {
   ImageAttachment,
+  PreviewLogEntry,
   PreviewWorkspaceState,
   Workspace,
 } from "../../shared/types";
@@ -68,18 +70,126 @@ interface PreviewPanelProps {
   onClose?: () => void;
 }
 
-function normalizeAddressInput(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(?:localhost|127\.0\.0\.1|\[::1\]|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:\/.*)?$/i.test(trimmed)) {
-    return `http://${trimmed}`;
-  }
-  if (/^:\d+/.test(trimmed)) {
-    return `http://localhost${trimmed}`;
-  }
-  return `https://${trimmed}`;
+const MAX_CONSOLE_LOGS = 200;
+const CONSOLE_FLUSH_MS = 80;
+const LOGS_STICK_BOTTOM_PX = 40;
+const EMPTY_SERVER_LOGS: PreviewLogEntry[] = [];
+
+function normalizePathKey(p?: string | null): string {
+  return (p ?? "").replace(/\/+$/, "");
 }
+
+function formatPreviewError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return cleaned || fallback;
+}
+
+function normalizeAndValidateUrl(
+  raw: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "请输入预览地址（如 http://localhost:5173）" };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: "预览地址不能包含空格，请检查后重试" };
+  }
+
+  let candidate: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed.replace(/:\/\/0\.0\.0\.0(?=(?::|\/|$))/i, "://localhost");
+  } else if (/^:\d+(?:\/.*)?$/.test(trimmed)) {
+    candidate = `http://localhost${trimmed}`;
+  } else if (
+    /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:\/.*)?$/i.test(
+      trimmed,
+    )
+  ) {
+    candidate = `http://${trimmed.replace(/^0\.0\.0\.0(?=(?::|\/|$))/i, "localhost")}`;
+  } else if (/^[a-zA-Z0-9.-]+:\d+(?:\/.*)?$/.test(trimmed)) {
+    candidate = `http://${trimmed}`;
+  } else if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed)) {
+    return { ok: false, error: "仅支持 http:// 或 https:// 协议的预览地址" };
+  } else {
+    candidate = `https://${trimmed}`;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, error: "仅支持 http:// 或 https:// 协议的预览地址" };
+    }
+    if (!parsed.hostname) {
+      return { ok: false, error: "无效的预览地址，缺少主机名" };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, error: "无效的预览地址，请检查格式（如 http://localhost:5173）" };
+  }
+}
+
+const ServerLogsList = memo(function ServerLogsList({ logs }: { logs: PreviewLogEntry[] }) {
+  if (logs.length === 0) {
+    return <div className="py-4 text-center text-zinc-400">暂无运行或编译日志</div>;
+  }
+  return (
+    <>
+      {logs.map((entry) => (
+        <div
+          key={entry.id}
+          style={logs.length > 80 ? { contentVisibility: "auto", containIntrinsicSize: "auto 20px" } : undefined}
+          className={cn(
+            "break-all whitespace-pre-wrap",
+            entry.stream === "stderr"
+              ? "text-rose-600"
+              : entry.stream === "system"
+                ? "text-zinc-500"
+                : "text-zinc-700",
+          )}
+        >
+          <span className="mr-2 text-[10px] text-zinc-300 select-none">
+            {entry.source === "build" ? "BUILD" : "DEV"}
+          </span>
+          <span>{entry.text}</span>
+        </div>
+      ))}
+    </>
+  );
+});
+
+const ConsoleLogsList = memo(function ConsoleLogsList({ logs }: { logs: ConsoleEntry[] }) {
+  if (logs.length === 0) {
+    return <div className="py-4 text-center text-zinc-400">暂无页面 Console 输出</div>;
+  }
+  return (
+    <>
+      {logs.map((entry) => (
+        <div
+          key={entry.id}
+          style={logs.length > 80 ? { contentVisibility: "auto", containIntrinsicSize: "auto 24px" } : undefined}
+          className={cn(
+            "flex items-start gap-2 border-b border-zinc-100 py-1",
+            entry.level === "error"
+              ? "bg-rose-50/70 px-1.5 text-rose-700"
+              : entry.level === "warn"
+                ? "text-amber-700"
+                : "text-zinc-600",
+          )}
+        >
+          <span className="shrink-0 text-[10px] text-zinc-400">{entry.timestamp}</span>
+          <span className="shrink-0 rounded bg-zinc-100 px-1 text-[9.5px] font-semibold uppercase text-zinc-600">
+            {entry.level}
+          </span>
+          <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">{entry.message}</span>
+          {entry.source && (
+            <span className="shrink-0 text-[10px] text-zinc-400">{entry.source}</span>
+          )}
+        </div>
+      ))}
+    </>
+  );
+});
 
 export function PreviewPanel({
   workspace,
@@ -96,7 +206,10 @@ export function PreviewPanel({
   const [resizing, setResizing] = useState(false);
   const [viewport, setViewport] = useState<ViewportMode>("desktop");
 
-  const [activeUrl, setActiveUrl] = useState("");
+  // webviewSrc is the mount src for <webview>; currentUrl tracks live navigated URL
+  const [webviewSrc, setWebviewSrc] = useState("");
+  const [webviewMountNonce, setWebviewMountNonce] = useState(0);
+  const [currentUrl, setCurrentUrl] = useState("");
   const [addressInput, setAddressInput] = useState("");
   const [pageTitle, setPageTitle] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -104,6 +217,7 @@ export function PreviewPanel({
   const [canGoForward, setCanGoForward] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [webviewReady, setWebviewReady] = useState(false);
+  const [webviewEl, setWebviewEl] = useState<ElectronWebviewElement | null>(null);
 
   const [selectedTargetId, setSelectedTargetId] = useState<string>("");
   const [customCommand, setCustomCommand] = useState("");
@@ -113,12 +227,28 @@ export function PreviewPanel({
   const [showLogs, setShowLogs] = useState(false);
   const [logTab, setLogTab] = useState<"server" | "console">("server");
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
+  const [logsScrolledUp, setLogsScrolledUp] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [captureFlash, setCaptureFlash] = useState(false);
 
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
-  const logsEndRef = useRef<HTMLDivElement>(null);
+  const webviewReadyRef = useRef(false);
+  const webviewSrcRef = useRef("");
+  const currentUrlRef = useRef("");
+  const logsViewportRef = useRef<HTMLDivElement>(null);
+  const logsStickBottomRef = useRef(true);
+  const logsScrollRafRef = useRef<number | null>(null);
   const lastAutoLoadedUrlRef = useRef<string | null>(null);
+  const syncedTargetKeyRef = useRef<string>("");
+  const pendingConsoleLogsRef = useRef<ConsoleEntry[]>([]);
+  const consoleFlushTimerRef = useRef<number | null>(null);
+  const captureFlashTimerRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+
+  webviewReadyRef.current = webviewReady;
+  webviewSrcRef.current = webviewSrc;
+  currentUrlRef.current = currentUrl;
 
   const api = window.orchestrator;
 
@@ -132,45 +262,168 @@ export function PreviewPanel({
     [targets, selectedTargetId, previewState?.activeTargetId],
   );
 
-  // Sync target defaults when switching workspace or when detection arrives
+  const handleWebviewRef = useCallback((node: HTMLElement | null) => {
+    const el = node as ElectronWebviewElement | null;
+    webviewRef.current = el;
+    setWebviewEl(el);
+  }, []);
+
+  // Cleanup pending timers, rAFs, and drag listeners on unmount
   useEffect(() => {
-    setActiveUrl("");
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      if (consoleFlushTimerRef.current !== null) {
+        window.clearTimeout(consoleFlushTimerRef.current);
+        consoleFlushTimerRef.current = null;
+      }
+      if (captureFlashTimerRef.current !== null) {
+        window.clearTimeout(captureFlashTimerRef.current);
+        captureFlashTimerRef.current = null;
+      }
+      if (logsScrollRafRef.current !== null) {
+        cancelAnimationFrame(logsScrollRafRef.current);
+        logsScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Clamp standalone panelWidth when window shrinks
+  useEffect(() => {
+    if (embedded) return;
+    const clampWidth = () => {
+      const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
+      setPanelWidth((prev) => Math.max(360, Math.min(maxWidth, prev)));
+    };
+    window.addEventListener("resize", clampWidth);
+    return () => window.removeEventListener("resize", clampWidth);
+  }, [embedded]);
+
+  const navigateToValidatedUrl = useCallback((url: string) => {
+    setLoadError(null);
+    setAddressInput(url);
+    setCurrentUrl(url);
+    currentUrlRef.current = url;
+
+    const el = webviewRef.current;
+    if (!webviewSrcRef.current) {
+      setWebviewSrc(url);
+      webviewSrcRef.current = url;
+      return;
+    }
+
+    if (el && webviewReadyRef.current) {
+      let liveUrl = "";
+      try {
+        liveUrl = el.getURL();
+      } catch {
+        liveUrl = "";
+      }
+      if (liveUrl === url) {
+        try {
+          el.reload();
+          return;
+        } catch {
+          // Fall through to clean remount
+        }
+      } else {
+        try {
+          void Promise.resolve(el.loadURL(url)).catch((error) => {
+            const msg = error instanceof Error ? error.message : String(error ?? "");
+            // Ignore ERR_ABORTED (-3) from superseded navigations
+            if (/ERR_ABORTED|\(-3\)/i.test(msg)) return;
+            if (mountedRef.current) {
+              setLoadError(formatPreviewError(error, "加载页面失败"));
+            }
+          });
+          return;
+        } catch {
+          // Fall through to clean remount
+        }
+      }
+    }
+
+    // Webview failed before dom-ready or detached: remount cleanly at the requested URL
+    setWebviewReady(false);
+    setWebviewSrc(url);
+    webviewSrcRef.current = url;
+    setWebviewMountNonce((n) => n + 1);
+  }, []);
+
+  // Reset browser & target state cleanly when switching workspace
+  useEffect(() => {
+    if (consoleFlushTimerRef.current !== null) {
+      window.clearTimeout(consoleFlushTimerRef.current);
+      consoleFlushTimerRef.current = null;
+    }
+    pendingConsoleLogsRef.current = [];
+
+    setWebviewSrc("");
+    webviewSrcRef.current = "";
+    setCurrentUrl("");
+    currentUrlRef.current = "";
     setAddressInput("");
     setPageTitle("");
+    setIsLoading(false);
+    setCanGoBack(false);
+    setCanGoForward(false);
+    setWebviewReady(false);
+    webviewReadyRef.current = false;
     setLoadError(null);
     setConsoleLogs([]);
     lastAutoLoadedUrlRef.current = null;
+    syncedTargetKeyRef.current = "";
     setSelectedTargetId("");
     setCustomCommand("");
     setCustomCwd("");
+    logsStickBottomRef.current = true;
+    setLogsScrolledUp(false);
   }, [workspace.path]);
 
+  // Sync default command/cwd ONLY when workspace or active target changes (so users can freely clear inputs)
   useEffect(() => {
     if (!previewState) return;
+    if (
+      previewState.workspacePath &&
+      normalizePathKey(previewState.workspacePath) !== normalizePathKey(workspace.path)
+    ) {
+      return;
+    }
     if (!selectedTargetId && previewState.activeTargetId) {
       setSelectedTargetId(previewState.activeTargetId);
     }
-    if (!customCommand && activeTarget?.devCommand) {
+    const targetKey = `${workspace.path}::${activeTarget?.id ?? ""}`;
+    if (activeTarget && syncedTargetKeyRef.current !== targetKey) {
+      syncedTargetKeyRef.current = targetKey;
       setCustomCommand(
         activeTarget.devCommand === "__builtin_static__" ? "" : activeTarget.devCommand,
       );
-    }
-    if (!customCwd && activeTarget?.cwd) {
       setCustomCwd(activeTarget.cwd);
     }
-  }, [previewState, activeTarget, selectedTargetId, customCommand, customCwd]);
+  }, [workspace.path, previewState, activeTarget, selectedTargetId]);
 
   // Auto-load detected dev server URL when it starts up
   useEffect(() => {
+    if (
+      previewState?.workspacePath &&
+      normalizePathKey(previewState.workspacePath) !== normalizePathKey(workspace.path)
+    ) {
+      return;
+    }
     const detected = previewState?.detectedUrl;
     if (!detected) return;
     if (lastAutoLoadedUrlRef.current !== detected) {
       lastAutoLoadedUrlRef.current = detected;
-      setActiveUrl(detected);
-      setAddressInput(detected);
-      setLoadError(null);
+      const validated = normalizeAndValidateUrl(detected);
+      if (validated.ok) {
+        navigateToValidatedUrl(validated.url);
+      } else {
+        setLoadError(validated.error);
+      }
     }
-  }, [previewState?.detectedUrl]);
+  }, [workspace.path, previewState?.workspacePath, previewState?.detectedUrl, navigateToValidatedUrl]);
 
   // Open logs drawer automatically if dev server or build hits an error
   useEffect(() => {
@@ -184,7 +437,7 @@ export function PreviewPanel({
   useEffect(() => {
     if (
       refreshSignal > 0 &&
-      activeUrl &&
+      webviewSrc &&
       previewState?.devCommand === "__builtin_static__" &&
       webviewRef.current &&
       webviewReady
@@ -192,70 +445,145 @@ export function PreviewPanel({
       try {
         webviewRef.current.reload();
       } catch {
-        // ignore if webview not mounted
+        // ignore if webview not ready
       }
     }
-  }, [refreshSignal, activeUrl, previewState?.devCommand, webviewReady]);
+  }, [refreshSignal, webviewSrc, previewState?.devCommand, webviewReady]);
 
-  // Scroll logs to bottom when drawer is open
+  // Scroll logs to bottom only if user hasn't manually scrolled up
+  const serverLogs = previewState?.logs ?? EMPTY_SERVER_LOGS;
   useEffect(() => {
-    if (showLogs) {
-      logsEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    if (!showLogs || !logsStickBottomRef.current) return;
+    if (logsScrollRafRef.current !== null) {
+      cancelAnimationFrame(logsScrollRafRef.current);
     }
-  }, [showLogs, logTab, previewState?.logs.length, consoleLogs.length]);
+    logsScrollRafRef.current = requestAnimationFrame(() => {
+      logsScrollRafRef.current = null;
+      const el = logsViewportRef.current;
+      if (el && logsStickBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, [showLogs, logTab, serverLogs, consoleLogs]);
 
-  // Attach native Electron <webview> listeners
+  const handleLogsScroll = useCallback(() => {
+    const el = logsViewportRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance <= LOGS_STICK_BOTTOM_PX;
+    logsStickBottomRef.current = nearBottom;
+    setLogsScrolledUp(!nearBottom && el.scrollHeight > el.clientHeight + LOGS_STICK_BOTTOM_PX);
+  }, []);
+
+  const scrollLogsToBottom = useCallback(() => {
+    const el = logsViewportRef.current;
+    if (!el) return;
+    logsStickBottomRef.current = true;
+    setLogsScrolledUp(false);
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
+  // Attach native Electron <webview> listeners once per mounted element & clean up thoroughly
   useEffect(() => {
-    const el = webviewRef.current;
-    if (!el || !activeUrl) {
+    const el = webviewEl;
+    if (!el) {
       setWebviewReady(false);
+      webviewReadyRef.current = false;
       return;
     }
 
+    let disposed = false;
+
     const syncNav = () => {
+      if (disposed) return;
       try {
         setCanGoBack(el.canGoBack());
         setCanGoForward(el.canGoForward());
-        const currentUrl = el.getURL();
-        if (currentUrl) setAddressInput(currentUrl);
+        const liveUrl = el.getURL();
+        if (liveUrl) {
+          setCurrentUrl(liveUrl);
+          currentUrlRef.current = liveUrl;
+          setAddressInput(liveUrl);
+        }
       } catch {
-        // guest not ready yet
+        // guest not attached yet
       }
     };
 
+    const flushConsoleLogs = () => {
+      consoleFlushTimerRef.current = null;
+      if (disposed || pendingConsoleLogsRef.current.length === 0) return;
+      const batch = pendingConsoleLogsRef.current;
+      pendingConsoleLogsRef.current = [];
+      setConsoleLogs((prev) => {
+        const merged = prev.concat(batch);
+        return merged.length > MAX_CONSOLE_LOGS ? merged.slice(-MAX_CONSOLE_LOGS) : merged;
+      });
+    };
+
     const onDomReady = () => {
+      if (disposed) return;
+      webviewReadyRef.current = true;
       setWebviewReady(true);
       syncNav();
     };
     const onStartLoading = () => {
+      if (disposed) return;
       setIsLoading(true);
       setLoadError(null);
     };
     const onStopLoading = () => {
+      if (disposed) return;
       setIsLoading(false);
       syncNav();
     };
     const onNavigate = (event: Event) => {
+      if (disposed) return;
       const url = (event as Event & { url?: string }).url;
-      if (url) setAddressInput(url);
+      if (url) {
+        setCurrentUrl(url);
+        currentUrlRef.current = url;
+        setAddressInput(url);
+      }
       syncNav();
     };
     const onTitleUpdated = (event: Event) => {
+      if (disposed) return;
       const title = (event as Event & { title?: string }).title;
       if (title) setPageTitle(title);
     };
     const onFailLoad = (event: Event) => {
+      if (disposed) return;
       const e = event as Event & {
         errorCode?: number;
         errorDescription?: string;
         isMainFrame?: boolean;
       };
-      // -3 is ERR_ABORTED (normal on redirect / reload)
+      // -3 is ERR_ABORTED (normal on redirect / reload / superseded navigation)
       if (e.errorCode === -3 || e.isMainFrame === false) return;
       setIsLoading(false);
       setLoadError(e.errorDescription || `加载失败 (code ${e.errorCode ?? "unknown"})`);
     };
+    const onGuestCrash = (event: Event) => {
+      if (disposed) return;
+      const e = event as Event & { details?: { reason?: string } };
+      webviewReadyRef.current = false;
+      setWebviewReady(false);
+      setIsLoading(false);
+      setLoadError(
+        e.details?.reason
+          ? `预览页面渲染进程异常退出（${e.details.reason}），请点击重试恢复`
+          : "预览页面渲染进程已退出，请点击重试恢复",
+      );
+    };
+    const onDestroyed = () => {
+      if (disposed) return;
+      webviewReadyRef.current = false;
+      setWebviewReady(false);
+      setIsLoading(false);
+    };
     const onConsoleMessage = (event: Event) => {
+      if (disposed) return;
       const e = event as Event & {
         level?: number;
         message?: string;
@@ -266,20 +594,23 @@ export function PreviewPanel({
       if (!message) return;
       const level: ConsoleEntry["level"] =
         e.level && e.level >= 3 ? "error" : e.level === 2 ? "warn" : "log";
-      setConsoleLogs((prev) => [
-        ...prev.slice(-199),
-        {
-          id: `con_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          level,
-          message,
-          source: e.sourceId ? `${e.sourceId.split("/").pop()}:${e.line ?? 0}` : undefined,
-          timestamp: new Date().toLocaleTimeString("zh-CN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-          }),
-        },
-      ]);
+      pendingConsoleLogsRef.current.push({
+        id: `con_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        level,
+        message,
+        source: e.sourceId ? `${e.sourceId.split("/").pop()}:${e.line ?? 0}` : undefined,
+        timestamp: new Date().toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+      });
+      if (pendingConsoleLogsRef.current.length > MAX_CONSOLE_LOGS) {
+        pendingConsoleLogsRef.current = pendingConsoleLogsRef.current.slice(-MAX_CONSOLE_LOGS);
+      }
+      if (consoleFlushTimerRef.current === null) {
+        consoleFlushTimerRef.current = window.setTimeout(flushConsoleLogs, CONSOLE_FLUSH_MS);
+      }
     };
 
     el.addEventListener("dom-ready", onDomReady);
@@ -290,8 +621,12 @@ export function PreviewPanel({
     el.addEventListener("page-title-updated", onTitleUpdated);
     el.addEventListener("did-fail-load", onFailLoad);
     el.addEventListener("console-message", onConsoleMessage);
+    el.addEventListener("render-process-gone", onGuestCrash);
+    el.addEventListener("crashed", onGuestCrash);
+    el.addEventListener("destroyed", onDestroyed);
 
     return () => {
+      disposed = true;
       el.removeEventListener("dom-ready", onDomReady);
       el.removeEventListener("did-start-loading", onStartLoading);
       el.removeEventListener("did-stop-loading", onStopLoading);
@@ -300,98 +635,166 @@ export function PreviewPanel({
       el.removeEventListener("page-title-updated", onTitleUpdated);
       el.removeEventListener("did-fail-load", onFailLoad);
       el.removeEventListener("console-message", onConsoleMessage);
+      el.removeEventListener("render-process-gone", onGuestCrash);
+      el.removeEventListener("crashed", onGuestCrash);
+      el.removeEventListener("destroyed", onDestroyed);
+      if (consoleFlushTimerRef.current !== null) {
+        window.clearTimeout(consoleFlushTimerRef.current);
+        consoleFlushTimerRef.current = null;
+      }
+      pendingConsoleLogsRef.current = [];
     };
-  }, [activeUrl]);
+  }, [webviewEl]);
 
-  // Smooth drag-resize splitter on left edge
-  const handleStartResize = useCallback((event: React.MouseEvent) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = panelWidth;
-    setResizing(true);
+  // Smooth drag-resize splitter on left edge (with unmount cleanup)
+  const handleStartResize = useCallback(
+    (event: React.MouseEvent) => {
+      event.preventDefault();
+      resizeCleanupRef.current?.();
+      const startX = event.clientX;
+      const startWidth = panelWidth;
+      setResizing(true);
+      const prevUserSelect = document.body.style.userSelect;
+      const prevCursor = document.body.style.cursor;
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
 
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      const delta = startX - moveEvent.clientX;
-      const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
-      const next = Math.max(380, Math.min(maxWidth, startWidth + delta));
-      setPanelWidth(next);
-    };
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const delta = startX - moveEvent.clientX;
+        const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
+        const next = Math.max(360, Math.min(maxWidth, startWidth + delta));
+        setPanelWidth(next);
+      };
 
-    const onMouseUp = () => {
-      setResizing(false);
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-    };
+      const cleanup = () => {
+        setResizing(false);
+        document.body.style.userSelect = prevUserSelect;
+        document.body.style.cursor = prevCursor;
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
+      };
 
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-  }, [panelWidth]);
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [panelWidth],
+  );
 
   const navigateTo = (raw: string) => {
-    const normalized = normalizeAddressInput(raw);
-    if (!normalized) return;
-    setLoadError(null);
-    setAddressInput(normalized);
-    if (activeUrl && webviewRef.current && webviewReady) {
-      if (normalized === activeUrl) {
-        webviewRef.current.reload();
-      } else {
-        setActiveUrl(normalized);
-        void webviewRef.current.loadURL(normalized);
-      }
-    } else {
-      setActiveUrl(normalized);
+    const validated = normalizeAndValidateUrl(raw);
+    if (!validated.ok) {
+      setLoadError(validated.error);
+      return;
     }
+    navigateToValidatedUrl(validated.url);
+  };
+
+  const handleRetryLoad = () => {
+    const target = currentUrlRef.current || webviewSrcRef.current;
+    setLoadError(null);
+    if (!target) return;
+    if (webviewRef.current && webviewReadyRef.current) {
+      try {
+        webviewRef.current.reload();
+        return;
+      } catch {
+        // Fall back to clean remount
+      }
+    }
+    setWebviewReady(false);
+    setWebviewSrc(target);
+    webviewSrcRef.current = target;
+    setWebviewMountNonce((n) => n + 1);
   };
 
   const handleStartServer = async () => {
     if (!api) return;
+    setLoadError(null);
     setShowLogs(true);
     setLogTab("server");
-    const chosenCommand =
-      customCommand.trim() || activeTarget?.devCommand || "";
+    const chosenCommand = customCommand.trim() || activeTarget?.devCommand || "";
     const chosenCwd = customCwd.trim() || activeTarget?.cwd || workspace.path;
-    const next = await api.startPreviewServer({
-      workspacePath: workspace.path,
-      targetId: activeTarget?.id,
-      cwd: chosenCwd,
-      command: chosenCommand,
-    });
-    onUpdateState(next);
+    try {
+      const next = await api.startPreviewServer({
+        workspacePath: workspace.path,
+        targetId: activeTarget?.id,
+        cwd: chosenCwd,
+        command: chosenCommand,
+      });
+      onUpdateState(next);
+    } catch (error) {
+      if (mountedRef.current) {
+        setLoadError(formatPreviewError(error, "启动预览服务失败"));
+      }
+    }
   };
 
   const handleStopServer = async () => {
     if (!api) return;
-    const next = await api.stopPreviewServer(workspace.path);
-    onUpdateState(next);
+    try {
+      const next = await api.stopPreviewServer(workspace.path);
+      onUpdateState(next);
+    } catch (error) {
+      if (mountedRef.current) {
+        setLoadError(formatPreviewError(error, "停止预览服务失败"));
+      }
+    }
   };
 
   const handleRunBuild = async () => {
     if (!api) return;
+    setLoadError(null);
     setShowLogs(true);
     setLogTab("server");
-    const next = await api.runPreviewBuild({
-      workspacePath: workspace.path,
-      targetId: activeTarget?.id,
-      cwd: activeTarget?.cwd || workspace.path,
-      command: activeTarget?.buildCommand,
-    });
-    onUpdateState(next);
+    try {
+      const next = await api.runPreviewBuild({
+        workspacePath: workspace.path,
+        targetId: activeTarget?.id,
+        cwd: activeTarget?.cwd || workspace.path,
+        command: activeTarget?.buildCommand,
+      });
+      onUpdateState(next);
+    } catch (error) {
+      if (mountedRef.current) {
+        setLoadError(formatPreviewError(error, "执行编译检查失败"));
+      }
+    }
   };
 
   const handleCaptureToComposer = async () => {
-    if (!api || !webviewRef.current || !activeUrl || capturing) return;
+    if (!api || !webviewRef.current || !webviewSrc || !webviewReady || capturing) return;
     setCapturing(true);
+    setLoadError(null);
     try {
       const webContentsId = webviewRef.current.getWebContentsId();
+      if (!Number.isFinite(webContentsId) || webContentsId <= 0) {
+        throw new Error("预览页面尚未就绪，请稍后再试");
+      }
       const attachment = await api.captureWebviewScreenshot(webContentsId);
+      if (!mountedRef.current) return;
       onAttachScreenshot(attachment);
       setCaptureFlash(true);
-      setTimeout(() => setCaptureFlash(false), 1600);
+      if (captureFlashTimerRef.current !== null) {
+        window.clearTimeout(captureFlashTimerRef.current);
+      }
+      captureFlashTimerRef.current = window.setTimeout(() => {
+        captureFlashTimerRef.current = null;
+        if (mountedRef.current) setCaptureFlash(false);
+      }, 1600);
     } catch (error) {
-      setLoadError(error instanceof Error ? error.message : "截图失败");
+      if (mountedRef.current) {
+        setLoadError(formatPreviewError(error, "截取预览画面失败，请确认页面已加载完成"));
+      }
     } finally {
-      setCapturing(false);
+      if (mountedRef.current) {
+        setCapturing(false);
+      }
     }
   };
 
@@ -402,7 +805,7 @@ export function PreviewPanel({
       if (el.isDevToolsOpened()) el.closeDevTools();
       else el.openDevTools();
     } catch {
-      // ignore
+      // ignore if guest detached
     }
   };
 
@@ -412,7 +815,7 @@ export function PreviewPanel({
       .slice(-8)
       .map((item) => `- ${item.message}${item.source ? ` (${item.source})` : ""}`);
 
-    const recentServerErrors = (previewState?.logs ?? [])
+    const recentServerErrors = serverLogs
       .filter((item) => item.stream === "stderr" || item.source === "build")
       .slice(-24)
       .map((item) => item.text);
@@ -432,13 +835,17 @@ export function PreviewPanel({
   const devRunning =
     previewState?.devStatus === "running" || previewState?.devStatus === "starting";
   const isBuilding = previewState?.buildStatus === "building";
-  const consoleErrorCount = consoleLogs.filter((item) => item.level === "error").length;
+  const consoleErrorCount = useMemo(
+    () => consoleLogs.reduce((acc, item) => (item.level === "error" ? acc + 1 : acc), 0),
+    [consoleLogs],
+  );
   const hasFixableErrors =
     consoleErrorCount > 0 ||
     previewState?.buildStatus === "error" ||
     previewState?.devStatus === "error";
 
   const effectiveResizing = resizing || externalResizing;
+  const openExternalTarget = currentUrl || webviewSrc;
 
   const content = (
     <>
@@ -447,8 +854,14 @@ export function PreviewPanel({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            disabled={!canGoBack || !activeUrl}
-            onClick={() => webviewRef.current?.goBack()}
+            disabled={!canGoBack || !webviewSrc || !webviewReady}
+            onClick={() => {
+              try {
+                webviewRef.current?.goBack();
+              } catch {
+                // ignore if guest not ready
+              }
+            }}
             title="后退"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
@@ -456,8 +869,14 @@ export function PreviewPanel({
           </button>
           <button
             type="button"
-            disabled={!canGoForward || !activeUrl}
-            onClick={() => webviewRef.current?.goForward()}
+            disabled={!canGoForward || !webviewSrc || !webviewReady}
+            onClick={() => {
+              try {
+                webviewRef.current?.goForward();
+              } catch {
+                // ignore if guest not ready
+              }
+            }}
             title="前进"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
@@ -465,11 +884,18 @@ export function PreviewPanel({
           </button>
           <button
             type="button"
-            disabled={!activeUrl}
+            disabled={!webviewSrc}
             onClick={() => {
               if (!webviewRef.current) return;
-              if (isLoading) webviewRef.current.stop();
-              else webviewRef.current.reload();
+              if (isLoading) {
+                try {
+                  webviewRef.current.stop();
+                } catch {
+                  // ignore
+                }
+              } else {
+                handleRetryLoad();
+              }
             }}
             title={isLoading ? "停止加载" : "刷新页面"}
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
@@ -534,7 +960,7 @@ export function PreviewPanel({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            disabled={!activeUrl || !webviewReady || capturing}
+            disabled={!webviewSrc || !webviewReady || capturing}
             onClick={() => void handleCaptureToComposer()}
             title="截取当前预览画面并添加到对话框图片"
             className={cn(
@@ -544,7 +970,9 @@ export function PreviewPanel({
                 : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900",
             )}
           >
-            {captureFlash ? (
+            {capturing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : captureFlash ? (
               <Check className="h-3.5 w-3.5" />
             ) : (
               <Camera className="h-3.5 w-3.5" />
@@ -554,7 +982,7 @@ export function PreviewPanel({
 
           <button
             type="button"
-            disabled={!activeUrl || !webviewReady}
+            disabled={!webviewSrc || !webviewReady}
             onClick={handleToggleDevTools}
             title="打开/关闭页面 DevTools"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
@@ -564,8 +992,15 @@ export function PreviewPanel({
 
           <button
             type="button"
-            disabled={!activeUrl}
-            onClick={() => activeUrl && void api?.openExternalUrl(activeUrl)}
+            disabled={!openExternalTarget}
+            onClick={() => {
+              if (!openExternalTarget) return;
+              void api?.openExternalUrl(openExternalTarget).catch((error) => {
+                if (mountedRef.current) {
+                  setLoadError(formatPreviewError(error, "在外部浏览器打开失败"));
+                }
+              });
+            }}
             title="在系统默认浏览器中打开"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-30 disabled:hover:bg-transparent"
           >
@@ -596,6 +1031,7 @@ export function PreviewPanel({
                 setSelectedTargetId(nextId);
                 const found = targets.find((t) => t.id === nextId);
                 if (found) {
+                  syncedTargetKeyRef.current = `${workspace.path}::${found.id}`;
                   setCustomCommand(found.devCommand === "__builtin_static__" ? "" : found.devCommand);
                   setCustomCwd(found.cwd);
                 }
@@ -782,7 +1218,7 @@ export function PreviewPanel({
         {/* Transparent overlay while dragging splitter so <webview> does not eat mouse events */}
         {effectiveResizing && <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" />}
 
-        {activeUrl ? (
+        {webviewSrc ? (
           <div
             className={cn(
               "relative flex min-h-0 flex-1 justify-center overflow-auto",
@@ -799,44 +1235,23 @@ export function PreviewPanel({
               }
               className={cn(
                 "relative flex h-full max-w-full flex-col overflow-hidden bg-white",
-                viewport !== "desktop" &&
-                  "rounded-2xl shadow-pop",
+                viewport !== "desktop" && "rounded-2xl shadow-pop",
               )}
             >
               {viewport !== "desktop" && (
                 <div className="flex shrink-0 items-center justify-between border-b border-zinc-100 bg-zinc-50 px-3 py-1 font-mono text-[10.5px] text-zinc-500">
-                  <span className="truncate">{pageTitle || activeUrl}</span>
+                  <span className="truncate">{pageTitle || openExternalTarget}</span>
                   <span className="shrink-0">{viewport === "mobile" ? "390px" : "768px"}</span>
                 </div>
               )}
 
               <webview
-                ref={(node) => {
-                  webviewRef.current = node as ElectronWebviewElement | null;
-                }}
-                src={activeUrl}
+                key={`${workspace.path}::${webviewMountNonce}`}
+                ref={handleWebviewRef}
+                src={webviewSrc}
                 partition="persist:orchestrator-preview"
                 className="h-full w-full flex-1 bg-white"
               />
-
-              {loadError && (
-                <div className="absolute inset-x-4 bottom-4 z-20 flex animate-pop-in items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white/95 px-3.5 py-2.5 text-xs shadow-pop backdrop-blur-md">
-                  <div className="flex min-w-0 items-center gap-2 text-zinc-700">
-                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
-                    <span className="truncate">{loadError}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoadError(null);
-                      webviewRef.current?.reload();
-                    }}
-                    className="shrink-0 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
-                  >
-                    重试
-                  </button>
-                </div>
-              )}
             </div>
           </div>
         ) : (
@@ -927,6 +1342,37 @@ export function PreviewPanel({
             </div>
           </div>
         )}
+
+        {/* Floating Error & Recovery Banner (visible in both empty & active webview states) */}
+        {loadError && (
+          <div className="absolute inset-x-4 bottom-4 z-20 flex animate-pop-in items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white/95 px-3.5 py-2.5 text-xs shadow-pop backdrop-blur-md">
+            <div className="flex min-w-0 items-center gap-2 text-zinc-700">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+              <span className="truncate" title={loadError}>
+                {loadError}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {webviewSrc && (
+                <button
+                  type="button"
+                  onClick={handleRetryLoad}
+                  className="rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
+                >
+                  重试
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setLoadError(null)}
+                title="关闭错误提示"
+                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Collapsible Server / Build / Console Drawer */}
@@ -936,7 +1382,11 @@ export function PreviewPanel({
             <div className="flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
               <button
                 type="button"
-                onClick={() => setLogTab("server")}
+                onClick={() => {
+                  setLogTab("server");
+                  logsStickBottomRef.current = true;
+                  setLogsScrolledUp(false);
+                }}
                 className={cn(
                   "rounded-md px-2 py-0.5 text-[11.5px] font-medium transition",
                   logTab === "server"
@@ -944,11 +1394,15 @@ export function PreviewPanel({
                     : "text-zinc-500 hover:text-zinc-900",
                 )}
               >
-                服务与编译 ({previewState?.logs.length ?? 0})
+                服务与编译 ({serverLogs.length})
               </button>
               <button
                 type="button"
-                onClick={() => setLogTab("console")}
+                onClick={() => {
+                  setLogTab("console");
+                  logsStickBottomRef.current = true;
+                  setLogsScrolledUp(false);
+                }}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition",
                   logTab === "console"
@@ -977,9 +1431,19 @@ export function PreviewPanel({
               <button
                 type="button"
                 onClick={() => {
+                  logsStickBottomRef.current = true;
+                  setLogsScrolledUp(false);
                   if (logTab === "server") {
-                    void api?.clearPreviewLogs(workspace.path).then(onUpdateState);
+                    void api
+                      ?.clearPreviewLogs(workspace.path)
+                      .then(onUpdateState)
+                      .catch((error) => {
+                        if (mountedRef.current) {
+                          setLoadError(formatPreviewError(error, "清空服务日志失败"));
+                        }
+                      });
                   } else {
+                    pendingConsoleLogsRef.current = [];
                     setConsoleLogs([]);
                   }
                 }}
@@ -999,59 +1463,29 @@ export function PreviewPanel({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto bg-white px-3 py-2 font-mono text-[11px] leading-relaxed">
-            {logTab === "server" ? (
-              previewState && previewState.logs.length > 0 ? (
-                previewState.logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className={cn(
-                      "break-all whitespace-pre-wrap",
-                      entry.stream === "stderr"
-                        ? "text-rose-600"
-                        : entry.stream === "system"
-                          ? "text-zinc-500"
-                          : "text-zinc-700",
-                    )}
-                  >
-                    <span className="mr-2 text-[10px] text-zinc-300 select-none">
-                      {entry.source === "build" ? "BUILD" : "DEV"}
-                    </span>
-                    <span>{entry.text}</span>
-                  </div>
-                ))
+          <div className="relative flex min-h-0 flex-1 flex-col bg-white">
+            <div
+              ref={logsViewportRef}
+              onScroll={handleLogsScroll}
+              className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-relaxed"
+            >
+              {logTab === "server" ? (
+                <ServerLogsList logs={serverLogs} />
               ) : (
-                <div className="py-4 text-center text-zinc-400">暂无运行或编译日志</div>
-              )
-            ) : consoleLogs.length > 0 ? (
-              consoleLogs.map((entry) => (
-                <div
-                  key={entry.id}
-                  className={cn(
-                    "flex items-start gap-2 border-b border-zinc-100 py-1",
-                    entry.level === "error"
-                      ? "bg-rose-50/70 px-1.5 text-rose-700"
-                      : entry.level === "warn"
-                        ? "text-amber-700"
-                        : "text-zinc-600",
-                  )}
-                >
-                  <span className="shrink-0 text-[10px] text-zinc-400">{entry.timestamp}</span>
-                  <span className="shrink-0 rounded bg-zinc-100 px-1 text-[9.5px] font-semibold uppercase text-zinc-600">
-                    {entry.level}
-                  </span>
-                  <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">
-                    {entry.message}
-                  </span>
-                  {entry.source && (
-                    <span className="shrink-0 text-[10px] text-zinc-400">{entry.source}</span>
-                  )}
-                </div>
-              ))
-            ) : (
-              <div className="py-4 text-center text-zinc-400">暂无页面 Console 输出</div>
+                <ConsoleLogsList logs={consoleLogs} />
+              )}
+            </div>
+            {logsScrolledUp && (
+              <button
+                type="button"
+                onClick={scrollLogsToBottom}
+                title="滚动到最新日志"
+                className="absolute right-3 bottom-2 inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-white/95 px-2 py-0.5 text-[10.5px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:text-zinc-900"
+              >
+                <ArrowDown className="h-2.5 w-2.5 text-brand-600" />
+                <span>最新</span>
+              </button>
             )}
-            <div ref={logsEndRef} />
           </div>
         </div>
       )}

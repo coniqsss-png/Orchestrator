@@ -65,4 +65,46 @@ describe("TerminalService interactive shell", () => {
 
     service.stop(cwd);
   });
+
+  it("preserves UTF-8 output and terminates child shell processes cleanly on stop/dispose", async () => {
+    const service = new TerminalService();
+    activeService = service;
+    const cwd = os.tmpdir();
+    let collected = "";
+
+    service.subscribe((event) => {
+      if (event.type === "terminal-output") {
+        collected += event.data;
+      }
+    });
+
+    service.start(cwd);
+    // Print the shell's own PID and multi-byte UTF-8 text
+    service.write(cwd, "echo SHELL_PID=$$ 中文输出测试\n");
+    const output = await waitForOutput(
+      () => collected,
+      (text) => /SHELL_PID=\d+/.test(text) && text.includes("中文输出测试"),
+    );
+
+    const pidMatch = /SHELL_PID=(\d+)/.exec(output);
+    expect(pidMatch).not.toBeNull();
+    const shellPid = Number(pidMatch![1]);
+
+    // Dispose stops the PTY bridge and terminates the interactive shell cleanly (no orphan)
+    service.dispose(cwd);
+
+    // Wait briefly for the PTY bridge shutdown to reap the interactive shell
+    let alive = true;
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(shellPid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    expect(alive).toBe(false);
+  });
 });

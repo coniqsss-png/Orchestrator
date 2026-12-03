@@ -4,10 +4,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildModelCompactionPrompt } from "../electron/agents/groupProtocol";
 import { AgentStdoutParser } from "../electron/agents/ndjson";
-import { resolveEffectiveProjectRules } from "../electron/agents/registry";
-import type { NormalizedAgentEvent } from "../electron/agents/types";
+import { AgentOrchestrator, resolveEffectiveProjectRules } from "../electron/agents/registry";
+import type {
+  AgentAdapter,
+  AgentRunInput,
+  AgentRunResult,
+  NormalizedAgentEvent,
+} from "../electron/agents/types";
 import { LocalStore } from "../electron/store/LocalStore";
-import type { Turn } from "../shared/types";
+import type { AgentDetection, AgentId, Turn } from "../shared/types";
 import {
   computeCacheHitStats,
   computeContextWindowTokens,
@@ -294,5 +299,241 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(reloaded.getThread(thread.id)?.memberCompactedSummaries?.[key]).toContain(
       "支付回调签名校验重构",
     );
+  });
+
+  it("triggers identical-call doom loop on Claude tool_use + tool_result pairs and preserves context footprint across summary-only result frames", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-doomloop-"));
+    tempDirs.push(dir);
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "claude-code");
+    const orchestrator = new AgentOrchestrator(store);
+
+    const claudeDet: AgentDetection = {
+      id: "claude-code",
+      status: "ready",
+      binaryPath: "/claude",
+      runnerCommand: "/claude",
+      version: "2.1.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "opus",
+          name: "Claude Opus",
+          agentId: "claude-code",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections["claude-code"] = claudeDet;
+
+    // 1. Six identical Claude tool_use (running) + tool_result (done, name: "tool_result", no input) calls must trip doom loop
+    internals.adapters["claude-code"] = {
+      id: "claude-code",
+      detect: async () => claudeDet,
+      buildSpawnSpec: async () => ({ command: "claude", args: [], env: {}, preview: "claude" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        for (let i = 1; i <= 7; i += 1) {
+          if (input.signal.aborted) {
+            return { exitCode: null, aborted: true, commandPreview: "claude" };
+          }
+          input.emit({
+            type: "tool_call",
+            toolCall: {
+              id: `tu_${i}`,
+              name: "Bash",
+              summary: "npm test",
+              input: '{"command":"npm test"}',
+              status: "running",
+            },
+          });
+          input.emit({
+            type: "tool_call",
+            toolCall: {
+              id: `tu_${i}`,
+              name: "tool_result",
+              output: "failed",
+              status: "done",
+            },
+          });
+        }
+        return { exitCode: 0, aborted: input.signal.aborted, commandPreview: "claude" };
+      },
+    };
+
+    const waitFinish = () =>
+      new Promise<void>((resolve) => {
+        const unsub = orchestrator.subscribe((ev) => {
+          if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+    const p1 = waitFinish();
+    await orchestrator.sendMessage({ threadId: thread.id, prompt: "run tests", agentId: "claude-code", model: "opus" });
+    await p1;
+
+    const afterDoom = store.getThread(thread.id)!;
+    const doomTurn = afterDoom.turns[afterDoom.turns.length - 1]!;
+    expect(doomTurn.status).toBe("aborted");
+    expect(doomTurn.guardTriggered).toBe(true);
+    expect(doomTurn.error).toContain("重复调用相同工具操作");
+
+    // 2. Multi-step usage followed by summary-only `result` with missing `num_turns` (apiCalls: 1) preserves last-step totalTokens & apiCalls
+    internals.adapters["claude-code"] = {
+      id: "claude-code",
+      detect: async () => claudeDet,
+      buildSpawnSpec: async () => ({ command: "claude", args: [], env: {}, preview: "claude" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        input.emit({ type: "usage", usage: { inputTokens: 1_000, outputTokens: 200, cacheReadTokens: 20_000 } });
+        input.emit({ type: "usage", usage: { inputTokens: 1_200, outputTokens: 300, cacheReadTokens: 25_000 } });
+        input.emit({
+          type: "usage",
+          usage: {
+            inputTokens: 2_200,
+            outputTokens: 500,
+            cacheReadTokens: 45_000,
+            totalTokens: 47_700,
+            cumulativeInputTokens: 2_200,
+            cumulativeOutputTokens: 500,
+            cumulativeCacheReadTokens: 45_000,
+            cumulativeTotalTokens: 47_700,
+            apiCalls: 1,
+          },
+        });
+        input.emit({ type: "text_replace", text: "Done." });
+        return { exitCode: 0, aborted: false, commandPreview: "claude" };
+      },
+    };
+
+    const p2 = waitFinish();
+    await orchestrator.sendMessage({ threadId: thread.id, prompt: "summarize", agentId: "claude-code", model: "opus" });
+    await p2;
+
+    const afterSummary = store.getThread(thread.id)!;
+    const summaryTurn = afterSummary.turns[afterSummary.turns.length - 1]!;
+    expect(summaryTurn.status).toBe("completed");
+    expect(summaryTurn.usage?.totalTokens).toBe(26_500);
+    expect(summaryTurn.usage?.cumulativeTotalTokens).toBe(47_700);
+    expect(summaryTurn.usage?.apiCalls).toBe(2);
+  });
+
+  it("resets toolCalls/usage on context-overflow retry and isolates failing adapters in detectAll()", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-overflow-"));
+    tempDirs.push(dir);
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(thread.id, "codex", "stale_big_session", "codex::gpt-6.1-sol");
+
+    const orchestrator = new AgentOrchestrator(store);
+    const codexDet: AgentDetection = {
+      id: "codex",
+      status: "ready",
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "0.171.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "gpt-6.1-sol",
+          name: "GPT-6.1-Sol",
+          agentId: "codex",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 272_000,
+        },
+      ],
+    };
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections.codex = codexDet;
+
+    let attempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => codexDet,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        attempts += 1;
+        if (attempts === 1) {
+          input.emit({
+            type: "tool_call",
+            toolCall: { id: "old_tc", name: "cmd", summary: "ls", status: "error" },
+          });
+          input.emit({ type: "usage", usage: { inputTokens: 280_000, outputTokens: 10, totalTokens: 280_010 } });
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        input.emit({ type: "session", sessionId: "fresh_sess" });
+        input.emit({ type: "usage", usage: { inputTokens: 4_000, outputTokens: 100, totalTokens: 4_100 } });
+        input.emit({ type: "text_replace", text: "Recovered cleanly." });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const finished = new Promise<void>((resolve) => {
+      const unsub = orchestrator.subscribe((ev) => {
+        if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    await orchestrator.sendMessage({ threadId: thread.id, prompt: "continue", agentId: "codex", model: "gpt-6.1-sol" });
+    await finished;
+
+    expect(attempts).toBe(2);
+    const updated = store.getThread(thread.id)!;
+    const lastTurn = updated.turns[updated.turns.length - 1]!;
+    expect(lastTurn.status).toBe("completed");
+    expect(lastTurn.content).toBe("Recovered cleanly.");
+    expect(lastTurn.toolCalls).toEqual([]);
+    expect(lastTurn.usage?.cumulativeTotalTokens).toBe(4_100);
+    expect(lastTurn.providerSessionId).toBe("fresh_sess");
+
+    // Isolates a throwing adapter during detectAll() so other adapters still report cleanly
+    internals.adapters.zcode = {
+      ...internals.adapters.zcode,
+      detect: async () => {
+        throw new Error("simulated fs failure");
+      },
+    };
+    for (const id of Object.keys(internals.adapters) as AgentId[]) {
+      if (id !== "zcode" && id !== "codex") {
+        internals.adapters[id] = {
+          ...internals.adapters[id],
+          detect: async () => ({
+            id,
+            status: "missing",
+            binaryPath: null,
+            runnerCommand: null,
+            version: null,
+            detail: "missing",
+            checkedAt: "",
+            models: [],
+          }),
+        };
+      }
+    }
+    const allDet = await orchestrator.detectAll();
+    expect(allDet.codex.status).toBe("ready");
+    expect(allDet.zcode.status).toBe("error");
+    expect(allDet.zcode.detail).toContain("simulated fs failure");
   });
 });

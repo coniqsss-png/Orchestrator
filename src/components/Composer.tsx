@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -50,6 +51,7 @@ import {
   type RelayMode,
   type SlashCommand,
   type Thread,
+  type ThreadMember,
   type Workspace,
 } from "../../shared/types";
 import { cn, formatCompactTokens } from "../lib/utils";
@@ -84,12 +86,13 @@ interface ComposerProps {
   isRunning: boolean;
   centered?: boolean;
   draftCommand?: ComposerDraftCommand | null;
+  onDraftCommandConsumed?: (id: number) => void;
   onSend: (
     prompt: string,
     attachments: ImageAttachment[],
     dispatchMode: DispatchMode,
     options?: { interrupt?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onAbort: () => Promise<void>;
   onSelectModel: (selection: {
     agentId: AgentId;
@@ -208,6 +211,14 @@ function rewriteDraftMentionEffort(
   return text.replace(regex, `$1@${item.handle}:${effort}`);
 }
 
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const EMPTY_MEMBERS: ThreadMember[] = [];
+const SUPPORTED_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+function isImageFile(file: File): boolean {
+  return file.type.startsWith("image/") || SUPPORTED_IMAGE_EXT_RE.test(file.name);
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -220,7 +231,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function PermissionModePicker({
+const PermissionModePicker = memo(function PermissionModePicker({
   modes,
   value,
   disabled,
@@ -245,8 +256,8 @@ function PermissionModePicker({
         setOpen(false);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent | globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) setOpen(false);
     };
     document.addEventListener("mousedown", handleClickOutside);
     document.addEventListener("keydown", handleKeyDown);
@@ -286,7 +297,7 @@ function PermissionModePicker({
                   type="button"
                   onClick={() => {
                     setOpen(false);
-                    void onChange(mode);
+                    void onChange(mode).catch(() => {});
                   }}
                   className={cn(
                     "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
@@ -306,9 +317,9 @@ function PermissionModePicker({
       )}
     </div>
   );
-}
+});
 
-export function Composer({
+export const Composer = memo(function Composer({
   thread,
   workspaces,
   workspaceName,
@@ -323,6 +334,7 @@ export function Composer({
   isRunning,
   centered = false,
   draftCommand,
+  onDraftCommandConsumed,
   onSend,
   onAbort,
   onSelectModel,
@@ -377,6 +389,56 @@ export function Composer({
   const pipelineBarRef = useRef<HTMLDivElement>(null);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeCwdRef = useRef(effectiveCwd);
+  activeCwdRef.current = effectiveCwd;
+  const activeThreadIdRef = useRef(thread.id);
+  const prevThreadIdRef = useRef(thread.id);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const draftsByThreadRef = useRef<Map<string, { text: string; attachments: ImageAttachment[] }>>(
+    new Map(),
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Save/restore per-thread draft text & attachments and clear transient popovers on thread switch
+  useEffect(() => {
+    const prevId = prevThreadIdRef.current;
+    if (prevId !== thread.id) {
+      if (textRef.current || attachmentsRef.current.length > 0) {
+        draftsByThreadRef.current.set(prevId, {
+          text: textRef.current,
+          attachments: attachmentsRef.current,
+        });
+      } else {
+        draftsByThreadRef.current.delete(prevId);
+      }
+      prevThreadIdRef.current = thread.id;
+      activeThreadIdRef.current = thread.id;
+
+      const restored = draftsByThreadRef.current.get(thread.id);
+      setText(restored?.text ?? "");
+      setAttachments(restored?.attachments ?? []);
+      setAttachmentError(null);
+      setDragging(false);
+      setMentionQuery(null);
+      setFileQuery(null);
+      setSlashQuery(null);
+      setOpenPipelineEffortKey(null);
+      setWorkspaceMenuOpen(false);
+      setDispatchModeManual(false);
+    } else {
+      activeThreadIdRef.current = thread.id;
+    }
+  }, [thread.id]);
 
   useEffect(() => {
     if (!workspaceMenuOpen) return;
@@ -385,14 +447,23 @@ export function Composer({
         setWorkspaceMenuOpen(false);
       }
     };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) {
+        setWorkspaceMenuOpen(false);
+      }
+    };
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [workspaceMenuOpen]);
 
   const api = window.orchestrator;
   const isGroupChat = thread.mode === "group";
   const inputLocked = isRunning && !isGroupChat;
-  const groupMembers = thread.members ?? [];
+  const groupMembers = thread.members ?? EMPTY_MEMBERS;
   const groupMemberIds = useMemo(() => new Set(groupMembers.map((m) => m.id)), [groupMembers]);
   const groupRoleById = useMemo(
     () => new Map(groupMembers.map((m) => [m.id, m.role])),
@@ -409,8 +480,8 @@ export function Composer({
   const descriptor = AGENT_DESCRIPTORS[thread.agentId];
   const detection = detections[thread.agentId];
   const activeModel = useMemo(
-    () => resolveActiveModelOption(thread, detections),
-    [thread, detections],
+    () => resolveActiveModelOption({ agentId: thread.agentId, model: thread.model }, detections),
+    [thread.agentId, thread.model, detections],
   );
   const activeParticipantKey = makeParticipantKey(activeModel.agentId, activeModel.id);
 
@@ -436,6 +507,7 @@ export function Composer({
   useEffect(() => {
     if (!draftCommand || draftCommand.id === lastCommandIdRef.current) return;
     lastCommandIdRef.current = draftCommand.id;
+    onDraftCommandConsumed?.(draftCommand.id);
 
     if (draftCommand.mode === "attachImage") {
       setAttachments((prev) => [...prev, draftCommand.attachment]);
@@ -449,6 +521,8 @@ export function Composer({
     if (draftCommand.mode === "replace") {
       setText(draftCommand.value);
       setMentionQuery(null);
+      setFileQuery(null);
+      setSlashQuery(null);
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (!el) return;
@@ -496,7 +570,7 @@ export function Composer({
       return `${prefix}${insertion}${suffix}`;
     });
     setMentionQuery(null);
-  }, [draftCommand]);
+  }, [draftCommand, onDraftCommandConsumed]);
 
   const mentionCandidates = useMemo(() => {
     if (!mentionQuery) return [];
@@ -545,10 +619,20 @@ export function Composer({
 
   const ensureWorkspaceFilesLoaded = () => {
     if (!api || !effectiveCwd || loadedFilesCwdRef.current === effectiveCwd) return;
-    loadedFilesCwdRef.current = effectiveCwd;
-    void api.listWorkspaceFiles(effectiveCwd).then((files) => {
-      setWorkspaceFiles(files);
-    });
+    const targetCwd = effectiveCwd;
+    loadedFilesCwdRef.current = targetCwd;
+    void api
+      .listWorkspaceFiles(targetCwd)
+      .then((files) => {
+        if (mountedRef.current && activeCwdRef.current === targetCwd) {
+          setWorkspaceFiles(files);
+        }
+      })
+      .catch(() => {
+        if (loadedFilesCwdRef.current === targetCwd) {
+          loadedFilesCwdRef.current = null;
+        }
+      });
   };
 
   const fileCandidates = useMemo(() => {
@@ -578,7 +662,8 @@ export function Composer({
       template: "/compact ",
       builtin: true,
     };
-    const pool = thread.turns.length > 0 ? [builtinCompact, ...slashCommands] : slashCommands;
+    const pool =
+      !isGroupChat && thread.turns.length > 0 ? [builtinCompact, ...slashCommands] : slashCommands;
     return pool.filter((cmd) => {
       if (!q) return true;
       return (
@@ -587,7 +672,7 @@ export function Composer({
         cmd.description.toLowerCase().includes(q)
       );
     });
-  }, [slashQuery, slashCommands, thread.turns.length]);
+  }, [slashQuery, slashCommands, thread.turns.length, isGroupChat]);
 
   useEffect(() => {
     setFileIndex(0);
@@ -671,7 +756,7 @@ export function Composer({
       }
     };
     const handleEsc = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setOpenPipelineEffortKey(null);
+      if (event.key === "Escape" && !event.isComposing) setOpenPipelineEffortKey(null);
     };
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEsc);
@@ -683,9 +768,9 @@ export function Composer({
 
   const updateMentionState = (value: string, cursorPos: number | null) => {
     if (cursorPos === null) {
-      setMentionQuery(null);
-      setFileQuery(null);
-      setSlashQuery(null);
+      setMentionQuery((prev) => (prev === null ? prev : null));
+      setFileQuery((prev) => (prev === null ? prev : null));
+      setSlashQuery((prev) => (prev === null ? prev : null));
       return;
     }
     const beforeCursor = value.slice(0, cursorPos);
@@ -693,31 +778,42 @@ export function Composer({
     // 1. Slash command at very beginning of input: /cmd
     const slashMatch = /^\/([^\s]*)$/.exec(beforeCursor);
     if (slashMatch) {
-      setSlashQuery(slashMatch[1]);
-      setMentionQuery(null);
-      setFileQuery(null);
+      const nextSlash = slashMatch[1];
+      setSlashQuery((prev) => (prev === nextSlash ? prev : nextSlash));
+      setMentionQuery((prev) => (prev === null ? prev : null));
+      setFileQuery((prev) => (prev === null ? prev : null));
       return;
     }
-    setSlashQuery(null);
+    setSlashQuery((prev) => (prev === null ? prev : null));
 
     // 2. @model mention
-    const atMatch = /(?:^|[\s，。！？、；：（）()[\]])@([^\s@]*)$/.exec(beforeCursor);
+    const atMatch = /(?:^|[\s,;:，。！？、；：（）()[\]「」“”"'])@([^\s@]*)$/.exec(beforeCursor);
     if (atMatch) {
       const start = cursorPos - atMatch[1].length - 1;
-      setMentionQuery({ start, query: atMatch[1] });
-      setFileQuery(null);
+      const nextQuery = atMatch[1];
+      setMentionQuery((prev) =>
+        prev && prev.start === start && prev.query === nextQuery
+          ? prev
+          : { start, query: nextQuery },
+      );
+      setFileQuery((prev) => (prev === null ? prev : null));
       return;
     }
-    setMentionQuery(null);
+    setMentionQuery((prev) => (prev === null ? prev : null));
 
     // 3. #file mention
-    const hashMatch = /(?:^|[\s，。！？、；：（）()[\]])#([^\s#]*)$/.exec(beforeCursor);
+    const hashMatch = /(?:^|[\s,;:，。！？、；：（）()[\]「」“”"'])#([^\s#]*)$/.exec(beforeCursor);
     if (hashMatch) {
       const start = cursorPos - hashMatch[1].length - 1;
-      setFileQuery({ start, query: hashMatch[1] });
+      const nextQuery = hashMatch[1];
+      setFileQuery((prev) =>
+        prev && prev.start === start && prev.query === nextQuery
+          ? prev
+          : { start, query: nextQuery },
+      );
       return;
     }
-    setFileQuery(null);
+    setFileQuery((prev) => (prev === null ? prev : null));
   };
 
   const triggerHashButton = () => {
@@ -727,7 +823,7 @@ export function Composer({
     const cursor = el.selectionStart ?? text.length;
     const prefix = text.slice(0, cursor);
     const suffix = text.slice(cursor);
-    const spacer = prefix.length > 0 && !/[\s，。！？、；：（）()[\]]$/.test(prefix) ? " " : "";
+    const spacer = prefix.length > 0 && !/[\s,;:，。！？、；：（）()[\]「」“”"']$/.test(prefix) ? " " : "";
     const nextText = `${prefix}${spacer}#${suffix}`;
     const nextCursor = prefix.length + spacer.length + 1;
     setText(nextText);
@@ -745,7 +841,8 @@ export function Composer({
     const cursor = el?.selectionStart ?? text.length;
     if (fileQuery) {
       const prefix = text.slice(0, fileQuery.start);
-      const suffix = text.slice(cursor);
+      const replaceEnd = Math.max(cursor, fileQuery.start + 1);
+      const suffix = text.slice(replaceEnd);
       const nextText = `${prefix}#${filePath} ${suffix}`;
       setText(nextText);
       setFileQuery(null);
@@ -783,6 +880,7 @@ export function Composer({
     setSlashQuery(null);
     if (cmd.trigger === "compare") {
       setDispatchMode("parallel");
+      setDispatchModeManual(true);
     }
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -798,11 +896,13 @@ export function Composer({
     const cursor = el.selectionStart ?? text.length;
     const prefix = text.slice(0, cursor);
     const suffix = text.slice(cursor);
-    const spacer = prefix.length > 0 && !/[\s，。！？、；：（）()[\]]$/.test(prefix) ? " " : "";
+    const spacer = prefix.length > 0 && !/[\s,;:，。！？、；：（）()[\]「」“”"']$/.test(prefix) ? " " : "";
     const nextText = `${prefix}${spacer}@${suffix}`;
     const nextCursor = prefix.length + spacer.length + 1;
     setText(nextText);
     setMentionQuery({ start: nextCursor - 1, query: "" });
+    setFileQuery(null);
+    setSlashQuery(null);
     requestAnimationFrame(() => {
       el.focus();
       el.setSelectionRange(nextCursor, nextCursor);
@@ -825,12 +925,13 @@ export function Composer({
     const mentionTag = explicitEffort ? `@${item.handle}:${explicitEffort}` : `@${item.handle}`;
 
     if (explicitEffort) {
-      void onChangeMemberEffort(item.participantKey, explicitEffort);
+      void onChangeMemberEffort(item.participantKey, explicitEffort).catch(() => {});
     }
 
     if (mentionQuery) {
       const prefix = text.slice(0, mentionQuery.start);
-      const suffix = text.slice(cursor);
+      const replaceEnd = Math.max(cursor, mentionQuery.start + 1);
+      const suffix = text.slice(replaceEnd);
       const nextText = `${prefix}${mentionTag} ${suffix}`;
       setText(nextText);
       setMentionQuery(null);
@@ -857,34 +958,73 @@ export function Composer({
   };
 
   const appendImageFiles = async (files: File[]) => {
-    if (!api) return;
+    if (!api || inputLocked) return;
+    const targetThreadId = thread.id;
     setAttachmentError(null);
     const saved: ImageAttachment[] = [];
+    let lastError: string | null = null;
     for (const file of files) {
-      if (!file.type.startsWith("image/")) continue;
+      if (!isImageFile(file)) continue;
+      if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
+        lastError = `图片「${file.name || "剪贴板图片"}」大小超出限制（最大 15MB）。`;
+        continue;
+      }
       try {
         const dataUrl = await readFileAsDataUrl(file);
         const item = await api.saveClipboardImage(dataUrl, file.name || undefined);
         saved.push(item);
       } catch (error) {
-        setAttachmentError(error instanceof Error ? error.message : "添加图片失败");
+        lastError = error instanceof Error ? error.message : "添加图片失败";
       }
     }
+    if (!mountedRef.current) return;
     if (saved.length > 0) {
-      setAttachments((prev) => [...prev, ...saved]);
+      if (activeThreadIdRef.current === targetThreadId) {
+        setAttachments((prev) => [...prev, ...saved]);
+      } else {
+        const existing = draftsByThreadRef.current.get(targetThreadId) ?? {
+          text: "",
+          attachments: [],
+        };
+        draftsByThreadRef.current.set(targetThreadId, {
+          text: existing.text,
+          attachments: [...existing.attachments, ...saved],
+        });
+      }
+    }
+    if (lastError && activeThreadIdRef.current === targetThreadId) {
+      setAttachmentError(lastError);
     }
   };
 
   const handlePickImages = async () => {
     if (!api || inputLocked) return;
+    const targetThreadId = thread.id;
     setAttachmentError(null);
-    const picked = await api.pickImages();
-    if (picked.length > 0) {
-      setAttachments((prev) => [...prev, ...picked]);
+    try {
+      const picked = await api.pickImages();
+      if (!mountedRef.current || picked.length === 0) return;
+      if (activeThreadIdRef.current === targetThreadId) {
+        setAttachments((prev) => [...prev, ...picked]);
+      } else {
+        const existing = draftsByThreadRef.current.get(targetThreadId) ?? {
+          text: "",
+          attachments: [],
+        };
+        draftsByThreadRef.current.set(targetThreadId, {
+          text: existing.text,
+          attachments: [...existing.attachments, ...picked],
+        });
+      }
+    } catch (error) {
+      if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
+        setAttachmentError(error instanceof Error ? error.message : "选择图片失败");
+      }
     }
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (inputLocked) return;
     const items = Array.from(event.clipboardData?.items ?? []);
     const imageFiles = items
       .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
@@ -897,6 +1037,7 @@ export function Composer({
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (inputLocked) return;
     if (event.dataTransfer.types.includes("Files")) {
       event.preventDefault();
       setDragging(true);
@@ -912,37 +1053,62 @@ export function Composer({
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    const files = Array.from(event.dataTransfer.files ?? []).filter((file) =>
-      file.type.startsWith("image/"),
-    );
-    if (files.length > 0) {
-      void appendImageFiles(files);
+    if (inputLocked) return;
+    const allFiles = Array.from(event.dataTransfer.files ?? []);
+    if (allFiles.length === 0) return;
+    const imageFiles = allFiles.filter(isImageFile);
+    if (imageFiles.length > 0) {
+      void appendImageFiles(imageFiles);
+    } else {
+      setAttachmentError("仅支持拖入图片文件（PNG / JPEG / WebP / GIF）。");
     }
   };
+
+  const hasExplicitMention =
+    draftMentions.length > 0 ||
+    /(?:^|[\s,;:，。！？、；：（）()[\]「」“”"'])@\S+/.test(text);
+  const targetReadyToSend = isGroupChat
+    ? hasReadyGroupMember
+    : hasExplicitMention || detection?.status === "ready";
 
   const submit = async (interrupt = false) => {
     const trimmed = text.trim();
     if ((!trimmed && attachments.length === 0) || inputLocked || sending || compacting) return;
 
     const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(trimmed);
-    if (compactMatch && attachments.length === 0 && !isRunning) {
+    if (
+      compactMatch &&
+      !isGroupChat &&
+      thread.turns.length > 0 &&
+      attachments.length === 0 &&
+      !isRunning
+    ) {
+      const submittedThreadId = thread.id;
       setSending(true);
       setSlashQuery(null);
       setMentionQuery(null);
       setFileQuery(null);
       try {
-        setText("");
         await onCompactSession(
           thread.agentId,
           activeParticipantKey,
           compactMatch[1]?.trim() || undefined,
         );
+        draftsByThreadRef.current.delete(submittedThreadId);
+        if (mountedRef.current && activeThreadIdRef.current === submittedThreadId) {
+          setText("");
+        }
+      } catch {
+        // Error surfaced by parent banner; keep /compact draft intact
       } finally {
-        setSending(false);
+        if (mountedRef.current) setSending(false);
       }
       return;
     }
 
+    if (!targetReadyToSend) return;
+
+    const submittedThreadId = thread.id;
     setSending(true);
     setAttachmentError(null);
     setMentionQuery(null);
@@ -951,20 +1117,27 @@ export function Composer({
     const effectiveDispatchMode: DispatchMode =
       draftMentions.length >= 2 ? dispatchMode : "relay";
     try {
-      await onSend(trimmed, attachments, effectiveDispatchMode, interrupt ? { interrupt: true } : undefined);
-      setText("");
-      setAttachments([]);
-      setDispatchMode("parallel");
-      setDispatchModeManual(false);
+      const sendResult = await onSend(
+        trimmed,
+        attachments,
+        effectiveDispatchMode,
+        interrupt ? { interrupt: true } : undefined,
+      );
+      if (sendResult !== false) {
+        draftsByThreadRef.current.delete(submittedThreadId);
+        if (mountedRef.current && activeThreadIdRef.current === submittedThreadId) {
+          setText("");
+          setAttachments([]);
+          setDispatchMode("parallel");
+          setDispatchModeManual(false);
+        }
+      }
+    } catch {
+      // Error surfaced by parent banner; preserve draft text and attachments
     } finally {
-      setSending(false);
+      if (mountedRef.current) setSending(false);
     }
   };
-
-  const focusedMentionCandidate =
-    mentionQuery && flatOrderedCandidates.length > 0
-      ? flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0]
-      : null;
 
   const showBroadcastAllOption = Boolean(
     isGroupChat &&
@@ -972,15 +1145,28 @@ export function Composer({
       (!mentionQuery.query.trim() ||
         "all所有人全员".includes(mentionQuery.query.trim().toLowerCase())),
   );
+  const broadcastOffset = showBroadcastAllOption ? 1 : 0;
+  const totalMentionItems = flatOrderedCandidates.length + broadcastOffset;
+  const clampedMentionIndex =
+    totalMentionItems > 0 ? Math.min(mentionIndex, totalMentionItems - 1) : 0;
+  const isBroadcastAllFocused = Boolean(
+    mentionQuery && showBroadcastAllOption && clampedMentionIndex === 0,
+  );
+  const focusedMentionCandidate =
+    mentionQuery && !isBroadcastAllFocused && flatOrderedCandidates.length > 0
+      ? flatOrderedCandidates[clampedMentionIndex - broadcastOffset] ?? flatOrderedCandidates[0]
+      : null;
 
   const insertBroadcastAllMention = () => {
     if (!mentionQuery) return;
     const el = textareaRef.current;
     const cursor = el?.selectionStart ?? text.length;
     const prefix = text.slice(0, mentionQuery.start);
-    const suffix = text.slice(cursor);
+    const replaceEnd = Math.max(cursor, mentionQuery.start + 1);
+    const suffix = text.slice(replaceEnd);
     setText(`${prefix}@all ${suffix}`);
     setMentionQuery(null);
+    setMentionFocusPane("model");
     requestAnimationFrame(() => {
       if (!el) return;
       const pos = prefix.length + 5;
@@ -988,6 +1174,27 @@ export function Composer({
       el.setSelectionRange(pos, pos);
     });
   };
+
+  useEffect(() => {
+    if (!mentionQuery) return;
+    mentionMenuRef.current
+      ?.querySelector<HTMLElement>('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [mentionQuery, clampedMentionIndex]);
+
+  useEffect(() => {
+    if (!fileQuery) return;
+    fileMenuRef.current
+      ?.querySelector<HTMLElement>('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [fileQuery, fileIndex]);
+
+  useEffect(() => {
+    if (slashQuery === null) return;
+    slashMenuRef.current
+      ?.querySelector<HTMLElement>('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [slashQuery, slashIndex]);
 
   const anyInputPopoverOpen =
     Boolean(mentionQuery && (groupedMentionCandidates.length > 0 || showBroadcastAllOption)) ||
@@ -1060,21 +1267,8 @@ export function Composer({
       }
     }
 
-    if (mentionQuery && flatOrderedCandidates.length === 0 && showBroadcastAllOption) {
-      if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault();
-        insertBroadcastAllMention();
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
-    }
-
-    if (mentionQuery && flatOrderedCandidates.length > 0) {
-      const focused = flatOrderedCandidates[mentionIndex] ?? flatOrderedCandidates[0];
+    if (mentionQuery && totalMentionItems > 0) {
+      const focused = focusedMentionCandidate;
       const efforts = focused?.supportedEfforts ?? [];
 
       if (mentionFocusPane === "effort" && focused && efforts.length > 0) {
@@ -1093,8 +1287,8 @@ export function Composer({
           setMentionFocusPane("model");
           setMentionIndex((prev) =>
             event.key === "ArrowDown"
-              ? (prev + 1) % flatOrderedCandidates.length
-              : (prev - 1 + flatOrderedCandidates.length) % flatOrderedCandidates.length,
+              ? (prev + 1) % totalMentionItems
+              : (prev - 1 + totalMentionItems) % totalMentionItems,
           );
           return;
         }
@@ -1113,15 +1307,13 @@ export function Composer({
 
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setMentionIndex((prev) => (prev + 1) % flatOrderedCandidates.length);
+        setMentionIndex((prev) => (prev + 1) % totalMentionItems);
         setMentionFocusPane("model");
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        setMentionIndex(
-          (prev) => (prev - 1 + flatOrderedCandidates.length) % flatOrderedCandidates.length,
-        );
+        setMentionIndex((prev) => (prev - 1 + totalMentionItems) % totalMentionItems);
         setMentionFocusPane("model");
         return;
       }
@@ -1135,7 +1327,11 @@ export function Composer({
       }
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
-        if (focused) insertMention(focused);
+        if (isBroadcastAllFocused) {
+          insertBroadcastAllMention();
+        } else if (focused) {
+          insertMention(focused);
+        }
         return;
       }
       if (event.key === "Escape") {
@@ -1152,11 +1348,14 @@ export function Composer({
     }
   };
 
-  const runningAssistantTurns = isRunning
-    ? thread.turns.filter((t) => t.role === "assistant" && t.status === "running")
-    : [];
+  const runningAssistantTurns = useMemo(
+    () =>
+      isRunning
+        ? thread.turns.filter((t) => t.role === "assistant" && t.status === "running")
+        : [],
+    [isRunning, thread.turns],
+  );
 
-  const hasExplicitMention = draftMentions.length > 0 || /(?:^|[\s，。！？、；：（）()[\]])@\S+/.test(text);
   const showVisionWarning =
     attachments.length > 0 && !hasExplicitMention && activeModel.supportsImage === false;
 
@@ -1177,10 +1376,10 @@ export function Composer({
           centered ? "max-w-[660px]" : isGroupChat ? "max-w-[780px]" : "max-w-[740px]",
         )}
       >
-        {!isGroupChat && !hasExplicitMention && detection.status !== "ready" && (
+        {!isGroupChat && !hasExplicitMention && detection?.status !== "ready" && (
           <div className="animate-fade-in mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
             <span>
-              {descriptor.name} 未就绪：{detection.detail}
+              {descriptor.name} 未就绪：{detection?.detail ?? "请先在设置中检测并配置。"}
             </span>
             <button
               type="button"
@@ -1208,9 +1407,21 @@ export function Composer({
         )}
 
         {(showVisionWarning || attachmentError) && (
-          <div className="animate-fade-in mb-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
-            {attachmentError ??
-              `${activeModel.name} 当前可能不支持图片识别，建议切换或 @ 支持视觉的模型。`}
+          <div className="animate-fade-in mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-2 text-xs text-amber-800">
+            <span>
+              {attachmentError ??
+                `${activeModel.name} 当前可能不支持图片识别，建议切换或 @ 支持视觉的模型。`}
+            </span>
+            {attachmentError && (
+              <button
+                type="button"
+                onClick={() => setAttachmentError(null)}
+                title="关闭提示"
+                className="shrink-0 rounded p-0.5 text-amber-600/80 transition hover:bg-amber-100/80 hover:text-amber-900"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
 
@@ -1233,6 +1444,7 @@ export function Composer({
                   <button
                     key={cmd.id}
                     type="button"
+                    data-active={idx === slashIndex || undefined}
                     onMouseEnter={() => setSlashIndex(idx)}
                     onMouseDown={(event) => {
                       event.preventDefault();
@@ -1292,6 +1504,7 @@ export function Composer({
                       <button
                         key={filePath}
                         type="button"
+                        data-active={idx === fileIndex || undefined}
                         onMouseEnter={() => setFileIndex(idx)}
                         onMouseDown={(event) => {
                           event.preventDefault();
@@ -1342,14 +1555,19 @@ export function Composer({
                     >
                       <button
                         type="button"
+                        data-active={isBroadcastAllFocused || undefined}
+                        onMouseEnter={() => {
+                          setMentionIndex(0);
+                          setMentionFocusPane("model");
+                        }}
                         onMouseDown={(event) => {
                           event.preventDefault();
                           insertBroadcastAllMention();
                         }}
                         className={cn(
                           "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                          flatOrderedCandidates.length === 0
-                            ? "bg-brand-50/80"
+                          isBroadcastAllFocused
+                            ? "bg-brand-50/90 ring-1 ring-brand-200/70 ring-inset"
                             : "hover:bg-brand-50/70",
                         )}
                       >
@@ -1382,7 +1600,8 @@ export function Composer({
                     <div className="space-y-0.5">
                       {group.items.map(({ item, flatIndex }) => {
                         const eff = getEffectiveEffort(item);
-                        const active = flatIndex === mentionIndex;
+                        const navIndex = flatIndex + broadcastOffset;
+                        const active = navIndex === clampedMentionIndex;
                         const metaParts = [
                           item.badge,
                           item.contextWindow ? formatCompactTokens(item.contextWindow) : null,
@@ -1392,9 +1611,10 @@ export function Composer({
                           <button
                             key={item.participantKey}
                             type="button"
+                            data-active={active || undefined}
                             title={`插入 @${item.handle}`}
                             onMouseEnter={() => {
-                              setMentionIndex(flatIndex);
+                              setMentionIndex(navIndex);
                               setMentionFocusPane("model");
                             }}
                             onMouseDown={(event) => {
@@ -1635,7 +1855,10 @@ export function Composer({
                                     setText((prev) =>
                                       rewriteDraftMentionEffort(prev, item, optionEffort),
                                     );
-                                    void onChangeMemberEffort(item.participantKey, optionEffort);
+                                    void onChangeMemberEffort(
+                                      item.participantKey,
+                                      optionEffort,
+                                    ).catch(() => {});
                                     setOpenPipelineEffortKey(null);
                                   }}
                                   className={cn(
@@ -1750,6 +1973,11 @@ export function Composer({
             onClick={(event) =>
               updateMentionState(event.currentTarget.value, event.currentTarget.selectionStart)
             }
+            onSelect={(event) => {
+              if (mentionFocusPane !== "effort") {
+                updateMentionState(event.currentTarget.value, event.currentTarget.selectionStart);
+              }
+            }}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
             placeholder={
@@ -1863,7 +2091,7 @@ export function Composer({
                   )}
                   <button
                     type="button"
-                    onClick={() => void onAbort()}
+                    onClick={() => void onAbort().catch(() => {})}
                     title={isGroupChat ? "暂停群聊讨论" : "停止当前执行与后续接力"}
                     className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition hover:bg-zinc-700"
                   >
@@ -1877,9 +2105,8 @@ export function Composer({
                   disabled={
                     (!text.trim() && attachments.length === 0) ||
                     sending ||
-                    (isGroupChat
-                      ? !hasReadyGroupMember
-                      : !hasExplicitMention && detection.status !== "ready")
+                    compacting ||
+                    !targetReadyToSend
                   }
                   title="发送（Enter）"
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
@@ -1896,11 +2123,7 @@ export function Composer({
         <div
           className={cn(
             "mt-2.5 flex items-center justify-between gap-3 px-1 text-[13px] text-zinc-500 transition-opacity duration-150",
-            centered &&
-              ((mentionQuery && groupedMentionCandidates.length > 0) ||
-                Boolean(fileQuery) ||
-                (slashQuery !== null && slashCandidates.length > 0)) &&
-              "pointer-events-none opacity-0",
+            centered && anyInputPopoverOpen && "pointer-events-none opacity-0",
           )}
         >
           <div className="flex min-w-0 items-center gap-1.5">
@@ -1959,7 +2182,7 @@ export function Composer({
                           onClick={() => {
                             setWorkspaceMenuOpen(false);
                             if (!active && onChangeWorkspace) {
-                              void onChangeWorkspace(ws.id);
+                              void onChangeWorkspace(ws.id).catch(() => {});
                             }
                           }}
                           className={cn(
@@ -2100,7 +2323,7 @@ export function Composer({
                 {onCycleGroupMode && (
                   <button
                     type="button"
-                    onClick={() => void onCycleGroupMode()}
+                    onClick={() => void onCycleGroupMode().catch(() => {})}
                     title={`${GROUP_CHAT_MODE_LABELS[groupMode].label}：${GROUP_CHAT_MODE_LABELS[groupMode].description}（点击切换）`}
                     className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950"
                   >
@@ -2111,7 +2334,7 @@ export function Composer({
                 {onCycleGroupMaxRounds && groupMode !== "broadcast" && (
                   <button
                     type="button"
-                    onClick={() => void onCycleGroupMaxRounds()}
+                    onClick={() => void onCycleGroupMaxRounds().catch(() => {})}
                     title="点击切换单次自动对话上限（4 / 6 / 8 / 12 轮 / 不限）；用于防止 AI 无限互聊消耗 token"
                     className="hidden items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-normal whitespace-nowrap text-zinc-400 tabular-nums transition hover:bg-zinc-100 hover:text-zinc-900 @[560px]:inline-flex"
                   >
@@ -2169,4 +2392,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});

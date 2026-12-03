@@ -61,6 +61,7 @@
 
   --animate-fade-in: fadeInUp 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   --animate-pop-in: popIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-sidebar-item: sidebarItemIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @layer base {
@@ -218,6 +219,33 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sidebarItemIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-accordion,
+  .sidebar-accordion-inner {
+    transition-duration: 0.01ms !important;
+  }
+
+  .animate-fade-in,
+  .animate-pop-in,
+  .animate-sidebar-item,
+  .typing-dot,
+  .shimmer-text {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }
 

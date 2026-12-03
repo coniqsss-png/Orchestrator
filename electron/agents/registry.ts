@@ -22,6 +22,7 @@ import {
   type SendMessageInput,
   type StreamEvent,
   type Thread,
+  type ToolCallItem,
   type Turn,
 } from "../../shared/types";
 import {
@@ -31,6 +32,7 @@ import {
 } from "../../shared/usage";
 import type { GitService } from "../git/GitService";
 import type { LocalStore } from "../store/LocalStore";
+import { AntigravityAdapter } from "./antigravityAdapter";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter";
 import { CodexAdapter } from "./codexAdapter";
 import { DeepSeekHarnessAdapter } from "./deepseekHarnessAdapter";
@@ -216,6 +218,7 @@ export class AgentOrchestrator {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeStepControllers = new Map<string, AbortController>();
   private readonly pendingGroupSteers = new Map<string, PendingGroupSteer>();
+  private readonly pendingMutatingThreads = new Set<string>();
   private readonly listeners = new Set<(event: StreamEvent) => void>();
   private readonly runEndListeners = new Set<(summary: RunNotificationSummary) => void>();
   private detections: Record<AgentId, AgentDetection>;
@@ -231,6 +234,7 @@ export class AgentOrchestrator {
       opencode: new OpenCodeAdapter(),
       qoder: new QoderAdapter(),
       devin: new DevinAdapter(),
+      antigravity: new AntigravityAdapter(),
     };
     const now = new Date().toISOString();
     const initialDetections = {} as Record<AgentId, AgentDetection>;
@@ -265,13 +269,21 @@ export class AgentOrchestrator {
 
   private broadcast(event: StreamEvent): void {
     for (const listener of this.listeners) {
-      listener(event);
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors so state cleanup never aborts
+      }
     }
   }
 
   private notifyRunComplete(summary: RunNotificationSummary): void {
     for (const listener of this.runEndListeners) {
-      listener(summary);
+      try {
+        listener(summary);
+      } catch {
+        // Isolate notification subscriber errors
+      }
     }
   }
 
@@ -296,12 +308,29 @@ export class AgentOrchestrator {
     };
   }
 
-  async detectOne(id: AgentId): Promise<Record<AgentId, AgentDetection>> {
+  private async detectAgentSafe(id: AgentId): Promise<AgentDetection> {
     const config = this.store.getAgentConfig(id);
-    const result =
-      config.enabled === false
-        ? this.makeDisabledDetection(id)
-        : await this.adapters[id].detect(config);
+    if (config.enabled === false) {
+      return this.makeDisabledDetection(id);
+    }
+    try {
+      return await this.adapters[id].detect(config);
+    } catch (error) {
+      return {
+        id,
+        status: "error",
+        binaryPath: null,
+        runnerCommand: null,
+        version: null,
+        detail: `检测异常：${error instanceof Error ? error.message : String(error)}`,
+        checkedAt: new Date().toISOString(),
+        models: [],
+      };
+    }
+  }
+
+  async detectOne(id: AgentId): Promise<Record<AgentId, AgentDetection>> {
+    const result = await this.detectAgentSafe(id);
     this.detections = {
       ...this.detections,
       [id]: result,
@@ -312,14 +341,7 @@ export class AgentOrchestrator {
 
   async detectAll(): Promise<Record<AgentId, AgentDetection>> {
     const entries = await Promise.all(
-      AGENT_ORDER.map(async (id) => {
-        const config = this.store.getAgentConfig(id);
-        const result =
-          config.enabled === false
-            ? this.makeDisabledDetection(id)
-            : await this.adapters[id].detect(config);
-        return [id, result] as const;
-      }),
+      AGENT_ORDER.map(async (id) => [id, await this.detectAgentSafe(id)] as const),
     );
     const next = { ...this.detections };
     for (const [id, detection] of entries) {
@@ -531,7 +553,15 @@ export class AgentOrchestrator {
         fallbackTurns: earlierTurns,
         signal,
       });
-      this.store.clearThreadSession(thread.id, participant.agentId, key);
+      if (signal?.aborted) {
+        return { existingSessionId };
+      }
+      this.store.compactThreadSession(thread.id, participant.agentId, key, summary);
+      this.store.setMemberCursor(
+        thread.id,
+        key,
+        Math.max(0, thread.turns.length - deltaTurns.length),
+      );
       const pct = Math.min(100, Math.round((lastCtx / modelWindow) * 100));
       return {
         existingSessionId: undefined,
@@ -555,7 +585,15 @@ export class AgentOrchestrator {
         fallbackTurns: earlierTurns,
         signal,
       });
-      this.store.clearThreadSession(thread.id, participant.agentId, key);
+      if (signal?.aborted) {
+        return { existingSessionId };
+      }
+      this.store.compactThreadSession(thread.id, participant.agentId, key, summary);
+      this.store.setMemberCursor(
+        thread.id,
+        key,
+        Math.max(0, thread.turns.length - deltaTurns.length),
+      );
       return {
         existingSessionId: undefined,
         compactedSummary: summary || undefined,
@@ -601,10 +639,18 @@ export class AgentOrchestrator {
       signal,
     } = params;
 
+    if (signal.aborted) {
+      return undefined;
+    }
+
     const beforeTree =
       !skipCheckpoint && this.gitService
         ? await this.gitService.captureCheckpointTree(cwd)
         : null;
+
+    if (signal.aborted) {
+      return undefined;
+    }
 
     const now = new Date().toISOString();
     const assistantTurnId = `turn_${randomUUID().slice(0, 10)}`;
@@ -667,6 +713,45 @@ export class AgentOrchestrator {
     let repeatedTextLineCount = 0;
     const seenToolIds = new Set<string>();
     const settledToolIds = new Set<string>();
+    let pendingDeltaTurn: Turn | null = null;
+    let deltaBroadcastTimer: NodeJS.Timeout | undefined;
+
+    const resetTurnTracking = () => {
+      guardReason = null;
+      consecutiveToolErrors = 0;
+      lastToolSig = "";
+      repeatedToolCount = 0;
+      lastTextLineSig = "";
+      repeatedTextLineCount = 0;
+      seenToolIds.clear();
+      settledToolIds.clear();
+    };
+
+    const flushDeltaBroadcast = () => {
+      if (deltaBroadcastTimer) {
+        clearTimeout(deltaBroadcastTimer);
+        deltaBroadcastTimer = undefined;
+      }
+      if (pendingDeltaTurn) {
+        const turnToSend = pendingDeltaTurn;
+        pendingDeltaTurn = null;
+        this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+      }
+    };
+
+    const scheduleDeltaBroadcast = (turn: Turn) => {
+      pendingDeltaTurn = turn;
+      if (deltaBroadcastTimer) return;
+      deltaBroadcastTimer = setTimeout(() => {
+        deltaBroadcastTimer = undefined;
+        if (pendingDeltaTurn) {
+          const turnToSend = pendingDeltaTurn;
+          pendingDeltaTurn = null;
+          this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+        }
+      }, 32);
+      deltaBroadcastTimer.unref?.();
+    };
 
     const triggerCostGuard = (reason: string) => {
       if (guardReason) return;
@@ -682,6 +767,7 @@ export class AgentOrchestrator {
             );
           }, prefs.maxTurnDurationMinutes * 60_000)
         : undefined;
+    durationTimer?.unref?.();
 
     const applyEvent = (event: NormalizedAgentEvent) => {
       if (event.type === "raw") {
@@ -694,10 +780,13 @@ export class AgentOrchestrator {
         // that do not emit structured per-step tool/usage events until exit.
         for (const rawLine of event.text.split(/\r?\n/)) {
           const norm = rawLine.trim().replace(/\s+/g, " ");
-          if (norm.length < 24) continue;
+          if (norm.length < 24 || !/[A-Za-z0-9\u4e00-\u9fff]/.test(norm)) continue;
           const sig = norm.slice(0, 140);
           if (sig === lastTextLineSig) {
             repeatedTextLineCount += 1;
+            if (repeatedTextLineCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
+              break;
+            }
           } else {
             lastTextLineSig = sig;
             repeatedTextLineCount = 1;
@@ -705,34 +794,7 @@ export class AgentOrchestrator {
         }
       }
 
-      if (event.type === "tool_call") {
-        const tc = event.toolCall;
-        seenToolIds.add(tc.id);
-        // Only evaluate identical-call doom loops once a tool call finishes and its arguments
-        // are populated (avoids false positives on streaming start events with empty inputs).
-        if ((tc.status === "done" || tc.status === "error") && !settledToolIds.has(tc.id)) {
-          settledToolIds.add(tc.id);
-          const rawArg = (tc.input ?? tc.summary ?? "").trim();
-          if (rawArg.length > 0 && rawArg !== tc.name) {
-            const sig = `${tc.name}:${rawArg.slice(0, 160)}`;
-            if (sig === lastToolSig) {
-              repeatedToolCount += 1;
-            } else {
-              lastToolSig = sig;
-              repeatedToolCount = 1;
-            }
-          } else {
-            lastToolSig = "";
-            repeatedToolCount = 0;
-          }
-          if (tc.status === "error") {
-            consecutiveToolErrors += 1;
-          } else {
-            consecutiveToolErrors = 0;
-          }
-        }
-      }
-
+      let mergedToolCall: ToolCallItem | undefined;
       const updated = this.store.updateTurn(
         threadId,
         assistantTurnId,
@@ -760,7 +822,7 @@ export class AgentOrchestrator {
               const list = turn.toolCalls ?? [];
               const idx = list.findIndex((item) => item.id === event.toolCall.id);
               if (idx >= 0) {
-                list[idx] = {
+                const merged: ToolCallItem = {
                   ...list[idx],
                   ...event.toolCall,
                   name:
@@ -771,8 +833,11 @@ export class AgentOrchestrator {
                   output: event.toolCall.output ?? list[idx].output,
                   summary: event.toolCall.summary ?? list[idx].summary,
                 };
+                list[idx] = merged;
+                mergedToolCall = merged;
               } else {
                 list.push(event.toolCall);
+                mergedToolCall = event.toolCall;
               }
               turn.toolCalls = list;
               break;
@@ -785,7 +850,7 @@ export class AgentOrchestrator {
               if (incoming.cumulativeTotalTokens !== undefined || incoming.apiCalls !== undefined) {
                 const isSummaryOnly =
                   Boolean(prev?.totalTokens && (prev.apiCalls ?? 0) >= 1) &&
-                  (incoming.apiCalls ?? 1) > 1 &&
+                  Math.max(incoming.apiCalls ?? 1, prev?.apiCalls ?? 1) > 1 &&
                   incoming.inputTokens === incoming.cumulativeInputTokens;
                 turn.usage = isSummaryOnly && prev
                   ? {
@@ -797,7 +862,8 @@ export class AgentOrchestrator {
                       cumulativeInputTokens: incoming.cumulativeInputTokens,
                       cumulativeOutputTokens: incoming.cumulativeOutputTokens,
                       cumulativeCacheReadTokens: incoming.cumulativeCacheReadTokens,
-                      cumulativeCacheWriteTokens: incoming.cumulativeCacheWriteTokens,
+                      cumulativeCacheWriteTokens:
+                        incoming.cumulativeCacheWriteTokens ?? prev.cumulativeCacheWriteTokens,
                       cumulativeTotalTokens: incoming.cumulativeTotalTokens,
                       apiCalls: Math.max(incoming.apiCalls ?? 1, prev.apiCalls ?? 1),
                     }
@@ -842,6 +908,36 @@ export class AgentOrchestrator {
         false,
       );
 
+      if (mergedToolCall) {
+        seenToolIds.add(mergedToolCall.id);
+        // Evaluate identical-call doom loops using the merged tool call (after name/input/summary
+        // from earlier `running` frames are preserved on `tool_result` updates such as Claude/Qoder).
+        if (
+          (mergedToolCall.status === "done" || mergedToolCall.status === "error") &&
+          !settledToolIds.has(mergedToolCall.id)
+        ) {
+          settledToolIds.add(mergedToolCall.id);
+          const rawArg = (mergedToolCall.input ?? mergedToolCall.summary ?? "").trim();
+          if (rawArg.length > 0 && rawArg !== mergedToolCall.name) {
+            const sig = `${mergedToolCall.name}:${rawArg.slice(0, 160)}`;
+            if (sig === lastToolSig) {
+              repeatedToolCount += 1;
+            } else {
+              lastToolSig = sig;
+              repeatedToolCount = 1;
+            }
+          } else {
+            lastToolSig = "";
+            repeatedToolCount = 0;
+          }
+          if (mergedToolCall.status === "error") {
+            consecutiveToolErrors += 1;
+          } else {
+            consecutiveToolErrors = 0;
+          }
+        }
+      }
+
       if (!updated) return;
 
       // Real-time Cost Guard safety net:
@@ -882,7 +978,12 @@ export class AgentOrchestrator {
         }
       }
 
-      this.broadcast({ type: "turn-updated", threadId, turn: updated });
+      if (event.type === "text_delta" || event.type === "thinking_delta") {
+        scheduleDeltaBroadcast(updated);
+      } else {
+        flushDeltaBroadcast();
+        this.broadcast({ type: "turn-updated", threadId, turn: updated });
+      }
     };
 
     try {
@@ -909,18 +1010,20 @@ export class AgentOrchestrator {
         this.broadcast({ type: "turn-updated", threadId, turn: withPreview });
       }
 
-      let result = await adapter.runTurn({
-        cwd,
-        prompt: effectivePrompt,
-        attachments,
-        permissionMode,
-        model: participant.model,
-        reasoningEffort: participant.reasoningEffort,
-        sessionId: existingSessionId,
-        config,
-        signal: turnAbortController.signal,
-        emit: applyEvent,
-      });
+      let result = turnAbortController.signal.aborted
+        ? { exitCode: null, aborted: true, commandPreview: spec.preview }
+        : await adapter.runTurn({
+            cwd,
+            prompt: effectivePrompt,
+            attachments,
+            permissionMode,
+            model: participant.model,
+            reasoningEffort: participant.reasoningEffort,
+            sessionId: existingSessionId,
+            config,
+            signal: turnAbortController.signal,
+            emit: applyEvent,
+          });
 
       // Reactive overflow auto-compaction & retry (like Claude Code's prompt-too-long recovery):
       // if resuming a heavy session hit the provider's hard context ceiling, automatically
@@ -932,6 +1035,8 @@ export class AgentOrchestrator {
           result.exitCode !== 0 ? snapshotTurn?.content ?? "" : ""
         }`;
         if (this.isContextOverflowError(combinedErr)) {
+          flushDeltaBroadcast();
+          resetTurnTracking();
           this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
           const earlierTurns = (snapshotThread?.turns ?? []).filter(
             (t) => t.id !== assistantTurnId,
@@ -956,7 +1061,10 @@ export class AgentOrchestrator {
             (turn) => {
               turn.content = "";
               turn.thinking = "";
+              turn.toolCalls = [];
+              turn.usage = undefined;
               turn.error = undefined;
+              turn.guardTriggered = undefined;
               turn.providerSessionId = undefined;
               turn.commandPreview = retrySpec.preview;
               turn.compactedNotice =
@@ -970,21 +1078,24 @@ export class AgentOrchestrator {
           if (resetTurn) {
             this.broadcast({ type: "turn-updated", threadId, turn: resetTurn });
           }
-          result = await adapter.runTurn({
-            cwd,
-            prompt: retryPrompt,
-            attachments,
-            permissionMode,
-            model: participant.model,
-            reasoningEffort: participant.reasoningEffort,
-            sessionId: undefined,
-            config,
-            signal: turnAbortController.signal,
-            emit: applyEvent,
-          });
+          result = turnAbortController.signal.aborted
+            ? { exitCode: null, aborted: true, commandPreview: retrySpec.preview }
+            : await adapter.runTurn({
+                cwd,
+                prompt: retryPrompt,
+                attachments,
+                permissionMode,
+                model: participant.model,
+                reasoningEffort: participant.reasoningEffort,
+                sessionId: undefined,
+                config,
+                signal: turnAbortController.signal,
+                emit: applyEvent,
+              });
         }
       }
 
+      flushDeltaBroadcast();
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - startMs;
 
@@ -1058,9 +1169,13 @@ export class AgentOrchestrator {
       if (finalTurn?.status === "completed") {
         const latestThread = this.store.getThread(threadId);
         if (latestThread) {
-          // Never advance a participant's cursor past a still-running sibling turn OR past its own
-          // parallel batch start (since parallel siblings ran concurrently and haven't read each other's outputs yet).
-          let safeCursorTarget = latestThread.turns.length;
+          // Never advance a participant's cursor past:
+          // 1) its own turn index + 1 (so live user steers appended while this turn ran are NEVER skipped),
+          // 2) its parallel batch start (siblings ran concurrently and haven't read each other's outputs yet),
+          // 3) any earlier still-running turn.
+          const myTurnIdx = latestThread.turns.findIndex((item) => item.id === assistantTurnId);
+          let safeCursorTarget =
+            myTurnIdx >= 0 ? myTurnIdx + 1 : latestThread.turns.length;
           if (parallelGroupId) {
             const batchStartIdx = latestThread.turns.findIndex(
               (item) => item.parallelGroupId === parallelGroupId,
@@ -1087,6 +1202,7 @@ export class AgentOrchestrator {
       }
       return finalTurn;
     } catch (error) {
+      flushDeltaBroadcast();
       const message = error instanceof Error ? error.message : String(error);
       const finalTurn = this.store.updateTurn(
         threadId,
@@ -1104,6 +1220,8 @@ export class AgentOrchestrator {
       }
       return finalTurn;
     } finally {
+      if (deltaBroadcastTimer) clearTimeout(deltaBroadcastTimer);
+      pendingDeltaTurn = null;
       if (durationTimer) clearTimeout(durationTimer);
       signal.removeEventListener("abort", onParentAbort);
     }
@@ -1582,18 +1700,24 @@ export class AgentOrchestrator {
           current = resolvedNext;
           hop += 1;
         }
+      } catch (error) {
+        console.error("[AgentOrchestrator] executeRelayLoop error:", error);
       } finally {
-        this.activeControllers.delete(threadId);
+        if (this.activeControllers.get(threadId) === controller) {
+          this.activeControllers.delete(threadId);
+        }
         const updatedThread = this.store.getThread(threadId);
-        if (lastFinishedTurn && updatedThread) {
+        const finishTurn =
+          lastFinishedTurn ?? updatedThread?.turns[updatedThread.turns.length - 1];
+        if (finishTurn && updatedThread) {
           this.broadcast({
             type: "turn-finished",
             threadId,
-            turn: lastFinishedTurn,
+            turn: finishTurn,
             thread: updatedThread,
           });
 
-          if (!controller.signal.aborted) {
+          if (!controller.signal.aborted && lastFinishedTurn) {
             if (pausedForConfirmation) {
               this.notifyRunComplete({
                 threadId,
@@ -1639,6 +1763,9 @@ export class AgentOrchestrator {
       input.prompt.trim() || (attachments.length > 0 ? "请识别并分析附带的图片。" : "");
     if (!promptText) {
       return { ok: false, error: "消息不能为空。" };
+    }
+    if (this.pendingMutatingThreads.has(input.threadId)) {
+      return { ok: false, error: "当前会话正在回滚或整理状态，请稍候再试。" };
     }
     if (this.activeControllers.has(input.threadId)) {
       const activeThread = this.store.getThread(input.threadId);
@@ -1860,25 +1987,40 @@ export class AgentOrchestrator {
               }
             }
           }
+        } catch (error) {
+          console.error("[AgentOrchestrator] parallel batch error:", error);
         } finally {
-          this.activeControllers.delete(thread.id);
+          if (this.activeControllers.get(thread.id) === controller) {
+            this.activeControllers.delete(thread.id);
+          }
           const updatedThread = this.store.getThread(thread.id);
-          if (lastTurn && updatedThread) {
+          const finishTurn = lastTurn ?? updatedThread?.turns[updatedThread.turns.length - 1];
+          if (finishTurn && updatedThread) {
             this.broadcast({
               type: "turn-finished",
               threadId: thread.id,
-              turn: lastTurn,
+              turn: finishTurn,
               thread: updatedThread,
             });
-            if (!controller.signal.aborted) {
+            if (!controller.signal.aborted && lastTurn) {
+              const kind = lastTurn.guardTriggered
+                ? "confirm"
+                : lastTurn.status === "error"
+                  ? "error"
+                  : "completed";
               this.notifyRunComplete({
                 threadId: thread.id,
                 workspaceName: workspace.name,
                 title: updatedThread.title,
-                kind: "completed",
-                detail: designatedReporter
-                  ? `并行执行并由 @${designatedReporter.handle} 完成最终汇报`
-                  : `并行执行已完成（${parallelTargets.map((t) => `@${t.handle}`).join(" · ")}）`,
+                kind,
+                detail:
+                  kind === "error"
+                    ? "并行执行出现错误"
+                    : kind === "confirm"
+                      ? "并行执行已触发防异常消耗保护并暂停"
+                      : designatedReporter
+                        ? `并行执行并由 @${designatedReporter.handle} 完成最终汇报`
+                        : `并行执行已完成（${parallelTargets.map((t) => `@${t.handle}`).join(" · ")}）`,
               });
             }
           }
@@ -1930,7 +2072,7 @@ export class AgentOrchestrator {
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
   }): Promise<{ ok: boolean; error?: string }> {
-    if (this.activeControllers.has(input.threadId)) {
+    if (this.activeControllers.has(input.threadId) || this.pendingMutatingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在执行中，请稍候。" };
     }
     const thread = this.store.getThread(input.threadId);
@@ -1963,7 +2105,20 @@ export class AgentOrchestrator {
       ready: true,
     };
 
-    const chosenEffort = input.overrideEffort ?? pending.toEffort ?? baseParticipant.reasoningEffort;
+    const isOverriddenParticipant =
+      Boolean(input.overrideParticipantKey) &&
+      input.overrideParticipantKey !== pending.toParticipantKey;
+    const rawEffort =
+      input.overrideEffort ??
+      (isOverriddenParticipant
+        ? baseParticipant.reasoningEffort
+        : (pending.toEffort ?? baseParticipant.reasoningEffort));
+    const chosenEffort =
+      rawEffort &&
+      (baseParticipant.supportedEfforts.length === 0 ||
+        baseParticipant.supportedEfforts.includes(rawEffort))
+        ? rawEffort
+        : baseParticipant.reasoningEffort;
     if (chosenEffort) {
       this.store.setMemberEffort(thread.id, baseParticipant.participantKey, chosenEffort);
     }
@@ -2018,6 +2173,9 @@ export class AgentOrchestrator {
     memberId?: string,
     focusNote?: string,
   ): Promise<void> {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
+      return;
+    }
     const thread = this.store.getThread(threadId);
     if (!thread) return;
     const workspace = this.store.getWorkspace(thread.workspaceId);
@@ -2030,37 +2188,56 @@ export class AgentOrchestrator {
     const defaultParticipant = resolveDefaultParticipant(
       catalog,
       agentId,
-      thread.model,
-      thread.reasoningEffort,
+      thread.agentId === agentId ? thread.model : "",
+      thread.agentId === agentId ? thread.reasoningEffort : undefined,
     );
-    const participant =
+    const matchedParticipant =
       (memberId ? catalog.find((item) => item.participantKey === memberId) : undefined) ??
       defaultParticipant;
-    const key = memberId ?? participant.participantKey;
+    const key = memberId ?? matchedParticipant.participantKey;
+    const savedEffort = thread.memberEfforts?.[key];
+    const participant: MentionableModel =
+      savedEffort &&
+      (matchedParticipant.supportedEfforts.length === 0 ||
+        matchedParticipant.supportedEfforts.includes(savedEffort))
+        ? { ...matchedParticipant, reasoningEffort: savedEffort }
+        : matchedParticipant;
     const existingSessionId = getParticipantSessionId(thread, {
       ...participant,
       participantKey: key,
     });
 
-    let summary = "";
-    if (effectiveCwd && existingSessionId && !this.activeControllers.has(threadId)) {
-      const res = await this.summarizeSessionViaModel({
-        cwd: effectiveCwd,
-        participant,
-        permissionMode: thread.permissionMode,
-        sessionId: existingSessionId,
-        fallbackTurns: thread.turns,
-        focusNote,
-      });
-      summary = res.summary;
-    } else {
-      summary = buildCompactContextDigest(thread.turns, 10_000, focusNote);
-    }
+    const controller = new AbortController();
+    this.activeControllers.set(threadId, controller);
+    try {
+      let summary = "";
+      if (effectiveCwd && existingSessionId) {
+        const res = await this.summarizeSessionViaModel({
+          cwd: effectiveCwd,
+          participant,
+          permissionMode: thread.permissionMode,
+          sessionId: existingSessionId,
+          fallbackTurns: thread.turns,
+          focusNote,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) {
+          return;
+        }
+        summary = res.summary;
+      } else {
+        summary = buildCompactContextDigest(thread.turns, 10_000, focusNote);
+      }
 
-    this.store.compactThreadSession(threadId, agentId, key, summary);
-    const updated = this.store.getThread(threadId);
-    if (updated) {
-      this.broadcast({ type: "thread-updated", thread: updated });
+      this.store.compactThreadSession(threadId, agentId, key, summary);
+      const updated = this.store.getThread(threadId);
+      if (updated) {
+        this.broadcast({ type: "thread-updated", thread: updated });
+      }
+    } finally {
+      if (this.activeControllers.get(threadId) === controller) {
+        this.activeControllers.delete(threadId);
+      }
     }
   }
 
@@ -2320,7 +2497,7 @@ export class AgentOrchestrator {
     threadId: string,
     extraRounds?: number,
   ): Promise<{ ok: boolean; error?: string }> {
-    if (this.activeControllers.has(threadId)) {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "群聊正在对话中。" };
     }
     const thread = this.store.getThread(threadId);
@@ -2337,12 +2514,25 @@ export class AgentOrchestrator {
       return { ok: false, error: "当前群聊没有已就绪的 AI 成员。" };
     }
 
-    // Start with the next member after whoever spoke last so AIs naturally pick up the thread
+    // Prefer an explicitly addressed peer from the last assistant turn; otherwise pick the next member in roster order
     const lastAssistant = [...thread.turns].reverse().find((t) => t.role === "assistant");
+    const addressedFromLast =
+      lastAssistant?.memberId && lastAssistant.content.trim()
+        ? extractGroupNextSpeakers(
+            lastAssistant.content,
+            readyRoster.map((m) => m.participant),
+            lastAssistant.memberId,
+          )[0]
+        : undefined;
     const lastIdx = lastAssistant?.memberId
       ? readyRoster.findIndex((m) => m.participant.participantKey === lastAssistant.memberId)
       : -1;
-    const nextStart = readyRoster[(lastIdx + 1) % readyRoster.length];
+    const nextStart =
+      (addressedFromLast
+        ? readyRoster.find(
+            (m) => m.participant.participantKey === addressedFromLast.participantKey,
+          )
+        : undefined) ?? readyRoster[(lastIdx + 1) % readyRoster.length];
 
     const effectiveCwd =
       thread.worktreePath && fs.existsSync(thread.worktreePath)
@@ -2448,9 +2638,10 @@ export class AgentOrchestrator {
             rawWaveMaxRounds <= 0 ? Number.POSITIVE_INFINITY : Math.min(50, Math.floor(rawWaveMaxRounds));
           activeMaxRoundsOverride = undefined;
 
-          // Match user @mentions against group members first, then any ready catalog model
+          // Match user @mentions against group members first (including group-aware bare/family aliases
+          // such as `@DeepSeek` -> `Devin/DeepSeek-V4.1-Flash`), then any ready catalog model
           const mentionedInRoster = activePrompt
-            ? findMentionedModelsInOrder(activePrompt, readyParticipants)
+            ? findMentionedModelsInOrder(activePrompt, readyParticipants, { groupAware: true })
             : [];
           const mentionedAnywhere =
             activePrompt && mentionedInRoster.length === 0
@@ -2484,6 +2675,7 @@ export class AgentOrchestrator {
           // Unified group-chat turn loop supporting both concurrent batches (`currentBatch.length > 1`)
           // and sequential conversational turns (`currentBatch.length === 1`).
           const spokenCounts = new Map<string, number>();
+          const failedInWave = new Set<string>();
           let spokenInWave = 0;
           let pendingQueue: ResolvedGroupMember[] = [];
           let currentBatch: ResolvedGroupMember[] = [];
@@ -2550,10 +2742,23 @@ export class AgentOrchestrator {
                   ? Number.POSITIVE_INFINITY
                   : Math.min(50, Math.floor(rawLiveMaxRounds));
 
-            // Refresh effort/role in case user updated member settings mid-chat
-            const freshBatch = currentBatch.map(
-              (m) => latestRosterByKey.get(m.participant.participantKey) ?? m,
-            );
+            // Refresh effort/role in case user updated member settings mid-chat,
+            // while preserving per-turn explicit `@peer:effort` overrides.
+            const freshBatch = currentBatch.map((m) => {
+              const fresh = latestRosterByKey.get(m.participant.participantKey);
+              if (!fresh) return m;
+              if (m.participant.explicitEffort && m.participant.reasoningEffort) {
+                return {
+                  ...fresh,
+                  participant: {
+                    ...fresh.participant,
+                    reasoningEffort: m.participant.reasoningEffort,
+                    explicitEffort: true,
+                  },
+                };
+              }
+              return fresh;
+            });
             const stepAttachments = attachForFirstStep;
             attachForFirstStep = [];
 
@@ -2596,7 +2801,7 @@ export class AgentOrchestrator {
                     effectiveTurns,
                     cwd,
                     activePermissionMode,
-                    controller.signal,
+                    stepController.signal,
                   );
                 const resumedTurns = existingSessionId
                   ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
@@ -2662,6 +2867,12 @@ export class AgentOrchestrator {
               continue waveLoop;
             }
 
+            for (const turn of finishedTurns) {
+              if (turn.status === "error" && turn.memberId) {
+                failedInWave.add(turn.memberId);
+              }
+            }
+
             const completedTurns = finishedTurns.filter((t) => t.status === "completed");
             if (completedTurns.length === 0) {
               break waveLoop;
@@ -2717,11 +2928,21 @@ export class AgentOrchestrator {
                   if (target.participantKey === turn.memberId) continue;
                   if (seenAddressed.has(target.participantKey)) continue;
                   seenAddressed.add(target.participantKey);
+                  const baseMember = latestRosterByKey.get(target.participantKey) ?? {
+                    participant: target,
+                    role: undefined,
+                  };
                   addressedPeers.push(
-                    latestRosterByKey.get(target.participantKey) ?? {
-                      participant: target,
-                      role: undefined,
-                    },
+                    target.explicitEffort && target.reasoningEffort
+                      ? {
+                          ...baseMember,
+                          participant: {
+                            ...baseMember.participant,
+                            reasoningEffort: target.reasoningEffort,
+                            explicitEffort: true,
+                          },
+                        }
+                      : baseMember,
                   );
                   if (!addressingHandle) addressingHandle = turn.memberHandle;
                 }
@@ -2780,7 +3001,19 @@ export class AgentOrchestrator {
               // In `free` mode, after the parallel opening burst, automatically launch an interactive
               // cross-talk turn so members read and directly respond to each other's viewpoints!
               if (allowPostParallelCrossTalk && postParallelReactedKeys.size === 0 && latestRoster.length > 1) {
-                const firstReactor = latestRoster[0];
+                const completedIds = new Set(
+                  completedTurns
+                    .map((t) => t.memberId)
+                    .filter((id): id is string => Boolean(id)),
+                );
+                const firstReactor =
+                  latestRoster.find(
+                    (m) =>
+                      completedIds.has(m.participant.participantKey) &&
+                      !failedInWave.has(m.participant.participantKey),
+                  ) ??
+                  latestRoster.find((m) => !failedInWave.has(m.participant.participantKey)) ??
+                  latestRoster[0];
                 postParallelReactedKeys.add(firstReactor.participant.participantKey);
                 triggeredByHandle = undefined;
                 floorNote = crossTalkFloorNote;
@@ -2819,7 +3052,8 @@ export class AgentOrchestrator {
                 const nextReactor = latestRoster.find(
                   (m) =>
                     m.participant.participantKey !== currentKey &&
-                    !postParallelReactedKeys.has(m.participant.participantKey),
+                    !postParallelReactedKeys.has(m.participant.participantKey) &&
+                    !failedInWave.has(m.participant.participantKey),
                 );
                 if (nextReactor) {
                   postParallelReactedKeys.add(nextReactor.participant.participantKey);
@@ -2851,19 +3085,25 @@ export class AgentOrchestrator {
 
           break;
         }
+      } catch (error) {
+        console.error("[AgentOrchestrator] executeGroupChatLoop error:", error);
       } finally {
-        this.activeControllers.delete(threadId);
-        this.activeStepControllers.delete(threadId);
-        this.pendingGroupSteers.delete(threadId);
+        if (this.activeControllers.get(threadId) === controller) {
+          this.activeControllers.delete(threadId);
+          this.activeStepControllers.delete(threadId);
+          this.pendingGroupSteers.delete(threadId);
+        }
         const updatedThread = this.store.getThread(threadId);
-        if (lastFinishedTurn && updatedThread) {
+        const finishTurn =
+          lastFinishedTurn ?? updatedThread?.turns[updatedThread.turns.length - 1];
+        if (finishTurn && updatedThread) {
           this.broadcast({
             type: "turn-finished",
             threadId,
-            turn: lastFinishedTurn,
+            turn: finishTurn,
             thread: updatedThread,
           });
-          if (!controller.signal.aborted) {
+          if (!controller.signal.aborted && lastFinishedTurn) {
             this.notifyRunComplete({
               threadId,
               workspaceName,
@@ -2885,7 +3125,7 @@ export class AgentOrchestrator {
     turnId: string,
     options?: { rollbackCode?: boolean },
   ): Promise<{ ok: boolean; error?: string }> {
-    if (this.activeControllers.has(threadId)) {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在运行中，请先停止后再重试。" };
     }
     const thread = this.store.getThread(threadId);
@@ -2916,7 +3156,7 @@ export class AgentOrchestrator {
     newPrompt: string,
     options?: { rollbackCode?: boolean },
   ): Promise<{ ok: boolean; error?: string }> {
-    if (this.activeControllers.has(threadId)) {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在运行中，请先停止后再编辑重发。" };
     }
     const thread = this.store.getThread(threadId);
@@ -2953,39 +3193,51 @@ export class AgentOrchestrator {
     const sourceUserTurn = thread.turns[userIdx];
     const discardedTurns = thread.turns.slice(userIdx);
 
-    if (options?.rollbackCode && this.gitService) {
-      const earliestCheckpointTurn = discardedTurns.find(
-        (turn) =>
-          turn.checkpoint?.beforeTree &&
-          !turn.checkpoint.rolledBackAt &&
-          (turn.checkpoint.changedFiles > 0 || Boolean(turn.checkpoint.afterTree)),
-      );
-      if (earliestCheckpointTurn?.checkpoint?.beforeTree) {
-        const rb = await this.gitService.rollbackToTree(
-          effectiveCwd,
-          earliestCheckpointTurn.checkpoint.beforeTree,
+    this.pendingMutatingThreads.add(thread.id);
+    let truncatedThread: Thread | undefined;
+    let wasParallelCompare = false;
+    try {
+      if (options?.rollbackCode && this.gitService) {
+        const earliestCheckpointTurn = discardedTurns.find(
+          (turn) =>
+            turn.checkpoint?.beforeTree &&
+            !turn.checkpoint.rolledBackAt &&
+            (turn.checkpoint.changedFiles > 0 || Boolean(turn.checkpoint.afterTree)),
         );
-        if (!rb.ok) {
-          return { ok: false, error: rb.error ?? "代码回滚失败，已取消重发。" };
+        if (earliestCheckpointTurn?.checkpoint?.beforeTree) {
+          const rb = await this.gitService.rollbackToTree(
+            effectiveCwd,
+            earliestCheckpointTurn.checkpoint.beforeTree,
+          );
+          if (!rb.ok) {
+            return { ok: false, error: rb.error ?? "代码回滚失败，已取消重发。" };
+          }
         }
       }
-    }
 
-    const firstDiscardedAssistant = discardedTurns.find((turn) => turn.role === "assistant");
-    const wasParallelCompare =
-      thread.mode !== "group" && Boolean(firstDiscardedAssistant?.parallelGroupId);
+      if (this.activeControllers.has(thread.id)) {
+        return { ok: false, error: "当前会话正在运行中，请先停止后再重试。" };
+      }
 
-    const truncated = this.store.truncateThreadFromIndex(thread.id, userIdx);
-    if (!truncated) {
-      return { ok: false, error: "截断会话历史失败。" };
+      const firstDiscardedAssistant = discardedTurns.find((turn) => turn.role === "assistant");
+      wasParallelCompare =
+        thread.mode !== "group" && Boolean(firstDiscardedAssistant?.parallelGroupId);
+
+      const truncated = this.store.truncateThreadFromIndex(thread.id, userIdx);
+      if (!truncated) {
+        return { ok: false, error: "截断会话历史失败。" };
+      }
+      truncatedThread = truncated.thread;
+      this.broadcast({ type: "thread-updated", thread: truncatedThread });
+    } finally {
+      this.pendingMutatingThreads.delete(thread.id);
     }
-    this.broadcast({ type: "thread-updated", thread: truncated.thread });
 
     return this.sendMessage({
       threadId: thread.id,
       prompt: promptToRun,
       attachments: sourceUserTurn.attachments,
-      permissionMode: truncated.thread.permissionMode,
+      permissionMode: truncatedThread.permissionMode,
       ...(wasParallelCompare ? { dispatchMode: "parallel" as DispatchMode } : {}),
     });
   }

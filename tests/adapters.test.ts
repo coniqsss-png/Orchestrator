@@ -1,5 +1,13 @@
 import fs from "node:fs";
-import { describe, expect, it } from "vitest";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildAntigravityArgs,
+  mapAntigravityPermissionArgs,
+  parseAntigravityModelsOutput,
+  resolveAntigravityModelSpec,
+} from "../electron/agents/antigravityAdapter";
 import { buildClaudeCodeArgs } from "../electron/agents/claudeCodeAdapter";
 import { buildCodexArgs } from "../electron/agents/codexAdapter";
 import {
@@ -19,7 +27,11 @@ import {
   buildOpenCodeArgs,
   parseOpenCodeModelsOutput,
 } from "../electron/agents/openCodeAdapter";
-import { buildQoderArgs, parseQoderModelsOutput } from "../electron/agents/qoderAdapter";
+import {
+  buildQoderArgs,
+  parseQoderModelsOutput,
+  QoderAdapter,
+} from "../electron/agents/qoderAdapter";
 import {
   buildZCodeArgs,
   decodeZCodeModelKey,
@@ -27,7 +39,23 @@ import {
   mapZCodeReasoningLevels,
   resolveZCodeReasoningLevelValue,
 } from "../electron/agents/zcodeAdapter";
-import { splitExtraArgs } from "../electron/agents/types";
+import {
+  expandHomePath,
+  spawnStreamingCli,
+  splitExtraArgs,
+  type NormalizedAgentEvent,
+} from "../electron/agents/types";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 const SAMPLE_IMAGE = {
   id: "img_1",
@@ -517,5 +545,331 @@ describe("CLI argument builders", () => {
       "--",
       "add tests",
     ]);
+  });
+
+  it("parses official agy models output, resolves effort variants, and builds Antigravity CLI arguments", () => {
+    const sampleModelsStdout = [
+      "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)",
+      "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)",
+      "gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+      "gemini-4-neon-low              Gemini 4 Neon (Low)",
+      "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+      "claude-opus-5-5-low            Claude Opus 5.5 (Low)",
+      "claude-opus-5-5-high           Claude Opus 5.5 (High)",
+    ].join("\n");
+
+    const parsed = parseAntigravityModelsOutput(sampleModelsStdout);
+    expect(parsed.models).toEqual([
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        agentId: "antigravity",
+        supportedEfforts: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "high",
+        contextWindow: 1_000_000,
+        supportsImage: true,
+        badge: "Google",
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        agentId: "antigravity",
+        supportedEfforts: [],
+        defaultEffort: undefined,
+        contextWindow: 1_000_000,
+        supportsImage: true,
+        badge: "Google",
+      },
+      {
+        id: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        agentId: "antigravity",
+        supportedEfforts: ["low", "high"],
+        defaultEffort: "high",
+        contextWindow: 1_000_000,
+        supportsImage: true,
+        badge: "Anthropic",
+      },
+    ]);
+
+    expect(
+      resolveAntigravityModelSpec(
+        "gemini-4-neon",
+        "xhigh",
+        parsed.variantMap,
+        parsed.defaultModelMap,
+      ),
+    ).toEqual({
+      modelId: "gemini-4-neon-xhigh",
+      passEffortFlag: false,
+    });
+
+    expect(
+      resolveAntigravityModelSpec(
+        "custom-gemini-model",
+        "high",
+        parsed.variantMap,
+        parsed.defaultModelMap,
+      ),
+    ).toEqual({
+      modelId: "custom-gemini-model",
+      passEffortFlag: true,
+    });
+
+    expect(mapAntigravityPermissionArgs("plan")).toEqual(["--mode", "plan"]);
+    expect(mapAntigravityPermissionArgs("default")).toEqual(["--sandbox"]);
+    expect(mapAntigravityPermissionArgs("edit")).toEqual(["--mode", "accept-edits", "--sandbox"]);
+    expect(mapAntigravityPermissionArgs("full-auto")).toEqual(["--dangerously-skip-permissions"]);
+
+    const editArgs = buildAntigravityArgs({
+      prompt: "review sidebar",
+      attachments: [SAMPLE_IMAGE],
+      permissionMode: "edit",
+      model: "gemini-4-neon",
+      reasoningEffort: "xhigh",
+      variantMap: parsed.variantMap,
+      defaultModelMap: parsed.defaultModelMap,
+      sessionId: "13ad3596-dbfc-4515-8a79-cb16a733b152",
+    });
+    expect(editArgs[0]).toBe("-p");
+    expect(editArgs[1]).toContain("view_file");
+    expect(editArgs[1]).toContain("/tmp/orchestrator-att/shot.png");
+    expect(editArgs.slice(2)).toEqual([
+      "--output-format",
+      "stream-json",
+      "--mode",
+      "accept-edits",
+      "--sandbox",
+      "--disable-slash-commands",
+      "--model",
+      "gemini-4-neon-xhigh",
+      "--resume",
+      "13ad3596-dbfc-4515-8a79-cb16a733b152",
+      "--add-dir",
+      "/tmp/orchestrator-att",
+    ]);
+
+    // Plan mode omits `--disable-slash-commands` so `--mode plan` remains active
+    const planArgs = buildAntigravityArgs({
+      prompt: "design schema",
+      permissionMode: "plan",
+      model: "custom-gemini-model",
+      reasoningEffort: "high",
+    });
+    expect(planArgs).not.toContain("--disable-slash-commands");
+    expect(planArgs).toEqual([
+      "-p",
+      "design schema",
+      "--output-format",
+      "stream-json",
+      "--mode",
+      "plan",
+      "--model",
+      "custom-gemini-model",
+      "--effort",
+      "high",
+    ]);
+  });
+
+  it("expands home paths, preserves empty quoted extra args, and safely quotes special DeepSeek YAML scalars", async () => {
+    expect(expandHomePath("~")).toBe(os.homedir());
+    expect(expandHomePath("~/.local/bin/agy")).toBe(path.join(os.homedir(), ".local", "bin", "agy"));
+    expect(expandHomePath("/usr/local/bin/agy")).toBe("/usr/local/bin/agy");
+
+    expect(splitExtraArgs('--prefix "" --suffix \'\' --trail \\')).toEqual([
+      "--prefix",
+      "",
+      "--suffix",
+      "",
+      "--trail",
+      "\\",
+    ]);
+
+    const adapter = new DeepSeekHarnessAdapter();
+    const spec = await adapter.buildSpawnSpec({
+      cwd: "/tmp",
+      prompt: "hi",
+      permissionMode: "edit",
+      model: "openrouter::deepseek/deepseek-chat:free",
+      reasoningEffort: "high",
+      config: {
+        enabled: true,
+        binaryPath: "/bin/sh",
+        defaultMode: "edit",
+        model: "",
+        extraArgs: "",
+        envVars: {},
+      },
+    });
+    const patchPath = spec.args[spec.args.indexOf("--patch") + 1]!;
+    const patchContent = fs.readFileSync(patchPath, "utf8");
+    expect(patchContent).toContain('model: "deepseek/deepseek-chat:free"');
+  });
+
+  it("does not double-count prior Devin final_metrics when a resumed turn fails right after source:user", () => {
+    const abortedAfterUser = parseDevinExportJson(
+      JSON.stringify({
+        session_id: "sess_aborted",
+        final_metrics: {
+          total_prompt_tokens: 500_000,
+          total_completion_tokens: 4_000,
+          total_cached_tokens: 420_000,
+        },
+        steps: [
+          { step_id: 1, source: "user" },
+          {
+            step_id: 2,
+            source: "agent",
+            metrics: { prompt_tokens: 500_000, completion_tokens: 4_000, cached_tokens: 420_000 },
+          },
+          { step_id: 3, source: "user" },
+        ],
+      }),
+    );
+    expect(abortedAfterUser.sessionId).toBe("sess_aborted");
+    expect(abortedAfterUser.usage).toBeUndefined();
+
+    // ANSI and trailing log text in `devin models list --format json` still parse cleanly
+    const withNoise = parseDevinModelsJson(
+      `\u001b[32mFetching...\u001b[0m\n${JSON.stringify({
+        families: [
+          {
+            family_label: "Model X",
+            slug: "model-x",
+            variants: [
+              { model_uid: "model-x-low", max_context_tokens: 128000 },
+              { model_uid: "model-x-high", max_context_tokens: 128000 },
+            ],
+          },
+        ],
+      })}\nDone.`,
+    );
+    expect(withNoise.models).toHaveLength(1);
+    expect(resolveDevinModelUid("model-x", "off", withNoise.variantMap, withNoise.defaultUidMap)).toBe(
+      "model-x-low",
+    );
+    expect(resolveDevinModelUid("model-x", "xhigh", withNoise.variantMap, withNoise.defaultUidMap)).toBe(
+      "model-x-high",
+    );
+
+    // Antigravity header lines are ignored and xhigh falls back to highest available variant
+    const agyParsed = parseAntigravityModelsOutput(
+      [
+        "ID                             NAME",
+        "claude-opus-5-5-low            Claude Opus 5.5 (Low)",
+        "claude-opus-5-5-high           Claude Opus 5.5 (High)",
+      ].join("\n"),
+    );
+    expect(agyParsed.models.map((m) => m.id)).toEqual(["claude-opus-5-5"]);
+    expect(
+      resolveAntigravityModelSpec(
+        "claude-opus-5-5",
+        "xhigh",
+        agyParsed.variantMap,
+        agyParsed.defaultModelMap,
+      ),
+    ).toEqual({ modelId: "claude-opus-5-5-high", passEffortFlag: false });
+  });
+
+  it("caches verified Qoder binary from detect() so buildSpawnSpec() avoids broken shims", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-qoder-shim-"));
+    tempDirs.push(dir);
+    const realBin = path.join(dir, "qodercli-real");
+    fs.writeFileSync(realBin, "#!/bin/sh\necho 'qodercli 2.1.0'\n", { mode: 0o755 });
+
+    const adapter = new QoderAdapter();
+    const config = {
+      enabled: true,
+      binaryPath: realBin,
+      defaultMode: "edit" as const,
+      model: "",
+      extraArgs: "",
+      envVars: {},
+    };
+    const det = await adapter.detect(config);
+    expect(det.status).toBe("ready");
+    expect(det.binaryPath).toBe(realBin);
+
+    const spec = await adapter.buildSpawnSpec({
+      cwd: dir,
+      prompt: "hello",
+      permissionMode: "edit",
+      config,
+    });
+    expect(spec.command).toBe(realBin);
+  });
+
+  it("handles pre-aborted signals, split UTF-8 CJK buffers, early-exit stdin EPIPE, and process-group abort in spawnStreamingCli", async () => {
+    // 1. Pre-aborted signal returns immediately without spawning
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await spawnStreamingCli(
+      "devin",
+      {
+        command: "/nonexistent-binary-should-not-spawn",
+        args: [],
+        env: process.env,
+        preview: "noop",
+      },
+      { cwd: os.tmpdir(), signal: preAborted.signal, emit: () => {} },
+    );
+    expect(preRes).toEqual({ exitCode: null, aborted: true, commandPreview: "noop" });
+
+    // 2. Multi-byte UTF-8 CJK character split across two Buffer writes decodes without corruption
+    const events: NormalizedAgentEvent[] = [];
+    const utf8Controller = new AbortController();
+    const utf8Script =
+      'const b = Buffer.from("你好世界\\n", "utf8"); process.stdout.write(b.subarray(0, 2)); setTimeout(() => process.stdout.write(b.subarray(2)), 25);';
+    const utf8Res = await spawnStreamingCli(
+      "devin",
+      {
+        command: process.execPath,
+        args: ["-e", utf8Script],
+        env: process.env,
+        preview: "node utf8-test",
+      },
+      {
+        cwd: os.tmpdir(),
+        signal: utf8Controller.signal,
+        emit: (ev) => events.push(ev),
+      },
+    );
+    expect(utf8Res.exitCode).toBe(0);
+    const fullText = events
+      .filter((e): e is Extract<NormalizedAgentEvent, { type: "text_delta" }> => e.type === "text_delta")
+      .map((e) => e.text)
+      .join("");
+    expect(fullText).toBe("你好世界\n");
+    expect(fullText).not.toContain("\uFFFD");
+
+    // 3. Stdin write to an immediately exiting process never crashes with EPIPE
+    const stdinController = new AbortController();
+    const stdinRes = await spawnStreamingCli(
+      "devin",
+      {
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        env: process.env,
+        preview: "node exit-0",
+        stdinText: "x".repeat(64 * 1024),
+      },
+      { cwd: os.tmpdir(), signal: stdinController.signal, emit: () => {} },
+    );
+    expect(stdinRes.exitCode).toBe(0);
+
+    // 4. Aborting a running child terminates cleanly without hanging
+    const abortController = new AbortController();
+    setTimeout(() => abortController.abort(), 40);
+    const abortRes = await spawnStreamingCli(
+      "devin",
+      {
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+        env: process.env,
+        preview: "node sleep",
+      },
+      { cwd: os.tmpdir(), signal: abortController.signal, emit: () => {} },
+    );
+    expect(abortRes.aborted).toBe(true);
   });
 });

@@ -9,6 +9,7 @@ const UNCACHED_INPUT_AGENTS = new Set<AgentId>([
   "claude-code",
   "qoder",
   "opencode",
+  "antigravity",
 ]);
 
 /**

@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Check, Copy, CornerDownRight, ExternalLink, FileCode2, Folder } from "lucide-react";
 import {
   extractHintPathsFromMarkdown,
@@ -8,6 +8,7 @@ import {
   splitPathAndLine,
 } from "../../shared/fileLinks";
 import { parseReasoningEffortToken, REASONING_EFFORT_LABELS } from "../../shared/types";
+import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
 import { copyToClipboard } from "../lib/utils";
 
 export interface FileLinkClickPayload {
@@ -116,13 +117,15 @@ function FileLinkChip({
       });
       return;
     }
-    void window.orchestrator?.openLocalPath({
-      targetPath,
-      cwd: ctx?.cwd,
-      hintPaths: ctx?.hintPaths,
-      line,
-      endLine,
-    });
+    void window.orchestrator
+      ?.openLocalPath({
+        targetPath,
+        cwd: ctx?.cwd,
+        hintPaths: ctx?.hintPaths,
+        line,
+        endLine,
+      })
+      .catch(() => {});
   };
 
   return (
@@ -146,7 +149,7 @@ function FileLinkChip({
 }
 
 const MENTION_OR_FILE_PATTERN =
-  /(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60}(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?|#[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?)/gi;
+  /(@[A-Za-z0-9](?:[A-Za-z0-9._/-]{0,59}[A-Za-z0-9_])?(?:[:#](?:off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?|#[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?)/gi;
 
 export function renderTextWithMentions(
   text: string,
@@ -162,6 +165,12 @@ export function renderTextWithMentions(
         return <span key={`${keyPrefix}-${idx}`}>{part}</span>;
       }
       const { cleanPath, line, endLine } = splitPathAndLine(part.slice(1));
+      if (
+        /^v?\d+(?:\.\d+)*$/i.test(cleanPath) ||
+        (!cleanPath.includes("/") && !parseInlineCodeFilePath(cleanPath))
+      ) {
+        return <span key={`${keyPrefix}-${idx}`}>{part}</span>;
+      }
       if (ctx?.onOpenFile || variant !== "user") {
         return (
           <FileLinkChip
@@ -192,7 +201,7 @@ export function renderTextWithMentions(
       }
 
       const effortMatch =
-        /^(@[A-Za-z0-9][A-Za-z0-9._/-]{1,60})[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max)$/i.exec(
+        /^(@[A-Za-z0-9](?:[A-Za-z0-9._/-]{0,59}[A-Za-z0-9_])?)[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max)$/i.exec(
           part,
         );
       const handleText = effortMatch ? effortMatch[1] : part;
@@ -263,7 +272,7 @@ function renderInline(
               onClick={(event) => {
                 if (window.orchestrator) {
                   event.preventDefault();
-                  void window.orchestrator.openExternalUrl(parsed.url);
+                  void window.orchestrator.openExternalUrl(parsed.url).catch(() => {});
                 }
               }}
               className="inline-flex items-baseline gap-0.5 font-semibold text-brand-700 underline decoration-brand-300/80 underline-offset-3 transition hover:text-brand-800 hover:decoration-brand-600"
@@ -367,12 +376,8 @@ function isTableSeparatorLine(line: string): boolean {
 }
 
 function parseTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((cell) => cell.trim());
+  const inner = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  return inner.split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").trim());
 }
 
 function parseTableAlignments(separatorLine: string): Array<"left" | "center" | "right"> {
@@ -385,15 +390,48 @@ function parseTableAlignments(separatorLine: string): Array<"left" | "center" | 
   });
 }
 
-function CodeFence({ lang, content }: { lang?: string; content: string }) {
+const PLAIN_CODE_LANGS = new Set(["", "text", "plaintext", "txt", "log", "output", "console"]);
+const MAX_HIGHLIGHT_FENCE_LINES = 400;
+const MAX_HIGHLIGHT_FENCE_CHARS = 25_000;
+
+const CodeFence = memo(function CodeFence({ lang, content }: { lang?: string; content: string }) {
   const [copied, setCopied] = useState(false);
-  const lineCount = content ? content.split(/\r?\n/).length : 0;
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const lines = useMemo(() => (content ? content.split(/\r?\n/) : []), [content]);
+  const lineCount = lines.length;
+  const normalizedLang = (lang ?? "").trim().toLowerCase();
+  const shouldHighlight =
+    Boolean(normalizedLang) &&
+    !PLAIN_CODE_LANGS.has(normalizedLang) &&
+    lineCount > 0 &&
+    lineCount <= MAX_HIGHLIGHT_FENCE_LINES &&
+    content.length <= MAX_HIGHLIGHT_FENCE_CHARS;
+
+  const highlightedLines = useMemo(() => {
+    if (!shouldHighlight) return null;
+    return lines.map((line) => tokenizeCodeLine(line, normalizedLang));
+  }, [shouldHighlight, lines, normalizedLang]);
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(content);
     if (ok) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     }
   };
 
@@ -408,7 +446,7 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
         </div>
         <button
           type="button"
-          onClick={handleCopy}
+          onClick={() => void handleCopy()}
           className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-500 transition hover:bg-white hover:text-zinc-900 hover:shadow-card"
         >
           {copied ? <Check className="h-3 w-3 text-brand-600" /> : <Copy className="h-3 w-3" />}
@@ -416,11 +454,24 @@ function CodeFence({ lang, content }: { lang?: string; content: string }) {
         </button>
       </div>
       <pre className="overflow-x-auto px-4 py-3 text-[12.5px] leading-[1.65] text-zinc-800">
-        <code>{content}</code>
+        <code>
+          {highlightedLines
+            ? highlightedLines.map((tokens, lineIdx) => (
+                <span key={lineIdx}>
+                  {tokens.map((token, tokIdx) => (
+                    <span key={tokIdx} className={HIGHLIGHT_TOKEN_CLASSES[token.kind]}>
+                      {token.text}
+                    </span>
+                  ))}
+                  {lineIdx < highlightedLines.length - 1 ? "\n" : null}
+                </span>
+              ))
+            : content}
+        </code>
       </pre>
     </div>
   );
-}
+});
 
 function renderTextSection(
   content: string,
@@ -507,6 +558,28 @@ function renderTextSection(
       continue;
     }
 
+    if (trimmed.startsWith("###### ")) {
+      elements.push(
+        <h6
+          key={`${sectionKey}-h6-${i}`}
+          className="pt-1.5 text-[13.5px] font-bold tracking-[-0.01em] text-zinc-800"
+        >
+          {renderInline(trimmed.slice(7), "inline", ctx)}
+        </h6>,
+      );
+      continue;
+    }
+    if (trimmed.startsWith("##### ")) {
+      elements.push(
+        <h6
+          key={`${sectionKey}-h5-${i}`}
+          className="pt-1.5 text-[14px] font-bold tracking-[-0.01em] text-zinc-900"
+        >
+          {renderInline(trimmed.slice(6), "inline", ctx)}
+        </h6>,
+      );
+      continue;
+    }
     if (trimmed.startsWith("#### ")) {
       elements.push(
         <h5
@@ -660,7 +733,31 @@ function renderTextSection(
   return elements;
 }
 
-export function MarkdownBlock({
+const MarkdownTextSection = memo(function MarkdownTextSection({
+  content,
+  sectionKey,
+  ctx,
+}: {
+  content: string;
+  sectionKey: number;
+  ctx: InlineRenderContext;
+}) {
+  const rendered = useMemo(
+    () => renderTextSection(content, sectionKey, ctx),
+    [content, sectionKey, ctx],
+  );
+  return <div className="space-y-1.5">{rendered}</div>;
+});
+
+function arraysShallowEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   cwd,
   onOpenFile,
@@ -670,7 +767,16 @@ export function MarkdownBlock({
   onOpenFile?: (payload: FileLinkClickPayload) => void;
 }) {
   const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
-  const hintPaths = useMemo(() => extractHintPathsFromMarkdown(content), [content]);
+  const prevHintsRef = useRef<string[]>([]);
+  const hintPaths = useMemo(() => {
+    const next = extractHintPathsFromMarkdown(content);
+    if (arraysShallowEqual(prevHintsRef.current, next)) {
+      return prevHintsRef.current;
+    }
+    prevHintsRef.current = next;
+    return next;
+  }, [content]);
+
   const ctx = useMemo<InlineRenderContext>(
     () => ({ cwd, hintPaths, onOpenFile }),
     [cwd, hintPaths, onOpenFile],
@@ -683,11 +789,14 @@ export function MarkdownBlock({
           return <CodeFence key={index} lang={block.lang} content={block.content} />;
         }
         return (
-          <div key={index} className="space-y-1.5">
-            {renderTextSection(block.content, index, ctx)}
-          </div>
+          <MarkdownTextSection
+            key={index}
+            content={block.content}
+            sectionKey={index}
+            ctx={ctx}
+          />
         );
       })}
     </div>
   );
-}
+});

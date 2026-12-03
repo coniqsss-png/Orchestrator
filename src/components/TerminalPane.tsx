@@ -1,17 +1,30 @@
-import { useEffect, useRef, useState } from "react";
 import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  AlertCircle,
+  ArrowDown,
   CornerDownLeft,
   Play,
   Sparkles,
   Square,
   Terminal as TerminalIcon,
   Trash2,
+  X,
 } from "lucide-react";
 
 interface TerminalPaneProps {
   cwd: string;
   output: string;
   running: boolean;
+  active?: boolean;
   onStart: () => Promise<void>;
   onWrite: (data: string) => Promise<void>;
   onStop: () => Promise<void>;
@@ -20,11 +33,95 @@ interface TerminalPaneProps {
 }
 
 const QUICK_COMMANDS = ["git status", "npm test", "npm run build", "ls -la"];
+const MAX_HISTORY_PER_CWD = 40;
+const MAX_HISTORY_WORKSPACES = 20;
+const OUTPUT_CHUNK_LINES = 100;
+const MAX_RENDER_LINES = 2500;
+const STICK_BOTTOM_THRESHOLD_PX = 48;
+
+// Defensive cleanup for split ANSI CSI/OSC sequences or stray control characters
+// eslint-disable-next-line no-control-regex
+const RESIDUAL_OSC_RE = /\u001b\][^\u0007\u001b\n]*(?:\u0007|\u001b\\|$)/g;
+const RESIDUAL_ANSI_RE =
+  // eslint-disable-next-line no-control-regex
+  /[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
+// eslint-disable-next-line no-control-regex
+const STRAY_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+function sanitizeDisplayOutput(raw: string): string {
+  if (!raw) return "";
+  // Fast path when no ESC / CR / control characters exist
+  // eslint-disable-next-line no-control-regex
+  if (!/[\u0000-\u0008\u000b-\u001f\u007f\u009b]/.test(raw)) {
+    return raw;
+  }
+  return raw
+    .replace(RESIDUAL_OSC_RE, "")
+    .replace(RESIDUAL_ANSI_RE, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(STRAY_CONTROL_RE, "");
+}
+
+function formatTerminalError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return cleaned || fallback;
+}
+
+interface TerminalOutputViewProps {
+  output: string;
+}
+
+const TerminalOutputView = memo(function TerminalOutputView({ output }: TerminalOutputViewProps) {
+  const { chunks, omittedLines } = useMemo(() => {
+    const cleaned = sanitizeDisplayOutput(output);
+    if (!cleaned) {
+      return { chunks: [] as string[], omittedLines: 0 };
+    }
+    const allLines = cleaned.split("\n");
+    const omitted = allLines.length > MAX_RENDER_LINES ? allLines.length - MAX_RENDER_LINES : 0;
+    const visibleLines = omitted > 0 ? allLines.slice(-MAX_RENDER_LINES) : allLines;
+    const grouped: string[] = [];
+    for (let i = 0; i < visibleLines.length; i += OUTPUT_CHUNK_LINES) {
+      grouped.push(visibleLines.slice(i, i + OUTPUT_CHUNK_LINES).join("\n"));
+    }
+    return { chunks: grouped, omittedLines: omitted };
+  }, [output]);
+
+  if (chunks.length === 0) {
+    return <span className="text-zinc-400">正在等待终端输出…</span>;
+  }
+
+  return (
+    <>
+      {omittedLines > 0 && (
+        <div className="mb-2 rounded-md bg-zinc-100/90 px-2 py-1 text-[10.5px] text-zinc-500 select-none">
+          已省略较早的 {omittedLines} 行输出（仅展示最近 {MAX_RENDER_LINES} 行以保持流畅）
+        </div>
+      )}
+      {chunks.map((chunk, idx) => (
+        <div
+          key={idx}
+          style={
+            chunks.length > 2
+              ? { contentVisibility: "auto", containIntrinsicSize: "auto 1920px" }
+              : undefined
+          }
+          className="whitespace-pre-wrap break-all"
+        >
+          {chunk}
+        </div>
+      ))}
+    </>
+  );
+});
 
 export function TerminalPane({
   cwd,
   output,
   running,
+  active = true,
   onStart,
   onWrite,
   onStop,
@@ -34,62 +131,311 @@ export function TerminalPane({
   const [commandInput, setCommandInput] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
-  const endRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  const [terminalError, setTerminalError] = useState<string | null>(null);
+
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const stickToBottomRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
+  const draftBeforeHistoryRef = useRef("");
+  const historyByCwdRef = useRef<Map<string, string[]>>(new Map());
+  const startedCwdRef = useRef<string | null>(null);
+  const onStartRef = useRef(onStart);
+  const mountedRef = useRef(true);
+
+  onStartRef.current = onStart;
 
   useEffect(() => {
-    void onStart();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Auto-size textarea cleanly up to 4 lines when visible (avoid collapsing to 0px while hidden)
+  useEffect(() => {
+    if (!active) return;
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 88)}px`;
+    }
+  }, [commandInput, active]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setIsScrolledUp(false);
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
+  // Reset per-workspace input/scroll state and start shell once per cwd switch
+  useEffect(() => {
+    setCommandInput("");
+    setHistoryIndex(-1);
+    draftBeforeHistoryRef.current = "";
+    setTerminalError(null);
+    stickToBottomRef.current = true;
+    setIsScrolledUp(false);
+
+    if (!cwd) {
+      setHistory([]);
+      startedCwdRef.current = null;
+      return;
+    }
+
+    setHistory(historyByCwdRef.current.get(cwd) ?? []);
+
+    if (startedCwdRef.current === cwd) return;
+    startedCwdRef.current = cwd;
+    const targetCwd = cwd;
+    void Promise.resolve()
+      .then(() => onStartRef.current())
+      .catch((error) => {
+        if (!mountedRef.current || startedCwdRef.current !== targetCwd) return;
+        setTerminalError(formatTerminalError(error, "启动终端失败"));
+      });
   }, [cwd]);
 
+  // Focus input smoothly when Terminal tab becomes visible or cwd switches while visible
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-  }, [output.length]);
+    if (!active) return;
+    const raf = requestAnimationFrame(() => {
+      if (stickToBottomRef.current && viewportRef.current) {
+        viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+      }
+      inputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [active, cwd]);
 
-  const sendCommand = async (raw: string) => {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      await onWrite("\n");
-      return;
+  // Auto-scroll when output changes (tracks string identity, not output.length, so 80KB buffer cap still scrolls)
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
     }
-    setHistory((prev) => [trimmed, ...prev.filter((item) => item !== trimmed)].slice(0, 40));
-    setHistoryIndex(-1);
-    setCommandInput("");
-    await onWrite(`${trimmed}\n`);
-  };
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = viewportRef.current;
+      if (el && stickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, [output]);
 
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.ctrlKey && event.key.toLowerCase() === "c") {
-      event.preventDefault();
-      void onWrite("\x03");
-      return;
+  const handleViewportScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceToBottom <= STICK_BOTTOM_THRESHOLD_PX;
+    stickToBottomRef.current = nearBottom;
+    setIsScrolledUp(!nearBottom && el.scrollHeight > el.clientHeight + STICK_BOTTOM_THRESHOLD_PX);
+  }, []);
+
+  const hasOutput = useMemo(() => output.length > 0 && /\S/.test(output), [output]);
+
+  const recordHistory = useCallback(
+    (entry: string) => {
+      setHistory((prev) => {
+        const next = [entry, ...prev.filter((item) => item !== entry)].slice(0, MAX_HISTORY_PER_CWD);
+        if (cwd) {
+          const map = historyByCwdRef.current;
+          map.delete(cwd);
+          map.set(cwd, next);
+          if (map.size > MAX_HISTORY_WORKSPACES) {
+            const oldestKey = map.keys().next().value;
+            if (oldestKey !== undefined) map.delete(oldestKey);
+          }
+        }
+        return next;
+      });
+    },
+    [cwd],
+  );
+
+  const safeWrite = useCallback(
+    async (data: string): Promise<boolean> => {
+      setTerminalError(null);
+      try {
+        await onWrite(data);
+        return true;
+      } catch (error) {
+        if (mountedRef.current) {
+          setTerminalError(formatTerminalError(error, "写入终端命令失败"));
+        }
+        return false;
+      }
+    },
+    [onWrite],
+  );
+
+  const handleManualStart = useCallback(async () => {
+    setTerminalError(null);
+    try {
+      await onStart();
+    } catch (error) {
+      if (mountedRef.current) {
+        setTerminalError(formatTerminalError(error, "启动终端失败"));
+      }
     }
-    if (event.key === "ArrowUp" && history.length > 0) {
-      event.preventDefault();
-      const next = Math.min(history.length - 1, historyIndex + 1);
-      setHistoryIndex(next);
-      setCommandInput(history[next] ?? "");
-      return;
+  }, [onStart]);
+
+  const handleStop = useCallback(async () => {
+    setTerminalError(null);
+    try {
+      await onStop();
+    } catch (error) {
+      if (mountedRef.current) {
+        setTerminalError(formatTerminalError(error, "停止终端失败"));
+      }
     }
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      if (historyIndex <= 0) {
-        setHistoryIndex(-1);
+  }, [onStop]);
+
+  const handleClear = useCallback(async () => {
+    setTerminalError(null);
+    stickToBottomRef.current = true;
+    setIsScrolledUp(false);
+    try {
+      await onClear();
+    } catch (error) {
+      if (mountedRef.current) {
+        setTerminalError(formatTerminalError(error, "清空终端输出失败"));
+      }
+    }
+  }, [onClear]);
+
+  const sendCommand = useCallback(
+    async (raw: string) => {
+      const trimmed = raw.trim();
+      stickToBottomRef.current = true;
+      setIsScrolledUp(false);
+      if (!trimmed) {
+        await safeWrite("\n");
+        return;
+      }
+      const normalizedPayload = raw.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+      const ok = await safeWrite(`${normalizedPayload}\n`);
+      if (!ok) return;
+      recordHistory(trimmed);
+      setHistoryIndex(-1);
+      draftBeforeHistoryRef.current = "";
+      setCommandInput("");
+      requestAnimationFrame(() => {
+        if (viewportRef.current && stickToBottomRef.current) {
+          viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+        }
+      });
+    },
+    [recordHistory, safeWrite],
+  );
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Do not hijack Enter / navigation while composing CJK IME input
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+
+    const lowerKey = event.key.toLowerCase();
+
+    if (event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (lowerKey === "c") {
+        event.preventDefault();
+        void safeWrite("\x03");
+        return;
+      }
+      if (lowerKey === "l") {
+        event.preventDefault();
+        void handleClear();
+        return;
+      }
+      if (lowerKey === "u") {
+        event.preventDefault();
         setCommandInput("");
-      } else {
-        const next = historyIndex - 1;
+        setHistoryIndex(-1);
+        draftBeforeHistoryRef.current = "";
+        return;
+      }
+    }
+
+    const el = event.currentTarget;
+    const isMultiLine = commandInput.includes("\n");
+
+    if (event.key === "ArrowUp" && history.length > 0) {
+      const cursorOnFirstLine = !isMultiLine || !commandInput.slice(0, el.selectionStart).includes("\n");
+      if (cursorOnFirstLine) {
+        event.preventDefault();
+        if (historyIndex === -1) {
+          draftBeforeHistoryRef.current = commandInput;
+        }
+        const next = Math.min(history.length - 1, historyIndex + 1);
         setHistoryIndex(next);
         setCommandInput(history[next] ?? "");
+        return;
       }
-      return;
     }
-    if (event.key === "Enter") {
+
+    if (event.key === "ArrowDown" && historyIndex >= 0) {
+      const cursorOnLastLine = !isMultiLine || !commandInput.slice(el.selectionEnd).includes("\n");
+      if (cursorOnLastLine) {
+        event.preventDefault();
+        if (historyIndex <= 0) {
+          setHistoryIndex(-1);
+          setCommandInput(draftBeforeHistoryRef.current);
+        } else {
+          const next = historyIndex - 1;
+          setHistoryIndex(next);
+          setCommandInput(history[next] ?? "");
+        }
+        return;
+      }
+    }
+
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void sendCommand(commandInput);
     }
   };
 
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = event.clipboardData.getData("text/plain");
+    if (!pasted || (!pasted.includes("\n") && !pasted.includes("\r"))) {
+      return;
+    }
+    event.preventDefault();
+    // Normalize line endings and strip trailing newlines so pasted commands are reviewed before executing
+    const cleaned = pasted.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+    const el = event.currentTarget;
+    const start = el.selectionStart ?? commandInput.length;
+    const end = el.selectionEnd ?? commandInput.length;
+    const nextValue = `${el.value.slice(0, start)}${cleaned}${el.value.slice(end)}`;
+    setCommandInput(nextValue);
+    setHistoryIndex(-1);
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        const cursor = start + cleaned.length;
+        inputRef.current.selectionStart = cursor;
+        inputRef.current.selectionEnd = cursor;
+      }
+    });
+  };
+
+  const handleViewportClick = () => {
+    const selection = window.getSelection();
+    if (selection && selection.toString().length > 0) {
+      return;
+    }
+    inputRef.current?.focus();
+  };
+
   const handleSendTail = () => {
-    const lines = output.trim().split(/\r?\n/).slice(-45).join("\n");
+    const cleaned = sanitizeDisplayOutput(output).trim();
+    const lines = cleaned ? cleaned.split(/\r?\n/).slice(-45).join("\n") : "";
     if (!lines) return;
     onSendOutputToComposer(
       `终端运行输出如下，请帮我分析结果或排查问题：\n\`\`\`\n${lines}\n\`\`\`\n`,
@@ -113,7 +459,7 @@ export function TerminalPane({
         </div>
 
         <div className="flex items-center gap-1">
-          {output.trim().length > 0 && (
+          {hasOutput && (
             <button
               type="button"
               onClick={handleSendTail}
@@ -129,7 +475,7 @@ export function TerminalPane({
             <>
               <button
                 type="button"
-                onClick={() => void onWrite("\x03")}
+                onClick={() => void safeWrite("\x03")}
                 title="发送 Ctrl+C 中断当前前台命令"
                 className="rounded-lg border border-zinc-200 bg-white px-2 py-1 font-mono text-[10.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
               >
@@ -137,7 +483,7 @@ export function TerminalPane({
               </button>
               <button
                 type="button"
-                onClick={() => void onStop()}
+                onClick={() => void handleStop()}
                 title="关闭终端进程"
                 className="rounded-lg p-1 text-zinc-500 transition hover:bg-rose-50 hover:text-rose-600"
               >
@@ -147,7 +493,7 @@ export function TerminalPane({
           ) : (
             <button
               type="button"
-              onClick={() => void onStart()}
+              onClick={() => void handleManualStart()}
               className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
             >
               <Play className="h-3 w-3 fill-current" />
@@ -157,8 +503,8 @@ export function TerminalPane({
 
           <button
             type="button"
-            onClick={() => void onClear()}
-            title="清空屏幕输出"
+            onClick={() => void handleClear()}
+            title="清空屏幕输出 (Ctrl+L)"
             className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -183,31 +529,69 @@ export function TerminalPane({
         ))}
       </div>
 
+      {terminalError && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-rose-100 bg-rose-50/80 px-3 py-1.5 text-[11px] text-rose-700">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+            <span className="truncate" title={terminalError}>
+              {terminalError}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTerminalError(null)}
+            className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-700"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       {/* Live Output Viewport */}
-      <div
-        onClick={() => inputRef.current?.focus()}
-        className="flex-1 overflow-y-auto bg-zinc-50/70 px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-zinc-800 whitespace-pre-wrap break-all"
-      >
-        {output || <span className="text-zinc-400">正在等待终端输出…</span>}
-        <div ref={endRef} />
+      <div className="relative flex min-h-0 flex-1 flex-col bg-zinc-50/70">
+        <div
+          ref={viewportRef}
+          onScroll={handleViewportScroll}
+          onClick={handleViewportClick}
+          className="flex-1 overflow-y-auto px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-zinc-800"
+        >
+          <TerminalOutputView output={output} />
+        </div>
+
+        {isScrolledUp && (
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            title="滚动到最新输出并恢复自动跟随"
+            className="absolute right-3 bottom-3 inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-white/95 px-2.5 py-1 text-[11px] font-medium text-zinc-700 shadow-pop backdrop-blur-sm transition hover:border-zinc-300 hover:bg-white hover:text-zinc-950"
+          >
+            <ArrowDown className="h-3 w-3 text-brand-600" />
+            <span>回到底部</span>
+          </button>
+        )}
       </div>
 
       {/* Interactive Command Line Input */}
-      <div className="flex shrink-0 items-center gap-2 border-t border-zinc-100 bg-white px-3 py-2">
-        <span className="font-mono text-xs font-semibold text-brand-500 select-none">$</span>
-        <input
+      <div className="flex shrink-0 items-end gap-2 border-t border-zinc-100 bg-white px-3 py-2">
+        <span className="pb-1 font-mono text-xs font-semibold text-brand-500 select-none">$</span>
+        <textarea
           ref={inputRef}
-          type="text"
+          rows={1}
           value={commandInput}
-          onChange={(event) => setCommandInput(event.target.value)}
+          onChange={(event) => {
+            setCommandInput(event.target.value);
+            if (historyIndex !== -1) setHistoryIndex(-1);
+          }}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          spellCheck={false}
           placeholder="输入命令按 Enter 执行（↑↓ 翻历史，Ctrl+C 中断）…"
-          className="min-w-0 flex-1 bg-transparent font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:outline-none"
+          className="max-h-22 min-w-0 flex-1 resize-none bg-transparent py-0.5 font-mono text-xs leading-5 text-zinc-900 placeholder:text-zinc-400 focus:outline-none"
         />
         <button
           type="button"
           onClick={() => void sendCommand(commandInput)}
-          className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
         >
           <CornerDownLeft className="h-3 w-3" />
           <span>执行</span>

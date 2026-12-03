@@ -123,6 +123,7 @@ export function GroupChatModal({
   const [members, setMembers] = useState<ThreadMember[]>([]);
   const [search, setSearch] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -140,17 +141,20 @@ export function GroupChatModal({
       setGroupTopic(editingThread?.groupTopic ?? "");
       setMembers(buildInitialSelectedMembers(catalog, editingThread));
       setSearch("");
+      setErrorMessage(null);
     }
   }, [open, editingThread, workspaceId, workspaces, catalog]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !event.isComposing && !submitting) {
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, submitting]);
 
   const groupedCatalog = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -159,6 +163,9 @@ export function GroupChatModal({
       return (
         item.handle.toLowerCase().includes(q) ||
         item.modelName.toLowerCase().includes(q) ||
+        item.model.toLowerCase().includes(q) ||
+        (item.badge ?? "").toLowerCase().includes(q) ||
+        item.aliases.some((alias) => alias.toLowerCase().includes(q)) ||
         AGENT_DESCRIPTORS[item.agentId].name.toLowerCase().includes(q) ||
         AGENT_DESCRIPTORS[item.agentId].shortName.toLowerCase().includes(q)
       );
@@ -177,22 +184,24 @@ export function GroupChatModal({
   const catalogByKey = new Map(catalog.map((item) => [item.participantKey, item]));
 
   const toggleMember = (item: MentionableModel) => {
-    if (selectedIds.has(item.participantKey)) {
-      setMembers((prev) => prev.filter((m) => m.id !== item.participantKey));
-      return;
-    }
-    if (members.length >= 6) return;
-    setMembers((prev) => [
-      ...prev,
-      {
-        id: item.participantKey,
-        handle: item.handle,
-        role: "",
-        agentId: item.agentId,
-        model: item.model,
-        reasoningEffort: item.reasoningEffort,
-      },
-    ]);
+    setErrorMessage(null);
+    setMembers((prev) => {
+      if (prev.some((m) => m.id === item.participantKey)) {
+        return prev.filter((m) => m.id !== item.participantKey);
+      }
+      if (prev.length >= 6) return prev;
+      return [
+        ...prev,
+        {
+          id: item.participantKey,
+          handle: item.handle,
+          role: "",
+          agentId: item.agentId,
+          model: item.model,
+          reasoningEffort: item.reasoningEffort,
+        },
+      ];
+    });
   };
 
   const updateMember = (id: string, patch: Partial<ThreadMember>) => {
@@ -210,29 +219,51 @@ export function GroupChatModal({
     });
   };
 
-  const effectiveWorkspaceId = selectedWorkspaceId || workspaceId || workspaces[0]?.id || "";
+  const effectiveWorkspaceId = workspaces.some((ws) => ws.id === selectedWorkspaceId)
+    ? selectedWorkspaceId
+    : workspaces.some((ws) => ws.id === workspaceId)
+      ? workspaceId
+      : workspaces[0]?.id ?? "";
   const selectedWorkspace =
-    workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? workspaces[0] ?? null;
+    workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? null;
 
   const handlePickNewWorkspace = async () => {
-    if (!onAddWorkspace) return;
-    const added = await onAddWorkspace();
-    if (added) {
-      setSelectedWorkspaceId(added.id);
+    if (!onAddWorkspace || submitting) return;
+    setErrorMessage(null);
+    try {
+      const added = await onAddWorkspace();
+      if (added) {
+        setSelectedWorkspaceId(added.id);
+      }
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "添加工作区失败。");
     }
   };
 
   const handleSubmit = async () => {
-    if (members.length === 0 || submitting || !effectiveWorkspaceId) return;
+    if (submitting) return;
+    if (!effectiveWorkspaceId) {
+      setErrorMessage("请先选择或添加一个本地工作区目录。");
+      return;
+    }
+    if (members.length === 0) {
+      setErrorMessage("请至少选择 1 位 AI 成员加入群聊。");
+      return;
+    }
+    const sanitizedMembers: ThreadMember[] = members.map((m) => ({
+      ...m,
+      role: m.role.trim(),
+    }));
+    setErrorMessage(null);
     setSubmitting(true);
     try {
       if (editingThread) {
         await onUpdate(editingThread.id, {
           workspaceId: effectiveWorkspaceId,
           title: title.trim() || editingThread.title,
-          members,
+          members: sanitizedMembers,
           groupMode,
-          groupTopic: groupTopic.trim() || undefined,
+          groupTopic: groupTopic.trim(),
           groupMaxRounds,
           permissionMode,
         });
@@ -240,7 +271,7 @@ export function GroupChatModal({
         await onCreate({
           workspaceId: effectiveWorkspaceId,
           title: title.trim(),
-          members,
+          members: sanitizedMembers,
           groupMode,
           groupTopic: groupTopic.trim() || undefined,
           groupMaxRounds,
@@ -248,6 +279,8 @@ export function GroupChatModal({
         });
       }
       onClose();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "保存群聊配置失败，请重试。");
     } finally {
       setSubmitting(false);
     }
@@ -263,7 +296,9 @@ export function GroupChatModal({
 
   return (
     <div
-      onClick={onClose}
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-6 backdrop-blur-[2px]"
     >
       <div
@@ -287,8 +322,9 @@ export function GroupChatModal({
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -424,15 +460,22 @@ export function GroupChatModal({
                   <div className="flex items-center gap-1.5">
                     <select
                       value={effectiveWorkspaceId}
-                      onChange={(event) => setSelectedWorkspaceId(event.target.value)}
+                      onChange={(event) => {
+                        setErrorMessage(null);
+                        setSelectedWorkspaceId(event.target.value);
+                      }}
                       title={selectedWorkspace?.path}
                       className="field h-[38px] min-w-0 flex-1 px-2.5 text-[12.5px] font-medium text-zinc-800"
                     >
-                      {workspaces.map((ws) => (
-                        <option key={ws.id} value={ws.id}>
-                          {ws.name}
-                        </option>
-                      ))}
+                      {workspaces.length === 0 ? (
+                        <option value="">请先添加本地项目目录</option>
+                      ) : (
+                        workspaces.map((ws) => (
+                          <option key={ws.id} value={ws.id}>
+                            {ws.name}
+                          </option>
+                        ))
+                      )}
                     </select>
                     {onAddWorkspace && (
                       <button
@@ -573,12 +616,22 @@ export function GroupChatModal({
                               <span className="truncate text-[12.5px] font-semibold text-zinc-900">
                                 @{member.handle}
                               </span>
+                              {(!meta || !meta.ready) && (
+                                <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset">
+                                  未就绪
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">
                               {supportedEfforts.length > 0 && (
                                 <select
-                                  value={member.reasoningEffort ?? supportedEfforts[0]}
+                                  value={
+                                    member.reasoningEffort &&
+                                    supportedEfforts.includes(member.reasoningEffort)
+                                      ? member.reasoningEffort
+                                      : supportedEfforts[0]
+                                  }
                                   onChange={(event) =>
                                     updateMember(member.id, {
                                       reasoningEffort: event.target.value as ReasoningEffort,
@@ -669,21 +722,28 @@ export function GroupChatModal({
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-zinc-200/70 bg-zinc-50/70 px-5 py-3">
-          <span className="text-[11.5px] text-zinc-500">
-            每位成员均独立保留原生上下文与 KV 缓存，增量同步群内新消息以节省费用。
-          </span>
-          <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-200/70 bg-zinc-50/70 px-5 py-3">
+          {errorMessage ? (
+            <span className="min-w-0 truncate text-[11.5px] font-medium text-rose-600">
+              {errorMessage}
+            </span>
+          ) : (
+            <span className="text-[11.5px] text-zinc-500">
+              每位成员均独立保留原生上下文与 KV 缓存，增量同步群内新消息以节省费用。
+            </span>
+          )}
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:bg-zinc-50 hover:text-zinc-900"
+              className="rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
             >
               取消
             </button>
             <button
               type="button"
-              disabled={members.length === 0 || submitting}
+              disabled={members.length === 0 || !effectiveWorkspaceId || submitting}
               onClick={() => void handleSubmit()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
             >

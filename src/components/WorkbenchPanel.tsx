@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   AtSign,
   Check,
   FileCode2,
@@ -67,6 +69,25 @@ interface WorkbenchPanelProps {
   onClose: () => void;
 }
 
+const MIN_WORKBENCH_WIDTH = 360;
+const MAX_WORKBENCH_WIDTH = 1040;
+const MAX_WORKBENCH_VIEWPORT_RATIO = 0.68;
+
+function clampWorkbenchWidth(candidate: number): number {
+  const viewportMax =
+    typeof window !== "undefined"
+      ? Math.max(MIN_WORKBENCH_WIDTH, Math.floor(window.innerWidth * MAX_WORKBENCH_VIEWPORT_RATIO))
+      : MAX_WORKBENCH_WIDTH;
+  const upper = Math.min(MAX_WORKBENCH_WIDTH, viewportMax);
+  return Math.max(MIN_WORKBENCH_WIDTH, Math.min(upper, candidate));
+}
+
+function formatWorkbenchError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return cleaned || fallback;
+}
+
 export function WorkbenchPanel({
   activeTab,
   workspace,
@@ -99,13 +120,36 @@ export function WorkbenchPanel({
   onRemoveWorktree,
   onClose,
 }: WorkbenchPanelProps) {
-  const [width, setWidth] = useState(580);
+  const [width, setWidth] = useState(() => clampWorkbenchWidth(580));
   const [resizing, setResizing] = useState(false);
+
+  // Lazy-mount Changes & Terminal tabs on first visit, then keep mounted so drafts/history persist across tab switches
+  const [hasMountedChanges, setHasMountedChanges] = useState(() => activeTab === "changes");
+  const [hasMountedTerminal, setHasMountedTerminal] = useState(() => activeTab === "terminal");
+
+  const [dirtyFileCount, setDirtyFileCount] = useState(0);
+  const [confirmCloseDirty, setConfirmCloseDirty] = useState(false);
 
   const [rulesDraft, setRulesDraft] = useState(workspace.rules ?? "");
   const [rulesFileSource, setRulesFileSource] = useState<string | null>(null);
   const [savingRules, setSavingRules] = useState(false);
   const [rulesSavedTip, setRulesSavedTip] = useState(false);
+  const [rulesError, setRulesError] = useState<string | null>(null);
+  const [contextError, setContextError] = useState<string | null>(null);
+
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const rulesDirtyRef = useRef(false);
+  const rulesDraftRef = useRef(rulesDraft);
+  const workspaceRulesRef = useRef(workspace.rules);
+  const workspaceIdRef = useRef(workspace.id);
+  const savingRulesRef = useRef(false);
+  const saveRulesSeqRef = useRef(0);
+  const rulesSavedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  rulesDraftRef.current = rulesDraft;
+  workspaceRulesRef.current = workspace.rules;
+  workspaceIdRef.current = workspace.id;
 
   const api = window.orchestrator;
   const previewRunning =
@@ -113,45 +157,125 @@ export function WorkbenchPanel({
 
   const catalog = useMemo(() => buildMentionCatalog(detections), [detections]);
 
-  // Sync workspace rules draft + detect existing AGENTS.md when workspace changes
   useEffect(() => {
-    setRulesDraft(workspace.rules ?? "");
-    setRulesFileSource(null);
-    if (!api) return;
-    let cancelled = false;
-    void api.readWorkspaceRulesFile(effectiveCwd).then((res) => {
-      if (cancelled) return;
-      setRulesFileSource(res.source);
-      if (!workspace.rules && res.content) {
-        setRulesDraft(res.content);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      if (rulesSavedTimerRef.current !== null) {
+        window.clearTimeout(rulesSavedTimerRef.current);
+        rulesSavedTimerRef.current = null;
       }
-    });
+    };
+  }, []);
+
+  // Clamp panel width when the window is resized smaller
+  useEffect(() => {
+    const onWindowResize = () => {
+      setWidth((prev) => clampWorkbenchWidth(prev));
+    };
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, []);
+
+  // Latch lazy-mounted tabs once visited
+  useEffect(() => {
+    if (activeTab === "changes" && !hasMountedChanges) {
+      setHasMountedChanges(true);
+    } else if (activeTab === "terminal" && !hasMountedTerminal) {
+      setHasMountedTerminal(true);
+    }
+  }, [activeTab, hasMountedChanges, hasMountedTerminal]);
+
+  // Dismiss close-with-unsaved confirmation automatically once edits are saved or cleared
+  useEffect(() => {
+    if (dirtyFileCount === 0 && confirmCloseDirty) {
+      setConfirmCloseDirty(false);
+    }
+  }, [dirtyFileCount, confirmCloseDirty]);
+
+  // Reset close confirmation on workspace switch
+  useEffect(() => {
+    setConfirmCloseDirty(false);
+    setContextError(null);
+  }, [workspace.id, effectiveCwd]);
+
+  // Reset rules draft & detect existing AGENTS.md when workspace / cwd changes
+  useEffect(() => {
+    if (rulesSavedTimerRef.current !== null) {
+      window.clearTimeout(rulesSavedTimerRef.current);
+      rulesSavedTimerRef.current = null;
+    }
+    saveRulesSeqRef.current += 1;
+    savingRulesRef.current = false;
+    setSavingRules(false);
+    rulesDirtyRef.current = false;
+    setRulesDraft(workspaceRulesRef.current ?? "");
+    setRulesFileSource(null);
+    setRulesSavedTip(false);
+    setRulesError(null);
+
+    if (!api || !effectiveCwd) return;
+    let cancelled = false;
+    void api
+      .readWorkspaceRulesFile(effectiveCwd)
+      .then((res) => {
+        if (cancelled || !mountedRef.current) return;
+        setRulesFileSource(res.source);
+        // Never overwrite rulesDraft if the user already started editing while IPC was in flight
+        if (!workspaceRulesRef.current && res.content && !rulesDirtyRef.current) {
+          setRulesDraft(res.content);
+        }
+      })
+      .catch(() => {
+        // Ignore read error when project directory has no rules file
+      });
     return () => {
       cancelled = true;
     };
-  }, [api, workspace.id, workspace.rules, effectiveCwd]);
+  }, [api, workspace.id, effectiveCwd]);
+
+  // Sync external workspace.rules updates without clearing saved toast or clobbering dirty edits
+  useEffect(() => {
+    if (!rulesDirtyRef.current && !savingRulesRef.current) {
+      setRulesDraft(workspace.rules ?? "");
+    }
+  }, [workspace.rules]);
 
   const handleStartResize = useCallback(
     (event: React.MouseEvent) => {
       event.preventDefault();
+      resizeCleanupRef.current?.();
       const startX = event.clientX;
       const startWidth = width;
       setResizing(true);
+      const prevUserSelect = document.body.style.userSelect;
+      const prevCursor = document.body.style.cursor;
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
 
       const onMouseMove = (moveEvent: MouseEvent) => {
         const delta = startX - moveEvent.clientX;
-        const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
-        setWidth(Math.max(380, Math.min(maxWidth, startWidth + delta)));
+        setWidth(clampWorkbenchWidth(startWidth + delta));
       };
 
-      const onMouseUp = () => {
+      const cleanup = () => {
         setResizing(false);
+        document.body.style.userSelect = prevUserSelect;
+        document.body.style.cursor = prevCursor;
         window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", onMouseUp);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
       };
 
+      resizeCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMouseMove);
-      window.addEventListener("mouseup", onMouseUp);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [width],
   );
@@ -185,15 +309,61 @@ export function WorkbenchPanel({
   }, [thread.memberSessionIds, thread.memberEfforts, catalog]);
 
   const handleSaveRules = async (syncToAgentsMd: boolean) => {
+    if (savingRulesRef.current) return;
+    const draftToSave = rulesDraftRef.current;
+    const targetWorkspaceId = workspaceIdRef.current;
+    const seq = ++saveRulesSeqRef.current;
+    savingRulesRef.current = true;
     setSavingRules(true);
+    setRulesError(null);
+    setRulesSavedTip(false);
     try {
-      await onSaveWorkspaceRules(rulesDraft, syncToAgentsMd);
+      await onSaveWorkspaceRules(draftToSave, syncToAgentsMd);
+      if (
+        !mountedRef.current ||
+        workspaceIdRef.current !== targetWorkspaceId ||
+        saveRulesSeqRef.current !== seq
+      ) {
+        return;
+      }
+      // Preserve dirty flag if the user kept typing while the save IPC was in flight
+      if (rulesDraftRef.current === draftToSave) {
+        rulesDirtyRef.current = false;
+      }
       if (syncToAgentsMd) setRulesFileSource("AGENTS.md");
       setRulesSavedTip(true);
-      setTimeout(() => setRulesSavedTip(false), 1800);
+      if (rulesSavedTimerRef.current !== null) {
+        window.clearTimeout(rulesSavedTimerRef.current);
+      }
+      rulesSavedTimerRef.current = window.setTimeout(() => {
+        rulesSavedTimerRef.current = null;
+        if (mountedRef.current) setRulesSavedTip(false);
+      }, 1800);
+    } catch (error) {
+      if (
+        mountedRef.current &&
+        workspaceIdRef.current === targetWorkspaceId &&
+        saveRulesSeqRef.current === seq
+      ) {
+        setRulesError(formatWorkbenchError(error, "保存项目规范失败"));
+      }
     } finally {
-      setSavingRules(false);
+      if (workspaceIdRef.current === targetWorkspaceId && saveRulesSeqRef.current === seq) {
+        savingRulesRef.current = false;
+        if (mountedRef.current) {
+          setSavingRules(false);
+        }
+      }
     }
+  };
+
+  const handleRequestClose = () => {
+    if (dirtyFileCount > 0) {
+      onChangeTab("files");
+      setConfirmCloseDirty(true);
+      return;
+    }
+    onClose();
   };
 
   const previewWorkspace = useMemo(
@@ -215,12 +385,12 @@ export function WorkbenchPanel({
 
       {/* Unified h-12 Workbench Tab Bar */}
       <div className="drag-region flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-white px-2.5">
-        <div className="no-drag flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
+        <div className="no-drag flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-lg bg-zinc-100 p-0.5">
           <button
             type="button"
             onClick={() => onChangeTab("files")}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
               activeTab === "files"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -228,13 +398,19 @@ export function WorkbenchPanel({
           >
             <FileCode2 className="h-3.5 w-3.5" />
             <span>文件</span>
+            {dirtyFileCount > 0 && (
+              <span
+                title={`${dirtyFileCount} 个文件有未保存改动`}
+                className="h-1.5 w-1.5 rounded-full bg-brand-500"
+              />
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => onChangeTab("preview")}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
               activeTab === "preview"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -251,7 +427,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("changes")}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
               activeTab === "changes"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -275,7 +451,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("terminal")}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
               activeTab === "terminal"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -290,7 +466,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("context")}
             className={cn(
-              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
               activeTab === "context"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -306,7 +482,7 @@ export function WorkbenchPanel({
           </button>
         </div>
 
-        <div className="no-drag flex items-center gap-0.5">
+        <div className="no-drag flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={() => void api?.openInFinder(effectiveCwd)}
@@ -325,7 +501,7 @@ export function WorkbenchPanel({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             title="收起右侧工作台 (⌘\)"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
@@ -334,7 +510,41 @@ export function WorkbenchPanel({
         </div>
       </div>
 
-      {/* Tab 0: Built-in File Explorer & Previewer (kept mounted to preserve open tabs & tree state) */}
+      {/* Unsaved-File Guard Banner When Closing Workbench */}
+      {confirmCloseDirty && dirtyFileCount > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-2 text-[11.5px] text-amber-900">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span className="truncate">
+              有 {dirtyFileCount} 个文件存在未保存改动，收起工作台将丢失未保存编辑。
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmCloseDirty(false);
+                onChangeTab("files");
+              }}
+              className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 shadow-card ring-1 ring-amber-300/80 ring-inset transition hover:bg-amber-50"
+            >
+              返回保存
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmCloseDirty(false);
+                onClose();
+              }}
+              className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-rose-700"
+            >
+              仍要收起
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 0: Built-in File Explorer & Previewer (kept mounted to preserve open tabs, tree & drafts) */}
       <div className={cn("min-h-0 flex-1 flex-col", activeTab === "files" ? "flex" : "hidden")}>
         <FileViewerPanel
           effectiveCwd={effectiveCwd}
@@ -342,8 +552,10 @@ export function WorkbenchPanel({
           openCommand={fileOpenCommand}
           refreshSignal={refreshSignal}
           searchFocusSignal={searchFocusSignal}
+          active={activeTab === "files"}
           onQuoteFileRef={onQuoteFileRef}
           onFileSaved={onFileSaved}
+          onDirtyCountChange={setDirtyFileCount}
         />
       </div>
 
@@ -361,39 +573,61 @@ export function WorkbenchPanel({
         />
       </div>
 
-      {/* Tab 2: Git Changes & Worktree */}
-      {activeTab === "changes" && (
-        <GitPanel
-          workspace={workspace}
-          thread={thread}
-          effectiveCwd={effectiveCwd}
-          refreshSignal={refreshSignal}
-          embedded
-          onClearSession={onClearSession}
-          onQuoteDiff={onSendErrorToComposer}
-          onOpenFile={onOpenFileInViewer}
-          onMergeWorktree={onMergeWorktree}
-          onRemoveWorktree={onRemoveWorktree}
-        />
+      {/* Tab 2: Git Changes & Worktree (lazy-mounted on first visit, kept mounted to preserve commit draft) */}
+      {hasMountedChanges && (
+        <div className={cn("min-h-0 flex-1 flex-col", activeTab === "changes" ? "flex" : "hidden")}>
+          <GitPanel
+            workspace={workspace}
+            thread={thread}
+            effectiveCwd={effectiveCwd}
+            refreshSignal={refreshSignal}
+            embedded
+            active={activeTab === "changes"}
+            onClearSession={onClearSession}
+            onQuoteDiff={onSendErrorToComposer}
+            onOpenFile={onOpenFileInViewer}
+            onMergeWorktree={onMergeWorktree}
+            onRemoveWorktree={onRemoveWorktree}
+          />
+        </div>
       )}
 
-      {/* Tab 3: Built-in Interactive Terminal */}
-      {activeTab === "terminal" && (
-        <TerminalPane
-          cwd={effectiveCwd}
-          output={terminalOutput}
-          running={terminalRunning}
-          onStart={onTerminalStart}
-          onWrite={onTerminalWrite}
-          onStop={onTerminalStop}
-          onClear={onTerminalClear}
-          onSendOutputToComposer={onSendErrorToComposer}
-        />
+      {/* Tab 3: Built-in Interactive Terminal (lazy-mounted on first visit, kept mounted to preserve history & stopped state) */}
+      {hasMountedTerminal && (
+        <div className={cn("min-h-0 flex-1 flex-col", activeTab === "terminal" ? "flex" : "hidden")}>
+          <TerminalPane
+            cwd={effectiveCwd}
+            output={terminalOutput}
+            running={terminalRunning}
+            active={activeTab === "terminal"}
+            onStart={onTerminalStart}
+            onWrite={onTerminalWrite}
+            onStop={onTerminalStop}
+            onClear={onTerminalClear}
+            onSendOutputToComposer={onSendErrorToComposer}
+          />
+        </div>
       )}
 
       {/* Tab 4: Collaboration Sessions + Unified Project Rules (AGENTS.md) */}
       {activeTab === "context" && (
         <div className="flex-1 space-y-3 overflow-y-auto bg-zinc-50/60 p-3.5">
+          {contextError && (
+            <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-3 py-2 text-[11.5px] text-rose-700 shadow-card">
+              <div className="flex min-w-0 items-start gap-1.5">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                <span className="break-words">{contextError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setContextError(null)}
+                className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-700"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
           <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold text-zinc-900">当前会话已建立的独立上下文</h3>
@@ -440,12 +674,17 @@ export function WorkbenchPanel({
                       {row.supportedEfforts.length > 0 && row.currentEffort && (
                         <select
                           value={row.currentEffort}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            setContextError(null);
                             void onChangeMemberEffort(
                               row.participantKey,
                               event.target.value as ReasoningEffort,
-                            )
-                          }
+                            ).catch((error) => {
+                              if (mountedRef.current) {
+                                setContextError(formatWorkbenchError(error, "调整思考强度失败"));
+                              }
+                            });
+                          }}
                           title={`调整 @${row.handle} 在本会话的思考强度`}
                           className="field px-1.5 py-1 text-[10.5px] font-medium text-zinc-700"
                         >
@@ -466,7 +705,14 @@ export function WorkbenchPanel({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void onClearSession(row.agentId, row.participantKey)}
+                        onClick={() => {
+                          setContextError(null);
+                          void onClearSession(row.agentId, row.participantKey).catch((error) => {
+                            if (mountedRef.current) {
+                              setContextError(formatWorkbenchError(error, "重置模型上下文失败"));
+                            }
+                          });
+                        }}
                         title="重置此模型原生上下文"
                         className="rounded-lg border border-zinc-200 bg-white p-1 text-zinc-400 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
                       >
@@ -498,20 +744,28 @@ export function WorkbenchPanel({
             <textarea
               rows={6}
               value={rulesDraft}
-              onChange={(event) => setRulesDraft(event.target.value)}
+              onChange={(event) => {
+                rulesDirtyRef.current = true;
+                setRulesDraft(event.target.value);
+                if (rulesError) setRulesError(null);
+              }}
               placeholder="例如：&#10;- 保持现有视觉风格与目录结构，不要随意引入大型依赖&#10;- 改动完成后必须运行 npm run build 验证&#10;- 禁止修改生产环境配置"
               className="field mt-2.5 w-full px-3 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-800 placeholder:text-zinc-400"
             />
             <div className="mt-2.5 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500">
-                {rulesSavedTip && (
+              <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-zinc-500">
+                {rulesError ? (
+                  <span className="truncate text-rose-600" title={rulesError}>
+                    {rulesError}
+                  </span>
+                ) : rulesSavedTip ? (
                   <>
-                    <Check className="h-3 w-3 text-emerald-600" />
+                    <Check className="h-3 w-3 shrink-0 text-emerald-600" />
                     <span>已保存</span>
                   </>
-                )}
+                ) : null}
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   disabled={savingRules}

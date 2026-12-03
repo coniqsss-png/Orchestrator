@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type {
   AgentConfig,
@@ -87,22 +88,34 @@ export function buildAugmentedPath(basePath = process.env.PATH ?? ""): string {
   return Array.from(new Set(segments)).join(path.delimiter);
 }
 
+export function expandHomePath(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 export function splitExtraArgs(raw: string): string[] {
   const input = raw.trim();
   if (!input) return [];
   const args: string[] = [];
   let current = "";
+  let hasToken = false;
   let quote: '"' | "'" | null = null;
   let escaping = false;
 
   for (const ch of input) {
     if (escaping) {
       current += ch;
+      hasToken = true;
       escaping = false;
       continue;
     }
     if (ch === "\\" && quote !== "'") {
       escaping = true;
+      hasToken = true;
       continue;
     }
     if (quote) {
@@ -115,19 +128,26 @@ export function splitExtraArgs(raw: string): string[] {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      hasToken = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (hasToken) {
         args.push(current);
         current = "";
+        hasToken = false;
       }
       continue;
     }
     current += ch;
+    hasToken = true;
   }
 
-  if (current.length > 0) {
+  if (escaping) {
+    current += "\\";
+    hasToken = true;
+  }
+  if (hasToken) {
     args.push(current);
   }
   return args;
@@ -217,17 +237,29 @@ export function formatCommandPreview(command: string, args: string[]): string {
   return [escapeArg(command), ...args.map(escapeArg)].join(" ");
 }
 
+const MAX_CAPTURED_STDERR_LINES = 20;
+
 export async function spawnStreamingCli(
   agentId: AgentId,
   spec: AgentSpawnSpec,
   input: Pick<AgentRunInput, "cwd" | "signal" | "emit">,
 ): Promise<AgentRunResult> {
+  if (input.signal.aborted) {
+    return {
+      exitCode: null,
+      aborted: true,
+      commandPreview: spec.preview,
+    };
+  }
+
   return new Promise<AgentRunResult>((resolve) => {
     const hasStdin = spec.stdinText !== undefined;
+    const useProcessGroup = process.platform !== "win32";
     const child = spawn(spec.command, spec.args, {
       cwd: input.cwd,
       env: spec.env,
       shell: false,
+      detached: useProcessGroup,
       stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
@@ -235,7 +267,10 @@ export async function spawnStreamingCli(
     let settled = false;
     let killTimer: NodeJS.Timeout | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
+    let closeFallbackTimer: NodeJS.Timeout | undefined;
     const stderrLines: string[] = [];
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
 
     const stdoutParser = new AgentStdoutParser(agentId, (events, raw) => {
       input.emit({ type: "raw", stream: "stdout", raw });
@@ -247,15 +282,44 @@ export async function spawnStreamingCli(
     const stderrBuffer = new LineBuffer((line) => {
       if (isHarmlessStderrLine(line)) return;
       stderrLines.push(line);
+      if (stderrLines.length > MAX_CAPTURED_STDERR_LINES) {
+        stderrLines.shift();
+      }
       input.emit({ type: "raw", stream: "stderr", raw: line });
     });
+
+    const killProcessTree = (sig: NodeJS.Signals) => {
+      if (settled) return;
+      if (useProcessGroup && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fall back to signaling the direct child if process-group signaling fails
+        }
+      }
+      if (child.exitCode === null) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      }
+    };
 
     const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
       if (killTimer) clearTimeout(killTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
       input.signal.removeEventListener("abort", onAbort);
+
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail) stdoutParser.push(stdoutTail);
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail) stderrBuffer.push(stderrTail);
+
       stdoutParser.flush();
       stderrBuffer.flush();
 
@@ -274,27 +338,24 @@ export async function spawnStreamingCli(
     };
 
     const onAbort = () => {
+      if (aborted) return;
       aborted = true;
-      if (child.killed || child.exitCode !== null) return;
-      try {
-        child.kill("SIGINT");
-      } catch {
-        // ignore
-      }
+      if (settled || child.exitCode !== null) return;
+      killProcessTree("SIGINT");
       killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        killProcessTree("SIGTERM");
       }, 1500);
+      killTimer.unref?.();
       forceKillTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        killProcessTree("SIGKILL");
+        closeFallbackTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode);
+        }, 1000);
+        closeFallbackTimer.unref?.();
       }, 4000);
+      forceKillTimer.unref?.();
     };
 
     if (input.signal.aborted) {
@@ -304,11 +365,17 @@ export async function spawnStreamingCli(
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdoutParser.push(chunk.toString("utf8"));
+      const decoded = stdoutDecoder.write(chunk);
+      if (decoded) {
+        stdoutParser.push(decoded);
+      }
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderrBuffer.push(chunk.toString("utf8"));
+      const decoded = stderrDecoder.write(chunk);
+      if (decoded) {
+        stderrBuffer.push(decoded);
+      }
     });
 
     child.on("error", (error) => {
@@ -324,6 +391,9 @@ export async function spawnStreamingCli(
     });
 
     if (spec.stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child closes stdin or exits early
+      });
       child.stdin.write(spec.stdinText);
       child.stdin.end();
     }

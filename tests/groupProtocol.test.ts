@@ -13,6 +13,7 @@ import {
   extractAutoRelayTargets,
   extractHandoffNote,
   findMentionedModelsInOrder,
+  stripCodeBlocks,
 } from "../electron/agents/groupProtocol";
 import type { AgentDetection, AgentId, Turn } from "../shared/types";
 
@@ -161,6 +162,16 @@ const MOCK_DETECTIONS: Record<AgentId, AgentDetection> = {
         defaultEffort: "high",
       },
     ],
+  },
+  antigravity: {
+    id: "antigravity",
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
   },
 };
 
@@ -649,5 +660,58 @@ describe("dynamic @mention catalog & collaboration", () => {
         swe,
       ]),
     ).toBeUndefined();
+  });
+
+  it("interpolates coordinator handle in collab prompt, preserves parallel extra notes, and guards mention boundaries", () => {
+    const gpt = catalog.find((c) => c.agentId === "codex")!;
+    const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+    const userTurn: Turn = {
+      id: "u_interp",
+      role: "user",
+      content: "@GPT-6.1-Sol 统筹检查",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+    };
+
+    const collabPrompt = buildCollabPrompt({
+      target: gpt,
+      peers: catalog.slice(0, 3),
+      isFirstSessionTurn: true,
+      deltaTurns: [userTurn],
+    });
+    expect(collabPrompt).toContain(`@${gpt.handle}`);
+    expect(collabPrompt).not.toContain("${target.handle}");
+
+    const parallelWithNote = buildCollabPrompt({
+      target: ds,
+      peers: catalog.slice(0, 3),
+      isFirstSessionTurn: true,
+      deltaTurns: [userTurn],
+      parallelPeers: [ds, gpt],
+      extraRelayNote: "只检查并发安全边界",
+    });
+    expect(parallelWithNote).toContain("只检查并发安全边界");
+
+    // Stray single backtick on an earlier line must not swallow @mentions on later lines
+    const stripped = stripCodeBlocks("注意 `unclosed\n\n@GPT-6.1-Sol 请审查\n~~~ts\n// @deepseek\n~~~");
+    expect(stripped).toContain("@GPT-6.1-Sol");
+    expect(stripped).not.toContain("@deepseek");
+
+    // Non-boundary mentions like `@deepseekfix` or `user@claude check` must not falsely trigger relay
+    expect(
+      extractAutoRelayTargets(
+        "检查完成，参考 @deepseekfix 和 user@claude check 的日志。",
+        catalog,
+        gpt.participantKey,
+      ),
+    ).toEqual([]);
+
+    // Valid English space-separated handoff still matches cleanly
+    const validEng = extractAutoRelayTargets(
+      "Please @claude review the patch.",
+      catalog,
+      gpt.participantKey,
+    );
+    expect(validEng.map((m) => m.agentId)).toEqual(["claude-code"]);
   });
 });

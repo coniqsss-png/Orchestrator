@@ -95,11 +95,19 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:capture-webview", webContentsId, name),
 
   onStreamEvent: (listener) => {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    let disposed = false;
     const wrapped = (_event: Electron.IpcRendererEvent, payload: StreamEvent) => {
-      listener(payload);
+      if (!disposed) {
+        listener(payload);
+      }
     };
     ipcRenderer.on("orchestrator:stream-event", wrapped);
     return () => {
+      if (disposed) return;
+      disposed = true;
       ipcRenderer.removeListener("orchestrator:stream-event", wrapped);
     };
   },

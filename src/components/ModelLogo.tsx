@@ -1,4 +1,5 @@
 import { Sparkles } from "lucide-react";
+import antigravityIcon from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import baichuanIcon from "@lobehub/icons-static-svg/icons/baichuan-color.svg";
 import claudeIcon from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import cohereIcon from "@lobehub/icons-static-svg/icons/cohere-color.svg";
@@ -34,6 +35,7 @@ const BRAND_ICON_SRC: Partial<Record<ModelBrandKey, string>> = {
   claude: claudeIcon,
   gemini: geminiIcon,
   gemma: gemmaIcon,
+  antigravity: antigravityIcon,
   zai: zaiIcon,
   devin: devinIcon,
   opencode: opencodeIcon,

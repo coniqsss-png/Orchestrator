@@ -4,6 +4,8 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type {
   PreviewTarget,
   PreviewWorkspaceState,
@@ -11,13 +13,38 @@ import type {
 import { buildAugmentedPath } from "../agents/types";
 
 const MAX_LOG_ENTRIES = 300;
+const MAX_LOG_LINE_CHARS = 4_000;
 
 const ANSI_ESCAPE_PATTERN =
   // eslint-disable-next-line no-control-regex
   /[\u001B\u009B][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
 
 export function stripAnsi(input: string): string {
-  return input.replace(ANSI_ESCAPE_PATTERN, "");
+  // eslint-disable-next-line no-control-regex
+  const noOsc = input.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
+  return noOsc.replace(ANSI_ESCAPE_PATTERN, "");
+}
+
+function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 export function extractLocalPreviewUrl(rawLine: string): string | null {
@@ -142,8 +169,12 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
     const resolved = path.resolve(dir);
     if (seenDirs.has(resolved)) return;
     seenDirs.add(resolved);
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      candidateDirs.push(resolved);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        candidateDirs.push(resolved);
+      }
+    } catch {
+      // Ignore broken symlink or permission error
     }
   };
 
@@ -247,36 +278,99 @@ const STATIC_MIME_TYPES: Record<string, string> = {
 
 function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; url: string }> {
   return new Promise((resolve, reject) => {
-    const resolvedRoot = path.resolve(rootDir);
-    const server = http.createServer((req, res) => {
-      const urlPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
-      const safeRel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
-      let filePath = path.resolve(resolvedRoot, safeRel);
+    let realRoot: string;
+    try {
+      const resolvedRoot = path.resolve(rootDir);
+      if (!fs.statSync(resolvedRoot).isDirectory()) {
+        reject(new Error(`静态预览目录无效：${rootDir}`));
+        return;
+      }
+      realRoot = fs.realpathSync(resolvedRoot);
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
 
-      if (!filePath.startsWith(resolvedRoot)) {
-        res.writeHead(403);
+    const server = http.createServer((req, res) => {
+      let urlPath: string;
+      try {
+        urlPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
+      } catch {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Bad Request");
+        return;
+      }
+
+      if (urlPath.includes("\0")) {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Bad Request");
+        return;
+      }
+
+      const safeRel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+      let filePath = path.resolve(realRoot, safeRel);
+
+      if (!isPathInsideOrEqual(filePath, realRoot)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Forbidden");
         return;
       }
 
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
-        filePath = path.join(filePath, "index.html");
+      try {
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
+          filePath = path.join(filePath, "index.html");
+        }
+      } catch {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not Found");
+        return;
       }
 
       if (!fs.existsSync(filePath)) {
-        const spaFallback = path.join(resolvedRoot, "index.html");
+        const spaFallback = path.join(realRoot, "index.html");
         if (fs.existsSync(spaFallback)) {
           filePath = spaFallback;
         } else {
-          res.writeHead(404);
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
           res.end("Not Found");
           return;
         }
       }
 
-      const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { "Content-Type": STATIC_MIME_TYPES[ext] ?? "application/octet-stream" });
-      fs.createReadStream(filePath).pipe(res);
+      let realFile: string;
+      try {
+        realFile = fs.realpathSync(filePath);
+        if (!isPathInsideOrEqual(realFile, realRoot)) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Forbidden");
+          return;
+        }
+        if (!fs.statSync(realFile).isFile()) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not Found");
+          return;
+        }
+      } catch {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not Found");
+        return;
+      }
+
+      const ext = path.extname(realFile).toLowerCase();
+      res.writeHead(200, {
+        "Content-Type": STATIC_MIME_TYPES[ext] ?? "application/octet-stream",
+      });
+      const stream = fs.createReadStream(realFile);
+      stream.on("error", () => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        }
+        res.end();
+      });
+      res.on("close", () => {
+        stream.destroy();
+      });
+      stream.pipe(res);
     });
 
     server.on("error", reject);
@@ -288,10 +382,38 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
   });
 }
 
-function killProcessTree(child: ChildProcess): void {
-  if (!child.pid) return;
+function forceKillPid(pid: number, child?: ChildProcess): void {
   try {
-    process.kill(-child.pid, "SIGTERM");
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
+function killProcessTree(
+  child: ChildProcess,
+  pendingKillPids: Set<number>,
+  immediateForce = false,
+): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (immediateForce) {
+    forceKillPid(pid, child);
+    pendingKillPids.delete(pid);
+    return;
+  }
+
+  pendingKillPids.add(pid);
+  try {
+    process.kill(-pid, "SIGTERM");
   } catch {
     try {
       child.kill("SIGTERM");
@@ -299,19 +421,106 @@ function killProcessTree(child: ChildProcess): void {
       // already exited
     }
   }
-  const pid = child.pid;
+
   const forceTimer = setTimeout(() => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // already exited
-      }
+    if (isProcessGroupAlive(pid)) {
+      forceKillPid(pid, child);
     }
+    pendingKillPids.delete(pid);
   }, 1500);
   forceTimer.unref();
+
+  child.once("exit", () => {
+    if (!isProcessGroupAlive(pid)) {
+      clearTimeout(forceTimer);
+      pendingKillPids.delete(pid);
+    }
+  });
+}
+
+function closeHttpServerFast(server: http.Server): Promise<void> {
+  return new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    if (typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
+    }
+  });
+}
+
+function attachLineStream(
+  stream: Readable | null | undefined,
+  isActive: () => boolean,
+  onLines: (lines: string[]) => void,
+  onPartial?: (partial: string) => void,
+): void {
+  if (!stream) return;
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let partialTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPartialTimer = () => {
+    if (partialTimer !== null) {
+      clearTimeout(partialTimer);
+      partialTimer = null;
+    }
+  };
+
+  const flushLines = (raw: string, flushRemaining: boolean) => {
+    clearPartialTimer();
+    const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    pending += normalized;
+
+    const completeLines: string[] = [];
+    let nlIdx = pending.indexOf("\n");
+    while (nlIdx !== -1) {
+      const line = pending.slice(0, nlIdx);
+      pending = pending.slice(nlIdx + 1);
+      completeLines.push(line);
+      nlIdx = pending.indexOf("\n");
+    }
+
+    // Prevent unbounded carry buffer if child prints megabytes without newlines
+    while (pending.length > MAX_LOG_LINE_CHARS) {
+      completeLines.push(pending.slice(0, MAX_LOG_LINE_CHARS));
+      pending = pending.slice(MAX_LOG_LINE_CHARS);
+    }
+
+    if (flushRemaining && pending.length > 0) {
+      completeLines.push(pending);
+      pending = "";
+    }
+
+    if (completeLines.length > 0) {
+      onLines(completeLines);
+    }
+    // Debounce unterminated partial-line inspection so chunks split mid-port/path
+    // (e.g. "http://localhost:51" + "73/app\n") never trigger a premature URL match.
+    if (!flushRemaining && pending.length > 0 && onPartial) {
+      partialTimer = setTimeout(() => {
+        partialTimer = null;
+        if (isActive() && pending.length > 0) {
+          onPartial(pending);
+        }
+      }, 70);
+      partialTimer.unref();
+    }
+  };
+
+  stream.on("data", (buf: Buffer) => {
+    if (!isActive()) {
+      clearPartialTimer();
+      return;
+    }
+    flushLines(decoder.write(buf), false);
+  });
+
+  stream.on("end", () => {
+    clearPartialTimer();
+    if (!isActive()) return;
+    flushLines(decoder.end(), true);
+  });
+
+  stream.on("close", clearPartialTimer);
 }
 
 interface ManagedPreview {
@@ -319,11 +528,13 @@ interface ManagedPreview {
   devChild?: ChildProcess;
   staticServer?: http.Server;
   buildChild?: ChildProcess;
+  devEpoch: number;
 }
 
 export class PreviewService {
   private entries = new Map<string, ManagedPreview>();
   private listeners = new Set<(state: PreviewWorkspaceState) => void>();
+  private pendingKillPids = new Set<number>();
 
   subscribe(listener: (state: PreviewWorkspaceState) => void): () => void {
     this.listeners.add(listener);
@@ -378,9 +589,67 @@ export class PreviewService {
         buildStatus: "idle",
         logs: [],
       },
+      devEpoch: 0,
     };
     this.entries.set(key, managed);
     return managed;
+  }
+
+  private maybeDetectUrl(managed: ManagedPreview, rawLine: string): boolean {
+    const url = extractLocalPreviewUrl(rawLine);
+    if (!url) return false;
+    const prev = managed.state.detectedUrl;
+    const shouldUpdate =
+      !prev ||
+      /localhost|127\.0\.0\.1/i.test(url) ||
+      (url.startsWith(prev) && url.length > prev.length);
+    if (shouldUpdate) {
+      const changed = prev !== url || managed.state.devStatus === "starting";
+      managed.state.detectedUrl = url;
+      if (managed.state.devStatus === "starting") {
+        managed.state.devStatus = "running";
+      }
+      return changed;
+    }
+    return false;
+  }
+
+  private appendLogLines(
+    managed: ManagedPreview,
+    source: "dev" | "build",
+    stream: "stdout" | "stderr" | "system",
+    rawLines: string[],
+  ): void {
+    const now = new Date().toISOString();
+    let changed = false;
+
+    for (const rawLine of rawLines) {
+      const cleaned = stripAnsi(rawLine);
+      if (!cleaned.trim()) continue;
+      const bounded =
+        cleaned.length > MAX_LOG_LINE_CHARS
+          ? `${cleaned.slice(0, MAX_LOG_LINE_CHARS)}…`
+          : cleaned;
+      managed.state.logs.push({
+        id: `log_${randomUUID().slice(0, 8)}`,
+        timestamp: now,
+        stream,
+        source,
+        text: bounded,
+      });
+      changed = true;
+
+      if (source === "dev" && stream !== "system") {
+        this.maybeDetectUrl(managed, cleaned);
+      }
+    }
+
+    if (managed.state.logs.length > MAX_LOG_ENTRIES) {
+      managed.state.logs = managed.state.logs.slice(-MAX_LOG_ENTRIES);
+    }
+    if (changed) {
+      this.emit(managed.state);
+    }
   }
 
   private appendLogs(
@@ -389,35 +658,8 @@ export class PreviewService {
     stream: "stdout" | "stderr" | "system",
     chunk: string,
   ): void {
-    const cleaned = stripAnsi(chunk).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    const lines = cleaned.split("\n");
-    const now = new Date().toISOString();
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      managed.state.logs.push({
-        id: `log_${randomUUID().slice(0, 8)}`,
-        timestamp: now,
-        stream,
-        source,
-        text: line,
-      });
-
-      if (source === "dev") {
-        const url = extractLocalPreviewUrl(line);
-        if (url && (!managed.state.detectedUrl || /localhost|127\.0\.0\.1/.test(url))) {
-          managed.state.detectedUrl = url;
-          if (managed.state.devStatus === "starting") {
-            managed.state.devStatus = "running";
-          }
-        }
-      }
-    }
-
-    if (managed.state.logs.length > MAX_LOG_ENTRIES) {
-      managed.state.logs = managed.state.logs.slice(-MAX_LOG_ENTRIES);
-    }
-    this.emit(managed.state);
+    const lines = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    this.appendLogLines(managed, source, stream, lines);
   }
 
   getState(workspacePath: string): PreviewWorkspaceState {
@@ -437,6 +679,7 @@ export class PreviewService {
   }): Promise<PreviewWorkspaceState> {
     const managed = this.ensureEntry(input.workspacePath);
     await this.stopDevServer(input.workspacePath, false);
+    const epoch = ++managed.devEpoch;
 
     const targets = detectPreviewTargets(managed.state.workspacePath);
     managed.state.targets = targets;
@@ -464,21 +707,42 @@ export class PreviewService {
       return this.getState(input.workspacePath);
     }
 
+    try {
+      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+        managed.state.devStatus = "error";
+        managed.state.devError = `预览工作目录不存在：${cwd}`;
+        this.emit(managed.state);
+        return this.getState(input.workspacePath);
+      }
+    } catch {
+      managed.state.devStatus = "error";
+      managed.state.devError = `无法访问预览工作目录：${cwd}`;
+      this.emit(managed.state);
+      return this.getState(input.workspacePath);
+    }
+
     // Built-in static HTML server mode
     if (command === "__builtin_static__") {
       try {
         managed.state.devStatus = "starting";
         this.appendLogs(managed, "dev", "system", `正在启动内置静态文件服务 (${cwd})…`);
         const { server, url } = await startStaticHttpServer(cwd);
+        // Guard against concurrent stop/start while server was binding
+        if (managed.devEpoch !== epoch) {
+          await closeHttpServerFast(server);
+          return this.getState(input.workspacePath);
+        }
         managed.staticServer = server;
         managed.state.detectedUrl = url;
         managed.state.devStatus = "running";
         this.appendLogs(managed, "dev", "system", `静态预览已就绪：${url}`);
         return this.getState(input.workspacePath);
       } catch (error) {
-        managed.state.devStatus = "error";
-        managed.state.devError = error instanceof Error ? error.message : String(error);
-        this.appendLogs(managed, "dev", "stderr", `启动静态服务失败：${managed.state.devError}`);
+        if (managed.devEpoch === epoch) {
+          managed.state.devStatus = "error";
+          managed.state.devError = error instanceof Error ? error.message : String(error);
+          this.appendLogs(managed, "dev", "stderr", `启动静态服务失败：${managed.state.devError}`);
+        }
         return this.getState(input.workspacePath);
       }
     }
@@ -505,15 +769,25 @@ export class PreviewService {
     });
     managed.devChild = child;
 
-    child.stdout?.on("data", (buf: Buffer) => {
-      if (managed.devChild !== child) return;
-      this.appendLogs(managed, "dev", "stdout", buf.toString("utf8"));
-    });
+    const isCurrentDevChild = () => managed.devChild === child && managed.devEpoch === epoch;
+    const handlePartialUrl = (partial: string) => {
+      if (this.maybeDetectUrl(managed, partial)) {
+        this.emit(managed.state);
+      }
+    };
 
-    child.stderr?.on("data", (buf: Buffer) => {
-      if (managed.devChild !== child) return;
-      this.appendLogs(managed, "dev", "stderr", buf.toString("utf8"));
-    });
+    attachLineStream(
+      child.stdout,
+      isCurrentDevChild,
+      (lines) => this.appendLogLines(managed, "dev", "stdout", lines),
+      handlePartialUrl,
+    );
+    attachLineStream(
+      child.stderr,
+      isCurrentDevChild,
+      (lines) => this.appendLogLines(managed, "dev", "stderr", lines),
+      handlePartialUrl,
+    );
 
     child.on("error", (error) => {
       if (managed.devChild !== child) return;
@@ -545,17 +819,18 @@ export class PreviewService {
 
   async stopDevServer(workspacePath: string, emitUpdate = true): Promise<PreviewWorkspaceState> {
     const managed = this.ensureEntry(workspacePath);
+    managed.devEpoch += 1;
     if (managed.devChild) {
       const child = managed.devChild;
       managed.devChild = undefined;
       managed.state.devStatus = "stopped";
-      killProcessTree(child);
+      killProcessTree(child, this.pendingKillPids);
     }
     if (managed.staticServer) {
       const srv = managed.staticServer;
       managed.staticServer = undefined;
       managed.state.devStatus = "stopped";
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeHttpServerFast(srv);
     }
     if (emitUpdate) {
       this.appendLogs(managed, "dev", "system", "已手动停止预览服务。");
@@ -571,7 +846,7 @@ export class PreviewService {
   }): Promise<PreviewWorkspaceState> {
     const managed = this.ensureEntry(input.workspacePath);
     if (managed.buildChild) {
-      killProcessTree(managed.buildChild);
+      killProcessTree(managed.buildChild, this.pendingKillPids);
       managed.buildChild = undefined;
     }
 
@@ -590,6 +865,18 @@ export class PreviewService {
     if (!command) {
       managed.state.buildStatus = "error";
       this.appendLogs(managed, "build", "stderr", "未检测到 build 编译脚本。");
+      return this.getState(input.workspacePath);
+    }
+
+    try {
+      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+        managed.state.buildStatus = "error";
+        this.appendLogs(managed, "build", "stderr", `编译工作目录不存在：${cwd}`);
+        return this.getState(input.workspacePath);
+      }
+    } catch {
+      managed.state.buildStatus = "error";
+      this.appendLogs(managed, "build", "stderr", `无法访问编译工作目录：${cwd}`);
       return this.getState(input.workspacePath);
     }
 
@@ -619,15 +906,13 @@ export class PreviewService {
     });
     managed.buildChild = child;
 
-    child.stdout?.on("data", (buf: Buffer) => {
-      if (managed.buildChild !== child) return;
-      this.appendLogs(managed, "build", "stdout", buf.toString("utf8"));
-    });
-
-    child.stderr?.on("data", (buf: Buffer) => {
-      if (managed.buildChild !== child) return;
-      this.appendLogs(managed, "build", "stderr", buf.toString("utf8"));
-    });
+    const isCurrentBuildChild = () => managed.buildChild === child;
+    attachLineStream(child.stdout, isCurrentBuildChild, (lines) =>
+      this.appendLogLines(managed, "build", "stdout", lines),
+    );
+    attachLineStream(child.stderr, isCurrentBuildChild, (lines) =>
+      this.appendLogLines(managed, "build", "stderr", lines),
+    );
 
     child.on("error", (error) => {
       if (managed.buildChild !== child) return;
@@ -672,23 +957,56 @@ export class PreviewService {
     return this.getState(workspacePath);
   }
 
-  stopAll(): void {
+  async stopWorkspace(workspacePath: string): Promise<void> {
+    const key = path.resolve(workspacePath);
+    const managed = this.entries.get(key);
+    if (!managed) return;
+    managed.devEpoch += 1;
+    if (managed.devChild) {
+      killProcessTree(managed.devChild, this.pendingKillPids);
+      managed.devChild = undefined;
+    }
+    if (managed.buildChild) {
+      killProcessTree(managed.buildChild, this.pendingKillPids);
+      managed.buildChild = undefined;
+    }
+    if (managed.staticServer) {
+      const srv = managed.staticServer;
+      managed.staticServer = undefined;
+      await closeHttpServerFast(srv);
+    }
+    this.entries.delete(key);
+  }
+
+  stopAll(force = false): void {
     for (const managed of this.entries.values()) {
+      managed.devEpoch += 1;
       if (managed.devChild) {
-        killProcessTree(managed.devChild);
+        killProcessTree(managed.devChild, this.pendingKillPids, force);
         managed.devChild = undefined;
       }
       if (managed.buildChild) {
-        killProcessTree(managed.buildChild);
+        killProcessTree(managed.buildChild, this.pendingKillPids, force);
         managed.buildChild = undefined;
       }
       if (managed.staticServer) {
         try {
           managed.staticServer.close();
+          if (typeof managed.staticServer.closeAllConnections === "function") {
+            managed.staticServer.closeAllConnections();
+          }
         } catch {
           // ignore
         }
         managed.staticServer = undefined;
+      }
+    }
+    if (force) {
+      for (const pid of Array.from(this.pendingKillPids)) {
+        if (isProcessGroupAlive(pid)) {
+          forceKillPid(pid);
+        }
+        this.pendingKillPids.delete(pid);
       }
     }
   }

@@ -13,6 +13,7 @@ import type {
 import { stripAnsi } from "../preview/PreviewService";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -170,7 +171,9 @@ export function buildOpenCodeArgs(options: {
 
   if (options.attachments && options.attachments.length > 0) {
     for (const att of options.attachments) {
-      args.push("--file", att.path);
+      if (att.path.trim()) {
+        args.push("--file", att.path.trim());
+      }
     }
   }
 
@@ -183,9 +186,11 @@ export function buildOpenCodeArgs(options: {
 }
 
 function resolveOpenCodeBinary(config: AgentConfig): string | null {
-  const configured = config.binaryPath.trim();
-  if (configured && isExecutableFile(configured)) {
-    return configured;
+  const configured = expandHomePath(config.binaryPath);
+  if (configured) {
+    if (isExecutableFile(configured)) return configured;
+    const configuredOnPath = findInPath(configured);
+    if (configuredOnPath) return configuredOnPath;
   }
 
   const fromPath = findInPath("opencode");
@@ -224,7 +229,21 @@ async function discoverOpenCodeModels(
   } catch {
     // Fall back cleanly if opencode models cannot be queried
   }
-  return FALLBACK_OPENCODE_MODELS.map((item) => ({ ...item }));
+  const fallback = FALLBACK_OPENCODE_MODELS.map((item) => ({ ...item }));
+  const custom = config.model.trim();
+  if (custom && !fallback.some((item) => item.id === custom)) {
+    const slashIdx = custom.indexOf("/");
+    fallback.unshift({
+      id: custom,
+      name: slashIdx > 0 ? custom.slice(slashIdx + 1) : custom,
+      agentId: "opencode",
+      supportedEfforts: ["low", "medium", "high", "max"],
+      defaultEffort: config.defaultEffort ?? "high",
+      supportsImage: true,
+      badge: slashIdx > 0 ? custom.slice(0, slashIdx) : "custom",
+    });
+  }
+  return fallback;
 }
 
 export class OpenCodeAdapter implements AgentAdapter {

@@ -8,6 +8,33 @@ import type { GitCommitResult, GitFileChange, GitStatusSnapshot } from "../../sh
 
 const execFileAsync = promisify(execFile);
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const GIT_SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
+
+function isValidGitSha(sha: string): boolean {
+  return typeof sha === "string" && GIT_SHA_PATTERN.test(sha);
+}
+
+function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return false;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+async function pruneEmptyParentDirs(filePath: string, stopRoot: string): Promise<void> {
+  const normRoot = path.resolve(stopRoot);
+  let cursor = path.dirname(path.resolve(filePath));
+  while (isPathStrictlyInside(cursor, normRoot)) {
+    if (path.basename(cursor) === ".git") break;
+    try {
+      await fs.rmdir(cursor);
+    } catch {
+      break;
+    }
+    cursor = path.dirname(cursor);
+  }
+}
 
 async function runGit(
   cwd: string,
@@ -41,32 +68,41 @@ function parseBranchHeader(line: string): { branch: string; ahead: number; behin
   return { branch, ahead, behind };
 }
 
-function parsePorcelainStatus(output: string): {
+function parsePorcelainStatusZ(output: string): {
   branch: string;
   ahead: number;
   behind: number;
   files: GitFileChange[];
 } {
-  const lines = output.split(/\r?\n/).filter((line) => line.length > 0);
+  const records = output.split("\0");
   let branch = "HEAD";
   let ahead = 0;
   let behind = 0;
   const files: GitFileChange[] = [];
 
-  for (const line of lines) {
-    if (line.startsWith("##")) {
-      const parsed = parseBranchHeader(line);
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (!record) continue;
+    if (record.startsWith("##")) {
+      const parsed = parseBranchHeader(record);
       branch = parsed.branch;
       ahead = parsed.ahead;
       behind = parsed.behind;
       continue;
     }
-    if (line.length < 4) continue;
-    const indexStatus = line[0] ?? " ";
-    const worktreeStatus = line[1] ?? " ";
-    const rawPath = line.slice(3).trim();
-    const renamed = rawPath.includes(" -> ") ? rawPath.split(" -> ").pop() ?? rawPath : rawPath;
-    const filePath = renamed.replace(/^"|"$/g, "");
+    if (record.length < 4) continue;
+    const indexStatus = record[0] ?? " ";
+    const worktreeStatus = record[1] ?? " ";
+    const filePath = record.slice(3);
+    // In `--porcelain=v1 -z`, renamed/copied entries emit `XY newpath\0oldpath\0`
+    if (
+      indexStatus === "R" ||
+      indexStatus === "C" ||
+      worktreeStatus === "R" ||
+      worktreeStatus === "C"
+    ) {
+      i += 1;
+    }
     const untracked = indexStatus === "?" && worktreeStatus === "?";
     files.push({
       path: filePath,
@@ -117,6 +153,31 @@ async function walkWorkspaceFallback(rootDir: string, limit = 1500): Promise<str
 }
 
 export class GitService {
+  private readonly worktreeBaseDir: string;
+
+  constructor(worktreeBaseDir?: string) {
+    this.worktreeBaseDir = worktreeBaseDir
+      ? path.resolve(worktreeBaseDir)
+      : path.join(os.homedir(), ".orchestrator", "worktrees");
+  }
+
+  private async isValidBranchName(cwd: string, branch: string): Promise<boolean> {
+    if (
+      typeof branch !== "string" ||
+      !branch.trim() ||
+      branch.startsWith("-") ||
+      /[\0\r\n]/.test(branch)
+    ) {
+      return false;
+    }
+    try {
+      await runGit(cwd, ["check-ref-format", "--branch", branch]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async isGitRepo(cwd: string): Promise<boolean> {
     try {
       const { stdout } = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
@@ -128,8 +189,16 @@ export class GitService {
 
   async getStatus(cwd: string): Promise<GitStatusSnapshot> {
     try {
-      const { stdout } = await runGit(cwd, ["status", "--porcelain=v1", "-b", "--untracked-files=all"]);
-      const parsed = parsePorcelainStatus(stdout);
+      const { stdout } = await runGit(cwd, [
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-b",
+        "-z",
+        "--untracked-files=all",
+      ]);
+      const parsed = parsePorcelainStatusZ(stdout);
       let headSummary = "";
       try {
         const log = await runGit(cwd, ["log", "-1", "--oneline"]);
@@ -168,7 +237,7 @@ export class GitService {
 
   async getDiff(cwd: string, filePath?: string, staged = false): Promise<string> {
     try {
-      const args = ["diff"];
+      const args = ["-c", "core.quotepath=false", "diff"];
       if (staged) args.push("--cached");
       if (filePath) {
         args.push("--", filePath);
@@ -179,18 +248,37 @@ export class GitService {
       }
 
       if (filePath && !staged) {
-        const absolute = path.resolve(cwd, filePath);
-        if (absolute.startsWith(path.resolve(cwd))) {
-          const stat = await fs.stat(absolute).catch(() => null);
-          if (stat?.isFile() && stat.size <= 256 * 1024) {
-            const content = await fs.readFile(absolute, "utf8");
-            const previewLines = content.split(/\r?\n/).slice(0, 200);
-            return [
-              `--- /dev/null`,
-              `+++ b/${filePath}`,
-              `@@ -0,0 +1,${previewLines.length} @@`,
-              ...previewLines.map((line) => `+${line}`),
-            ].join("\n");
+        const resolvedRoot = path.resolve(cwd);
+        const absolute = path.resolve(resolvedRoot, filePath);
+        if (isPathStrictlyInside(absolute, resolvedRoot)) {
+          const [realRoot, realTarget] = await Promise.all([
+            fs.realpath(resolvedRoot).catch(() => null),
+            fs.realpath(absolute).catch(() => null),
+          ]);
+          if (realRoot && realTarget && isPathStrictlyInside(realTarget, realRoot)) {
+            const stat = await fs.stat(realTarget).catch(() => null);
+            if (stat?.isFile() && stat.size <= 256 * 1024) {
+              const rawBuf = await fs.readFile(realTarget);
+              const sampleLen = Math.min(rawBuf.length, 8192);
+              let isBinary = false;
+              for (let i = 0; i < sampleLen; i += 1) {
+                if (rawBuf[i] === 0) {
+                  isBinary = true;
+                  break;
+                }
+              }
+              if (isBinary) {
+                return `Binary files /dev/null and b/${filePath} differ`;
+              }
+              const content = rawBuf.toString("utf8");
+              const previewLines = content.split(/\r?\n/).slice(0, 200);
+              return [
+                `--- /dev/null`,
+                `+++ b/${filePath}`,
+                `@@ -0,0 +1,${previewLines.length} @@`,
+                ...previewLines.map((line) => `+${line}`),
+              ].join("\n");
+            }
           }
         }
       }
@@ -202,12 +290,23 @@ export class GitService {
   }
 
   async stageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot> {
+    if (typeof filePath !== "string" || !filePath.trim()) {
+      return this.getStatus(cwd);
+    }
     await runGit(cwd, ["add", "--", filePath]);
     return this.getStatus(cwd);
   }
 
   async unstageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot> {
-    await runGit(cwd, ["reset", "HEAD", "--", filePath]);
+    if (typeof filePath !== "string" || !filePath.trim()) {
+      return this.getStatus(cwd);
+    }
+    try {
+      await runGit(cwd, ["reset", "HEAD", "--", filePath]);
+    } catch {
+      // Unborn HEAD (repository has no commits yet): remove from index instead
+      await runGit(cwd, ["rm", "--cached", "--ignore-unmatch", "--", filePath]);
+    }
     return this.getStatus(cwd);
   }
 
@@ -217,7 +316,7 @@ export class GitService {
   }
 
   async commit(cwd: string, message: string): Promise<GitCommitResult> {
-    const trimmed = message.trim();
+    const trimmed = typeof message === "string" ? message.trim() : "";
     if (!trimmed) {
       return { ok: false, error: "提交信息不能为空。" };
     }
@@ -253,7 +352,7 @@ export class GitService {
       await runGit(cwd, ["add", "-A"], env);
       const { stdout } = await runGit(cwd, ["write-tree"], env);
       const treeSha = stdout.trim();
-      return treeSha || null;
+      return isValidGitSha(treeSha) ? treeSha : null;
     } catch {
       return null;
     } finally {
@@ -266,11 +365,19 @@ export class GitService {
     beforeTree: string,
     afterTree: string,
   ): Promise<{ changedFiles: number; insertions: number; deletions: number; changedPaths: string[] }> {
-    if (beforeTree === afterTree) {
+    if (!isValidGitSha(beforeTree) || !isValidGitSha(afterTree) || beforeTree === afterTree) {
       return { changedFiles: 0, insertions: 0, deletions: 0, changedPaths: [] };
     }
     try {
-      const { stdout } = await runGit(cwd, ["diff", "--numstat", beforeTree, afterTree]);
+      const { stdout } = await runGit(cwd, [
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--numstat",
+        beforeTree,
+        afterTree,
+        "--",
+      ]);
       let changedFiles = 0;
       let insertions = 0;
       let deletions = 0;
@@ -299,10 +406,23 @@ export class GitService {
   }
 
   async getCheckpointDiff(cwd: string, beforeTree: string, afterTree?: string): Promise<string> {
+    if (!isValidGitSha(beforeTree)) {
+      return "无法读取检查点 Diff: 无效的检查点 Tree SHA。";
+    }
+    if (afterTree !== undefined && !isValidGitSha(afterTree)) {
+      return "无法读取检查点 Diff: 无效的目标 Tree SHA。";
+    }
     try {
       const targetAfter = afterTree ?? (await this.captureCheckpointTree(cwd));
       if (!targetAfter || targetAfter === beforeTree) return "";
-      const { stdout } = await runGit(cwd, ["diff", beforeTree, targetAfter]);
+      const { stdout } = await runGit(cwd, [
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        beforeTree,
+        targetAfter,
+        "--",
+      ]);
       return stdout.length > 200_000
         ? `${stdout.slice(0, 200_000)}\n\n... (Diff 过长已截断)`
         : stdout;
@@ -312,41 +432,68 @@ export class GitService {
   }
 
   async rollbackToTree(cwd: string, targetTree: string): Promise<{ ok: boolean; error?: string }> {
+    if (!isValidGitSha(targetTree)) {
+      return { ok: false, error: "无效的检查点 Tree SHA，已拒绝回滚。" };
+    }
     if (!(await this.isGitRepo(cwd))) {
       return { ok: false, error: "当前目录不是 Git 仓库，无法回滚检查点。" };
     }
     try {
-      const currentTree = await this.captureCheckpointTree(cwd);
+      // Verify the target tree object still exists in Git object store before touching working tree
+      if (targetTree !== EMPTY_TREE_SHA) {
+        try {
+          const { stdout: objType } = await runGit(cwd, ["cat-file", "-t", targetTree]);
+          if (objType.trim() !== "tree") {
+            return { ok: false, error: "目标检查点对象类型无效，无法回滚。" };
+          }
+        } catch {
+          return { ok: false, error: "目标检查点快照不存在或已被 Git 回收，无法回滚。" };
+        }
+      }
+
+      const { stdout: topLevelOut } = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+      const repoRoot = path.resolve(topLevelOut.trim() || cwd);
+      const realRepoRoot = await fs.realpath(repoRoot).catch(() => repoRoot);
+
+      const currentTree = await this.captureCheckpointTree(repoRoot);
       if (currentTree && currentTree !== targetTree) {
         // Delete files that were added after targetTree
-        const { stdout } = await runGit(cwd, [
+        const { stdout } = await runGit(repoRoot, [
           "diff",
           "--name-only",
           "--diff-filter=A",
           "-z",
           targetTree,
           currentTree,
+          "--",
         ]);
         const addedPaths = stdout.split("\0").filter(Boolean);
-        const resolvedRoot = path.resolve(cwd);
         for (const relPath of addedPaths) {
-          const abs = path.resolve(cwd, relPath);
-          if (abs.startsWith(resolvedRoot + path.sep)) {
-            await fs.rm(abs, { force: true, recursive: true }).catch(() => undefined);
+          const abs = path.resolve(repoRoot, relPath);
+          if (!isPathStrictlyInside(abs, repoRoot)) continue;
+          const parentReal = await fs.realpath(path.dirname(abs)).catch(() => null);
+          if (
+            parentReal &&
+            parentReal !== realRepoRoot &&
+            !isPathStrictlyInside(parentReal, realRepoRoot)
+          ) {
+            continue;
           }
+          await fs.rm(abs, { force: true, recursive: true }).catch(() => undefined);
+          await pruneEmptyParentDirs(abs, repoRoot);
         }
       }
 
       if (targetTree !== EMPTY_TREE_SHA) {
-        await runGit(cwd, ["checkout", targetTree, "--", "."]);
+        await runGit(repoRoot, ["checkout", targetTree, "--", "."]);
       }
 
       // Restore index back to HEAD without modifying the restored working tree files
       try {
-        await runGit(cwd, ["reset", "--mixed", "HEAD"]);
+        await runGit(repoRoot, ["reset", "--mixed", "HEAD"]);
       } catch {
         // Unborn HEAD: remove index entries only
-        await runGit(cwd, ["rm", "-r", "--cached", "--ignore-unmatch", "."]).catch(() => undefined);
+        await runGit(repoRoot, ["rm", "-r", "--cached", "--ignore-unmatch", "."]).catch(() => undefined);
       }
 
       return { ok: true };
@@ -362,15 +509,15 @@ export class GitService {
     try {
       if (await this.isGitRepo(cwd)) {
         const { stdout } = await runGit(cwd, [
+          "-c",
+          "core.quotepath=false",
           "ls-files",
+          "-z",
           "--cached",
           "--others",
           "--exclude-standard",
         ]);
-        const files = stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean);
+        const files = stdout.split("\0").filter(Boolean);
         return Array.from(new Set(files)).slice(0, 2000);
       }
     } catch {
@@ -394,20 +541,24 @@ export class GitService {
         return { ok: false, error: "当前仓库尚无任何提交记录，请先完成首次提交后再创建 Worktree。" };
       }
 
-      const rawSlug = (branchHint ?? "task")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9-_]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 28) || "task";
-      const suffix = randomUUID().slice(0, 4);
+      const rawSlug =
+        (branchHint ?? "task")
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 28) || "task";
+      const suffix = randomUUID().slice(0, 8);
       const branch = `orch/${rawSlug}-${suffix}`;
-      const repoName = path.basename(repoCwd).replace(/[^a-zA-Z0-9._-]+/g, "_");
-      const baseDir = path.join(os.homedir(), ".orchestrator", "worktrees");
-      await fs.mkdir(baseDir, { recursive: true });
-      const worktreePath = path.join(baseDir, `${repoName}-${rawSlug}-${suffix}`);
+      const repoName =
+        path
+          .basename(path.resolve(repoCwd))
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .replace(/^[._-]+/, "") || "repo";
+      await fs.mkdir(this.worktreeBaseDir, { recursive: true });
+      const worktreePath = path.join(this.worktreeBaseDir, `${repoName}-${rawSlug}-${suffix}`);
 
-      await runGit(repoCwd, ["worktree", "add", "-b", branch, worktreePath]);
+      await runGit(repoCwd, ["worktree", "add", "-b", branch, "--", worktreePath]);
       return { ok: true, worktreePath, branch };
     } catch (error) {
       return {
@@ -422,9 +573,13 @@ export class GitService {
     branch: string,
     worktreePath?: string,
   ): Promise<{ ok: boolean; summary?: string; error?: string }> {
-    try {
-      // Auto-commit any uncommitted edits inside the isolated worktree so one-click merge works seamlessly
-      if (worktreePath) {
+    if (!(await this.isValidBranchName(repoCwd, branch))) {
+      return { ok: false, error: `无效的 Worktree 分支名称：${branch}` };
+    }
+
+    // Step 1: Auto-commit any uncommitted edits inside the isolated worktree so one-click merge works seamlessly
+    if (worktreePath) {
+      try {
         const status = await runGit(worktreePath, ["status", "--porcelain"]);
         if (status.stdout.trim().length > 0) {
           await runGit(worktreePath, ["add", "-A"]);
@@ -434,23 +589,51 @@ export class GitService {
             `chore(worktree): checkpoint changes on ${branch}`,
           ]);
         }
+      } catch (error) {
+        return {
+          ok: false,
+          error: `Worktree 内自动提交变更失败：${error instanceof Error ? error.message : String(error)}`,
+        };
       }
+    }
+
+    // Step 2: Check whether an unrelated merge is already in progress on main repo
+    const hadMergeInProgress = await runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+      .then(() => true)
+      .catch(() => false);
+    if (hadMergeInProgress) {
+      return {
+        ok: false,
+        error: "主工作区已有未完成的 Git 合并，请先处理后再合并 Worktree 分支。",
+      };
+    }
+
+    try {
       const { stdout } = await runGit(repoCwd, [
         "merge",
         "--no-ff",
-        branch,
         "-m",
         `Merge worktree ${branch}`,
+        branch,
       ]);
       return {
         ok: true,
         summary: stdout.trim().split(/\r?\n/)[0] || `已合并分支 ${branch}`,
       };
     } catch (error) {
-      await runGit(repoCwd, ["merge", "--abort"]).catch(() => undefined);
+      const mergeStarted = await runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .then(() => true)
+        .catch(() => false);
+      if (mergeStarted) {
+        await runGit(repoCwd, ["merge", "--abort"]).catch(() => undefined);
+        return {
+          ok: false,
+          error: `合并冲突，已自动中止保护主工作区：${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
       return {
         ok: false,
-        error: `合并冲突，已自动中止保护主工作区：${error instanceof Error ? error.message : String(error)}`,
+        error: `合并 Worktree 分支失败：${error instanceof Error ? error.message : String(error)}`,
       };
     }
   }
@@ -460,13 +643,23 @@ export class GitService {
     worktreePath: string,
     branch?: string,
   ): Promise<{ ok: boolean; error?: string }> {
+    if (typeof worktreePath !== "string" || !worktreePath.trim()) {
+      return { ok: false, error: "无效的 Worktree 路径。" };
+    }
+    const resolvedWorktree = path.resolve(worktreePath);
     try {
-      await runGit(repoCwd, ["worktree", "remove", "--force", worktreePath]).catch(async () => {
-        await fs.rm(worktreePath, { recursive: true, force: true });
-        await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
-      });
-      if (branch) {
-        await runGit(repoCwd, ["branch", "-D", branch]).catch(() => undefined);
+      await runGit(repoCwd, ["worktree", "remove", "--force", "--", resolvedWorktree]).catch(
+        async (removeError) => {
+          // Only force-delete directory directly if strictly inside managed worktrees root
+          if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
+            throw removeError;
+          }
+          await fs.rm(resolvedWorktree, { recursive: true, force: true });
+          await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
+        },
+      );
+      if (branch && !branch.startsWith("-") && !/[\0\r\n]/.test(branch)) {
+        await runGit(repoCwd, ["branch", "-D", "--", branch]).catch(() => undefined);
       }
       return { ok: true };
     } catch (error) {

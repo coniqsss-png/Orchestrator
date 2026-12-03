@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { buildAugmentedPath, findInPath, isExecutableFile } from "../agents/types";
 import { stripAnsi } from "../preview/PreviewService";
 
@@ -10,67 +11,126 @@ const MAX_BUFFER_CHARS = 80_000;
  * Lightweight kernel PTY bridge using Python stdlib `pty`.
  * Unlike macOS `/usr/bin/script`, this never calls `tcgetattr(0)` on parent stdin,
  * so it works reliably when spawned from Electron with piped stdio (Unix sockets).
+ * Also ensures the spawned interactive shell & its entire process group are cleanly
+ * terminated (SIGHUP -> SIGTERM -> SIGKILL) when the bridge receives SIGTERM or stdin EOF.
  */
 const PYTHON_PTY_BRIDGE = [
-  "import errno, os, pty, select, signal, sys",
+  "import errno, os, pty, select, signal, sys, time",
   "shell = sys.argv[1] if len(sys.argv) > 1 else '/bin/zsh'",
   "shell_args = sys.argv[2:] if len(sys.argv) > 2 else ['-f', '-i']",
   "pid, master_fd = pty.fork()",
   "if pid == 0:",
-  "    os.execvp(shell, [shell, *shell_args])",
-  "def _forward_term(signum, _frame):",
   "    try:",
-  "        os.killpg(pid, signum)",
+  "        os.execvp(shell, [shell, *shell_args])",
+  "    except BaseException:",
+  "        os._exit(127)",
+  "def _kill_child(sig):",
+  "    try:",
+  "        os.killpg(pid, sig)",
   "    except OSError:",
   "        try:",
-  "            os.kill(pid, signum)",
+  "            os.kill(pid, sig)",
   "        except OSError:",
   "            pass",
+  "def _write_all(fd, data):",
+  "    view = memoryview(data)",
+  "    total = 0",
+  "    while total < len(view):",
+  "        n = os.write(fd, view[total:])",
+  "        if n <= 0:",
+  "            break",
+  "        total += n",
+  "shutting_down = False",
+  "def _forward_term(_signum, _frame):",
+  "    global shutting_down",
+  "    shutting_down = True",
+  "    _kill_child(signal.SIGHUP)",
+  "    _kill_child(signal.SIGTERM)",
   "signal.signal(signal.SIGTERM, _forward_term)",
   "signal.signal(signal.SIGHUP, _forward_term)",
+  "signal.signal(signal.SIGPIPE, signal.SIG_DFL)",
   "stdin_fd = sys.stdin.fileno()",
   "stdout_fd = sys.stdout.fileno()",
   "stdin_open = True",
-  "while True:",
-  "    read_fds = [master_fd] + ([stdin_fd] if stdin_open else [])",
-  "    try:",
-  "        ready, _, _ = select.select(read_fds, [], [], 0.25)",
-  "    except InterruptedError:",
-  "        continue",
-  "    if master_fd in ready:",
-  "        try:",
-  "            data = os.read(master_fd, 4096)",
-  "        except OSError as exc:",
-  "            if exc.errno == errno.EIO:",
-  "                break",
-  "            raise",
-  "        if not data:",
-  "            break",
-  "        os.write(stdout_fd, data)",
-  "    if stdin_open and stdin_fd in ready:",
-  "        data = os.read(stdin_fd, 4096)",
-  "        if not data:",
-  "            stdin_open = False",
-  "            try:",
-  "                os.write(master_fd, b'\\x04')",
-  "            except OSError:",
-  "                pass",
-  "        else:",
-  "            try:",
-  "                os.write(master_fd, data)",
-  "            except OSError:",
-  "                break",
-  "    try:",
-  "        done_pid, status = os.waitpid(pid, os.WNOHANG)",
-  "        if done_pid == pid:",
-  "            sys.exit(os.waitstatus_to_exitcode(status))",
-  "    except ChildProcessError:",
-  "        break",
+  "exit_code = 0",
   "try:",
-  "    _, status = os.waitpid(pid, 0)",
-  "    sys.exit(os.waitstatus_to_exitcode(status))",
-  "except ChildProcessError:",
-  "    sys.exit(0)",
+  "    while not shutting_down:",
+  "        read_fds = [master_fd] + ([stdin_fd] if stdin_open else [])",
+  "        try:",
+  "            ready, _, _ = select.select(read_fds, [], [], 0.25)",
+  "        except InterruptedError:",
+  "            continue",
+  "        except OSError:",
+  "            break",
+  "        if master_fd in ready:",
+  "            try:",
+  "                data = os.read(master_fd, 4096)",
+  "            except OSError as exc:",
+  "                if exc.errno == errno.EIO:",
+  "                    break",
+  "                raise",
+  "            if not data:",
+  "                break",
+  "            try:",
+  "                _write_all(stdout_fd, data)",
+  "            except OSError:",
+  "                shutting_down = True",
+  "                break",
+  "        if stdin_open and stdin_fd in ready:",
+  "            try:",
+  "                data = os.read(stdin_fd, 4096)",
+  "            except OSError:",
+  "                data = b''",
+  "            if not data:",
+  "                stdin_open = False",
+  "                shutting_down = True",
+  "                _kill_child(signal.SIGHUP)",
+  "                _kill_child(signal.SIGTERM)",
+  "                break",
+  "            try:",
+  "                _write_all(master_fd, data)",
+  "            except OSError:",
+  "                break",
+  "        try:",
+  "            done_pid, status = os.waitpid(pid, os.WNOHANG)",
+  "            if done_pid == pid:",
+  "                exit_code = os.waitstatus_to_exitcode(status)",
+  "                sys.exit(exit_code)",
+  "        except ChildProcessError:",
+  "            sys.exit(0)",
+  "    if shutting_down:",
+  "        _kill_child(signal.SIGHUP)",
+  "        _kill_child(signal.SIGTERM)",
+  "        deadline = time.monotonic() + 0.4",
+  "        while time.monotonic() < deadline:",
+  "            try:",
+  "                done_pid, status = os.waitpid(pid, os.WNOHANG)",
+  "                if done_pid == pid:",
+  "                    exit_code = os.waitstatus_to_exitcode(status)",
+  "                    break",
+  "            except ChildProcessError:",
+  "                break",
+  "            time.sleep(0.03)",
+  "        else:",
+  "            _kill_child(signal.SIGKILL)",
+  "            try:",
+  "                _, status = os.waitpid(pid, 0)",
+  "                exit_code = os.waitstatus_to_exitcode(status)",
+  "            except ChildProcessError:",
+  "                pass",
+  "    else:",
+  "        try:",
+  "            _, status = os.waitpid(pid, 0)",
+  "            exit_code = os.waitstatus_to_exitcode(status)",
+  "        except ChildProcessError:",
+  "            pass",
+  "finally:",
+  "    try:",
+  "        os.close(master_fd)",
+  "    except OSError:",
+  "        pass",
+  "    _kill_child(signal.SIGHUP)",
+  "sys.exit(exit_code)",
 ].join("\n");
 
 export type TerminalEvent =
@@ -120,10 +180,61 @@ function cleanTerminalOutput(raw: string): string {
     .replace(/\r/g, "\n");
 }
 
-function killProcessTree(child: ChildProcess): void {
-  if (!child.pid) return;
+function isChildRunning(child: ChildProcess | null): child is ChildProcess {
+  return Boolean(child && !child.killed && child.exitCode === null && child.signalCode === null);
+}
+
+function isProcessGroupAlive(pid: number): boolean {
   try {
-    process.kill(-child.pid, "SIGTERM");
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function forceKillPid(pid: number, child?: ChildProcess): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function killProcessTree(
+  child: ChildProcess,
+  pendingKillPids: Set<number>,
+  immediateForce = false,
+): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (immediateForce) {
+    forceKillPid(pid, child);
+    pendingKillPids.delete(pid);
+    return;
+  }
+
+  pendingKillPids.add(pid);
+  try {
+    child.stdin?.end();
+  } catch {
+    // ignore
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
   } catch {
     try {
       child.kill("SIGTERM");
@@ -131,24 +242,26 @@ function killProcessTree(child: ChildProcess): void {
       // ignore
     }
   }
-  const pid = child.pid;
   const timer = setTimeout(() => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+    if (isProcessGroupAlive(pid)) {
+      forceKillPid(pid, child);
     }
+    pendingKillPids.delete(pid);
   }, 1000);
   timer.unref();
+
+  child.once("exit", () => {
+    if (!isProcessGroupAlive(pid)) {
+      clearTimeout(timer);
+      pendingKillPids.delete(pid);
+    }
+  });
 }
 
 export class TerminalService {
   private sessions = new Map<string, TerminalSession>();
   private listeners = new Set<(event: TerminalEvent) => void>();
+  private pendingKillPids = new Set<number>();
 
   subscribe(listener: (event: TerminalEvent) => void): () => void {
     this.listeners.add(listener);
@@ -179,11 +292,18 @@ export class TerminalService {
 
   start(workspacePath: string): { running: boolean; buffer: string } {
     const session = this.getOrCreate(workspacePath);
-    if (session.child && !session.child.killed) {
+    if (isChildRunning(session.child)) {
       return { running: true, buffer: session.buffer };
     }
 
-    const cwd = fs.existsSync(session.workspacePath) ? session.workspacePath : process.cwd();
+    let cwd = process.cwd();
+    try {
+      if (fs.existsSync(session.workspacePath) && fs.statSync(session.workspacePath).isDirectory()) {
+        cwd = session.workspacePath;
+      }
+    } catch {
+      // fall back to process.cwd()
+    }
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: buildAugmentedPath(),
@@ -221,20 +341,28 @@ export class TerminalService {
     }
 
     session.child = child;
+    child.stdin?.on("error", () => {
+      // Swallow EPIPE if child exits concurrently while writing
+    });
+
     const banner = `[终端已启动 · ${cwd}]\n`;
     session.buffer = `${session.buffer}${banner}`.slice(-MAX_BUFFER_CHARS);
     this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: banner });
 
-    const onChunk = (buf: Buffer) => {
-      if (session.child !== child) return;
-      const cleaned = cleanTerminalOutput(buf.toString("utf8"));
+    const emitDecoded = (text: string) => {
+      if (session.child !== child || !text) return;
+      const cleaned = cleanTerminalOutput(text);
       if (!cleaned) return;
       session.buffer = `${session.buffer}${cleaned}`.slice(-MAX_BUFFER_CHARS);
       this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: cleaned });
     };
 
-    child.stdout?.on("data", onChunk);
-    child.stderr?.on("data", onChunk);
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    child.stdout?.on("data", (buf: Buffer) => emitDecoded(stdoutDecoder.write(buf)));
+    child.stdout?.on("end", () => emitDecoded(stdoutDecoder.end()));
+    child.stderr?.on("data", (buf: Buffer) => emitDecoded(stderrDecoder.write(buf)));
+    child.stderr?.on("end", () => emitDecoded(stderrDecoder.end()));
 
     child.on("close", (code) => {
       if (session.child !== child) return;
@@ -258,11 +386,12 @@ export class TerminalService {
   }
 
   write(workspacePath: string, data: string): void {
+    if (typeof data !== "string" || data.length === 0) return;
     const session = this.getOrCreate(workspacePath);
-    if (!session.child || session.child.killed) {
+    if (!isChildRunning(session.child)) {
       this.start(workspacePath);
     }
-    if (!session.child) return;
+    if (!isChildRunning(session.child)) return;
 
     // In pipe-fallback mode (no PTY), translate Ctrl+C into SIGINT and echo commands cleanly
     if (!session.usesPty) {
@@ -284,7 +413,7 @@ export class TerminalService {
       this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: echo });
     }
 
-    if (session.child.stdin && !session.child.stdin.destroyed) {
+    if (session.child.stdin && !session.child.stdin.destroyed && session.child.stdin.writable) {
       session.child.stdin.write(data);
     }
   }
@@ -295,7 +424,19 @@ export class TerminalService {
     if (!session?.child) return;
     const child = session.child;
     session.child = null;
-    killProcessTree(child);
+    killProcessTree(child, this.pendingKillPids);
+  }
+
+  dispose(workspacePath: string): void {
+    const key = path.resolve(workspacePath);
+    const session = this.sessions.get(key);
+    if (!session) return;
+    if (session.child) {
+      const child = session.child;
+      session.child = null;
+      killProcessTree(child, this.pendingKillPids);
+    }
+    this.sessions.delete(key);
   }
 
   clear(workspacePath: string): void {
@@ -303,11 +444,19 @@ export class TerminalService {
     session.buffer = "";
   }
 
-  stopAll(): void {
+  stopAll(force = false): void {
     for (const session of this.sessions.values()) {
       if (session.child) {
-        killProcessTree(session.child);
+        killProcessTree(session.child, this.pendingKillPids, force);
         session.child = null;
+      }
+    }
+    if (force) {
+      for (const pid of Array.from(this.pendingKillPids)) {
+        if (isProcessGroupAlive(pid)) {
+          forceKillPid(pid);
+        }
+        this.pendingKillPids.delete(pid);
       }
     }
   }

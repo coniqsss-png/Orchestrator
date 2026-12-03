@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { resolveModelBrand } from "../src/lib/modelBrand";
+import { tokenizeCodeLine } from "../src/lib/syntaxHighlight";
+import { formatCompactTokens, formatDuration } from "../src/lib/utils";
 
 describe("resolveModelBrand", () => {
   it("resolves model-first logos even inside multi-vendor harnesses", () => {
@@ -85,6 +87,13 @@ describe("resolveModelBrand", () => {
     expect(resolveModelBrand({ agentId: "devin" })).toBe("devin");
     expect(resolveModelBrand({ agentId: "opencode" })).toBe("opencode");
     expect(resolveModelBrand({ agentId: "qoder" })).toBe("qoder");
+    expect(resolveModelBrand({ agentId: "antigravity" })).toBe("antigravity");
+    expect(
+      resolveModelBrand({ agentId: "antigravity", model: "gemini-4-neon", badge: "Google" }),
+    ).toBe("gemini");
+    expect(
+      resolveModelBrand({ agentId: "antigravity", model: "claude-opus-5-5", badge: "Anthropic" }),
+    ).toBe("claude");
     expect(resolveModelBrand({})).toBe("generic");
   });
 
@@ -95,5 +104,53 @@ describe("resolveModelBrand", () => {
     expect(
       resolveModelBrand({ model: "custom-fast", badge: "Anthropic", agentId: "devin" }),
     ).toBe("claude");
+  });
+
+  it("prioritizes actual model suffix over provider:: prefix and resolves handle-only relays", () => {
+    expect(resolveModelBrand({ model: "openai-compat::glm-5", agentId: "zcode" })).toBe("zai");
+    expect(resolveModelBrand({ model: "deepseek-official::qwen3-coder", agentId: "zcode" })).toBe(
+      "qwen",
+    );
+    expect(resolveModelBrand({ handle: "ZCode" })).toBe("zai");
+    expect(resolveModelBrand({ handle: "dsh" })).toBe("deepseek");
+    expect(resolveModelBrand({ handle: "Antigravity/custom-model" })).toBe("antigravity");
+    expect(resolveModelBrand({ handle: "Antigravity/Gemini-4-Neon" })).toBe("gemini");
+  });
+});
+
+describe("frontend utils formatting edge cases", () => {
+  it("formats durations cleanly without 60.0s or 1m 60s rollover glitches", () => {
+    expect(formatDuration(0)).toBe("");
+    expect(formatDuration(-5)).toBe("");
+    expect(formatDuration(450.4)).toBe("450ms");
+    expect(formatDuration(59_960)).toBe("1m 0s");
+    expect(formatDuration(119_600)).toBe("2m 0s");
+    expect(formatDuration(65_000)).toBe("1m 5s");
+  });
+
+  it("formats compact tokens cleanly at M boundary", () => {
+    expect(formatCompactTokens(999_600)).toBe("1M");
+    expect(formatCompactTokens(272_000)).toBe("272K");
+    expect(formatCompactTokens(1_000_000)).toBe("1M");
+    expect(formatCompactTokens(Number.NaN)).toBe("0");
+  });
+});
+
+describe("syntaxHighlight alias & long-line guards", () => {
+  it("supports short language aliases for slash and hash comments", () => {
+    const tsTokens = tokenizeCodeLine("const x = 1 // note", "ts");
+    expect(tsTokens.some((t) => t.kind === "comment" && t.text === "// note")).toBe(true);
+
+    const pyTokens = tokenizeCodeLine("x = 1 # comment", "py");
+    expect(pyTokens.some((t) => t.kind === "comment" && t.text === "# comment")).toBe(true);
+
+    const shTokens = tokenizeCodeLine("echo hi # shell", "sh");
+    expect(shTokens.some((t) => t.kind === "comment" && t.text === "# shell")).toBe(true);
+  });
+
+  it("returns plain token immediately for oversized minified lines", () => {
+    const huge = "const a = 1; ".repeat(400);
+    const tokens = tokenizeCodeLine(huge, "ts");
+    expect(tokens).toEqual([{ kind: "plain", text: huge }]);
   });
 });

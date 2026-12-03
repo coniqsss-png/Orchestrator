@@ -67,17 +67,25 @@ function getWeekdayGreeting(): string {
   return `${day}快乐，Orchestrator`;
 }
 
-function upsertTurn(thread: Thread, nextTurn: Turn): Thread {
+function upsertTurn(thread: Thread, nextTurn: Turn, bumpUpdatedAt = false): Thread {
   const index = thread.turns.findIndex((item) => item.id === nextTurn.id);
   const turns =
     index >= 0
       ? thread.turns.map((item, idx) => (idx === index ? nextTurn : item))
       : [...thread.turns, nextTurn];
-  return { ...thread, turns, updatedAt: new Date().toISOString() };
+  return bumpUpdatedAt || index < 0
+    ? { ...thread, turns, updatedAt: new Date().toISOString() }
+    : { ...thread, turns };
+}
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message.trim() ? error.message : fallback;
 }
 
 export function App() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [initRetryTick, setInitRetryTick] = useState(0);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
@@ -100,27 +108,109 @@ export function App() {
   const [groupModal, setGroupModal] = useState<{
     open: boolean;
     workspaceId: string;
-    editingThread: Thread | null;
-  }>({ open: false, workspaceId: "", editingThread: null });
+    editingThreadId: string | null;
+  }>({ open: false, workspaceId: "", editingThreadId: null });
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
+  const programmaticScrollUntilRef = useRef(0);
   const draftCounterRef = useRef(1);
   const fileCmdCounterRef = useRef(1);
+  const headerRenameFinalizedRef = useRef(false);
+  const pendingTurnUpdatesRef = useRef<Map<string, { threadId: string; turn: Turn }>>(new Map());
+  const pendingTerminalChunksRef = useRef<Map<string, string>>(new Map());
 
   const api = window.orchestrator;
 
   useEffect(() => {
     if (!api) return;
     let mounted = true;
-    void api.getState().then((snapshot) => {
-      if (!mounted) return;
-      setState(snapshot);
-      if (snapshot.threads.length > 0) {
-        setActiveThreadId(snapshot.threads[0].id);
+    let turnRafId: number | null = null;
+    let termRafId: number | null = null;
+
+    setInitError(null);
+    void api
+      .getState()
+      .then((snapshot) => {
+        if (!mounted) return;
+        setState(snapshot);
+        setActiveThreadId((prev) =>
+          prev && snapshot.threads.some((t) => t.id === prev)
+            ? prev
+            : (snapshot.threads[0]?.id ?? null),
+        );
+      })
+      .catch((error) => {
+        if (!mounted) return;
+        setInitError(getErrorMessage(error, "初始化工作台状态失败，请重试。"));
+      });
+
+    const flushPendingTurnUpdates = () => {
+      turnRafId = null;
+      const pending = pendingTurnUpdatesRef.current;
+      if (pending.size === 0) return;
+      const batch = Array.from(pending.values());
+      pending.clear();
+      setState((prev) => {
+        if (!prev) return prev;
+        const updatesByThread = new Map<string, Turn[]>();
+        for (const item of batch) {
+          const list = updatesByThread.get(item.threadId);
+          if (list) list.push(item.turn);
+          else updatesByThread.set(item.threadId, [item.turn]);
+        }
+        return {
+          ...prev,
+          threads: prev.threads.map((thread) => {
+            const updates = updatesByThread.get(thread.id);
+            if (!updates) return thread;
+            let nextThread = thread;
+            for (const turn of updates) {
+              nextThread = upsertTurn(nextThread, turn, false);
+            }
+            return nextThread;
+          }),
+        };
+      });
+    };
+
+    const dropPendingTurnUpdatesForThread = (threadId: string) => {
+      const pending = pendingTurnUpdatesRef.current;
+      for (const [key, item] of pending.entries()) {
+        if (item.threadId === threadId) pending.delete(key);
       }
-    });
+    };
+
+    const flushPendingTerminalOutput = () => {
+      termRafId = null;
+      const pending = pendingTerminalChunksRef.current;
+      if (pending.size === 0) return;
+      const entries = Array.from(pending.entries());
+      pending.clear();
+      setTerminalBuffers((prev) => {
+        const next = { ...prev };
+        for (const [workspacePath, chunk] of entries) {
+          const combined = `${next[workspacePath] ?? ""}${chunk}`;
+          next[workspacePath] =
+            combined.length > TERMINAL_BUFFER_MAX
+              ? combined.slice(-TERMINAL_BUFFER_MAX)
+              : combined;
+        }
+        return next;
+      });
+      setTerminalRunningByPath((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [workspacePath] of entries) {
+          if (!next[workspacePath]) {
+            next[workspacePath] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
 
     const unsubscribe = api.onStreamEvent((event: StreamEvent) => {
       if (event.type === "preview-updated") {
@@ -137,21 +227,25 @@ export function App() {
       }
 
       if (event.type === "terminal-output") {
-        setTerminalBuffers((prev) => {
-          const next = `${prev[event.workspacePath] ?? ""}${event.data}`;
-          return {
-            ...prev,
-            [event.workspacePath]:
-              next.length > TERMINAL_BUFFER_MAX ? next.slice(-TERMINAL_BUFFER_MAX) : next,
-          };
-        });
-        setTerminalRunningByPath((prev) =>
-          prev[event.workspacePath] ? prev : { ...prev, [event.workspacePath]: true },
+        const pending = pendingTerminalChunksRef.current;
+        const nextChunk = `${pending.get(event.workspacePath) ?? ""}${event.data}`;
+        pending.set(
+          event.workspacePath,
+          nextChunk.length > TERMINAL_BUFFER_MAX
+            ? nextChunk.slice(-TERMINAL_BUFFER_MAX)
+            : nextChunk,
         );
+        if (termRafId === null) {
+          termRafId = requestAnimationFrame(flushPendingTerminalOutput);
+        }
         return;
       }
 
       if (event.type === "terminal-exit") {
+        if (termRafId !== null) {
+          cancelAnimationFrame(termRafId);
+          flushPendingTerminalOutput();
+        }
         setTerminalRunningByPath((prev) => ({
           ...prev,
           [event.workspacePath]: false,
@@ -159,56 +253,83 @@ export function App() {
         return;
       }
 
-      setState((prev) => {
-        if (!prev) return prev;
-        switch (event.type) {
-          case "detections-updated":
-            return { ...prev, agentDetections: event.detections };
-          case "thread-updated":
-            return {
-              ...prev,
-              threads: prev.threads.map((thread) =>
-                thread.id === event.thread.id ? event.thread : thread,
-              ),
-            };
-          case "turn-started": {
-            const activeRunThreadIds =
-              event.turn.role === "assistant" && !prev.activeRunThreadIds.includes(event.threadId)
-                ? [...prev.activeRunThreadIds, event.threadId]
-                : prev.activeRunThreadIds;
-            return {
-              ...prev,
-              activeRunThreadIds,
-              threads: prev.threads.map((thread) =>
-                thread.id === event.threadId ? upsertTurn(thread, event.turn) : thread,
-              ),
-            };
-          }
-          case "turn-updated":
-            return {
-              ...prev,
-              threads: prev.threads.map((thread) =>
-                thread.id === event.threadId ? upsertTurn(thread, event.turn) : thread,
-              ),
-            };
-          case "turn-finished":
-            setGitRefreshTick((tick) => tick + 1);
-            return {
-              ...prev,
-              activeRunThreadIds: prev.activeRunThreadIds.filter((id) => id !== event.threadId),
-              threads: prev.threads.map((thread) =>
-                thread.id === event.threadId ? event.thread : thread,
-              ),
-            };
+      if (event.type === "turn-updated") {
+        pendingTurnUpdatesRef.current.set(`${event.threadId}::${event.turn.id}`, {
+          threadId: event.threadId,
+          turn: event.turn,
+        });
+        if (turnRafId === null) {
+          turnRafId = requestAnimationFrame(flushPendingTurnUpdates);
         }
-      });
+        return;
+      }
+
+      if (event.type === "turn-started") {
+        pendingTurnUpdatesRef.current.delete(`${event.threadId}::${event.turn.id}`);
+        setState((prev) => {
+          if (!prev) return prev;
+          const activeRunThreadIds =
+            event.turn.role === "assistant" && !prev.activeRunThreadIds.includes(event.threadId)
+              ? [...prev.activeRunThreadIds, event.threadId]
+              : prev.activeRunThreadIds;
+          return {
+            ...prev,
+            activeRunThreadIds,
+            threads: prev.threads.map((thread) =>
+              thread.id === event.threadId ? upsertTurn(thread, event.turn, true) : thread,
+            ),
+          };
+        });
+        return;
+      }
+
+      if (event.type === "thread-updated") {
+        dropPendingTurnUpdatesForThread(event.thread.id);
+        setState((prev) => {
+          if (!prev) return prev;
+          const exists = prev.threads.some((thread) => thread.id === event.thread.id);
+          return {
+            ...prev,
+            threads: exists
+              ? prev.threads.map((thread) =>
+                  thread.id === event.thread.id ? event.thread : thread,
+                )
+              : [event.thread, ...prev.threads],
+          };
+        });
+        return;
+      }
+
+      if (event.type === "turn-finished") {
+        dropPendingTurnUpdatesForThread(event.threadId);
+        setGitRefreshTick((tick) => tick + 1);
+        setState((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            activeRunThreadIds: prev.activeRunThreadIds.filter((id) => id !== event.threadId),
+            threads: prev.threads.map((thread) =>
+              thread.id === event.threadId ? event.thread : thread,
+            ),
+          };
+        });
+        return;
+      }
+
+      if (event.type === "detections-updated") {
+        setState((prev) => (prev ? { ...prev, agentDetections: event.detections } : prev));
+      }
     });
 
     return () => {
       mounted = false;
       unsubscribe();
+      if (turnRafId !== null) cancelAnimationFrame(turnRafId);
+      if (termRafId !== null) cancelAnimationFrame(termRafId);
+      pendingTurnUpdatesRef.current.clear();
+      pendingTerminalChunksRef.current.clear();
     };
-  }, [api]);
+  }, [api, initRetryTick]);
 
   const activeThread = useMemo(
     () => state?.threads.find((thread) => thread.id === activeThreadId) ?? null,
@@ -225,6 +346,52 @@ export function App() {
 
   const effectiveCwd = activeThread?.worktreePath || activeWorkspace?.path || "";
   const isGroupChat = activeThread?.mode === "group";
+
+  const turnsWithSubsequentCodeChanges = useMemo(() => {
+    const set = new Set<string>();
+    if (!activeThread || activeThread.turns.length === 0) return set;
+    const turns = activeThread.turns;
+    // Walk backwards: once we see an unrolled-back checkpoint with changed files,
+    // every turn at or before it (and every assistant turn sharing that user exchange) has subsequent changes.
+    let hasChangeAtOrAfter = false;
+    let exchangeEnd = turns.length - 1;
+    while (exchangeEnd >= 0) {
+      let exchangeStart = exchangeEnd;
+      while (exchangeStart > 0 && turns[exchangeStart].role !== "user") {
+        exchangeStart -= 1;
+      }
+      let exchangeHasChange = false;
+      for (let i = exchangeStart; i <= exchangeEnd; i += 1) {
+        const cp = turns[i].checkpoint;
+        if (cp && cp.changedFiles > 0 && !cp.rolledBackAt) {
+          exchangeHasChange = true;
+          break;
+        }
+      }
+      if (exchangeHasChange) {
+        hasChangeAtOrAfter = true;
+      }
+      if (hasChangeAtOrAfter) {
+        for (let i = exchangeStart; i <= exchangeEnd; i += 1) {
+          set.add(turns[i].id);
+        }
+      }
+      exchangeEnd = exchangeStart - 1;
+    }
+    return set;
+  }, [activeThread]);
+
+  const streamProgressKey = useMemo(() => {
+    if (!activeThread || activeThread.turns.length === 0) return "";
+    let runningSig = "";
+    for (const t of activeThread.turns) {
+      if (t.status === "running") {
+        runningSig += `${t.id}:${t.content.length}:${t.thinking?.length ?? 0}:${t.toolCalls?.length ?? 0}|`;
+      }
+    }
+    const last = activeThread.turns[activeThread.turns.length - 1];
+    return `${activeThread.turns.length}|${last.id}:${last.status}:${last.content.length}|${runningSig}|${activeThread.pendingRelay?.createdAt ?? ""}`;
+  }, [activeThread]);
 
   const renderBlocks = useMemo(
     () =>
@@ -362,56 +529,75 @@ export function App() {
     };
   }, [api, effectiveCwd, workbenchOpen]);
 
-  // Reset scroll state when switching threads
+  // Reset scroll & transient draft command state when switching threads
   useEffect(() => {
     nearBottomRef.current = true;
+    programmaticScrollUntilRef.current = 0;
     setShowScrollBottom(false);
     setEditingHeaderTitle(false);
-    requestAnimationFrame(() => {
-      messagesEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    setDraftCommand(null);
+    const rafId = requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
     });
+    return () => cancelAnimationFrame(rafId);
   }, [activeThread?.id]);
 
-  // Smart auto-scroll when new turns arrive or stream updates while near bottom
-  const lastTurn = activeThread?.turns[activeThread.turns.length - 1];
+  // Smart auto-scroll when new turns arrive or any running turn streams updates while near bottom.
+  // Uses direct scrollTop inside rAF instead of behavior:"smooth" to avoid easing fights & false scroll-up detection.
   useEffect(() => {
-    if (nearBottomRef.current) {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-    }
-  }, [
-    activeThread?.turns.length,
-    lastTurn?.content.length,
-    lastTurn?.status,
-    activeThread?.pendingRelay?.createdAt,
-  ]);
+    if (!nearBottomRef.current || !streamProgressKey) return;
+    const rafId = requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (!el || !nearBottomRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [streamProgressKey]);
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceToBottom < 40) {
+      programmaticScrollUntilRef.current = 0;
+    }
+    if (Date.now() < programmaticScrollUntilRef.current) {
+      return;
+    }
     const near = distanceToBottom < 120;
     nearBottomRef.current = near;
     setShowScrollBottom(!near && el.scrollHeight > el.clientHeight + 160);
   }, []);
 
+  const cancelProgrammaticScroll = useCallback(() => {
+    programmaticScrollUntilRef.current = 0;
+  }, []);
+
   const scrollToBottom = useCallback(() => {
     nearBottomRef.current = true;
+    programmaticScrollUntilRef.current = Date.now() + 500;
     setShowScrollBottom(false);
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, []);
 
   const openOrToggleWorkbenchTab = useCallback(
     (tab: WorkbenchTab) => {
-      setWorkbenchOpen((wasOpen) => {
-        if (wasOpen && workbenchTab === tab) {
-          return false;
-        }
+      if (workbenchOpen && workbenchTab === tab) {
+        setWorkbenchOpen(false);
+      } else {
         setWorkbenchTab(tab);
-        return true;
-      });
+        setWorkbenchOpen(true);
+      }
     },
-    [workbenchTab],
+    [workbenchOpen, workbenchTab],
   );
+
+  const handleDraftCommandConsumed = useCallback((id: number) => {
+    setDraftCommand((prev) => (prev?.id === id ? null : prev));
+  }, []);
 
   const dispatchMentionInsert = useCallback((handle: string) => {
     setDraftCommand({
@@ -429,6 +615,13 @@ export function App() {
     });
   }, []);
 
+  const handleAdoptParallel = useCallback(
+    (handle: string) => {
+      dispatchDraftReplace(`采纳 @${handle} 的方案，请基于此方案继续落地实施：`);
+    },
+    [dispatchDraftReplace],
+  );
+
   const dispatchFileQuoteInsert = useCallback((filePath: string) => {
     const clean = filePath.trim().replace(/^#/, "");
     if (!clean) return;
@@ -442,13 +635,17 @@ export function App() {
   const handleOpenFileLink = useCallback(
     (payload: FileLinkClickPayload) => {
       if (payload.openExternal && api) {
-        void api.openLocalPath({
-          targetPath: payload.path,
-          cwd: effectiveCwd,
-          hintPaths: payload.hintPaths,
-          line: payload.line,
-          endLine: payload.endLine,
-        });
+        void api
+          .openLocalPath({
+            targetPath: payload.path,
+            cwd: effectiveCwd,
+            hintPaths: payload.hintPaths,
+            line: payload.line,
+            endLine: payload.endLine,
+          })
+          .catch((error) => {
+            setBannerMessage(getErrorMessage(error, "打开本地文件失败。"));
+          });
         return;
       }
       setWorkbenchTab("files");
@@ -473,9 +670,13 @@ export function App() {
     async (workspaceId: string) => {
       if (!api) return;
       setBannerMessage(null);
-      const created = await api.createThread(workspaceId);
-      setState(created.state);
-      setActiveThreadId(created.thread.id);
+      try {
+        const created = await api.createThread(workspaceId);
+        setState(created.state);
+        setActiveThreadId(created.thread.id);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "新建会话失败。"));
+      }
     },
     [api],
   );
@@ -484,33 +685,229 @@ export function App() {
     async (workspaceId: string) => {
       if (!api) return;
       setBannerMessage(null);
-      const res = await api.createWorktreeThread(workspaceId);
-      if (!res.ok || !res.state || !res.thread) {
-        setBannerMessage(res.error ?? "创建 Git Worktree 隔离会话失败");
-        return;
+      try {
+        const res = await api.createWorktreeThread(workspaceId);
+        if (!res.ok || !res.state || !res.thread) {
+          setBannerMessage(res.error ?? "创建 Git Worktree 隔离会话失败");
+          return;
+        }
+        setState(res.state);
+        setActiveThreadId(res.thread.id);
+        setGitRefreshTick((tick) => tick + 1);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "创建 Git Worktree 隔离会话失败。"));
       }
-      setState(res.state);
-      setActiveThreadId(res.thread.id);
-      setGitRefreshTick((tick) => tick + 1);
     },
     [api],
   );
 
   const handleOpenCreateGroup = useCallback((workspaceId: string) => {
     setBannerMessage(null);
-    setGroupModal({ open: true, workspaceId, editingThread: null });
+    setGroupModal({ open: true, workspaceId, editingThreadId: null });
   }, []);
 
   const handleOpenEditGroup = useCallback((thread: Thread) => {
     setBannerMessage(null);
-    setGroupModal({ open: true, workspaceId: thread.workspaceId, editingThread: thread });
+    setGroupModal({ open: true, workspaceId: thread.workspaceId, editingThreadId: thread.id });
   }, []);
 
+  const handleDeleteThread = useCallback(
+    async (threadId: string) => {
+      if (!api) return;
+      try {
+        const nextState = await api.deleteThread(threadId);
+        setState(nextState);
+        setActiveThreadId((prev) =>
+          prev && nextState.threads.some((t) => t.id === prev)
+            ? prev
+            : (nextState.threads[0]?.id ?? null),
+        );
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "删除会话失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleRenameThread = useCallback(
+    async (threadId: string, title: string) => {
+      if (!api) return;
+      try {
+        const nextState = await api.renameThread(threadId, title);
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "重命名会话失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleRemoveWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (!api) return;
+      try {
+        const nextState = await api.removeWorkspace(workspaceId);
+        setState(nextState);
+        setActiveThreadId((prev) =>
+          prev && nextState.threads.some((t) => t.id === prev)
+            ? prev
+            : (nextState.threads[0]?.id ?? null),
+        );
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "移除工作区失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleRescanAgents = useCallback(async () => {
+    if (!api) return;
+    setScanning(true);
+    try {
+      const detections = await api.rescanAgents();
+      setState((prev) => (prev ? { ...prev, agentDetections: detections } : prev));
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "重新检测本机智能体失败。"));
+    } finally {
+      setScanning(false);
+    }
+  }, [api]);
+
+  const handlePickAndAddWorkspace = useCallback(async (): Promise<Workspace | null> => {
+    if (!api) return null;
+    try {
+      const folder = await api.pickWorkspaceFolder();
+      if (!folder) return null;
+      const nextState = await api.addWorkspace(folder);
+      setState(nextState);
+      return (
+        nextState.workspaces.find((item) => item.path === folder) ??
+        nextState.workspaces[0] ??
+        null
+      );
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "添加本地项目目录失败。"));
+      return null;
+    }
+  }, [api]);
+
+  const handleAddWorkspace = useCallback(async () => {
+    if (!api) return;
+    const added = await handlePickAndAddWorkspace();
+    if (!added) return;
+    try {
+      const snapshot = await api.getState();
+      setState(snapshot);
+      const existingThread = snapshot.threads.find((item) => item.workspaceId === added.id);
+      if (existingThread) {
+        setActiveThreadId(existingThread.id);
+      } else {
+        const created = await api.createThread(added.id);
+        setState(created.state);
+        setActiveThreadId(created.thread.id);
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "打开项目会话失败。"));
+    }
+  }, [api, handlePickAndAddWorkspace]);
+
+  const handleOpenSettings = useCallback(() => setShowSettings(true), []);
+  const handleCollapseSidebar = useCallback(() => setSidebarOpen(false), []);
+
+  const handleRollbackCheckpoint = useCallback(
+    async (turnId: string, targetTree: string) => {
+      if (!api || !activeThreadId || !effectiveCwd) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.rollbackToCheckpoint(effectiveCwd, activeThreadId, turnId, targetTree);
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "回滚检查点失败");
+          return;
+        }
+        if (res.state) {
+          setState(res.state);
+        }
+        setGitRefreshTick((tick) => tick + 1);
+        setBannerMessage("已将工作区代码回滚到该轮修改前的状态。");
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "回滚检查点失败。"));
+      }
+    },
+    [api, activeThreadId, effectiveCwd],
+  );
+
+  const handleRetryTurn = useCallback(
+    async (turnId: string, options?: { rollbackCode?: boolean }) => {
+      if (!api || !activeThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.retryTurn(activeThreadId, turnId, options);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "重试失败。");
+        } else if (options?.rollbackCode) {
+          setGitRefreshTick((tick) => tick + 1);
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "重试失败。"));
+      }
+    },
+    [api, activeThreadId],
+  );
+
+  const handleEditAndResend = useCallback(
+    async (
+      userTurnId: string,
+      newPrompt: string,
+      options?: { rollbackCode?: boolean },
+    ) => {
+      if (!api || !activeThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.editAndResendTurn(activeThreadId, userTurnId, newPrompt, options);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "编辑重发失败。");
+        } else if (options?.rollbackCode) {
+          setGitRefreshTick((tick) => tick + 1);
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "编辑重发失败。"));
+      }
+    },
+    [api, activeThreadId],
+  );
+
+  const handleForkThread = useCallback(
+    async (turnId: string) => {
+      if (!api || !activeThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.forkThread(activeThreadId, turnId);
+        if (!res.ok || !res.state || !res.thread) {
+          setBannerMessage(res.error ?? "分叉会话失败。");
+          return;
+        }
+        setState(res.state);
+        setActiveThreadId(res.thread.id);
+        setBannerMessage(`已从此处分叉出独立会话「${res.thread.title}」，原会话保持不变。`);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "分叉会话失败。"));
+      }
+    },
+    [api, activeThreadId],
+  );
+
   // macOS keyboard shortcuts:
-  // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal), Cmd+N (New Thread), Cmd+, (Settings)
+  // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+E (Files), Cmd+Shift+F (Repo Search),
+  // Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal), Cmd+N (New Thread), Cmd+, (Settings)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.metaKey) return;
+      if (!event.metaKey || event.altKey || event.ctrlKey) return;
       const key = event.key.toLowerCase();
       if (event.key === "," && !event.shiftKey) {
         event.preventDefault();
@@ -538,7 +935,7 @@ export function App() {
       } else if (key === "t" && event.shiftKey) {
         event.preventDefault();
         openOrToggleWorkbenchTab("terminal");
-      } else if (key === "n" && !event.shiftKey) {
+      } else if (key === "n" && !event.shiftKey && !showSettings && !groupModal.open) {
         const wsId = activeWorkspace?.id ?? state?.workspaces[0]?.id;
         if (wsId) {
           event.preventDefault();
@@ -548,7 +945,14 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeWorkspace?.id, state?.workspaces, handleCreateThread, openOrToggleWorkbenchTab]);
+  }, [
+    activeWorkspace?.id,
+    state?.workspaces,
+    showSettings,
+    groupModal.open,
+    handleCreateThread,
+    openOrToggleWorkbenchTab,
+  ]);
 
   if (!api) {
     return (
@@ -564,6 +968,23 @@ export function App() {
   }
 
   if (!state) {
+    if (initError) {
+      return (
+        <div className="flex h-full items-center justify-center bg-canvas p-8 text-center">
+          <div className="max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm">
+            <h1 className="text-base font-semibold text-zinc-900">初始化工作台失败</h1>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-500">{initError}</p>
+            <button
+              type="button"
+              onClick={() => setInitRetryTick((tick) => tick + 1)}
+              className="mt-4 inline-flex items-center rounded-lg bg-brand-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-brand-700"
+            >
+              重新加载
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full items-center justify-center bg-canvas text-xs text-zinc-400">
         正在初始化工作台…
@@ -585,42 +1006,26 @@ export function App() {
   const slashCommands = state.slashCommands ?? createDefaultSlashCommands();
   const isEmptyThread = activeThread ? activeThread.turns.length === 0 : false;
   const weekdayGreeting = getWeekdayGreeting();
-
-  const handlePickAndAddWorkspace = async (): Promise<Workspace | null> => {
-    const folder = await api.pickWorkspaceFolder();
-    if (!folder) return null;
-    const nextState = await api.addWorkspace(folder);
-    setState(nextState);
-    return nextState.workspaces.find((item) => item.path === folder) ?? nextState.workspaces[0] ?? null;
-  };
-
-  const handleAddWorkspace = async () => {
-    const added = await handlePickAndAddWorkspace();
-    if (!added) return;
-    const snapshot = await api.getState();
-    setState(snapshot);
-    const existingThread = snapshot.threads.find((item) => item.workspaceId === added.id);
-    if (existingThread) {
-      setActiveThreadId(existingThread.id);
-    } else {
-      const created = await api.createThread(added.id);
-      setState(created.state);
-      setActiveThreadId(created.thread.id);
-    }
-  };
+  const editingGroupThread = groupModal.editingThreadId
+    ? state.threads.find((t) => t.id === groupModal.editingThreadId) ?? null
+    : null;
 
   const handleChangeThreadWorkspace = async (workspaceId: string) => {
     if (!activeThread || activeThread.workspaceId === workspaceId) return;
     const targetWs = state.workspaces.find((ws) => ws.id === workspaceId);
-    const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId });
-    setState(nextState);
-    setGitRefreshTick((tick) => tick + 1);
-    if (targetWs) {
-      setBannerMessage(
-        activeThread.turns.length > 0
-          ? `已将当前${activeThread.mode === "group" ? "群聊" : "会话"}工作区切换至「${targetWs.name}」，后续命令将在新目录中执行。`
-          : `工作区已切换至「${targetWs.name}」。`,
-      );
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId });
+      setState(nextState);
+      setGitRefreshTick((tick) => tick + 1);
+      if (targetWs) {
+        setBannerMessage(
+          activeThread.turns.length > 0
+            ? `已将当前${activeThread.mode === "group" ? "群聊" : "会话"}工作区切换至「${targetWs.name}」，后续命令将在新目录中执行。`
+            : `工作区已切换至「${targetWs.name}」。`,
+        );
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换工作区失败。"));
     }
   };
 
@@ -628,41 +1033,14 @@ export function App() {
     const added = await handlePickAndAddWorkspace();
     if (!added) return;
     if (activeThread) {
-      const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId: added.id });
-      setState(nextState);
-      setGitRefreshTick((tick) => tick + 1);
-      setBannerMessage(`已添加并切换至工作区「${added.name}」。`);
-    }
-  };
-
-  const handleDeleteThread = async (threadId: string) => {
-    const nextState = await api.deleteThread(threadId);
-    setState(nextState);
-    if (activeThreadId === threadId) {
-      setActiveThreadId(nextState.threads[0]?.id ?? null);
-    }
-  };
-
-  const handleRenameThread = async (threadId: string, title: string) => {
-    const nextState = await api.renameThread(threadId, title);
-    setState(nextState);
-  };
-
-  const handleRemoveWorkspace = async (workspaceId: string) => {
-    const nextState = await api.removeWorkspace(workspaceId);
-    setState(nextState);
-    if (activeThread?.workspaceId === workspaceId) {
-      setActiveThreadId(nextState.threads[0]?.id ?? null);
-    }
-  };
-
-  const handleRescanAgents = async () => {
-    setScanning(true);
-    try {
-      const detections = await api.rescanAgents();
-      setState((prev) => (prev ? { ...prev, agentDetections: detections } : prev));
-    } finally {
-      setScanning(false);
+      try {
+        const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId: added.id });
+        setState(nextState);
+        setGitRefreshTick((tick) => tick + 1);
+        setBannerMessage(`已添加并切换至工作区「${added.name}」。`);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "切换至新工作区失败。"));
+      }
     }
   };
 
@@ -671,6 +1049,7 @@ export function App() {
     if (
       patch.enabled === false &&
       activeThread &&
+      activeThread.mode !== "group" &&
       activeThread.agentId === agentId &&
       !nextState.activeRunThreadIds.includes(activeThread.id)
     ) {
@@ -716,23 +1095,30 @@ export function App() {
     attachments: ImageAttachment[],
     dispatchMode: DispatchMode,
     options?: { interrupt?: boolean },
-  ) => {
-    if (!activeThread) return;
+  ): Promise<boolean> => {
+    if (!activeThread) return false;
     setBannerMessage(null);
     nearBottomRef.current = true;
-    const result = await api.sendMessage({
-      threadId: activeThread.id,
-      prompt,
-      attachments,
-      agentId: activeThread.agentId,
-      permissionMode: activeThread.permissionMode,
-      model: activeThread.model,
-      reasoningEffort: activeThread.reasoningEffort,
-      dispatchMode,
-      interrupt: options?.interrupt,
-    });
-    if (!result.ok && result.error) {
-      setBannerMessage(result.error);
+    try {
+      const result = await api.sendMessage({
+        threadId: activeThread.id,
+        prompt,
+        attachments,
+        agentId: activeThread.agentId,
+        permissionMode: activeThread.permissionMode,
+        model: activeThread.model,
+        reasoningEffort: activeThread.reasoningEffort,
+        dispatchMode,
+        interrupt: options?.interrupt,
+      });
+      if (!result.ok) {
+        if (result.error) setBannerMessage(result.error);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "发送消息失败，请稍后重试。"));
+      return false;
     }
   };
 
@@ -771,8 +1157,12 @@ export function App() {
     const current: GroupChatMode = activeThread.groupMode ?? "free";
     const next: GroupChatMode =
       current === "free" ? "round-robin" : current === "round-robin" ? "broadcast" : "free";
-    const nextState = await api.updateThreadSettings(activeThread.id, { groupMode: next });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, { groupMode: next });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换群聊模式失败。"));
+    }
   };
 
   const handleCycleGroupMaxRounds = async () => {
@@ -781,17 +1171,25 @@ export function App() {
     const current = activeThread.groupMaxRounds ?? 6;
     const idx = options.indexOf(current);
     const next = options[(idx + 1) % options.length] ?? 6;
-    const nextState = await api.updateThreadSettings(activeThread.id, { groupMaxRounds: next });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, { groupMaxRounds: next });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "调整群聊轮数上限失败。"));
+    }
   };
 
   const handleContinueGroupChat = async () => {
     if (!activeThread || activeThread.mode !== "group") return;
     setBannerMessage(null);
     nearBottomRef.current = true;
-    const res = await api.continueGroupChat(activeThread.id);
-    if (!res.ok && res.error) {
-      setBannerMessage(res.error);
+    try {
+      const res = await api.continueGroupChat(activeThread.id);
+      if (!res.ok && res.error) {
+        setBannerMessage(res.error);
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "继续群聊失败。"));
     }
   };
 
@@ -802,42 +1200,58 @@ export function App() {
   }) => {
     if (!activeThread) return;
     const participantKey = makeParticipantKey(selection.agentId, selection.model);
-    const nextState = await api.updateThreadSettings(activeThread.id, {
-      agentId: selection.agentId,
-      model: selection.model,
-      reasoningEffort: selection.reasoningEffort,
-      ...(selection.reasoningEffort
-        ? { memberEfforts: { [participantKey]: selection.reasoningEffort } }
-        : {}),
-    });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, {
+        agentId: selection.agentId,
+        model: selection.model,
+        reasoningEffort: selection.reasoningEffort,
+        ...(selection.reasoningEffort
+          ? { memberEfforts: { [participantKey]: selection.reasoningEffort } }
+          : {}),
+      });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换模型失败。"));
+    }
   };
 
   const handleChangeMemberEffort = async (participantKey: string, effort: ReasoningEffort) => {
     if (!activeThread) return;
     const currentActiveKey = makeParticipantKey(activeThread.agentId, activeThread.model);
-    const nextState = await api.updateThreadSettings(activeThread.id, {
-      memberEfforts: { [participantKey]: effort },
-      ...(participantKey === currentActiveKey ? { reasoningEffort: effort } : {}),
-    });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, {
+        memberEfforts: { [participantKey]: effort },
+        ...(participantKey === currentActiveKey ? { reasoningEffort: effort } : {}),
+      });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "调整思考强度失败。"));
+    }
   };
 
   const handleChangePermissionMode = async (permissionMode: PermissionMode) => {
     if (!activeThread) return;
-    const nextState = await api.updateThreadSettings(activeThread.id, { permissionMode });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, { permissionMode });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换权限模式失败。"));
+    }
   };
 
   const handleCycleRelayMode = async () => {
     if (!activeThread) return;
     const nextMode: RelayMode =
       relayMode === "auto" ? "confirm" : relayMode === "confirm" ? "manual" : "auto";
-    const nextState = await api.updateThreadSettings(activeThread.id, {
-      relayMode: nextMode,
-      autoRelayEnabled: nextMode !== "manual",
-    });
-    setState(nextState);
+    try {
+      const nextState = await api.updateThreadSettings(activeThread.id, {
+        relayMode: nextMode,
+        autoRelayEnabled: nextMode !== "manual",
+      });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换接力模式失败。"));
+    }
   };
 
   const handleConfirmPendingRelay = async (options: {
@@ -848,65 +1262,67 @@ export function App() {
     if (!activeThread) return;
     setBannerMessage(null);
     nearBottomRef.current = true;
-    const res = await api.confirmPendingRelay({
-      threadId: activeThread.id,
-      ...options,
-    });
-    if (!res.ok && res.error) {
-      setBannerMessage(res.error);
+    try {
+      const res = await api.confirmPendingRelay({
+        threadId: activeThread.id,
+        ...options,
+      });
+      if (!res.ok && res.error) {
+        setBannerMessage(res.error);
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "确认放行交接失败。"));
     }
   };
 
   const handleCancelPendingRelay = async () => {
     if (!activeThread) return;
-    const nextState = await api.cancelPendingRelay(activeThread.id);
-    setState(nextState);
-  };
-
-  const handleRollbackCheckpoint = async (turnId: string, targetTree: string) => {
-    if (!activeThread || !effectiveCwd) return;
-    setBannerMessage(null);
-    const res = await api.rollbackToCheckpoint(effectiveCwd, activeThread.id, turnId, targetTree);
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "回滚检查点失败");
-      return;
+    try {
+      const nextState = await api.cancelPendingRelay(activeThread.id);
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "取消交接失败。"));
     }
-    if (res.state) {
-      setState(res.state);
-    }
-    setGitRefreshTick((tick) => tick + 1);
-    setBannerMessage("已将工作区代码回滚到该轮修改前的状态。");
   };
 
   const handleMergeWorktree = async () => {
     if (!activeThread) return;
     setBannerMessage(null);
-    const res = await api.mergeWorktreeThread(activeThread.id);
-    setState(res.state);
-    setGitRefreshTick((tick) => tick + 1);
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "合并 Worktree 失败");
-    } else {
-      setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+    try {
+      const res = await api.mergeWorktreeThread(activeThread.id);
+      setState(res.state);
+      setGitRefreshTick((tick) => tick + 1);
+      if (!res.ok) {
+        setBannerMessage(res.error ?? "合并 Worktree 失败");
+      } else {
+        setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
     }
   };
 
   const handleRemoveWorktree = async () => {
     if (!activeThread) return;
     setBannerMessage(null);
-    const res = await api.removeWorktreeThread(activeThread.id);
-    setState(res.state);
-    setGitRefreshTick((tick) => tick + 1);
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "清理 Worktree 失败");
-    } else {
-      setBannerMessage("已清理隔离 Worktree，该会话已切回主工作区。");
+    try {
+      const res = await api.removeWorktreeThread(activeThread.id);
+      setState(res.state);
+      setGitRefreshTick((tick) => tick + 1);
+      if (!res.ok) {
+        setBannerMessage(res.error ?? "清理 Worktree 失败");
+      } else {
+        setBannerMessage("已清理隔离 Worktree，该会话已切回主工作区。");
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "清理 Worktree 失败。"));
     }
   };
 
   const handleTerminalStart = async () => {
     if (!effectiveCwd) return;
     const res = await api.terminalStart(effectiveCwd);
+    pendingTerminalChunksRef.current.delete(effectiveCwd);
     setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: res.buffer }));
     setTerminalRunningByPath((prev) => ({ ...prev, [effectiveCwd]: res.running }));
   };
@@ -925,88 +1341,42 @@ export function App() {
   const handleTerminalClear = async () => {
     if (!effectiveCwd) return;
     await api.terminalClear(effectiveCwd);
+    pendingTerminalChunksRef.current.delete(effectiveCwd);
     setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: "" }));
   };
 
   const handleClearSession = async (agentId: AgentId, participantKey?: string) => {
     if (!activeThread) return;
-    const nextState = await api.clearThreadSession(activeThread.id, agentId, participantKey);
-    setState(nextState);
-  };
-
-  const handleRetryTurn = async (turnId: string, options?: { rollbackCode?: boolean }) => {
-    if (!activeThread) return;
-    setBannerMessage(null);
-    const res = await api.retryTurn(activeThread.id, turnId, options);
-    if (res.state) {
-      setState(res.state);
-    }
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "重试失败。");
-    } else if (options?.rollbackCode) {
-      setGitRefreshTick((tick) => tick + 1);
+    try {
+      const nextState = await api.clearThreadSession(activeThread.id, agentId, participantKey);
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "清空上下文失败。"));
     }
   };
 
-  const handleEditAndResend = async (
-    userTurnId: string,
-    newPrompt: string,
-    options?: { rollbackCode?: boolean },
-  ) => {
+  const handleAbortRun = async () => {
     if (!activeThread) return;
-    setBannerMessage(null);
-    const res = await api.editAndResendTurn(activeThread.id, userTurnId, newPrompt, options);
-    if (res.state) {
-      setState(res.state);
+    try {
+      await api.abortRun(activeThread.id);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "停止运行失败。"));
     }
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "编辑重发失败。");
-    } else if (options?.rollbackCode) {
-      setGitRefreshTick((tick) => tick + 1);
-    }
-  };
-
-  const handleForkThread = async (turnId: string) => {
-    if (!activeThread) return;
-    setBannerMessage(null);
-    const res = await api.forkThread(activeThread.id, turnId);
-    if (!res.ok || !res.state || !res.thread) {
-      setBannerMessage(res.error ?? "分叉会话失败。");
-      return;
-    }
-    setState(res.state);
-    setActiveThreadId(res.thread.id);
-    setBannerMessage(`已从此处分叉出独立会话「${res.thread.title}」，原会话保持不变。`);
   };
 
   const handleExportMarkdown = async () => {
     if (!activeThread) return;
-    const res = await api.exportThreadMarkdown(activeThread.id);
-    if (res.canceled) return;
-    if (!res.ok) {
-      setBannerMessage(res.error ?? "导出 Markdown 失败。");
-      return;
-    }
-    setBannerMessage(`已导出对话到 ${res.filePath}`);
-  };
-
-  const turnHasSubsequentCodeChanges = (turnId: string): boolean => {
-    if (!activeThread) return false;
-    const idx = activeThread.turns.findIndex((t) => t.id === turnId);
-    if (idx < 0) return false;
-    // Walk back to triggering user turn when checking an assistant turn
-    let startIdx = idx;
-    if (activeThread.turns[idx].role !== "user") {
-      for (let i = idx; i >= 0; i -= 1) {
-        if (activeThread.turns[i].role === "user") {
-          startIdx = i;
-          break;
-        }
+    try {
+      const res = await api.exportThreadMarkdown(activeThread.id);
+      if (res.canceled) return;
+      if (!res.ok) {
+        setBannerMessage(res.error ?? "导出 Markdown 失败。");
+        return;
       }
+      setBannerMessage(`已导出对话到 ${res.filePath}`);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "导出 Markdown 失败。"));
     }
-    return activeThread.turns
-      .slice(startIdx)
-      .some((t) => Boolean(t.checkpoint && t.checkpoint.changedFiles > 0 && !t.checkpoint.rolledBackAt));
   };
 
   const handleCompactSession = async (
@@ -1029,12 +1399,29 @@ export function App() {
       setBannerMessage(
         "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。",
       );
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "智能上下文压缩失败，请稍后重试。"));
+      throw error;
     } finally {
       setCompactingThreadId((prev) => (prev === threadId ? null : prev));
     }
   };
 
+  const startHeaderTitleEdit = () => {
+    if (!activeThread) return;
+    headerRenameFinalizedRef.current = false;
+    setHeaderTitleDraft(activeThread.title);
+    setEditingHeaderTitle(true);
+  };
+
+  const cancelHeaderTitleEdit = () => {
+    headerRenameFinalizedRef.current = true;
+    setEditingHeaderTitle(false);
+  };
+
   const commitHeaderTitle = () => {
+    if (headerRenameFinalizedRef.current) return;
+    headerRenameFinalizedRef.current = true;
     if (activeThread) {
       const trimmed = headerTitleDraft.trim();
       if (trimmed && trimmed !== activeThread.title) {
@@ -1056,16 +1443,16 @@ export function App() {
           detections={state.agentDetections}
           scanning={scanning}
           onSelectThread={setActiveThreadId}
-          onCreateThread={(workspaceId) => void handleCreateThread(workspaceId)}
-          onCreateWorktreeThread={(workspaceId) => void handleCreateWorktreeThread(workspaceId)}
+          onCreateThread={handleCreateThread}
+          onCreateWorktreeThread={handleCreateWorktreeThread}
           onOpenCreateGroup={handleOpenCreateGroup}
-          onDeleteThread={(threadId) => void handleDeleteThread(threadId)}
-          onRenameThread={(threadId, title) => void handleRenameThread(threadId, title)}
-          onAddWorkspace={() => void handleAddWorkspace()}
-          onRemoveWorkspace={(workspaceId) => void handleRemoveWorkspace(workspaceId)}
-          onRescanAgents={() => void handleRescanAgents()}
-          onOpenSettings={() => setShowSettings(true)}
-          onCollapse={() => setSidebarOpen(false)}
+          onDeleteThread={handleDeleteThread}
+          onRenameThread={handleRenameThread}
+          onAddWorkspace={handleAddWorkspace}
+          onRemoveWorkspace={handleRemoveWorkspace}
+          onRescanAgents={handleRescanAgents}
+          onOpenSettings={handleOpenSettings}
+          onCollapse={handleCollapseSidebar}
         />
       )}
 
@@ -1119,18 +1506,21 @@ export function App() {
                         onChange={(event) => setHeaderTitleDraft(event.target.value)}
                         onBlur={commitHeaderTitle}
                         onKeyDown={(event) => {
-                          if (event.key === "Enter") commitHeaderTitle();
-                          if (event.key === "Escape") setEditingHeaderTitle(false);
+                          if (event.nativeEvent.isComposing) return;
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            commitHeaderTitle();
+                          } else if (event.key === "Escape") {
+                            event.preventDefault();
+                            cancelHeaderTitleEdit();
+                          }
                         }}
                         className="field w-64 px-2 py-0.5 text-[13px] font-medium text-zinc-900"
                       />
                     ) : (
                       <button
                         type="button"
-                        onDoubleClick={() => {
-                          setHeaderTitleDraft(activeThread.title);
-                          setEditingHeaderTitle(true);
-                        }}
+                        onDoubleClick={startHeaderTitleEdit}
                         title="双击重命名会话"
                         className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-[13.5px] font-medium tracking-tight text-zinc-900 transition hover:bg-zinc-100"
                       >
@@ -1483,8 +1873,9 @@ export function App() {
                     detections={state.agentDetections}
                     isRunning={isRunning}
                     draftCommand={draftCommand}
+                    onDraftCommandConsumed={handleDraftCommandConsumed}
                     onSend={handleSend}
-                    onAbort={() => api.abortRun(activeThread.id)}
+                    onAbort={handleAbortRun}
                     onSelectModel={handleSelectModel}
                     onChangePermissionMode={handleChangePermissionMode}
                     onChangeMemberEffort={handleChangeMemberEffort}
@@ -1552,6 +1943,8 @@ export function App() {
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
+                  onWheel={cancelProgrammaticScroll}
+                  onPointerDown={cancelProgrammaticScroll}
                   className={cn(
                     "relative flex-1 overflow-y-auto px-6 py-6",
                     isGroupChat ? "bg-[#f7f6f3]" : "bg-white",
@@ -1622,7 +2015,9 @@ export function App() {
                                       compactParallel
                                       isGroupChat={isGroupChat}
                                       disabledActions={isRunning}
-                                      hasSubsequentCodeChanges={turnHasSubsequentCodeChanges(turn.id)}
+                                      hasSubsequentCodeChanges={turnsWithSubsequentCodeChanges.has(
+                                        turn.id,
+                                      )}
                                       onMentionHandle={dispatchMentionInsert}
                                       onRollbackCheckpoint={handleRollbackCheckpoint}
                                       onQuoteText={dispatchDraftReplace}
@@ -1630,12 +2025,7 @@ export function App() {
                                       onRetryTurn={handleRetryTurn}
                                       onForkThread={handleForkThread}
                                       onAdoptParallel={
-                                        block.allowAdopt
-                                          ? (handle) =>
-                                              dispatchDraftReplace(
-                                                `采纳 @${handle} 的方案，请基于此方案继续落地实施：`,
-                                              )
-                                          : undefined
+                                        block.allowAdopt ? handleAdoptParallel : undefined
                                       }
                                     />
                                   ))}
@@ -1659,7 +2049,9 @@ export function App() {
                             finalReportBadge={block.isFinalReport}
                             isGroupChat={isGroupChat}
                             disabledActions={isRunning}
-                            hasSubsequentCodeChanges={turnHasSubsequentCodeChanges(block.turn.id)}
+                            hasSubsequentCodeChanges={turnsWithSubsequentCodeChanges.has(
+                              block.turn.id,
+                            )}
                             replyToPreview={
                               isGroupChat ? groupReplyPreviewMap.get(block.turn.id) : undefined
                             }
@@ -1765,8 +2157,9 @@ export function App() {
                   detections={state.agentDetections}
                   isRunning={isRunning}
                   draftCommand={draftCommand}
+                  onDraftCommandConsumed={handleDraftCommandConsumed}
                   onSend={handleSend}
-                  onAbort={() => api.abortRun(activeThread.id)}
+                  onAbort={handleAbortRun}
                   onSelectModel={handleSelectModel}
                   onChangePermissionMode={handleChangePermissionMode}
                   onChangeMemberEffort={handleChangeMemberEffort}
@@ -1824,7 +2217,7 @@ export function App() {
                     Orchestrator
                   </h1>
                   <p className="text-[14px] leading-relaxed text-zinc-500">
-                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode、Codex、Claude Code、OpenCode、Qoder 与 Devin，随时 @ 任意模型自动接力或并行对比协作。
+                    纯本地多智能体统筹工作台。直接连接本机已安装的 DeepSeek Harness、ZCode、Codex、Claude Code、Antigravity、OpenCode、Qoder 与 Devin，随时 @ 任意模型自动接力或并行对比协作。
                   </p>
                 </div>
 
@@ -1984,7 +2377,7 @@ export function App() {
         open={groupModal.open}
         workspaceId={groupModal.workspaceId}
         workspaces={state.workspaces}
-        editingThread={groupModal.editingThread}
+        editingThread={editingGroupThread}
         detections={state.agentDetections}
         onClose={() => setGroupModal((prev) => ({ ...prev, open: false }))}
         onAddWorkspace={handlePickAndAddWorkspace}

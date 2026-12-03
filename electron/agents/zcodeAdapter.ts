@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -152,7 +154,11 @@ export function resolveZCodeBuiltinConfigPath(binaryPath?: string): string | nul
   return null;
 }
 
-function getPersonalProviderConfigPath(): string {
+function getPersonalProviderConfigPath(config?: AgentConfig): string {
+  const custom = config?.envVars?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE?.trim();
+  if (custom) {
+    return expandHomePath(custom);
+  }
   return path.join(os.homedir(), ".zcode", "v2", "provider_config.json");
 }
 
@@ -287,10 +293,10 @@ function resolveZCodeModelProperties(
   };
 }
 
-function discoverZCodeModels(binaryPath?: string): ModelOption[] {
+function discoverZCodeModels(binaryPath?: string, config?: AgentConfig): ModelOption[] {
   const builtinRules = loadZCodeBuiltinModelRules(binaryPath);
 
-  const personalConfigPath = getPersonalProviderConfigPath();
+  const personalConfigPath = getPersonalProviderConfigPath(config);
   if (isReadableFile(personalConfigPath)) {
     try {
       const personal = JSON.parse(fs.readFileSync(personalConfigPath, "utf8")) as PersonalProviderConfig;
@@ -452,7 +458,9 @@ function createSelectedZCodePersonalConfig(
       "_",
     );
     const targetPath = path.join(dir, `${safeName}.json`);
-    fs.writeFileSync(targetPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    const tmpPath = path.join(dir, `.${safeName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+    fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, targetPath);
     return targetPath;
   } catch {
     return null;
@@ -470,7 +478,7 @@ function withZCodeRuntimeEnv(binaryPath: string, baseEnv: Record<string, string>
 
 function resolveZCodeRunner(config: AgentConfig): ResolvedZCode | null {
   if (config.binaryPath.trim()) {
-    const manual = config.binaryPath.trim();
+    const manual = expandHomePath(config.binaryPath);
     if (manual.endsWith(".cjs") || manual.endsWith(".js") || manual.endsWith(".mjs")) {
       if (isReadableFile(manual)) {
         const node = resolveNodeExecutable();
@@ -583,7 +591,7 @@ export class ZCodeAdapter implements AgentAdapter {
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();
     const runner = resolveZCodeRunner(config);
-    const models = discoverZCodeModels(runner?.binaryPath);
+    const models = discoverZCodeModels(runner?.binaryPath, config);
     if (!runner) {
       return {
         id: this.id,
@@ -597,7 +605,10 @@ export class ZCodeAdapter implements AgentAdapter {
       };
     }
 
-    const probe = await probeVersion(runner.command, [...runner.prefixArgs, "--version"], runner.envOverrides);
+    const probe = await probeVersion(runner.command, [...runner.prefixArgs, "--version"], {
+      ...runner.envOverrides,
+      ...config.envVars,
+    });
     const runnerCommand = formatCommandPreview(runner.command, runner.prefixArgs);
     if (probe.error) {
       return {

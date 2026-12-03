@@ -13,6 +13,7 @@ import type {
 import { stripAnsi } from "../preview/PreviewService";
 import {
   buildAugmentedPath,
+  expandHomePath,
   findInPath,
   formatCommandPreview,
   isExecutableFile,
@@ -125,8 +126,9 @@ export function buildQoderArgs(options: {
   extraArgs?: string;
 }): string[] {
   let effectivePrompt = options.prompt;
-  if (options.attachments && options.attachments.length > 0) {
-    const list = options.attachments.map((att, idx) => `${idx + 1}. ${att.path}`).join("\n");
+  const validAttachments = (options.attachments ?? []).filter((att) => att.path.trim().length > 0);
+  if (validAttachments.length > 0) {
+    const list = validAttachments.map((att, idx) => `${idx + 1}. ${att.path.trim()}`).join("\n");
     effectivePrompt = `${options.prompt}\n\n[用户附带了本地图片文件，请直接读取查看以下路径：]\n${list}`;
   }
 
@@ -161,8 +163,14 @@ export function buildQoderArgs(options: {
 
 function resolveQoderCandidates(config: AgentConfig): string[] {
   const home = os.homedir();
+  const configured = expandHomePath(config.binaryPath);
+  const configuredResolved = configured
+    ? isExecutableFile(configured)
+      ? configured
+      : findInPath(configured)
+    : null;
   const candidates = [
-    config.binaryPath.trim(),
+    configuredResolved,
     findInPath("qodercli"),
     path.join(home, ".local", "bin", "qodercli"),
     "/opt/homebrew/bin/qodercli",
@@ -217,11 +225,15 @@ async function discoverQoderModels(
 
 export class QoderAdapter implements AgentAdapter {
   readonly id = "qoder" as const;
+  private verifiedBinaryPath: string | null = null;
+  private verifiedConfigBinary = "";
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();
     const candidates = resolveQoderCandidates(config);
     if (candidates.length === 0) {
+      this.verifiedBinaryPath = null;
+      this.verifiedConfigBinary = config.binaryPath.trim();
       return {
         id: this.id,
         status: "missing",
@@ -244,6 +256,8 @@ export class QoderAdapter implements AgentAdapter {
         continue;
       }
       if (!probe.error && probe.version) {
+        this.verifiedBinaryPath = candidate;
+        this.verifiedConfigBinary = config.binaryPath.trim();
         const models = await discoverQoderModels(candidate, config);
         return {
           id: this.id,
@@ -258,6 +272,8 @@ export class QoderAdapter implements AgentAdapter {
       }
     }
 
+    this.verifiedBinaryPath = null;
+    this.verifiedConfigBinary = config.binaryPath.trim();
     return {
       id: this.id,
       status: "missing",
@@ -273,8 +289,15 @@ export class QoderAdapter implements AgentAdapter {
   }
 
   async buildSpawnSpec(input: Omit<AgentRunInput, "signal" | "emit">): Promise<AgentSpawnSpec> {
+    const configuredTrimmed = input.config.binaryPath.trim();
+    const cachedValid =
+      this.verifiedBinaryPath &&
+      this.verifiedConfigBinary === configuredTrimmed &&
+      isExecutableFile(this.verifiedBinaryPath)
+        ? this.verifiedBinaryPath
+        : null;
     const candidates = resolveQoderCandidates(input.config);
-    const binaryPath = candidates[0];
+    const binaryPath = cachedValid ?? candidates[0];
     if (!binaryPath) {
       throw new Error("未找到 Qoder CLI（qodercli），请先安装或在设置中配置路径。");
     }

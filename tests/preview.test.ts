@@ -39,6 +39,9 @@ describe("PreviewService helpers", () => {
       "http://localhost:4173/",
     );
     expect(extractLocalPreviewUrl("See docs at https://vitejs.dev/guide/")).toBeNull();
+    // Strips OSC ST-terminated hyperlinks as well as CSI sequences
+    const oscHyperlink = "\u001b]8;;http://localhost:5173\u001b\\http://localhost:5173/\u001b]8;;\u001b\\";
+    expect(stripAnsi(oscHyperlink)).toBe("http://localhost:5173/");
   });
 
   it("detects frontend Vue+Vite subfolder ahead of backend in a multi-folder project", () => {
@@ -92,6 +95,62 @@ describe("PreviewService helpers", () => {
       expect(await response.text()).toContain("Orchestrator Preview");
     } finally {
       await service.stopDevServer(root);
+    }
+  });
+
+  it("handles missing cwd cleanly and reassembles split stdout chunks when detecting preview URLs", async () => {
+    const root = createTempDir("orchestrator-preview-chunks-");
+    const service = new PreviewService();
+    try {
+      const missingCwdState = await service.startDevServer({
+        workspacePath: root,
+        cwd: path.join(root, "does-not-exist"),
+        command: "echo hi",
+      });
+      expect(missingCwdState.devStatus).toBe("error");
+      expect(missingCwdState.devError).toContain("不存在");
+
+      // Emit a localhost URL split mid-port across two stdout flushes to verify debounced framing
+      const observedUrls: string[] = [];
+      const unsubscribe = service.subscribe((s) => {
+        if (s.detectedUrl) observedUrls.push(s.detectedUrl);
+      });
+      try {
+        await service.startDevServer({
+          workspacePath: root,
+          cwd: root,
+          command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('Ready at http://localhost:51'); setTimeout(() => { process.stdout.write('73/app\\n'); setTimeout(() => {}, 5000); }, 25);"`,
+        });
+
+        const started = Date.now();
+        while (Date.now() - started < 3000) {
+          const cur = service.getState(root);
+          if (cur.detectedUrl) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        const finalState = service.getState(root);
+        expect(finalState.detectedUrl).toBe("http://localhost:5173/app");
+        expect(finalState.devStatus).toBe("running");
+        expect(observedUrls).not.toContain("http://localhost:51");
+      } finally {
+        unsubscribe();
+      }
+
+      // Even if a LAN IP chunk stalls past debounce (>70ms), a longer extending URL supersedes it
+      await service.startDevServer({
+        workspacePath: root,
+        cwd: root,
+        command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('Network: http://192.168.1.5:51'); setTimeout(() => { process.stdout.write('73/app\\n'); setTimeout(() => {}, 5000); }, 110);"`,
+      });
+      const lanDeadline = Date.now() + 3000;
+      while (Date.now() < lanDeadline) {
+        if (service.getState(root).detectedUrl === "http://192.168.1.5:5173/app") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(service.getState(root).detectedUrl).toBe("http://192.168.1.5:5173/app");
+    } finally {
+      await service.stopWorkspace(root);
     }
   });
 });

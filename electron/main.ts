@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, Notification, shell, webContents } from "electron";
 import {
   AGENT_ORDER,
@@ -103,11 +105,99 @@ function showDesktopNotificationIfUnfocused(summary: {
   notification.show();
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidAgentId(value: unknown): value is AgentId {
+  return typeof value === "string" && AGENT_ORDER.includes(value as AgentId);
+}
+
+function isSafeExternalUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
+  if (!isNonEmptyString(targetDir)) return false;
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(path.resolve(targetDir));
+  } catch {
+    return false;
+  }
+  const persisted = store.getData();
+  const allowedRoots: string[] = [];
+  for (const ws of persisted.workspaces) {
+    if (ws.path) allowedRoots.push(ws.path);
+  }
+  for (const thread of persisted.threads) {
+    if (thread.worktreePath) allowedRoots.push(thread.worktreePath);
+  }
+  for (const root of allowedRoots) {
+    try {
+      const realRoot = fs.realpathSync(path.resolve(root));
+      if (isPathInsideOrEqual(realTarget, realRoot)) {
+        return true;
+      }
+    } catch {
+      // ignore missing workspace dir
+    }
+  }
+  return false;
+}
+
+function writeWorkspaceAgentsMd(workspacePath: string, rules: string): void {
+  const resolvedRoot = path.resolve(workspacePath);
+  const realRoot = fs.realpathSync(resolvedRoot);
+  if (!fs.statSync(realRoot).isDirectory()) return;
+
+  const targetPath = path.join(realRoot, "AGENTS.md");
+  let writeDest = targetPath;
+  if (fs.existsSync(targetPath)) {
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile()) {
+      throw new Error("AGENTS.md 不是普通文件，无法同步写入。");
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    if (!isPathInsideOrEqual(realTarget, realRoot)) {
+      throw new Error("AGENTS.md 指向工作区外部路径，已拒绝同步写入。");
+    }
+    writeDest = realTarget;
+  }
+
+  const tmpPath = `${writeDest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${rules.trim()}\n`, "utf8");
+    fs.renameSync(tmpPath, writeDest);
+  } catch (error) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
 function resolveAppIconPath(): string | undefined {
-  const candidates = [
-    path.resolve(__dirname, "../../build/icon.png"),
-    path.resolve(process.resourcesPath || "", "icon.png"),
-  ];
+  const candidates = [path.resolve(__dirname, "../../build/icon.png")];
+  if (process.resourcesPath) {
+    candidates.push(path.resolve(process.resourcesPath, "icon.png"));
+  }
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       return candidate;
@@ -132,37 +222,92 @@ function createMainWindow(): BrowserWindow {
       preload: path.join(__dirname, "../preload/index.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       webviewTag: true,
     },
   });
 
   win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
     delete webPreferences.preload;
+    delete (webPreferences as Record<string, unknown>).preloadURL;
     webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
+    webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
 
     const targetUrl = params.src ?? "";
-    if (
-      targetUrl &&
-      targetUrl !== "about:blank" &&
-      !/^https?:\/\//i.test(targetUrl)
-    ) {
+    if (targetUrl && targetUrl !== "about:blank" && !isSafeExternalUrl(targetUrl)) {
       event.preventDefault();
     }
   });
 
+  win.webContents.on("did-attach-webview", (_event, guest) => {
+    guest.on("will-navigate", (navEvent, navUrl) => {
+      if (navUrl !== "about:blank" && !isSafeExternalUrl(navUrl)) {
+        navEvent.preventDefault();
+      }
+    });
+    guest.on("will-redirect", (navEvent, navUrl) => {
+      if (navUrl !== "about:blank" && !isSafeExternalUrl(navUrl)) {
+        navEvent.preventDefault();
+      }
+    });
+    guest.setWindowOpenHandler(({ url }) => {
+      if (isSafeExternalUrl(url)) {
+        void shell.openExternal(url).catch(() => undefined);
+      }
+      return { action: "deny" };
+    });
+  });
+
   win.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url).catch(() => undefined);
+    }
     return { action: "deny" };
   });
 
   const devUrl = process.env.ELECTRON_RENDERER_URL;
+  const rendererHtmlPath = path.join(__dirname, "../renderer/index.html");
+  const rendererHtmlUrl = pathToFileURL(rendererHtmlPath).href;
+  let allowedDevOrigin: string | null = null;
+  if (devUrl) {
+    try {
+      allowedDevOrigin = new URL(devUrl).origin;
+    } catch {
+      allowedDevOrigin = null;
+    }
+  }
+
+  // Prevent main privileged window from navigating away to untrusted origins or dropped files
+  win.webContents.on("will-navigate", (event, url) => {
+    if (allowedDevOrigin) {
+      try {
+        if (new URL(url).origin === allowedDevOrigin) return;
+      } catch {
+        // fall through to deny
+      }
+    } else if (
+      url === rendererHtmlUrl ||
+      url.startsWith(`${rendererHtmlUrl}#`) ||
+      url.startsWith(`${rendererHtmlUrl}?`)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url).catch(() => undefined);
+    }
+  });
+
   if (devUrl) {
     void win.loadURL(devUrl);
   } else {
-    void win.loadFile(path.join(__dirname, "../renderer/index.html"));
+    void win.loadFile(rendererHtmlPath);
   }
 
   return win;
@@ -176,6 +321,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:update-agent-config",
     async (_event, agentId: AgentId, patch: Partial<AgentConfig>) => {
+      if (!isValidAgentId(agentId)) {
+        throw new Error(`无效的智能体标识：${String(agentId)}`);
+      }
       store.updateAgentConfig(agentId, patch);
       await orchestrator.detectOne(agentId);
       return buildStateSnapshot();
@@ -200,6 +348,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:add-workspace", async (_event, folderPath: string) => {
+    if (!isNonEmptyString(folderPath)) {
+      throw new Error("无效的项目目录路径。");
+    }
     store.addWorkspace(folderPath);
     return buildStateSnapshot();
   });
@@ -220,18 +371,35 @@ function registerIpcHandlers(): void {
     return attachmentStore.importFiles(result.filePaths);
   });
 
-  ipcMain.handle("orchestrator:import-image-paths", async (_event, filePaths: string[]) =>
-    attachmentStore.importFiles(filePaths),
-  );
+  ipcMain.handle("orchestrator:import-image-paths", async (_event, filePaths: string[]) => {
+    if (!Array.isArray(filePaths)) return [];
+    return attachmentStore.importFiles(filePaths);
+  });
 
-  ipcMain.handle("orchestrator:save-clipboard-image", async (_event, dataUrl: string, name?: string) =>
-    attachmentStore.saveDataUrl(dataUrl, name),
-  );
+  ipcMain.handle("orchestrator:save-clipboard-image", async (_event, dataUrl: string, name?: string) => {
+    if (typeof dataUrl !== "string") {
+      throw new Error("无效的图片数据。");
+    }
+    return attachmentStore.saveDataUrl(dataUrl, name);
+  });
 
   ipcMain.handle("orchestrator:remove-workspace", async (_event, workspaceId: string) => {
+    if (!isNonEmptyString(workspaceId)) {
+      return buildStateSnapshot();
+    }
+    const workspace = store.getWorkspace(workspaceId);
     const threads = store.getData().threads.filter((item) => item.workspaceId === workspaceId);
     for (const thread of threads) {
       orchestrator.abortThread(thread.id);
+      if (thread.worktreePath && workspace) {
+        terminalService.dispose(thread.worktreePath);
+        await previewService.stopWorkspace(thread.worktreePath);
+        await gitService.removeWorktree(workspace.path, thread.worktreePath, thread.worktreeBranch);
+      }
+    }
+    if (workspace) {
+      terminalService.dispose(workspace.path);
+      await previewService.stopWorkspace(workspace.path);
     }
     store.removeWorkspace(workspaceId);
     return buildStateSnapshot();
@@ -240,11 +408,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:create-thread",
     async (_event, workspaceId: string, agentId?: AgentId) => {
+      if (!isNonEmptyString(workspaceId)) {
+        throw new Error("无效的工作区 ID。");
+      }
       const detections = orchestrator.getDetections();
       const chosenAgent =
-        agentId ??
+        (isValidAgentId(agentId) ? agentId : undefined) ??
         AGENT_ORDER.find(
-          (id) => store.getAgentConfig(id).enabled !== false && detections[id].status === "ready",
+          (id) => store.getAgentConfig(id).enabled !== false && detections[id]?.status === "ready",
         ) ??
         AGENT_ORDER.find((id) => store.getAgentConfig(id).enabled !== false) ??
         "deepseek-harness";
@@ -256,6 +427,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:create-group-thread",
     async (_event, input: CreateGroupThreadInput) => {
+      if (!input || !isNonEmptyString(input.workspaceId)) {
+        throw new Error("无效的群聊创建参数。");
+      }
       const thread = store.createGroupThread(input);
       return { state: buildStateSnapshot(), thread };
     },
@@ -264,7 +438,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:create-worktree-thread",
     async (_event, workspaceId: string, branchHint?: string) => {
-      const workspace = store.getWorkspace(workspaceId);
+      const workspace = isNonEmptyString(workspaceId) ? store.getWorkspace(workspaceId) : undefined;
       if (!workspace) {
         return { ok: false, error: "项目目录不存在。" };
       }
@@ -272,23 +446,33 @@ function registerIpcHandlers(): void {
       if (!created.ok || !created.worktreePath || !created.branch) {
         return { ok: false, error: created.error ?? "创建 Worktree 失败。" };
       }
-      const detections = orchestrator.getDetections();
-      const chosenAgent =
-        AGENT_ORDER.find(
-          (id) => store.getAgentConfig(id).enabled !== false && detections[id].status === "ready",
-        ) ??
-        AGENT_ORDER.find((id) => store.getAgentConfig(id).enabled !== false) ??
-        "deepseek-harness";
-      const thread = store.createThread(workspaceId, chosenAgent, {
-        path: created.worktreePath,
-        branch: created.branch,
-      });
-      return { ok: true, state: buildStateSnapshot(), thread };
+      try {
+        const detections = orchestrator.getDetections();
+        const chosenAgent =
+          AGENT_ORDER.find(
+            (id) => store.getAgentConfig(id).enabled !== false && detections[id]?.status === "ready",
+          ) ??
+          AGENT_ORDER.find((id) => store.getAgentConfig(id).enabled !== false) ??
+          "deepseek-harness";
+        const thread = store.createThread(workspaceId, chosenAgent, {
+          path: created.worktreePath,
+          branch: created.branch,
+        });
+        return { ok: true, state: buildStateSnapshot(), thread };
+      } catch (error) {
+        await gitService
+          .removeWorktree(workspace.path, created.worktreePath, created.branch)
+          .catch(() => undefined);
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : "创建 Worktree 会话失败。",
+        };
+      }
     },
   );
 
   ipcMain.handle("orchestrator:merge-worktree-thread", async (_event, threadId: string) => {
-    const thread = store.getThread(threadId);
+    const thread = isNonEmptyString(threadId) ? store.getThread(threadId) : undefined;
     const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
     if (!thread || !workspace || !thread.worktreeBranch) {
       return { ok: false, error: "当前会话未绑定 Worktree 分支。", state: buildStateSnapshot() };
@@ -302,14 +486,14 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:remove-worktree-thread", async (_event, threadId: string) => {
-    const thread = store.getThread(threadId);
+    const thread = isNonEmptyString(threadId) ? store.getThread(threadId) : undefined;
     const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
     if (!thread || !workspace || !thread.worktreePath) {
       return { ok: false, error: "当前会话未绑定 Worktree。", state: buildStateSnapshot() };
     }
     orchestrator.abortThread(threadId);
-    terminalService.stop(thread.worktreePath);
-    await previewService.stopDevServer(thread.worktreePath, false);
+    terminalService.dispose(thread.worktreePath);
+    await previewService.stopWorkspace(thread.worktreePath);
     const result = await gitService.removeWorktree(
       workspace.path,
       thread.worktreePath,
@@ -358,12 +542,15 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:delete-thread", async (_event, threadId: string) => {
+    if (!isNonEmptyString(threadId)) {
+      return buildStateSnapshot();
+    }
     const thread = store.getThread(threadId);
     const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
     orchestrator.abortThread(threadId);
     if (thread?.worktreePath && workspace) {
-      terminalService.stop(thread.worktreePath);
-      await previewService.stopDevServer(thread.worktreePath, false);
+      terminalService.dispose(thread.worktreePath);
+      await previewService.stopWorkspace(thread.worktreePath);
       await gitService.removeWorktree(workspace.path, thread.worktreePath, thread.worktreeBranch);
     }
     store.deleteThread(threadId);
@@ -373,6 +560,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:clear-thread-session",
     async (_event, threadId: string, agentId: AgentId, memberId?: string) => {
+      if (!isNonEmptyString(threadId) || !isValidAgentId(agentId)) {
+        return buildStateSnapshot();
+      }
       store.clearThreadSession(threadId, agentId, memberId);
       return buildStateSnapshot();
     },
@@ -381,6 +571,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:compact-thread-session",
     async (_event, threadId: string, agentId: AgentId, memberId?: string, focusNote?: string) => {
+      if (!isNonEmptyString(threadId) || !isValidAgentId(agentId)) {
+        return buildStateSnapshot();
+      }
       await orchestrator.compactThreadParticipant(threadId, agentId, memberId, focusNote);
       return buildStateSnapshot();
     },
@@ -492,31 +685,62 @@ function registerIpcHandlers(): void {
     return buildStateSnapshot();
   });
 
-  ipcMain.handle("orchestrator:git-status", async (_event, cwd: string) => gitService.getStatus(cwd));
-  ipcMain.handle("orchestrator:git-diff", async (_event, cwd: string, filePath?: string, staged?: boolean) =>
-    gitService.getDiff(cwd, filePath, staged),
-  );
-  ipcMain.handle("orchestrator:git-stage-file", async (_event, cwd: string, filePath: string) =>
-    gitService.stageFile(cwd, filePath),
-  );
-  ipcMain.handle("orchestrator:git-unstage-file", async (_event, cwd: string, filePath: string) =>
-    gitService.unstageFile(cwd, filePath),
-  );
-  ipcMain.handle("orchestrator:git-stage-all", async (_event, cwd: string) => gitService.stageAll(cwd));
-  ipcMain.handle("orchestrator:git-commit", async (_event, cwd: string, message: string) =>
-    gitService.commit(cwd, message),
-  );
-  ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) =>
-    gitService.listWorkspaceFiles(cwd),
-  );
+  ipcMain.handle("orchestrator:git-status", async (_event, cwd: string) => {
+    if (!isNonEmptyString(cwd)) {
+      return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
+    }
+    return gitService.getStatus(cwd);
+  });
+  ipcMain.handle("orchestrator:git-diff", async (_event, cwd: string, filePath?: string, staged?: boolean) => {
+    if (!isNonEmptyString(cwd)) return "";
+    return gitService.getDiff(cwd, filePath, staged);
+  });
+  ipcMain.handle("orchestrator:git-stage-file", async (_event, cwd: string, filePath: string) => {
+    if (!isNonEmptyString(cwd)) {
+      return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
+    }
+    return gitService.stageFile(cwd, filePath);
+  });
+  ipcMain.handle("orchestrator:git-unstage-file", async (_event, cwd: string, filePath: string) => {
+    if (!isNonEmptyString(cwd)) {
+      return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
+    }
+    return gitService.unstageFile(cwd, filePath);
+  });
+  ipcMain.handle("orchestrator:git-stage-all", async (_event, cwd: string) => {
+    if (!isNonEmptyString(cwd)) {
+      return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
+    }
+    return gitService.stageAll(cwd);
+  });
+  ipcMain.handle("orchestrator:git-commit", async (_event, cwd: string, message: string) => {
+    if (!isNonEmptyString(cwd)) {
+      return { ok: false, error: "无效的工作区路径。" };
+    }
+    return gitService.commit(cwd, message);
+  });
+  ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) => {
+    if (!isNonEmptyString(cwd)) return [];
+    return gitService.listWorkspaceFiles(cwd);
+  });
   ipcMain.handle(
     "orchestrator:get-checkpoint-diff",
-    async (_event, cwd: string, beforeTree: string, afterTree?: string) =>
-      gitService.getCheckpointDiff(cwd, beforeTree, afterTree),
+    async (_event, cwd: string, beforeTree: string, afterTree?: string) => {
+      if (!isNonEmptyString(cwd)) return "";
+      return gitService.getCheckpointDiff(cwd, beforeTree, afterTree);
+    },
   );
   ipcMain.handle(
     "orchestrator:rollback-checkpoint",
     async (_event, cwd: string, threadId: string, turnId: string, targetTree: string) => {
+      if (
+        !isNonEmptyString(cwd) ||
+        !isNonEmptyString(threadId) ||
+        !isNonEmptyString(turnId) ||
+        !isNonEmptyString(targetTree)
+      ) {
+        return { ok: false, error: "检查点回滚参数无效。" };
+      }
       const result = await gitService.rollbackToTree(cwd, targetTree);
       if (!result.ok) {
         return { ok: false, error: result.error };
@@ -535,16 +759,22 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("orchestrator:terminal-start", async (_event, workspacePath: string) =>
-    terminalService.start(workspacePath),
-  );
+  ipcMain.handle("orchestrator:terminal-start", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) {
+      return { running: false, buffer: "" };
+    }
+    return terminalService.start(workspacePath);
+  });
   ipcMain.handle("orchestrator:terminal-write", async (_event, workspacePath: string, data: string) => {
+    if (!isNonEmptyString(workspacePath) || typeof data !== "string") return;
     terminalService.write(workspacePath, data);
   });
   ipcMain.handle("orchestrator:terminal-stop", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) return;
     terminalService.stop(workspacePath);
   });
   ipcMain.handle("orchestrator:terminal-clear", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) return;
     terminalService.clear(workspacePath);
   });
 
@@ -554,18 +784,24 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:save-slash-commands", async (_event, commands: SlashCommand[]) => {
-    store.saveSlashCommands(commands);
+    if (Array.isArray(commands)) {
+      store.saveSlashCommands(commands);
+    }
     return buildStateSnapshot();
   });
 
   ipcMain.handle(
     "orchestrator:update-workspace-rules",
     async (_event, workspaceId: string, rules: string, syncToAgentsMd?: boolean) => {
-      store.updateWorkspaceRules(workspaceId, rules);
+      if (!isNonEmptyString(workspaceId)) {
+        return buildStateSnapshot();
+      }
+      const safeRules = typeof rules === "string" ? rules : "";
+      store.updateWorkspaceRules(workspaceId, safeRules);
       if (syncToAgentsMd) {
         const ws = store.getWorkspace(workspaceId);
         if (ws && fs.existsSync(ws.path)) {
-          fs.writeFileSync(path.join(ws.path, "AGENTS.md"), `${rules.trim()}\n`, "utf8");
+          writeWorkspaceAgentsMd(ws.path, safeRules);
         }
       }
       return buildStateSnapshot();
@@ -573,14 +809,20 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:read-workspace-rules-file", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) {
+      return { content: "", source: null };
+    }
+    const resolvedRoot = path.resolve(workspacePath);
     const candidates = [
-      { file: "AGENTS.md", full: path.join(workspacePath, "AGENTS.md") },
-      { file: ".orchestrator/rules.md", full: path.join(workspacePath, ".orchestrator", "rules.md") },
-      { file: "CLAUDE.md", full: path.join(workspacePath, "CLAUDE.md") },
+      { file: "AGENTS.md", full: path.join(resolvedRoot, "AGENTS.md") },
+      { file: ".orchestrator/rules.md", full: path.join(resolvedRoot, ".orchestrator", "rules.md") },
+      { file: "CLAUDE.md", full: path.join(resolvedRoot, "CLAUDE.md") },
     ];
     for (const item of candidates) {
       try {
-        if (fs.existsSync(item.full) && fs.statSync(item.full).isFile()) {
+        if (!fs.existsSync(item.full)) continue;
+        const stat = fs.statSync(item.full);
+        if (stat.isFile() && stat.size <= 1024 * 1024) {
           return { content: fs.readFileSync(item.full, "utf8"), source: item.file };
         }
       } catch {
@@ -591,76 +833,144 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:open-in-finder", async (_event, targetPath: string) => {
-    shell.showItemInFolder(targetPath);
+    if (!isNonEmptyString(targetPath)) return;
+    shell.showItemInFolder(path.resolve(targetPath));
   });
 
   ipcMain.handle("orchestrator:open-in-terminal", async (_event, targetPath: string) => {
+    if (!isNonEmptyString(targetPath)) return;
+    const resolved = path.resolve(targetPath);
+    let targetDir = resolved;
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isDirectory()) {
+        targetDir = path.dirname(resolved);
+      }
+    } catch {
+      return;
+    }
     if (process.platform === "darwin") {
-      execFile("open", ["-a", "Terminal", targetPath]);
+      await new Promise<void>((resolve) => {
+        execFile("open", ["-a", "Terminal", targetDir], { timeout: 10_000 }, () => resolve());
+      });
     } else {
-      await shell.openPath(targetPath);
+      await shell.openPath(targetDir);
     }
   });
 
   ipcMain.handle("orchestrator:open-external-url", async (_event, url: string) => {
-    if (/^https?:\/\//i.test(url)) {
+    if (isSafeExternalUrl(url)) {
       await shell.openExternal(url);
     }
   });
 
-  ipcMain.handle("orchestrator:read-local-path", async (_event, input: LocalFileRequest) =>
-    readLocalTarget(input),
-  );
+  ipcMain.handle("orchestrator:read-local-path", async (_event, input: LocalFileRequest) => {
+    if (!input || !isNonEmptyString(input.targetPath)) {
+      return {
+        ok: false,
+        error: "文件路径无效。",
+        resolvedPath: "",
+        displayPath: "",
+      };
+    }
+    return readLocalTarget(input);
+  });
 
-  ipcMain.handle("orchestrator:open-local-path", async (_event, input: LocalFileOpenRequest) =>
-    openLocalTarget(input),
-  );
+  ipcMain.handle("orchestrator:open-local-path", async (_event, input: LocalFileOpenRequest) => {
+    if (!input || !isNonEmptyString(input.targetPath)) {
+      return { ok: false, error: "文件路径无效。" };
+    }
+    return openLocalTarget(input);
+  });
 
-  ipcMain.handle("orchestrator:write-local-file", async (_event, input: LocalFileWriteRequest) =>
-    writeLocalFile(input),
-  );
+  ipcMain.handle("orchestrator:write-local-file", async (_event, input: LocalFileWriteRequest) => {
+    if (!input || !isNonEmptyString(input.targetPath) || typeof input.content !== "string") {
+      return { ok: false, error: "保存文件参数无效。" };
+    }
+    if (!isAuthorizedWorkspaceDir(input.cwd)) {
+      return {
+        ok: false,
+        error: "安全限制：仅允许在已添加的工作区目录内保存文件。",
+      };
+    }
+    return writeLocalFile(input);
+  });
 
   ipcMain.handle(
     "orchestrator:search-workspace-content",
-    async (_event, input: WorkspaceSearchRequest) => searchWorkspaceContent(input),
+    async (_event, input: WorkspaceSearchRequest) => {
+      if (!input || !isNonEmptyString(input.cwd)) {
+        return { ok: false, matches: [], error: "工作区目录无效。" };
+      }
+      return searchWorkspaceContent(input);
+    },
   );
 
-  ipcMain.handle("orchestrator:preview-get-state", async (_event, workspacePath: string) =>
-    previewService.getState(workspacePath),
-  );
+  ipcMain.handle("orchestrator:preview-get-state", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) {
+      throw new Error("无效的工作区路径。");
+    }
+    return previewService.getState(workspacePath);
+  });
 
   ipcMain.handle(
     "orchestrator:preview-start",
     async (
       _event,
       input: { workspacePath: string; targetId?: string; cwd?: string; command?: string },
-    ) => previewService.startDevServer(input),
+    ) => {
+      if (!input || !isNonEmptyString(input.workspacePath)) {
+        throw new Error("无效的预览启动参数。");
+      }
+      return previewService.startDevServer(input);
+    },
   );
 
-  ipcMain.handle("orchestrator:preview-stop", async (_event, workspacePath: string) =>
-    previewService.stopDevServer(workspacePath),
-  );
+  ipcMain.handle("orchestrator:preview-stop", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) {
+      throw new Error("无效的工作区路径。");
+    }
+    return previewService.stopDevServer(workspacePath);
+  });
 
   ipcMain.handle(
     "orchestrator:preview-build",
     async (
       _event,
       input: { workspacePath: string; targetId?: string; cwd?: string; command?: string },
-    ) => previewService.runBuild(input),
+    ) => {
+      if (!input || !isNonEmptyString(input.workspacePath)) {
+        throw new Error("无效的编译参数。");
+      }
+      return previewService.runBuild(input);
+    },
   );
 
-  ipcMain.handle("orchestrator:preview-clear-logs", async (_event, workspacePath: string) =>
-    previewService.clearLogs(workspacePath),
-  );
+  ipcMain.handle("orchestrator:preview-clear-logs", async (_event, workspacePath: string) => {
+    if (!isNonEmptyString(workspacePath)) {
+      throw new Error("无效的工作区路径。");
+    }
+    return previewService.clearLogs(workspacePath);
+  });
 
   ipcMain.handle(
     "orchestrator:capture-webview",
     async (_event, guestWebContentsId: number, name?: string) => {
+      if (
+        typeof guestWebContentsId !== "number" ||
+        !Number.isInteger(guestWebContentsId) ||
+        guestWebContentsId <= 0
+      ) {
+        throw new Error("预览页面标识无效，无法截图。");
+      }
       const guest = webContents.fromId(guestWebContentsId);
-      if (!guest || guest.isDestroyed()) {
+      if (!guest || guest.isDestroyed() || guest.getType() !== "webview") {
         throw new Error("预览页面尚未加载完成，无法截图。");
       }
       const image = await guest.capturePage();
+      if (image.isEmpty()) {
+        throw new Error("预览页面尚未渲染内容，无法截图。");
+      }
       const dataUrl = image.toDataURL();
       const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(11, 19);
       return attachmentStore.saveDataUrl(dataUrl, name || `preview-${timestamp}.png`);
@@ -670,39 +980,55 @@ function registerIpcHandlers(): void {
 
 app.setName("Orchestrator");
 
-app.whenReady().then(() => {
-  if (process.platform === "darwin" && !app.isPackaged) {
-    const devIconPath = resolveAppIconPath();
-    if (devIconPath) {
-      const iconImg = nativeImage.createFromPath(devIconPath);
-      if (!iconImg.isEmpty()) {
-        app.dock?.setIcon(iconImg);
+app
+  .whenReady()
+  .then(() => {
+    if (process.platform === "darwin" && !app.isPackaged) {
+      const devIconPath = resolveAppIconPath();
+      if (devIconPath) {
+        const iconImg = nativeImage.createFromPath(devIconPath);
+        if (!iconImg.isEmpty()) {
+          app.dock?.setIcon(iconImg);
+        }
       }
     }
-  }
-  registerIpcHandlers();
-  orchestrator.subscribe(broadcastToRenderers);
-  orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);
-  previewService.subscribe((state) => {
-    broadcastToRenderers({ type: "preview-updated", state });
-  });
-  terminalService.subscribe((event) => {
-    broadcastToRenderers(event);
-  });
-  createMainWindow();
-  void orchestrator.detectAll();
+    registerIpcHandlers();
+    orchestrator.subscribe(broadcastToRenderers);
+    orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);
+    previewService.subscribe((state) => {
+      broadcastToRenderers({ type: "preview-updated", state });
+    });
+    terminalService.subscribe((event) => {
+      broadcastToRenderers(event);
+    });
+    createMainWindow();
+    void orchestrator.detectAll();
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
-    }
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  })
+  .catch((error) => {
+    console.error("[main] Failed to initialize application:", error);
   });
-});
+
+let quitCleanupTriggered = false;
+function cleanupChildProcesses(force: boolean): void {
+  if (!force && quitCleanupTriggered) return;
+  quitCleanupTriggered = true;
+  orchestrator.abortAll();
+  previewService.stopAll(force);
+  terminalService.stopAll(force);
+}
 
 app.on("before-quit", () => {
-  orchestrator.abortAll();
-  previewService.stopAll();
-  terminalService.stopAll();
+  cleanupChildProcesses(false);
+});
+
+app.on("will-quit", () => {
+  cleanupChildProcesses(true);
 });
 
 app.on("window-all-closed", () => {

@@ -117,6 +117,9 @@ export function buildOrchestratorIconSvg() {
 }
 
 export function renderOrchestratorIconPng(size = 1024) {
+  if (!Number.isInteger(size) || size <= 0 || size > 4096) {
+    throw new RangeError(`Invalid icon size: ${String(size)}`);
+  }
   const rgba = Buffer.alloc(size * size * 4);
   const s = size / 1024;
   const cx = 512 * s;
@@ -269,9 +272,13 @@ export function generateIconAssets(rootDir) {
           });
         }
       }
-      execFileSync("iconutil", ["-c", "icns", iconsetDir, "-o", outputIcnsPath], {
+      const tmpIcnsPath = path.join(tmpDir, "Orchestrator.icns");
+      execFileSync("iconutil", ["-c", "icns", iconsetDir, "-o", tmpIcnsPath], {
         stdio: "inherit",
       });
+      const stagedOut = `${outputIcnsPath}.${process.pid}.tmp`;
+      fs.copyFileSync(tmpIcnsPath, stagedOut);
+      fs.renameSync(stagedOut, outputIcnsPath);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

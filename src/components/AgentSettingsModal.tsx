@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Check,
@@ -63,6 +63,32 @@ function parseEnvVars(text: string): Record<string, string> {
 
 type SettingsSection = AgentId | "commands" | "general";
 
+interface AgentDraft {
+  binaryPath: string;
+  defaultMode: PermissionMode;
+  model: string;
+  extraArgs: string;
+  envText: string;
+}
+
+function buildAgentDraft(cfg: AgentConfig): AgentDraft {
+  return {
+    binaryPath: cfg.binaryPath,
+    defaultMode: cfg.defaultMode,
+    model: cfg.model,
+    extraArgs: cfg.extraArgs,
+    envText: serializeEnvVars(cfg.envVars),
+  };
+}
+
+function buildAllDrafts(configs: Record<AgentId, AgentConfig>): Record<AgentId, AgentDraft> {
+  const initial = {} as Record<AgentId, AgentDraft>;
+  for (const id of AGENT_ORDER) {
+    initial[id] = buildAgentDraft(configs[id]);
+  }
+  return initial;
+}
+
 export function AgentSettingsModal({
   open,
   configs,
@@ -76,66 +102,124 @@ export function AgentSettingsModal({
   onUpdatePreferences,
   onSaveSlashCommands,
 }: AgentSettingsModalProps) {
-  const [section, setSection] = useState<SettingsSection>("deepseek-harness");
-  const [drafts, setDrafts] = useState<
-    Record<
-      AgentId,
-      {
-        binaryPath: string;
-        defaultMode: PermissionMode;
-        model: string;
-        extraArgs: string;
-        envText: string;
-      }
-    >
-  >(() => {
-    const initial = {} as Record<
-      AgentId,
-      {
-        binaryPath: string;
-        defaultMode: PermissionMode;
-        model: string;
-        extraArgs: string;
-        envText: string;
-      }
-    >;
-    for (const id of AGENT_ORDER) {
-      initial[id] = {
-        binaryPath: configs[id].binaryPath,
-        defaultMode: configs[id].defaultMode,
-        model: configs[id].model,
-        extraArgs: configs[id].extraArgs,
-        envText: serializeEnvVars(configs[id].envVars),
-      };
-    }
-    return initial;
-  });
+  const [section, setSection] = useState<SettingsSection>(
+    () =>
+      AGENT_ORDER.find(
+        (id) => configs[id]?.enabled !== false && detections[id]?.status === "ready",
+      ) ?? AGENT_ORDER[0],
+  );
+  const [drafts, setDrafts] = useState<Record<AgentId, AgentDraft>>(() => buildAllDrafts(configs));
   const [commandsDraft, setCommandsDraft] = useState<SlashCommand[]>(() =>
     slashCommands.map((cmd) => ({ ...cmd })),
   );
   const [saving, setSaving] = useState(false);
   const [togglingAgent, setTogglingAgent] = useState<AgentId | null>(null);
   const [savedTip, setSavedTip] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showInactiveAgents, setShowInactiveAgents] = useState(false);
   const [showAllModels, setShowAllModels] = useState(false);
+  const dirtyAgentsRef = useRef<Set<AgentId>>(new Set());
+  const commandsDirtyRef = useRef(false);
+  const savedTimerRef = useRef<number | null>(null);
+  const wasOpenRef = useRef(open);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Reset transient state & dirty tracking whenever the modal opens (even if kept mounted)
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      dirtyAgentsRef.current.clear();
+      commandsDirtyRef.current = false;
+      setDrafts(buildAllDrafts(configs));
+      setCommandsDraft(slashCommands.map((cmd) => ({ ...cmd })));
+      setSection(
+        AGENT_ORDER.find(
+          (id) => configs[id]?.enabled !== false && detections[id]?.status === "ready",
+        ) ?? AGENT_ORDER[0],
+      );
+      setShowAllModels(false);
+      setShowInactiveAgents(false);
+      setSavedTip(false);
+      setErrorMessage(null);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    }
+  }, [open, configs, detections, slashCommands]);
 
   useEffect(() => {
     setShowAllModels(false);
+    setSavedTip(false);
+    setErrorMessage(null);
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
   }, [section]);
+
+  // Keep non-dirty agent drafts in sync when configs change externally while modal is open
+  useEffect(() => {
+    setDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of AGENT_ORDER) {
+        if (dirtyAgentsRef.current.has(id)) continue;
+        const fresh = buildAgentDraft(configs[id]);
+        const cur = prev[id];
+        if (
+          !cur ||
+          cur.binaryPath !== fresh.binaryPath ||
+          cur.defaultMode !== fresh.defaultMode ||
+          cur.model !== fresh.model ||
+          cur.extraArgs !== fresh.extraArgs ||
+          cur.envText !== fresh.envText
+        ) {
+          next[id] = fresh;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [configs]);
+
+  // Keep slashCommands draft in sync when not locally edited (including post-save normalization)
+  useEffect(() => {
+    if (!commandsDirtyRef.current) {
+      setCommandsDraft(slashCommands.map((cmd) => ({ ...cmd })));
+    }
+  }, [slashCommands]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !event.isComposing && !saving && !togglingAgent) {
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, saving, togglingAgent]);
 
   if (!open) return null;
 
   const isAgentSection = section !== "commands" && section !== "general";
-  const selectedAgent: AgentId = isAgentSection ? section : "deepseek-harness";
+  const selectedAgent: AgentId = isAgentSection ? section : AGENT_ORDER[0];
   const descriptor = AGENT_DESCRIPTORS[selectedAgent];
   const detection = detections[selectedAgent];
   const selectedEnabled = configs[selectedAgent].enabled !== false;
@@ -153,17 +237,51 @@ export function AgentSettingsModal({
   const visibleModels =
     showAllModels || detectedModels.length <= 8 ? detectedModels : detectedModels.slice(0, 8);
 
+  const flashSavedTip = () => {
+    setSavedTip(true);
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+    }
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      setSavedTip(false);
+    }, 1800);
+  };
+
+  const handleRescan = async () => {
+    setErrorMessage(null);
+    try {
+      await onRescan();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "重新检测智能体失败。");
+    }
+  };
+
   const handleToggleAgentEnabled = async (agentId: AgentId) => {
     if (togglingAgent) return;
+    setErrorMessage(null);
     setTogglingAgent(agentId);
     try {
       await onSaveConfig(agentId, { enabled: configs[agentId].enabled === false });
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "切换智能体状态失败。");
     } finally {
       setTogglingAgent(null);
     }
   };
 
-  const updateDraft = (patch: Partial<typeof draft>) => {
+  const handleSafeUpdatePreferences = async (patch: Partial<AppPreferences>) => {
+    setErrorMessage(null);
+    try {
+      await onUpdatePreferences(patch);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "保存偏好设置失败。");
+    }
+  };
+
+  const updateDraft = (patch: Partial<AgentDraft>) => {
+    dirtyAgentsRef.current.add(selectedAgent);
+    setErrorMessage(null);
     setDrafts((prev) => ({
       ...prev,
       [selectedAgent]: { ...prev[selectedAgent], ...patch },
@@ -171,28 +289,75 @@ export function AgentSettingsModal({
   };
 
   const handleSaveAgent = async () => {
+    if (saving) return;
+    setErrorMessage(null);
     setSaving(true);
+    const parsedEnv = parseEnvVars(draft.envText);
+    const normalizedPatch: Partial<AgentConfig> = {
+      binaryPath: draft.binaryPath.trim(),
+      defaultMode: draft.defaultMode,
+      model: draft.model.trim(),
+      extraArgs: draft.extraArgs.trim(),
+      envVars: parsedEnv,
+    };
     try {
-      await onSaveConfig(selectedAgent, {
-        binaryPath: draft.binaryPath.trim(),
-        defaultMode: draft.defaultMode,
-        model: draft.model.trim(),
-        extraArgs: draft.extraArgs.trim(),
-        envVars: parseEnvVars(draft.envText),
-      });
-      setSavedTip(true);
-      setTimeout(() => setSavedTip(false), 1800);
+      await onSaveConfig(selectedAgent, normalizedPatch);
+      dirtyAgentsRef.current.delete(selectedAgent);
+      setDrafts((prev) => ({
+        ...prev,
+        [selectedAgent]: {
+          binaryPath: normalizedPatch.binaryPath ?? "",
+          defaultMode: normalizedPatch.defaultMode ?? draft.defaultMode,
+          model: normalizedPatch.model ?? "",
+          extraArgs: normalizedPatch.extraArgs ?? "",
+          envText: serializeEnvVars(parsedEnv),
+        },
+      }));
+      flashSavedTip();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "保存配置失败，请重试。");
     } finally {
       setSaving(false);
     }
   };
 
   const handleSaveCommands = async () => {
+    if (saving) return;
+    setErrorMessage(null);
+    const seenTriggers = new Set<string>();
+    const normalized: SlashCommand[] = [];
+    for (const cmd of commandsDraft) {
+      const trigger = cmd.trigger.replace(/^\/+/, "").trim();
+      if (!trigger) {
+        setErrorMessage("请为每条快捷指令填写触发名（或删除空条目）。");
+        return;
+      }
+      if (!cmd.template.trim()) {
+        setErrorMessage(`指令 /${trigger} 的模板内容不能为空。`);
+        return;
+      }
+      const lowerTrigger = trigger.toLowerCase();
+      if (seenTriggers.has(lowerTrigger)) {
+        setErrorMessage(`指令触发名 /${trigger} 重复，请使用不同名称。`);
+        return;
+      }
+      seenTriggers.add(lowerTrigger);
+      normalized.push({
+        ...cmd,
+        trigger,
+        label: cmd.label.trim() || trigger,
+        description: cmd.description.trim(),
+      });
+    }
+
     setSaving(true);
     try {
-      await onSaveSlashCommands(commandsDraft);
-      setSavedTip(true);
-      setTimeout(() => setSavedTip(false), 1800);
+      await onSaveSlashCommands(normalized);
+      commandsDirtyRef.current = false;
+      setCommandsDraft(normalized);
+      flashSavedTip();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "保存快捷指令失败，请重试。");
     } finally {
       setSaving(false);
     }
@@ -200,7 +365,9 @@ export function AgentSettingsModal({
 
   return (
     <div
-      onClick={onClose}
+      onClick={() => {
+        if (!saving && !togglingAgent) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]"
     >
       <div
@@ -219,17 +386,19 @@ export function AgentSettingsModal({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => void onRescan()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
+              disabled={scanning}
+              onClick={() => void handleRescan()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-50"
             >
               <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
               <span>重新检测</span>
             </button>
             <button
               type="button"
+              disabled={saving || togglingAgent !== null}
               onClick={onClose}
               title="关闭 (Esc)"
-              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
             >
               <X className="h-4 w-4" />
             </button>
@@ -364,6 +533,18 @@ export function AgentSettingsModal({
           </div>
 
           <div className="col-span-8 space-y-4 overflow-y-auto bg-white p-5">
+            {errorMessage && (
+              <div className="animate-fade-in flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/70 px-3.5 py-2 text-xs text-rose-700">
+                <span>{errorMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorMessage(null)}
+                  className="shrink-0 rounded p-0.5 text-rose-400 hover:text-rose-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             {isAgentSection ? (
               <>
                 <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3.5">
@@ -604,18 +785,20 @@ export function AgentSettingsModal({
                   </div>
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      commandsDirtyRef.current = true;
+                      setErrorMessage(null);
                       setCommandsDraft((prev) => [
                         ...prev,
                         {
-                          id: `cmd_${Date.now()}`,
+                          id: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                           trigger: "custom",
                           label: "自定义配方",
                           description: "",
                           template: "{{first}} 请帮我：",
                         },
-                      ])
-                    }
+                      ]);
+                    }}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -635,34 +818,39 @@ export function AgentSettingsModal({
                           <input
                             type="text"
                             value={cmd.trigger}
-                            onChange={(event) =>
+                            onChange={(event) => {
+                              commandsDirtyRef.current = true;
+                              setErrorMessage(null);
                               setCommandsDraft((prev) =>
                                 prev.map((item, i) =>
                                   i === idx ? { ...item, trigger: event.target.value } : item,
                                 ),
-                              )
-                            }
+                              );
+                            }}
                             className="w-24 bg-transparent text-xs font-medium text-zinc-900 focus:outline-none"
                           />
                         </div>
                         <input
                           type="text"
                           value={cmd.label}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            commandsDirtyRef.current = true;
                             setCommandsDraft((prev) =>
                               prev.map((item, i) =>
                                 i === idx ? { ...item, label: event.target.value } : item,
                               ),
-                            )
-                          }
+                            );
+                          }}
                           placeholder="名称"
                           className="field min-w-0 flex-1 px-2.5 py-1 text-xs text-zinc-900"
                         />
                         <button
                           type="button"
-                          onClick={() =>
-                            setCommandsDraft((prev) => prev.filter((_, i) => i !== idx))
-                          }
+                          onClick={() => {
+                            commandsDirtyRef.current = true;
+                            setErrorMessage(null);
+                            setCommandsDraft((prev) => prev.filter((_, i) => i !== idx));
+                          }}
                           title="删除指令"
                           className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
                         >
@@ -672,26 +860,29 @@ export function AgentSettingsModal({
                       <input
                         type="text"
                         value={cmd.description}
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          commandsDirtyRef.current = true;
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
                               i === idx ? { ...item, description: event.target.value } : item,
                             ),
-                          )
-                        }
+                          );
+                        }}
                         placeholder="一句话说明（选填）"
                         className="field w-full px-2.5 py-1 text-[11.5px] text-zinc-600"
                       />
                       <textarea
                         rows={3}
                         value={cmd.template}
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          commandsDirtyRef.current = true;
+                          setErrorMessage(null);
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
                               i === idx ? { ...item, template: event.target.value } : item,
                             ),
-                          )
-                        }
+                          );
+                        }}
                         className="field w-full px-2.5 py-1.5 text-[12.5px] leading-relaxed text-zinc-800"
                       />
                     </div>
@@ -742,7 +933,7 @@ export function AgentSettingsModal({
                       role="switch"
                       aria-checked={preferences.costGuardEnabled}
                       onClick={() =>
-                        void onUpdatePreferences({
+                        void handleSafeUpdatePreferences({
                           costGuardEnabled: !preferences.costGuardEnabled,
                         })
                       }
@@ -788,7 +979,7 @@ export function AgentSettingsModal({
                                 key={opt.value}
                                 type="button"
                                 onClick={() =>
-                                  void onUpdatePreferences({
+                                  void handleSafeUpdatePreferences({
                                     autoCompactWindowPercent: opt.value,
                                     autoCompactThresholdTokens: 0,
                                   })
@@ -823,7 +1014,7 @@ export function AgentSettingsModal({
                               key={opt.value}
                               type="button"
                               onClick={() =>
-                                void onUpdatePreferences({
+                                void handleSafeUpdatePreferences({
                                   maxCumulativeTokensPerTurn: opt.value,
                                 })
                               }
@@ -856,7 +1047,7 @@ export function AgentSettingsModal({
                               key={opt.value}
                               type="button"
                               onClick={() =>
-                                void onUpdatePreferences({ maxStepsPerTurn: opt.value })
+                                void handleSafeUpdatePreferences({ maxStepsPerTurn: opt.value })
                               }
                               className={cn(
                                 "rounded-md px-2 py-1 text-[11px] font-medium transition",
@@ -887,7 +1078,7 @@ export function AgentSettingsModal({
                                 key={opt.value}
                                 type="button"
                                 onClick={() =>
-                                  void onUpdatePreferences({ staleCacheMinutes: opt.value })
+                                  void handleSafeUpdatePreferences({ staleCacheMinutes: opt.value })
                                 }
                                 className={cn(
                                   "rounded-md px-1.5 py-1 text-[11px] font-medium transition",
@@ -917,7 +1108,7 @@ export function AgentSettingsModal({
                                 key={opt.value}
                                 type="button"
                                 onClick={() =>
-                                  void onUpdatePreferences({
+                                  void handleSafeUpdatePreferences({
                                     maxTurnDurationMinutes: opt.value,
                                   })
                                 }
@@ -952,7 +1143,7 @@ export function AgentSettingsModal({
                     role="switch"
                     aria-checked={preferences.collapseIntermediateTurns !== false}
                     onClick={() =>
-                      void onUpdatePreferences({
+                      void handleSafeUpdatePreferences({
                         collapseIntermediateTurns: preferences.collapseIntermediateTurns === false,
                       })
                     }
@@ -986,8 +1177,10 @@ export function AgentSettingsModal({
                   </div>
                   <button
                     type="button"
+                    role="switch"
+                    aria-checked={preferences.desktopNotifications}
                     onClick={() =>
-                      void onUpdatePreferences({
+                      void handleSafeUpdatePreferences({
                         desktopNotifications: !preferences.desktopNotifications,
                       })
                     }
@@ -1010,6 +1203,8 @@ export function AgentSettingsModal({
                   <div className="grid grid-cols-2 gap-y-1.5 pt-1 text-[12px] text-zinc-600">
                     <span>⌘B · 折叠/展开侧边栏</span>
                     <span>⌘\ · 展开/收起右侧工作台</span>
+                    <span>⌘⇧E · 内置文件预览</span>
+                    <span>⌘⇧F · 全仓库代码搜索</span>
                     <span>⌘⇧P · 预览浏览器</span>
                     <span>⌘⇧G · 代码变更 / Diff</span>
                     <span>⌘⇧T · 内置终端</span>

@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   Check,
   FileCode2,
   FolderOpen,
   GitBranch,
   GitMerge,
+  Loader2,
   Minus,
   Plus,
   RefreshCw,
@@ -12,6 +14,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   AGENT_DESCRIPTORS,
@@ -24,6 +27,8 @@ import {
 } from "../../shared/types";
 import { cn } from "../lib/utils";
 
+const MAX_DIFF_RENDER_LINES = 2000;
+
 /** Small semantic tint for a git status code (presentation only). */
 function statusCodeClass(code: string): string {
   if (code.includes("D")) return "bg-rose-50 text-rose-600";
@@ -32,12 +37,19 @@ function statusCodeClass(code: string): string {
   return "bg-zinc-100 text-zinc-600";
 }
 
+function formatGitError(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return cleaned || fallback;
+}
+
 interface GitPanelProps {
   workspace: Workspace;
   thread: Thread;
   effectiveCwd?: string;
   refreshSignal: number;
   embedded?: boolean;
+  active?: boolean;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
   onQuoteDiff?: (prompt: string) => void;
   onOpenFile?: (filePath: string) => void;
@@ -51,6 +63,7 @@ export function GitPanel({
   effectiveCwd,
   refreshSignal,
   embedded = false,
+  active = true,
   onClearSession,
   onQuoteDiff,
   onOpenFile,
@@ -61,81 +74,337 @@ export function GitPanel({
   const [loading, setLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState<{ path: string; staged: boolean } | null>(null);
   const [diffText, setDiffText] = useState("");
+  const [loadingDiff, setLoadingDiff] = useState(false);
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
-  const [commitFeedback, setCommitFeedback] = useState<string | null>(null);
+  const [committing, setCommitting] = useState(false);
+  const [commitFeedback, setCommitFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [stagingBusy, setStagingBusy] = useState(false);
   const [worktreeBusy, setWorktreeBusy] = useState(false);
 
   const api = window.orchestrator;
   const cwd = effectiveCwd || thread.worktreePath || workspace.path;
 
-  const loadStatus = async () => {
-    if (!api) return;
-    setLoading(true);
-    try {
-      const next = await api.getGitStatus(cwd);
-      setStatus(next);
-      if (selectedFile) {
-        const stillExists = next.files.some((item) => item.path === selectedFile.path);
-        if (!stillExists) {
-          setSelectedFile(null);
-          setDiffText("");
-          setSelectedRange(null);
-        } else {
-          const nextDiff = await api.getGitDiff(cwd, selectedFile.path, selectedFile.staged);
-          setDiffText(nextDiff);
-        }
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
+  const cwdRef = useRef(cwd);
+  const activeRef = useRef(active);
+  const selectedFileRef = useRef(selectedFile);
+  const statusSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
+  const stagingSeqRef = useRef(0);
+  const commitSeqRef = useRef(0);
+  const stagingBusyRef = useRef(false);
+  const committingRef = useRef(false);
+  const needsRefreshRef = useRef(false);
+  const prevCwdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  cwdRef.current = cwd;
+  activeRef.current = active;
+  selectedFileRef.current = selectedFile;
 
   useEffect(() => {
-    setSelectedFile(null);
-    setDiffText("");
-    setSelectedRange(null);
-    setCommitFeedback(null);
-    void loadStatus();
-  }, [cwd, refreshSignal]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusSeqRef.current += 1;
+      diffSeqRef.current += 1;
+      stagingSeqRef.current += 1;
+      commitSeqRef.current += 1;
+    };
+  }, []);
 
-  const handleSelectFile = async (file: GitFileChange) => {
+  const fetchDiff = useCallback(
+    async (targetCwd: string, filePath: string, staged: boolean, clearExisting: boolean) => {
+      if (!api) return;
+      const seq = ++diffSeqRef.current;
+      if (clearExisting) {
+        setDiffText("");
+        setSelectedRange(null);
+      }
+      setLoadingDiff(true);
+      try {
+        const nextDiff = await api.getGitDiff(targetCwd, filePath, staged);
+        if (!mountedRef.current || diffSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+          return;
+        }
+        setDiffText(nextDiff);
+      } catch (error) {
+        if (!mountedRef.current || diffSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+          return;
+        }
+        setDiffText("");
+        setActionError(formatGitError(error, "读取 Diff 失败"));
+      } finally {
+        if (mountedRef.current && diffSeqRef.current === seq) {
+          setLoadingDiff(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  const reconcileSelectionWithStatus = useCallback(
+    (next: GitStatusSnapshot, targetCwd: string) => {
+      const current = selectedFileRef.current;
+      if (!current) return;
+
+      if (!next.isGitRepo) {
+        diffSeqRef.current += 1;
+        selectedFileRef.current = null;
+        setSelectedFile(null);
+        setDiffText("");
+        setSelectedRange(null);
+        setLoadingDiff(false);
+        return;
+      }
+
+      const match = next.files.find((item) => item.path === current.path);
+      if (!match) {
+        diffSeqRef.current += 1;
+        selectedFileRef.current = null;
+        setSelectedFile(null);
+        setDiffText("");
+        setSelectedRange(null);
+        setLoadingDiff(false);
+        return;
+      }
+
+      // Resolve effective staged/unstaged side if the file transitioned between index & worktree
+      let nextStaged = current.staged;
+      if (nextStaged && !match.staged) {
+        nextStaged = false;
+      } else if (!nextStaged && !match.unstaged && match.staged) {
+        nextStaged = true;
+      }
+
+      const sideChanged = nextStaged !== current.staged;
+      if (sideChanged) {
+        const updated = { path: match.path, staged: nextStaged };
+        selectedFileRef.current = updated;
+        setSelectedFile(updated);
+      }
+      void fetchDiff(targetCwd, match.path, nextStaged, sideChanged);
+    },
+    [fetchDiff],
+  );
+
+  const loadStatus = useCallback(async () => {
+    if (!api || !cwd) return;
+    const targetCwd = cwd;
+    const seq = ++statusSeqRef.current;
+    setLoading(true);
+    try {
+      const next = await api.getGitStatus(targetCwd);
+      if (!mountedRef.current || statusSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+        return;
+      }
+      setStatus(next);
+      setActionError(null);
+      reconcileSelectionWithStatus(next, targetCwd);
+    } catch (error) {
+      if (!mountedRef.current || statusSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+        return;
+      }
+      setActionError(formatGitError(error, "获取 Git 状态失败"));
+    } finally {
+      if (mountedRef.current && statusSeqRef.current === seq) {
+        setLoading(false);
+      }
+    }
+  }, [api, cwd, reconcileSelectionWithStatus]);
+
+  // Reset state cleanly on workspace / worktree switch; preserve selection on refreshSignal
+  useEffect(() => {
+    const cwdChanged = prevCwdRef.current !== cwd;
+    prevCwdRef.current = cwd;
+
+    if (cwdChanged) {
+      statusSeqRef.current += 1;
+      diffSeqRef.current += 1;
+      stagingSeqRef.current += 1;
+      commitSeqRef.current += 1;
+      selectedFileRef.current = null;
+      setStatus(null);
+      setSelectedFile(null);
+      setDiffText("");
+      setLoadingDiff(false);
+      setSelectedRange(null);
+      setCommitMessage("");
+      setCommitFeedback(null);
+      setActionError(null);
+      setStagingBusy(false);
+      stagingBusyRef.current = false;
+      setCommitting(false);
+      committingRef.current = false;
+    }
+
+    if (!activeRef.current) {
+      needsRefreshRef.current = true;
+      return;
+    }
+
+    needsRefreshRef.current = false;
+    void loadStatus();
+  }, [cwd, refreshSignal, loadStatus]);
+
+  // Refresh when tab becomes visible after a deferred refreshSignal or workspace switch
+  useEffect(() => {
+    if (active && needsRefreshRef.current) {
+      needsRefreshRef.current = false;
+      void loadStatus();
+    }
+  }, [active, loadStatus]);
+
+  const handleSelectFile = (file: GitFileChange) => {
     if (!api) return;
+    setActionError(null);
     const useStaged = file.staged && !file.unstaged;
-    setSelectedFile({ path: file.path, staged: useStaged });
+    const isSameSelection =
+      selectedFileRef.current?.path === file.path && selectedFileRef.current?.staged === useStaged;
+    const nextSel = { path: file.path, staged: useStaged };
+    selectedFileRef.current = nextSel;
+    setSelectedFile(nextSel);
     setSelectedRange(null);
-    const diff = await api.getGitDiff(cwd, file.path, useStaged);
-    setDiffText(diff);
+    void fetchDiff(cwd, file.path, useStaged, !isSameSelection);
+  };
+
+  const handleSwitchSelectedSide = (nextStaged: boolean) => {
+    if (!selectedFile || selectedFile.staged === nextStaged) return;
+    const updated = { path: selectedFile.path, staged: nextStaged };
+    selectedFileRef.current = updated;
+    setSelectedFile(updated);
+    setSelectedRange(null);
+    void fetchDiff(cwd, selectedFile.path, nextStaged, true);
   };
 
   const handleToggleStage = async (file: GitFileChange) => {
-    if (!api) return;
-    const next =
-      file.staged && !file.unstaged
-        ? await api.unstageFile(cwd, file.path)
-        : await api.stageFile(cwd, file.path);
-    setStatus(next);
-  };
-
-  const handleStageAll = async () => {
-    if (!api) return;
-    const next = await api.stageAll(cwd);
-    setStatus(next);
-  };
-
-  const handleCommit = async () => {
-    if (!api || !commitMessage.trim()) return;
-    const result = await api.commitGit(cwd, commitMessage);
-    if (result.ok) {
-      setCommitMessage("");
-      setCommitFeedback(`已提交 ${result.hash ?? ""}`);
-      await loadStatus();
-    } else {
-      setCommitFeedback(result.error ?? "提交失败");
+    if (!api || stagingBusyRef.current) return;
+    const targetCwd = cwd;
+    const seq = ++statusSeqRef.current;
+    const stageSeq = ++stagingSeqRef.current;
+    stagingBusyRef.current = true;
+    setStagingBusy(true);
+    setActionError(null);
+    try {
+      const next =
+        file.staged && !file.unstaged
+          ? await api.unstageFile(targetCwd, file.path)
+          : await api.stageFile(targetCwd, file.path);
+      if (!mountedRef.current || cwdRef.current !== targetCwd || statusSeqRef.current !== seq) {
+        return;
+      }
+      setStatus(next);
+      reconcileSelectionWithStatus(next, targetCwd);
+    } catch (error) {
+      if (mountedRef.current && cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
+        setActionError(
+          formatGitError(
+            error,
+            file.staged && !file.unstaged ? `取消暂存 ${file.path} 失败` : `暂存 ${file.path} 失败`,
+          ),
+        );
+      }
+    } finally {
+      if (cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
+        stagingBusyRef.current = false;
+        if (mountedRef.current) {
+          setStagingBusy(false);
+        }
+      }
     }
   };
 
-  const diffLines = diffText ? diffText.split(/\r?\n/) : [];
+  const handleStageAll = async () => {
+    if (!api || stagingBusyRef.current) return;
+    const targetCwd = cwd;
+    const seq = ++statusSeqRef.current;
+    const stageSeq = ++stagingSeqRef.current;
+    stagingBusyRef.current = true;
+    setStagingBusy(true);
+    setActionError(null);
+    try {
+      const next = await api.stageAll(targetCwd);
+      if (!mountedRef.current || cwdRef.current !== targetCwd || statusSeqRef.current !== seq) {
+        return;
+      }
+      setStatus(next);
+      reconcileSelectionWithStatus(next, targetCwd);
+    } catch (error) {
+      if (mountedRef.current && cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
+        setActionError(formatGitError(error, "全部暂存失败"));
+      }
+    } finally {
+      if (cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
+        stagingBusyRef.current = false;
+        if (mountedRef.current) {
+          setStagingBusy(false);
+        }
+      }
+    }
+  };
+
+  const handleCommit = async () => {
+    const trimmed = commitMessage.trim();
+    if (!api || !trimmed || committingRef.current) return;
+    const targetCwd = cwd;
+    const commitSeq = ++commitSeqRef.current;
+    committingRef.current = true;
+    setCommitting(true);
+    setCommitFeedback(null);
+    setActionError(null);
+    try {
+      const result = await api.commitGit(targetCwd, trimmed);
+      if (!mountedRef.current || cwdRef.current !== targetCwd || commitSeqRef.current !== commitSeq) {
+        return;
+      }
+      if (result.ok) {
+        setCommitMessage("");
+        setCommitFeedback({
+          kind: "success",
+          text: `已提交 ${result.hash ?? ""}`.trim(),
+        });
+        await loadStatus();
+      } else {
+        setCommitFeedback({
+          kind: "error",
+          text: formatGitError(result.error, "提交失败"),
+        });
+      }
+    } catch (error) {
+      if (mountedRef.current && cwdRef.current === targetCwd && commitSeqRef.current === commitSeq) {
+        setCommitFeedback({
+          kind: "error",
+          text: formatGitError(error, "提交失败"),
+        });
+      }
+    } finally {
+      if (cwdRef.current === targetCwd && commitSeqRef.current === commitSeq) {
+        committingRef.current = false;
+        if (mountedRef.current) {
+          setCommitting(false);
+        }
+      }
+    }
+  };
+
+  const allDiffLines = useMemo(
+    () => (diffText ? diffText.split(/\r?\n/) : []),
+    [diffText],
+  );
+  const diffTruncated = allDiffLines.length > MAX_DIFF_RENDER_LINES;
+  const visibleDiffLines = useMemo(
+    () => (diffTruncated ? allDiffLines.slice(0, MAX_DIFF_RENDER_LINES) : allDiffLines),
+    [allDiffLines, diffTruncated],
+  );
+
+  const selectedFileMeta = useMemo(
+    () => (selectedFile && status ? status.files.find((f) => f.path === selectedFile.path) ?? null : null),
+    [selectedFile, status],
+  );
 
   const handleLineClick = (index: number, shiftKey: boolean) => {
     if (!onQuoteDiff) return;
@@ -154,7 +423,7 @@ export function GitPanel({
   const handleQuoteCurrentDiff = () => {
     if (!onQuoteDiff || !selectedFile || !diffText) return;
     const snippet = selectedRange
-      ? diffLines.slice(selectedRange.start, selectedRange.end + 1).join("\n")
+      ? visibleDiffLines.slice(selectedRange.start, selectedRange.end + 1).join("\n")
       : diffText.slice(0, 3000);
     onQuoteDiff(
       `关于 #${selectedFile.path} 的以下改动：\n\`\`\`diff\n${snippet}\n\`\`\`\n请帮我检查并调整：`,
@@ -191,7 +460,13 @@ export function GitPanel({
                         </span>
                         <button
                           type="button"
-                          onClick={() => void onClearSession(agentPart, participantKey)}
+                          onClick={() =>
+                            void onClearSession(agentPart, participantKey).catch((error) => {
+                              if (mountedRef.current) {
+                                setActionError(formatGitError(error, "重置上下文失败"));
+                              }
+                            })
+                          }
                           title="重置此模型上下文"
                           className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                         >
@@ -214,7 +489,13 @@ export function GitPanel({
                           </span>
                           <button
                             type="button"
-                            onClick={() => void onClearSession(agentId)}
+                            onClick={() =>
+                              void onClearSession(agentId).catch((error) => {
+                                if (mountedRef.current) {
+                                  setActionError(formatGitError(error, "重置上下文失败"));
+                                }
+                              })
+                            }
                             title="重置上下文"
                             className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
                           >
@@ -254,10 +535,17 @@ export function GitPanel({
                 disabled={worktreeBusy}
                 onClick={async () => {
                   setWorktreeBusy(true);
+                  setActionError(null);
                   try {
                     await onMergeWorktree();
+                  } catch (error) {
+                    if (mountedRef.current) {
+                      setActionError(formatGitError(error, "合并 Worktree 失败"));
+                    }
                   } finally {
-                    setWorktreeBusy(false);
+                    if (mountedRef.current) {
+                      setWorktreeBusy(false);
+                    }
                   }
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
@@ -272,10 +560,17 @@ export function GitPanel({
                 disabled={worktreeBusy}
                 onClick={async () => {
                   setWorktreeBusy(true);
+                  setActionError(null);
                   try {
                     await onRemoveWorktree();
+                  } catch (error) {
+                    if (mountedRef.current) {
+                      setActionError(formatGitError(error, "清理 Worktree 失败"));
+                    }
                   } finally {
-                    setWorktreeBusy(false);
+                    if (mountedRef.current) {
+                      setWorktreeBusy(false);
+                    }
                   }
                 }}
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
@@ -288,19 +583,61 @@ export function GitPanel({
         </div>
       )}
 
-      {!status || !status.isGitRepo ? (
+      {actionError && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-3 py-2 text-[11.5px] leading-relaxed text-rose-700 shadow-card">
+          <div className="flex min-w-0 items-start gap-1.5">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+            <span className="break-words">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            title="关闭提示"
+            className="shrink-0 rounded p-0.5 text-rose-400 transition hover:bg-rose-100 hover:text-rose-700"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {!status && loading ? (
+        <div className="flex items-center gap-2 rounded-xl border border-zinc-200/80 bg-white p-4 text-xs text-zinc-400 shadow-card">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+          <span>正在检查 Git 状态…</span>
+        </div>
+      ) : !status && actionError ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-white p-4 text-xs text-zinc-500 shadow-card">
+          <span>无法加载 Git 状态，请重试。</span>
+          <button
+            type="button"
+            onClick={() => void loadStatus()}
+            className="shrink-0 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
+          >
+            重试
+          </button>
+        </div>
+      ) : !status || !status.isGitRepo ? (
         <div className="rounded-xl border border-zinc-200/80 bg-white p-4 text-xs text-zinc-500 shadow-card">
-          当前目录不是 Git 仓库。
+          {status?.error ? (
+            <div className="space-y-1.5">
+              <div className="font-medium text-rose-600">读取 Git 状态失败</div>
+              <div className="break-words font-mono text-[11px] text-zinc-500">{status.error}</div>
+            </div>
+          ) : (
+            "当前目录不是 Git 仓库。"
+          )}
         </div>
       ) : (
         <>
           <div className="rounded-xl border border-zinc-200/80 bg-white p-3 shadow-card">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <GitBranch className="h-3.5 w-3.5 text-zinc-500" />
-                <span className="font-mono text-xs font-semibold text-zinc-900">{status.branch}</span>
+              <div className="flex min-w-0 items-center gap-2">
+                <GitBranch className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                <span className="truncate font-mono text-xs font-semibold text-zinc-900">
+                  {status.branch}
+                </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <span className="text-[11px] text-zinc-400">{status.files.length} 个变更</span>
                 {embedded && (
                   <button
@@ -327,8 +664,9 @@ export function GitPanel({
               {status.files.length > 0 && (
                 <button
                   type="button"
+                  disabled={stagingBusy}
                   onClick={() => void handleStageAll()}
-                  className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-600 transition hover:bg-brand-50 hover:text-brand-700"
+                  className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-600 transition hover:bg-brand-50 hover:text-brand-700 disabled:opacity-45"
                 >
                   全部暂存
                 </button>
@@ -346,7 +684,7 @@ export function GitPanel({
                   return (
                     <div
                       key={file.path}
-                      onClick={() => void handleSelectFile(file)}
+                      onClick={() => handleSelectFile(file)}
                       className={cn(
                         "flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition",
                         selected
@@ -370,12 +708,13 @@ export function GitPanel({
                         </span>
                         <button
                           type="button"
+                          disabled={stagingBusy}
                           onClick={(event) => {
                             event.stopPropagation();
                             void handleToggleStage(file);
                           }}
                           title={file.staged && !file.unstaged ? "取消暂存" : "暂存"}
-                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
                         >
                           {file.staged && !file.unstaged ? (
                             <Minus className="h-3.5 w-3.5" />
@@ -394,7 +733,9 @@ export function GitPanel({
           {selectedFile && (
             <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white shadow-card">
               <div className="flex items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-1.5 text-[11px] text-zinc-700">
-                <span className="min-w-0 truncate font-mono">{selectedFile.path}</span>
+                <span className="min-w-0 truncate font-mono" title={selectedFile.path}>
+                  {selectedFile.path}
+                </span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {onOpenFile && (
                     <button
@@ -422,42 +763,83 @@ export function GitPanel({
                       </span>
                     </button>
                   )}
-                  <span className="text-[10px] text-zinc-400">
-                    {selectedFile.staged ? "已暂存" : "工作区"}
-                  </span>
+                  {selectedFileMeta?.staged && selectedFileMeta?.unstaged ? (
+                    <div className="inline-flex items-center rounded-md bg-zinc-200/60 p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchSelectedSide(false)}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 font-medium transition",
+                          !selectedFile.staged
+                            ? "bg-white text-zinc-900 shadow-card"
+                            : "text-zinc-500 hover:text-zinc-800",
+                        )}
+                      >
+                        工作区
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchSelectedSide(true)}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 font-medium transition",
+                          selectedFile.staged
+                            ? "bg-white text-zinc-900 shadow-card"
+                            : "text-zinc-500 hover:text-zinc-800",
+                        )}
+                      >
+                        已暂存
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-zinc-400">
+                      {selectedFile.staged ? "已暂存" : "工作区"}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="max-h-96 overflow-auto py-2">
-                {diffLines.length > 0 ? (
-                  diffLines.map((line, index) => {
-                    const isSelected =
-                      selectedRange !== null &&
-                      index >= selectedRange.start &&
-                      index <= selectedRange.end;
-                    let styleClass = "border-l-2 border-l-transparent text-zinc-600";
-                    if (line.startsWith("+") && !line.startsWith("+++")) {
-                      styleClass = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
-                    } else if (line.startsWith("-") && !line.startsWith("---")) {
-                      styleClass = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
-                    } else if (line.startsWith("@@")) {
-                      styleClass =
-                        "border-l-2 border-l-brand-200 bg-brand-50/60 font-medium text-brand-700";
-                    }
-                    return (
-                      <div
-                        key={index}
-                        onClick={(event) => handleLineClick(index, event.shiftKey)}
-                        className={cn(
-                          "cursor-pointer px-2.5 font-mono text-[11px] leading-[1.6] whitespace-pre transition select-none",
-                          isSelected
-                            ? "border-l-2 border-l-brand-500 bg-brand-100/80 text-brand-900"
-                            : styleClass,
-                        )}
-                      >
-                        {line || " "}
+                {loadingDiff && visibleDiffLines.length === 0 ? (
+                  <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-zinc-400">
+                    <Loader2 className="h-3 w-3 animate-spin text-brand-500" />
+                    <span>正在加载差异…</span>
+                  </div>
+                ) : visibleDiffLines.length > 0 ? (
+                  <>
+                    {visibleDiffLines.map((line, index) => {
+                      const isSelected =
+                        selectedRange !== null &&
+                        index >= selectedRange.start &&
+                        index <= selectedRange.end;
+                      let styleClass = "border-l-2 border-l-transparent text-zinc-600";
+                      if (line.startsWith("+") && !line.startsWith("+++")) {
+                        styleClass = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
+                      } else if (line.startsWith("-") && !line.startsWith("---")) {
+                        styleClass = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
+                      } else if (line.startsWith("@@")) {
+                        styleClass =
+                          "border-l-2 border-l-brand-200 bg-brand-50/60 font-medium text-brand-700";
+                      }
+                      return (
+                        <div
+                          key={index}
+                          onClick={(event) => handleLineClick(index, event.shiftKey)}
+                          className={cn(
+                            "cursor-pointer px-2.5 font-mono text-[11px] leading-[1.6] whitespace-pre transition select-none",
+                            isSelected
+                              ? "border-l-2 border-l-brand-500 bg-brand-100/80 text-brand-900"
+                              : styleClass,
+                          )}
+                        >
+                          {line || " "}
+                        </div>
+                      );
+                    })}
+                    {diffTruncated && (
+                      <div className="mt-1 border-t border-zinc-100 px-3 pt-2 text-center text-[11px] text-zinc-400">
+                        Diff 较长（共 {allDiffLines.length} 行），仅展示前 {MAX_DIFF_RENDER_LINES} 行
                       </div>
-                    );
-                  })
+                    )}
+                  </>
                 ) : (
                   <div className="px-3 py-2 text-xs text-zinc-400">无差异内容</div>
                 )}
@@ -469,20 +851,47 @@ export function GitPanel({
             <input
               type="text"
               value={commitMessage}
-              onChange={(event) => setCommitMessage(event.target.value)}
+              disabled={committing}
+              onChange={(event) => {
+                setCommitMessage(event.target.value);
+                if (commitFeedback?.kind === "error") setCommitFeedback(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter" && hasStagedFiles && commitMessage.trim() && !committing) {
+                  event.preventDefault();
+                  void handleCommit();
+                }
+              }}
               placeholder="输入提交信息…"
-              className="field w-full px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400"
+              className="field w-full px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 disabled:opacity-60"
             />
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-[11px] text-zinc-500">{commitFeedback ?? ""}</span>
+              <span
+                title={commitFeedback?.text}
+                className={cn(
+                  "min-w-0 flex-1 text-[11px]",
+                  commitFeedback?.kind === "error"
+                    ? "break-words text-rose-600"
+                    : commitFeedback?.kind === "success"
+                      ? "truncate text-emerald-700"
+                      : "truncate text-zinc-500",
+                )}
+              >
+                {commitFeedback?.text ?? ""}
+              </span>
               <button
                 type="button"
-                disabled={!hasStagedFiles || !commitMessage.trim()}
+                disabled={committing || !hasStagedFiles || !commitMessage.trim()}
                 onClick={() => void handleCommit()}
-                className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
               >
-                <Check className="h-3.5 w-3.5" />
-                <span>提交</span>
+                {committing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                <span>{committing ? "提交中…" : "提交"}</span>
               </button>
             </div>
           </div>
@@ -505,7 +914,7 @@ export function GitPanel({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() => void api?.openInFinder(workspace.path)}
+            onClick={() => void api?.openInFinder(cwd)}
             title="在访达中打开"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >
@@ -513,7 +922,7 @@ export function GitPanel({
           </button>
           <button
             type="button"
-            onClick={() => void api?.openInTerminal(workspace.path)}
+            onClick={() => void api?.openInTerminal(cwd)}
             title="在终端中打开"
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
           >

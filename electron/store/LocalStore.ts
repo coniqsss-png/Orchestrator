@@ -31,12 +31,19 @@ export interface PersistedData {
 
 const MAX_TOOL_INPUT_CHARS = 2_400;
 const MAX_TOOL_OUTPUT_CHARS = 4_000;
+const MAX_TOOL_SUMMARY_CHARS = 1_200;
 const MAX_THINKING_CHARS = 24_000;
+const MAX_ERROR_CHARS = 8_000;
+const MAX_COMPACTED_SUMMARY_CHARS = 24_000;
 
 function trimStoredString(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const omitted = value.length - maxChars;
   return `${value.slice(0, maxChars)}\n…[已截断 ${omitted} 字符以优化本地存储]`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
@@ -53,8 +60,23 @@ export function sanitizeTurnForStorage(turn: Turn): boolean {
     turn.thinking = trimStoredString(turn.thinking, MAX_THINKING_CHARS);
     mutated = true;
   }
+  if (typeof turn.error === "string" && turn.error.length > MAX_ERROR_CHARS) {
+    turn.error = trimStoredString(turn.error, MAX_ERROR_CHARS);
+    mutated = true;
+  }
+  if (
+    typeof turn.compactedSummary === "string" &&
+    turn.compactedSummary.length > MAX_COMPACTED_SUMMARY_CHARS
+  ) {
+    turn.compactedSummary = trimStoredString(turn.compactedSummary, MAX_COMPACTED_SUMMARY_CHARS);
+    mutated = true;
+  }
   if (Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0) {
     for (const tc of turn.toolCalls) {
+      if (typeof tc.summary === "string" && tc.summary.length > MAX_TOOL_SUMMARY_CHARS) {
+        tc.summary = trimStoredString(tc.summary, MAX_TOOL_SUMMARY_CHARS);
+        mutated = true;
+      }
       if (typeof tc.input === "string" && tc.input.length > MAX_TOOL_INPUT_CHARS) {
         tc.input = trimStoredString(tc.input, MAX_TOOL_INPUT_CHARS);
         mutated = true;
@@ -193,6 +215,18 @@ export class LocalStore {
     }
   }
 
+  private backupCorruptFile(): void {
+    try {
+      if (!fs.existsSync(this.filePath)) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const backupPath = `${this.filePath}.corrupt-${stamp}-${randomUUID().slice(0, 6)}.bak`;
+      fs.copyFileSync(this.filePath, backupPath);
+      console.error(`[LocalStore] Backed up corrupt state file to ${backupPath}`);
+    } catch {
+      // Best-effort backup; never crash startup
+    }
+  }
+
   private load(): PersistedData {
     const defaults = this.createEmpty();
     try {
@@ -203,23 +237,38 @@ export class LocalStore {
       if (raw.includes('\n  "version"')) {
         this.loadedNeedsCompactSave = true;
       }
-      const parsed = JSON.parse(raw) as Partial<PersistedData>;
+      const parsedRaw: unknown = JSON.parse(raw);
+      if (!isPlainObject(parsedRaw)) {
+        this.backupCorruptFile();
+        return defaults;
+      }
+      const parsed = parsedRaw as Partial<PersistedData>;
       const defaultConfigs = createDefaultAgentConfigs();
       const mergedConfigs = {} as Record<AgentId, AgentConfig>;
       for (const agentId of AGENT_ORDER) {
+        const rawCfg = isPlainObject(parsed.agentConfigs)
+          ? parsed.agentConfigs[agentId]
+          : undefined;
+        const cfgObj = isPlainObject(rawCfg) ? (rawCfg as Partial<AgentConfig>) : {};
         mergedConfigs[agentId] = {
           ...defaultConfigs[agentId],
-          ...(parsed.agentConfigs?.[agentId] ?? {}),
+          ...cfgObj,
+          envVars: isPlainObject(cfgObj.envVars)
+            ? ({ ...cfgObj.envVars } as Record<string, string>)
+            : { ...defaultConfigs[agentId].envVars },
         };
       }
 
+      const rawPreferences = isPlainObject(parsed.preferences)
+        ? (parsed.preferences as Partial<AppPreferences>)
+        : {};
       const mergedPreferences: AppPreferences = {
         ...createDefaultPreferences(),
-        ...(parsed.preferences ?? {}),
+        ...rawPreferences,
       };
       // Migrate overly aggressive v1 hard-breaker defaults (35 steps / 1.5M raw / 8 min)
       // to v2 non-disruptive safety net (100 steps / 3M billable-weighted / 20 min).
-      if ((parsed.preferences?.costGuardVersion ?? 1) < 2) {
+      if ((rawPreferences.costGuardVersion ?? 1) < 2) {
         if (mergedPreferences.maxStepsPerTurn === 35) {
           mergedPreferences.maxStepsPerTurn = 100;
         }
@@ -230,10 +279,11 @@ export class LocalStore {
           mergedPreferences.maxTurnDurationMinutes = 20;
         }
         mergedPreferences.costGuardVersion = 2;
+        this.loadedNeedsCompactSave = true;
       }
       // Migrate v2 lossy 100K / 8-minute session-wiping defaults to v3/v4:
       // disable arbitrary 100K/8m cutoffs and enable mature harness 85%-of-model-window auto-compaction.
-      if ((parsed.preferences?.costGuardVersion ?? 1) < 3) {
+      if ((rawPreferences.costGuardVersion ?? 1) < 3) {
         if (mergedPreferences.autoCompactThresholdTokens === 100_000) {
           mergedPreferences.autoCompactThresholdTokens = 0;
         }
@@ -241,18 +291,44 @@ export class LocalStore {
           mergedPreferences.staleCacheMinutes = 0;
         }
         mergedPreferences.costGuardVersion = 3;
+        this.loadedNeedsCompactSave = true;
       }
-      if ((parsed.preferences?.costGuardVersion ?? 1) < 4) {
+      if ((rawPreferences.costGuardVersion ?? 1) < 4) {
         if (mergedPreferences.autoCompactWindowPercent === undefined) {
           mergedPreferences.autoCompactWindowPercent = 85;
         }
         mergedPreferences.costGuardVersion = 4;
+        this.loadedNeedsCompactSave = true;
       }
+
+      const workspaces = Array.isArray(parsed.workspaces)
+        ? parsed.workspaces.filter(
+            (ws): ws is Workspace =>
+              isPlainObject(ws) && typeof ws.id === "string" && typeof ws.path === "string",
+          )
+        : [];
+
+      const threads = Array.isArray(parsed.threads)
+        ? parsed.threads
+            .filter(
+              (th): th is Thread =>
+                isPlainObject(th) &&
+                typeof th.id === "string" &&
+                typeof th.workspaceId === "string",
+            )
+            .map((th) => ({
+              ...th,
+              turns: Array.isArray(th.turns) ? th.turns.filter((t) => isPlainObject(t)) : [],
+              providerSessionIds: isPlainObject(th.providerSessionIds)
+                ? (th.providerSessionIds as Partial<Record<AgentId, string>>)
+                : {},
+            }))
+        : [];
 
       return {
         version: 1,
-        workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
-        threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+        workspaces,
+        threads,
         agentConfigs: mergedConfigs,
         slashCommands:
           Array.isArray(parsed.slashCommands) && parsed.slashCommands.length > 0
@@ -261,6 +337,7 @@ export class LocalStore {
         preferences: mergedPreferences,
       };
     } catch {
+      this.backupCorruptFile();
       return defaults;
     }
   }
@@ -286,6 +363,13 @@ export class LocalStore {
           turn.error = turn.error ?? "应用在上一次运行中退出，已自动终止该轮次。";
           turn.finishedAt = now;
           changed = true;
+          if (Array.isArray(turn.toolCalls)) {
+            for (const tc of turn.toolCalls) {
+              if (tc.status === "running") {
+                tc.status = "error";
+              }
+            }
+          }
         }
         if (sanitizeTurnForStorage(turn)) {
           changed = true;
@@ -301,9 +385,38 @@ export class LocalStore {
   private save(): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${this.filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.data), "utf8");
-    fs.renameSync(tmpPath, this.filePath);
+    const tmpPath = `${this.filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    const payload = Buffer.from(JSON.stringify(this.data), "utf8");
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpPath, "w", 0o600);
+      let written = 0;
+      while (written < payload.length) {
+        written += fs.writeSync(fd, payload, written, payload.length - written);
+      }
+      try {
+        fs.fsyncSync(fd);
+      } catch {
+        // Ignore fsync unsupported on virtual/network filesystems
+      }
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (error) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      throw error;
+    }
   }
 
   getData(): PersistedData {
@@ -311,7 +424,8 @@ export class LocalStore {
   }
 
   getWorkspace(workspaceId: string): Workspace | undefined {
-    return this.data.workspaces.find((item) => item.id === workspaceId);
+    const ws = this.data.workspaces.find((item) => item.id === workspaceId);
+    return ws ? structuredClone(ws) : undefined;
   }
 
   getThread(threadId: string): Thread | undefined {
@@ -324,7 +438,11 @@ export class LocalStore {
   }
 
   addWorkspace(folderPath: string): Workspace {
-    const normalized = path.resolve(folderPath);
+    const trimmed = typeof folderPath === "string" ? folderPath.trim() : "";
+    if (!trimmed) {
+      throw new Error("项目目录路径不能为空。");
+    }
+    const normalized = path.resolve(trimmed);
     const existing = this.data.workspaces.find((item) => item.path === normalized);
     const now = new Date().toISOString();
     if (existing) {
@@ -380,23 +498,27 @@ export class LocalStore {
   }
 
   createGroupThread(input: CreateGroupThreadInput): Thread {
-    const primary = input.members[0];
+    const members = Array.isArray(input.members) ? input.members : [];
+    const primary = members[0];
     const agentId: AgentId =
       primary && AGENT_ORDER.includes(primary.agentId) ? primary.agentId : "deepseek-harness";
     const config = this.data.agentConfigs[agentId];
     const now = new Date().toISOString();
     const memberEfforts: Record<string, ReasoningEffort> = {};
-    for (const member of input.members) {
+    for (const member of members) {
       if (member.reasoningEffort) {
         memberEfforts[member.id] = member.reasoningEffort;
       }
     }
-    const rawMaxRounds = input.groupMaxRounds ?? 6;
+    const rawMaxRounds =
+      typeof input.groupMaxRounds === "number" && Number.isFinite(input.groupMaxRounds)
+        ? input.groupMaxRounds
+        : 6;
     const maxRounds = rawMaxRounds <= 0 ? 0 : Math.min(50, Math.floor(rawMaxRounds));
     const title =
-      input.title.trim() ||
-      (input.members.length > 0
-        ? `${input.members
+      (typeof input.title === "string" ? input.title.trim() : "") ||
+      (members.length > 0
+        ? `${members
             .slice(0, 3)
             .map((m) => m.handle.split("/").pop() || m.handle)
             .join(" · ")} 群聊`
@@ -411,7 +533,7 @@ export class LocalStore {
       permissionMode: input.permissionMode ?? config.defaultMode,
       model: primary?.model ?? config.model,
       reasoningEffort: primary?.reasoningEffort ?? config.defaultEffort,
-      members: structuredClone(input.members),
+      members: structuredClone(members),
       groupMode: input.groupMode ?? "free",
       ...(input.groupTopic?.trim() ? { groupTopic: input.groupTopic.trim() } : {}),
       groupMaxRounds: maxRounds,
@@ -438,19 +560,29 @@ export class LocalStore {
   updateWorkspaceRules(workspaceId: string, rules: string): void {
     const ws = this.data.workspaces.find((item) => item.id === workspaceId);
     if (!ws) return;
-    ws.rules = rules;
+    ws.rules = typeof rules === "string" ? rules : "";
     this.save();
   }
 
   saveSlashCommands(commands: SlashCommand[]): void {
+    if (!Array.isArray(commands)) return;
     this.data.slashCommands = commands
-      .map((cmd) => ({
-        ...cmd,
-        trigger: cmd.trigger.replace(/^\/+/, "").trim(),
-        label: cmd.label.trim() || cmd.trigger,
-        description: cmd.description.trim(),
-        template: cmd.template,
-      }))
+      .filter((cmd) => isPlainObject(cmd))
+      .map((cmd) => {
+        const trigger = (typeof cmd.trigger === "string" ? cmd.trigger : "")
+          .replace(/^\/+/, "")
+          .trim();
+        const label = (typeof cmd.label === "string" ? cmd.label : "").trim() || trigger;
+        const description = (typeof cmd.description === "string" ? cmd.description : "").trim();
+        const template = typeof cmd.template === "string" ? cmd.template : "";
+        return {
+          ...cmd,
+          trigger,
+          label,
+          description,
+          template,
+        };
+      })
       .filter((cmd) => cmd.trigger.length > 0 && cmd.template.trim().length > 0);
     this.save();
   }
@@ -523,8 +655,9 @@ export class LocalStore {
       delete thread.memberContextTokens;
       delete thread.memberPendingCompaction;
       delete thread.memberCompactedSummaries;
+      thread.pendingRelay = undefined;
     }
-    if (patch.title !== undefined && patch.title.trim()) {
+    if (patch.title !== undefined && typeof patch.title === "string" && patch.title.trim()) {
       thread.title = patch.title.trim();
     }
     if (patch.mode !== undefined) {
@@ -534,22 +667,24 @@ export class LocalStore {
       thread.groupMode = patch.groupMode;
     }
     if ("groupTopic" in patch) {
-      thread.groupTopic = patch.groupTopic?.trim() || undefined;
+      thread.groupTopic =
+        typeof patch.groupTopic === "string" ? patch.groupTopic.trim() || undefined : undefined;
     }
-    if (patch.groupMaxRounds !== undefined) {
+    if (typeof patch.groupMaxRounds === "number" && Number.isFinite(patch.groupMaxRounds)) {
       thread.groupMaxRounds =
         patch.groupMaxRounds <= 0 ? 0 : Math.min(50, Math.floor(patch.groupMaxRounds));
     }
-    if (patch.agentId !== undefined) {
+    if (patch.agentId !== undefined && AGENT_ORDER.includes(patch.agentId)) {
       thread.agentId = patch.agentId;
+      const agentCfg = this.data.agentConfigs[patch.agentId];
       if (patch.model === undefined) {
-        thread.model = this.data.agentConfigs[patch.agentId].model;
+        thread.model = agentCfg.model;
       }
       if (patch.reasoningEffort === undefined) {
-        thread.reasoningEffort = this.data.agentConfigs[patch.agentId].defaultEffort;
+        thread.reasoningEffort = agentCfg.defaultEffort;
       }
       if (patch.permissionMode === undefined) {
-        thread.permissionMode = this.data.agentConfigs[patch.agentId].defaultMode;
+        thread.permissionMode = agentCfg.defaultMode;
       }
     }
     if (patch.permissionMode !== undefined) {
@@ -561,14 +696,22 @@ export class LocalStore {
     if ("reasoningEffort" in patch) {
       thread.reasoningEffort = patch.reasoningEffort;
     }
-    if (patch.members !== undefined) {
+    if (Array.isArray(patch.members)) {
       thread.members = structuredClone(patch.members);
       // Sync primary agent/model & per-member reasoning efforts when group roster changes
       if (patch.members.length > 0 && thread.mode === "group") {
-        if (patch.agentId === undefined) thread.agentId = patch.members[0].agentId;
+        if (patch.agentId === undefined && AGENT_ORDER.includes(patch.members[0].agentId)) {
+          thread.agentId = patch.members[0].agentId;
+        }
         if (patch.model === undefined) thread.model = patch.members[0].model;
       }
-      const syncedEfforts: Record<string, ReasoningEffort> = { ...(thread.memberEfforts ?? {}) };
+      const validIds = new Set(patch.members.map((m) => m.id));
+      const syncedEfforts: Record<string, ReasoningEffort> = {};
+      for (const [id, effort] of Object.entries(thread.memberEfforts ?? {})) {
+        if (validIds.has(id)) {
+          syncedEfforts[id] = effort;
+        }
+      }
       for (const member of patch.members) {
         if (member.reasoningEffort) {
           syncedEfforts[member.id] = member.reasoningEffort;
@@ -576,9 +719,10 @@ export class LocalStore {
       }
       if (Object.keys(syncedEfforts).length > 0) {
         thread.memberEfforts = syncedEfforts;
+      } else {
+        delete thread.memberEfforts;
       }
       // Clean up stale session IDs/cursors for removed members
-      const validIds = new Set(patch.members.map((m) => m.id));
       if (thread.memberSessionIds) {
         for (const id of Object.keys(thread.memberSessionIds)) {
           if (!validIds.has(id)) delete thread.memberSessionIds[id];
@@ -610,7 +754,7 @@ export class LocalStore {
         }
       }
     }
-    if (patch.memberEfforts !== undefined) {
+    if (patch.memberEfforts !== undefined && isPlainObject(patch.memberEfforts)) {
       thread.memberEfforts = { ...(thread.memberEfforts ?? {}), ...patch.memberEfforts };
     }
     if (patch.autoRelayEnabled !== undefined) {
@@ -623,7 +767,7 @@ export class LocalStore {
       thread.relayMode = patch.relayMode;
       thread.autoRelayEnabled = patch.relayMode !== "manual";
     }
-    if (patch.maxAutoRelays !== undefined) {
+    if (typeof patch.maxAutoRelays === "number" && Number.isFinite(patch.maxAutoRelays)) {
       thread.maxAutoRelays = Math.max(1, Math.min(12, Math.floor(patch.maxAutoRelays)));
     }
     thread.updatedAt = new Date().toISOString();
@@ -649,18 +793,47 @@ export class LocalStore {
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return;
+    const deleteMemberKey = (key: string) => {
+      if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+      if (thread.memberCursors) delete thread.memberCursors[key];
+      if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
+      if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+      if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[key];
+      if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[key];
+    };
     if (memberId) {
-      if (thread.memberSessionIds) delete thread.memberSessionIds[memberId];
-      if (thread.memberCursors) delete thread.memberCursors[memberId];
-      if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[memberId];
-      if (thread.memberContextTokens) delete thread.memberContextTokens[memberId];
-      if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[memberId];
-      if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[memberId];
-      if (thread.agentId === agentId) {
+      deleteMemberKey(memberId);
+      const isPrimaryMember =
+        thread.agentId === agentId &&
+        (!thread.model ||
+          memberId === `${agentId}::${thread.model}` ||
+          memberId === agentId ||
+          thread.members?.[0]?.id === memberId);
+      if (isPrimaryMember) {
         delete thread.providerSessionIds[agentId];
       }
     } else {
       delete thread.providerSessionIds[agentId];
+      const prefix = `${agentId}::`;
+      const keysToClear = new Set<string>([agentId, `${agentId}::${thread.model || ""}`]);
+      for (const map of [
+        thread.memberSessionIds,
+        thread.memberCursors,
+        thread.memberLastActiveAt,
+        thread.memberContextTokens,
+        thread.memberPendingCompaction,
+        thread.memberCompactedSummaries,
+      ]) {
+        if (!map) continue;
+        for (const k of Object.keys(map)) {
+          if (k === agentId || k.startsWith(prefix)) {
+            keysToClear.add(k);
+          }
+        }
+      }
+      for (const k of keysToClear) {
+        deleteMemberKey(k);
+      }
     }
     thread.updatedAt = new Date().toISOString();
     this.save();
@@ -680,7 +853,14 @@ export class LocalStore {
     if (!thread) return;
     const key = memberId ?? `${agentId}::${thread.model || ""}`;
     if (thread.memberSessionIds) delete thread.memberSessionIds[key];
-    if (thread.agentId === agentId) {
+    const isPrimaryMember =
+      thread.agentId === agentId &&
+      (!memberId ||
+        !thread.model ||
+        memberId === `${agentId}::${thread.model}` ||
+        memberId === agentId ||
+        thread.members?.[0]?.id === memberId);
+    if (isPrimaryMember) {
       delete thread.providerSessionIds[agentId];
     }
     if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
@@ -809,6 +989,15 @@ export class LocalStore {
     const baseTitle = source.title.replace(/(?:\s*·\s*分叉)+$/, "").trim() || source.title;
     const clonedTurns = structuredClone(source.turns.slice(0, targetIdx + 1)).map((turn) => {
       sanitizeTurnForStorage(turn);
+      if (turn.status === "running") {
+        turn.status = "aborted";
+        turn.finishedAt = turn.finishedAt ?? now;
+        if (Array.isArray(turn.toolCalls)) {
+          for (const tc of turn.toolCalls) {
+            if (tc.status === "running") tc.status = "error";
+          }
+        }
+      }
       return {
         ...turn,
         id: `turn_${randomUUID().slice(0, 10)}`,
@@ -870,12 +1059,18 @@ export class LocalStore {
   }
 
   updateAgentConfig(agentId: AgentId, patch: Partial<AgentConfig>): AgentConfig {
+    if (!AGENT_ORDER.includes(agentId)) {
+      throw new Error(`Unknown agentId: ${String(agentId)}`);
+    }
     const current = this.data.agentConfigs[agentId];
+    const safePatch = isPlainObject(patch) ? (patch as Partial<AgentConfig>) : {};
     const next: AgentConfig = {
       ...current,
-      ...patch,
-      defaultMode: (patch.defaultMode ?? current.defaultMode) as PermissionMode,
-      envVars: patch.envVars !== undefined ? { ...patch.envVars } : { ...current.envVars },
+      ...safePatch,
+      defaultMode: (safePatch.defaultMode ?? current.defaultMode) as PermissionMode,
+      envVars: isPlainObject(safePatch.envVars)
+        ? ({ ...safePatch.envVars } as Record<string, string>)
+        : { ...current.envVars },
     };
     this.data.agentConfigs[agentId] = next;
     this.save();

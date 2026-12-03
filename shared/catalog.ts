@@ -105,6 +105,7 @@ export function buildMentionCatalog(
       if (entry.agentId === "opencode") aliases.push("opencode", "oc");
       if (entry.agentId === "qoder") aliases.push("qoder");
       if (entry.agentId === "devin") aliases.push("devin");
+      if (entry.agentId === "antigravity") aliases.push("antigravity", "agy");
     }
 
     return {

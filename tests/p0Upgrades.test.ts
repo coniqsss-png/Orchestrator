@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { AttachmentStore } from "../electron/attachments/AttachmentStore";
 import { searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
 import {
   formatThreadAsMarkdown,
@@ -338,5 +339,106 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     expect(sensitive.ok).toBe(true);
     expect(sensitive.matches).toHaveLength(1);
     expect(sensitive.matches[0].line).toBe(2);
+  });
+
+  it("enforces workspace containment, symlink safety, binary protection, and file mode preservation on writeLocalFile", () => {
+    const parent = makeTempDir("orch-write-sec-");
+    const ws = path.join(parent, "repo");
+    fs.mkdirSync(ws, { recursive: true });
+    const outsideFile = path.join(parent, "outside.txt");
+    fs.writeFileSync(outsideFile, "untouched\n", "utf8");
+
+    // 1. Reject missing cwd
+    expect(writeLocalFile({ targetPath: outsideFile, content: "pwn" }).ok).toBe(false);
+
+    // 2. Reject absolute & relative traversal outside cwd
+    expect(writeLocalFile({ targetPath: outsideFile, cwd: ws, content: "pwn" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "../outside.txt", cwd: ws, content: "pwn" }).ok).toBe(false);
+    expect(fs.readFileSync(outsideFile, "utf8")).toBe("untouched\n");
+
+    // 3. Reject symlink inside workspace pointing outside workspace
+    const escapeLink = path.join(ws, "escape.txt");
+    fs.symlinkSync(outsideFile, escapeLink);
+    expect(writeLocalFile({ targetPath: "escape.txt", cwd: ws, content: "pwn" }).ok).toBe(false);
+    expect(fs.readFileSync(outsideFile, "utf8")).toBe("untouched\n");
+
+    // 4. Preserve symlink when target stays inside workspace
+    const realInside = path.join(ws, "real.txt");
+    const insideLink = path.join(ws, "alias.txt");
+    fs.writeFileSync(realInside, "v1\n", "utf8");
+    fs.symlinkSync(realInside, insideLink);
+    const linkWrite = writeLocalFile({ targetPath: "alias.txt", cwd: ws, content: "v2\n" });
+    expect(linkWrite.ok).toBe(true);
+    expect(fs.lstatSync(insideLink).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(realInside, "utf8")).toBe("v2\n");
+
+    // 5. Refuse to overwrite binary files or write NUL bytes
+    const binFile = path.join(ws, "blob.dat");
+    fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    expect(writeLocalFile({ targetPath: "blob.dat", cwd: ws, content: "text" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "real.txt", cwd: ws, content: "bad\0nul" }).ok).toBe(false);
+
+    // 6. Preserve executable permission bits on atomic write
+    const scriptFile = path.join(ws, "run.sh");
+    fs.writeFileSync(scriptFile, "#!/bin/sh\necho 1\n", { mode: 0o755 });
+    const modeRes = writeLocalFile({
+      targetPath: "run.sh",
+      cwd: ws,
+      content: "#!/bin/sh\necho 2\n",
+    });
+    expect(modeRes.ok).toBe(true);
+    expect(fs.statSync(scriptFile).mode & 0o111).toBe(0o111);
+  });
+
+  it("handles CJK search columns, maxResults early truncation, and AttachmentStore validation", async () => {
+    const dir = makeTempDir("orch-search-cjk-");
+    fs.writeFileSync(
+      path.join(dir, "cjk.ts"),
+      "const 标题 = 'FIND_ME';\nconst b = 'FIND_ME';\nconst c = 'FIND_ME';\n",
+      "utf8",
+    );
+
+    const res = await searchWorkspaceContent({
+      cwd: dir,
+      query: "FIND_ME",
+      caseSensitive: true,
+      maxResults: 2,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.matches).toHaveLength(2);
+    expect(res.truncated).toBe(true);
+    // "const 标题 = '" has 12 UTF-16 chars, so FIND_ME starts at 1-based column 13
+    expect(res.matches[0].column).toBe(13);
+
+    // Reject file path passed as cwd
+    const fileAsCwd = await searchWorkspaceContent({
+      cwd: path.join(dir, "cjk.ts"),
+      query: "FIND_ME",
+    });
+    expect(fileAsCwd.ok).toBe(false);
+
+    // AttachmentStore validation & sanitization
+    const attRoot = path.join(dir, "attachments");
+    const attStore = new AttachmentStore(attRoot);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const validPng = path.join(dir, "ok.png");
+    const txtFile = path.join(dir, "skip.txt");
+    fs.writeFileSync(validPng, pngBytes);
+    fs.writeFileSync(txtFile, "not image");
+
+    const imported = await attStore.importFiles([validPng, txtFile, path.join(dir, "missing.png")]);
+    expect(imported).toHaveLength(1);
+    expect(imported[0].mimeType).toBe("image/png");
+    expect(fs.existsSync(imported[0].path)).toBe(true);
+
+    const saved = await attStore.saveDataUrl(
+      `data:image/jpg;base64,${pngBytes.toString("base64")}`,
+      "../../evil/shot.jpg",
+    );
+    expect(saved.mimeType).toBe("image/jpeg");
+    expect(saved.name).toBe("shot.jpg");
+
+    await expect(attStore.saveDataUrl("data:image/png;base64,!!!invalid!!!")).rejects.toThrow();
+    await expect(attStore.saveDataUrl("data:text/html;base64,PGgxPg==")).rejects.toThrow();
   });
 });

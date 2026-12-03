@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   AtSign,
@@ -81,7 +81,9 @@ function getToolIcon(name: string) {
   return Wrench;
 }
 
-function ToolCallRow({ item }: { item: ToolCallItem }) {
+const MAX_INITIAL_DIFF_LINES = 600;
+
+const ToolCallRow = memo(function ToolCallRow({ item }: { item: ToolCallItem }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = getToolIcon(item.name);
   const hasOutput = Boolean(item.output && item.output.trim().length > 0);
@@ -124,48 +126,36 @@ function ToolCallRow({ item }: { item: ToolCallItem }) {
       )}
     </div>
   );
-}
+});
 
-function useElapsedMs(startedAt: string, active: boolean): number {
+const LiveElapsedTimer = memo(function LiveElapsedTimer({
+  startedAt,
+  className,
+}: {
+  startedAt: string;
+  className?: string;
+}) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!active) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [active, startedAt]);
+  }, [startedAt]);
 
   const startMs = new Date(startedAt).getTime();
-  if (!Number.isFinite(startMs)) return 0;
-  return Math.max(0, now - startMs);
-}
+  const elapsedMs = Number.isFinite(startMs) ? Math.max(0, now - startMs) : 0;
+  const text = formatDuration(elapsedMs);
+  if (!text) return null;
+  return <span className={cn("font-mono text-zinc-400 tabular-nums", className)}>{text}</span>;
+});
 
 export interface ReplyToPreview {
   handle: string;
   excerpt?: string;
 }
 
-export function MessageTurn({
-  turn,
-  previousTurnRole,
-  effectiveCwd,
-  compactParallel = false,
-  suppressRelayBanner = false,
-  finalReportBadge = false,
-  isGroupChat = false,
-  replyToPreview,
-  disabledActions = false,
-  hasSubsequentCodeChanges = false,
-  onMentionHandle,
-  onRollbackCheckpoint,
-  onQuoteText,
-  onAdoptParallel,
-  onOpenFile,
-  onRetryTurn,
-  onEditAndResend,
-  onForkThread,
-}: {
+interface MessageTurnProps {
   turn: Turn;
   previousTurnRole?: Turn["role"];
   effectiveCwd?: string;
@@ -188,7 +178,52 @@ export function MessageTurn({
     options?: { rollbackCode?: boolean },
   ) => Promise<void>;
   onForkThread?: (turnId: string) => Promise<void>;
-}) {
+}
+
+function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps): boolean {
+  return (
+    prev.turn === next.turn &&
+    prev.previousTurnRole === next.previousTurnRole &&
+    prev.effectiveCwd === next.effectiveCwd &&
+    prev.compactParallel === next.compactParallel &&
+    prev.suppressRelayBanner === next.suppressRelayBanner &&
+    prev.finalReportBadge === next.finalReportBadge &&
+    prev.isGroupChat === next.isGroupChat &&
+    prev.disabledActions === next.disabledActions &&
+    prev.hasSubsequentCodeChanges === next.hasSubsequentCodeChanges &&
+    prev.replyToPreview?.handle === next.replyToPreview?.handle &&
+    prev.replyToPreview?.excerpt === next.replyToPreview?.excerpt &&
+    prev.onMentionHandle === next.onMentionHandle &&
+    prev.onRollbackCheckpoint === next.onRollbackCheckpoint &&
+    prev.onQuoteText === next.onQuoteText &&
+    prev.onAdoptParallel === next.onAdoptParallel &&
+    prev.onOpenFile === next.onOpenFile &&
+    prev.onRetryTurn === next.onRetryTurn &&
+    prev.onEditAndResend === next.onEditAndResend &&
+    prev.onForkThread === next.onForkThread
+  );
+}
+
+export const MessageTurn = memo(function MessageTurn({
+  turn,
+  previousTurnRole,
+  effectiveCwd,
+  compactParallel = false,
+  suppressRelayBanner = false,
+  finalReportBadge = false,
+  isGroupChat = false,
+  replyToPreview,
+  disabledActions = false,
+  hasSubsequentCodeChanges = false,
+  onMentionHandle,
+  onRollbackCheckpoint,
+  onQuoteText,
+  onAdoptParallel,
+  onOpenFile,
+  onRetryTurn,
+  onEditAndResend,
+  onForkThread,
+}: MessageTurnProps) {
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
@@ -196,6 +231,8 @@ export function MessageTurn({
   const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
   const [showCheckpointDiff, setShowCheckpointDiff] = useState(false);
   const [checkpointDiffText, setCheckpointDiffText] = useState<string | null>(null);
+  const [checkpointDiffError, setCheckpointDiffError] = useState<string | null>(null);
+  const [showFullDiff, setShowFullDiff] = useState(false);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
@@ -206,17 +243,83 @@ export function MessageTurn({
   const [confirmingRetry, setConfirmingRetry] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [forking, setForking] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewImage) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewImage]);
+
+  useEffect(() => {
+    setCheckpointDiffText(null);
+    setCheckpointDiffError(null);
+    setShowFullDiff(false);
+  }, [effectiveCwd, turn.checkpoint?.beforeTree, turn.checkpoint?.afterTree]);
+
+  const markCopied = () => {
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopied(false);
+    }, 1500);
+  };
 
   const isRunning = turn.status === "running";
-  const liveElapsedMs = useElapsedMs(turn.startedAt, isRunning);
+  const displayContent = useMemo(
+    () => (turn.role === "assistant" ? extractCleanDisplayContent(turn.content) : turn.content),
+    [turn.role, turn.content],
+  );
+  const checkpointDiffLines = useMemo(
+    () => (checkpointDiffText ? checkpointDiffText.split(/\r?\n/) : []),
+    [checkpointDiffText],
+  );
 
   if (turn.role === "user") {
     const handleCopyUser = async () => {
       const ok = await copyToClipboard(turn.content);
-      if (ok) {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+      if (ok) markCopied();
+    };
+
+    const submitUserEdit = () => {
+      if (
+        submittingEdit ||
+        disabledActions ||
+        !onEditAndResend ||
+        (!editDraft.trim() && (turn.attachments?.length ?? 0) === 0)
+      ) {
+        return;
       }
+      setSubmittingEdit(true);
+      void onEditAndResend(turn.id, editDraft, {
+        rollbackCode: editRollbackCode,
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (mountedRef.current) {
+            setSubmittingEdit(false);
+            setEditingUser(false);
+          }
+        });
     };
 
     const userTimeText = turn.startedAt
@@ -266,24 +369,13 @@ export function MessageTurn({
               value={editDraft}
               onChange={(event) => setEditDraft(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  setEditingUser(false);
+                  if (!submittingEdit) setEditingUser(false);
                 } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                   event.preventDefault();
-                  if (
-                    !submittingEdit &&
-                    onEditAndResend &&
-                    (editDraft.trim().length > 0 || (turn.attachments?.length ?? 0) > 0)
-                  ) {
-                    setSubmittingEdit(true);
-                    void onEditAndResend(turn.id, editDraft, {
-                      rollbackCode: editRollbackCode,
-                    }).finally(() => {
-                      setSubmittingEdit(false);
-                      setEditingUser(false);
-                    });
-                  }
+                  submitUserEdit();
                 }
               }}
               placeholder="修改消息内容，保存后将从此轮重新生成…"
@@ -318,18 +410,10 @@ export function MessageTurn({
                   type="button"
                   disabled={
                     submittingEdit ||
+                    disabledActions ||
                     (!editDraft.trim() && (turn.attachments?.length ?? 0) === 0)
                   }
-                  onClick={() => {
-                    if (!onEditAndResend || submittingEdit) return;
-                    setSubmittingEdit(true);
-                    void onEditAndResend(turn.id, editDraft, {
-                      rollbackCode: editRollbackCode,
-                    }).finally(() => {
-                      setSubmittingEdit(false);
-                      setEditingUser(false);
-                    });
-                  }}
+                  onClick={submitUserEdit}
                   className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white shadow-card transition hover:bg-zinc-800 disabled:opacity-45"
                 >
                   {submittingEdit ? (
@@ -419,7 +503,6 @@ export function MessageTurn({
   }
 
   const descriptor = turn.agentId ? AGENT_DESCRIPTORS[turn.agentId] : null;
-  const displayContent = extractCleanDisplayContent(turn.content);
   const cleanModel = turn.model?.includes("::")
     ? turn.model.split("::").slice(1).join("::")
     : turn.model;
@@ -458,17 +541,34 @@ export function MessageTurn({
       return;
     }
     setShowCheckpointDiff(true);
-    if (checkpointDiffText === null && effectiveCwd && turn.checkpoint && window.orchestrator) {
+    if (
+      checkpointDiffText === null &&
+      !loadingDiff &&
+      effectiveCwd &&
+      turn.checkpoint &&
+      window.orchestrator
+    ) {
       setLoadingDiff(true);
+      setCheckpointDiffError(null);
       try {
         const diff = await window.orchestrator.getCheckpointDiff(
           effectiveCwd,
           turn.checkpoint.beforeTree,
           turn.checkpoint.afterTree,
         );
-        setCheckpointDiffText(diff);
+        if (mountedRef.current) {
+          setCheckpointDiffText(diff);
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setCheckpointDiffError(
+            error instanceof Error ? error.message : "加载本轮代码差异失败。",
+          );
+        }
       } finally {
-        setLoadingDiff(false);
+        if (mountedRef.current) {
+          setLoadingDiff(false);
+        }
       }
     }
   };
@@ -478,9 +578,11 @@ export function MessageTurn({
     setRollingBack(true);
     try {
       await onRollbackCheckpoint(turn.id, turn.checkpoint.beforeTree);
-      setConfirmingRollback(false);
+      if (mountedRef.current) setConfirmingRollback(false);
+    } catch {
+      // Error surfaced by parent banner
     } finally {
-      setRollingBack(false);
+      if (mountedRef.current) setRollingBack(false);
     }
   };
 
@@ -516,9 +618,7 @@ export function MessageTurn({
         .join(" · ")
     : undefined;
 
-  const durationText = isRunning
-    ? formatDuration(liveElapsedMs)
-    : formatDuration(turn.durationMs);
+  const durationText = isRunning ? "" : formatDuration(turn.durationMs);
 
   const hasThinking = Boolean(turn.thinking && turn.thinking.trim().length > 0);
   const toolCount = turn.toolCalls?.length ?? 0;
@@ -526,10 +626,7 @@ export function MessageTurn({
   const handleCopyReply = async () => {
     if (!displayContent.trim()) return;
     const ok = await copyToClipboard(displayContent);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }
+    if (ok) markCopied();
   };
 
   const handleRunRetry = async (rollbackCode: boolean) => {
@@ -537,9 +634,11 @@ export function MessageTurn({
     setRetrying(true);
     try {
       await onRetryTurn(turn.id, { rollbackCode });
-      setConfirmingRetry(false);
+      if (mountedRef.current) setConfirmingRetry(false);
+    } catch {
+      // Error surfaced by parent banner
     } finally {
-      setRetrying(false);
+      if (mountedRef.current) setRetrying(false);
     }
   };
 
@@ -557,8 +656,10 @@ export function MessageTurn({
     setForking(true);
     try {
       await onForkThread(turn.id);
+    } catch {
+      // Error surfaced by parent banner
     } finally {
-      setForking(false);
+      if (mountedRef.current) setForking(false);
     }
   };
 
@@ -624,9 +725,7 @@ export function MessageTurn({
           <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
             <Loader2 className="h-3 w-3 animate-spin text-brand-500" />
             <span className="shimmer-text">处理中</span>
-            {durationText && (
-              <span className="font-mono text-zinc-400 tabular-nums">{durationText}</span>
-            )}
+            <LiveElapsedTimer startedAt={turn.startedAt} />
           </span>
         ) : turn.status === "aborted" ? (
           turn.guardTriggered ? (
@@ -907,22 +1006,40 @@ export function MessageTurn({
               <div className="max-h-72 overflow-auto py-2 font-mono text-[11px] leading-[1.6]">
                 {loadingDiff ? (
                   <div className="px-3 py-2 text-zinc-400">正在加载本轮改动…</div>
-                ) : checkpointDiffText ? (
-                  checkpointDiffText.split(/\r?\n/).map((line, idx) => {
-                    let cls = "border-l-2 border-l-transparent text-zinc-600";
-                    if (line.startsWith("+") && !line.startsWith("+++")) {
-                      cls = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
-                    } else if (line.startsWith("-") && !line.startsWith("---")) {
-                      cls = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
-                    } else if (line.startsWith("@@") || line.startsWith("diff --git")) {
-                      cls = "border-l-2 border-l-brand-300 bg-brand-50/60 font-medium text-brand-700";
-                    }
-                    return (
-                      <div key={idx} className={cn("px-2.5 whitespace-pre", cls)}>
-                        {line || " "}
+                ) : checkpointDiffError ? (
+                  <div className="px-3 py-2 text-rose-600">{checkpointDiffError}</div>
+                ) : checkpointDiffLines.length > 0 ? (
+                  <>
+                    {(showFullDiff
+                      ? checkpointDiffLines
+                      : checkpointDiffLines.slice(0, MAX_INITIAL_DIFF_LINES)
+                    ).map((line, idx) => {
+                      let cls = "border-l-2 border-l-transparent text-zinc-600";
+                      if (line.startsWith("+") && !line.startsWith("+++")) {
+                        cls = "border-l-2 border-l-emerald-400 bg-emerald-50 text-emerald-800";
+                      } else if (line.startsWith("-") && !line.startsWith("---")) {
+                        cls = "border-l-2 border-l-rose-300 bg-rose-50 text-rose-700";
+                      } else if (line.startsWith("@@") || line.startsWith("diff --git")) {
+                        cls = "border-l-2 border-l-brand-300 bg-brand-50/60 font-medium text-brand-700";
+                      }
+                      return (
+                        <div key={idx} className={cn("px-2.5 whitespace-pre", cls)}>
+                          {line || " "}
+                        </div>
+                      );
+                    })}
+                    {!showFullDiff && checkpointDiffLines.length > MAX_INITIAL_DIFF_LINES && (
+                      <div className="mt-1 border-t border-zinc-100 px-3 pt-2 text-center">
+                        <button
+                          type="button"
+                          onClick={() => setShowFullDiff(true)}
+                          className="rounded-md bg-zinc-100 px-2.5 py-1 font-sans text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-200/80 hover:text-zinc-900"
+                        >
+                          展开剩余 {checkpointDiffLines.length - MAX_INITIAL_DIFF_LINES} 行差异
+                        </button>
                       </div>
-                    );
-                  })
+                    )}
+                  </>
                 ) : (
                   <div className="px-3 py-2 text-zinc-400">无文本差异内容</div>
                 )}
@@ -1103,7 +1220,7 @@ export function MessageTurn({
                 <span className="inline-flex items-center gap-1 font-medium text-brand-600">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   <span>正在输入</span>
-                  {durationText && <span className="font-mono text-zinc-400">{durationText}</span>}
+                  <LiveElapsedTimer startedAt={turn.startedAt} />
                 </span>
               ) : turn.status === "aborted" ? (
                 turn.guardTriggered ? (
@@ -1297,4 +1414,4 @@ export function MessageTurn({
       )}
     </div>
   );
-}
+}, areMessageTurnPropsEqual);

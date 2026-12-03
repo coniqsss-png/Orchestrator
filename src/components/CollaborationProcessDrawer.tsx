@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, FileDiff, GitMerge, Loader2 } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
 import { cn, formatDuration } from "../lib/utils";
@@ -48,7 +48,7 @@ function groupDrawerTurns(turns: Turn[]): DrawerChunk[] {
   return chunks;
 }
 
-export function CollaborationProcessDrawer({
+export const CollaborationProcessDrawer = memo(function CollaborationProcessDrawer({
   turns,
   defaultExpanded = false,
   effectiveCwd,
@@ -106,14 +106,18 @@ export function CollaborationProcessDrawer({
   }, [turns]);
 
   const spanDurationMs = useMemo(() => {
-    const starts = turns
-      .map((t) => new Date(t.startedAt).getTime())
-      .filter((v) => Number.isFinite(v));
-    const ends = turns
-      .map((t) => (t.finishedAt ? new Date(t.finishedAt).getTime() : NaN))
-      .filter((v) => Number.isFinite(v));
-    if (starts.length === 0 || ends.length === 0) return 0;
-    return Math.max(0, Math.max(...ends) - Math.min(...starts));
+    let minStart = Number.POSITIVE_INFINITY;
+    let maxEnd = Number.NEGATIVE_INFINITY;
+    for (const t of turns) {
+      const s = new Date(t.startedAt).getTime();
+      if (Number.isFinite(s) && s < minStart) minStart = s;
+      if (t.finishedAt) {
+        const e = new Date(t.finishedAt).getTime();
+        if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
+      }
+    }
+    if (!Number.isFinite(minStart) || !Number.isFinite(maxEnd)) return 0;
+    return Math.max(0, maxEnd - minStart);
   }, [turns]);
 
   const chunks = useMemo(() => groupDrawerTurns(turns), [turns]);
@@ -242,4 +246,4 @@ export function CollaborationProcessDrawer({
       )}
     </div>
   );
-}
+});

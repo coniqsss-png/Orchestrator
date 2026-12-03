@@ -6,6 +6,7 @@ export type ModelBrandKey =
   | "claude"
   | "gemini"
   | "gemma"
+  | "antigravity"
   | "zai"
   | "devin"
   | "opencode"
@@ -43,10 +44,11 @@ const AGENT_FALLBACK_BRAND: Record<AgentId, ModelBrandKey> = {
   devin: "devin",
   opencode: "opencode",
   qoder: "qoder",
+  antigravity: "antigravity",
 };
 
 const MODEL_BRAND_RULES: Array<{ brand: ModelBrandKey; pattern: RegExp }> = [
-  { brand: "deepseek", pattern: /deepseek/i },
+  { brand: "deepseek", pattern: /deepseek|\bdsh\b/i },
   { brand: "claude", pattern: /claude|anthropic|(?:^|[^a-z])(?:opus|sonnet|haiku)(?:[-_.\s\d]|$)/i },
   {
     brand: "openai",
@@ -55,7 +57,7 @@ const MODEL_BRAND_RULES: Array<{ brand: ModelBrandKey; pattern: RegExp }> = [
   },
   { brand: "gemini", pattern: /gemini/i },
   { brand: "gemma", pattern: /gemma/i },
-  { brand: "zai", pattern: /(?:^|[^a-z])glm(?:[-_.\s\d]|$)|chatglm|zhipu|\bz\.?ai\b/i },
+  { brand: "zai", pattern: /(?:^|[^a-z])glm(?:[-_.\s\d]|$)|chatglm|zhipu|zcode|\bz\.?ai\b/i },
   { brand: "qwen", pattern: /qwen|(?:^|[^a-z])qwq(?:[^a-z]|$)/i },
   { brand: "kimi", pattern: /kimi|moonshot/i },
   { brand: "grok", pattern: /grok|(?:^|[^a-z])xai(?:[^a-z]|$)/i },
@@ -88,6 +90,7 @@ const MODEL_BRAND_RULES: Array<{ brand: ModelBrandKey; pattern: RegExp }> = [
   },
   { brand: "qoder", pattern: /qoder/i },
   { brand: "opencode", pattern: /opencode/i },
+  { brand: "antigravity", pattern: /antigravity|\bagy\b/i },
 ];
 
 const BADGE_BRAND_MAP: Record<string, ModelBrandKey> = {
@@ -96,6 +99,7 @@ const BADGE_BRAND_MAP: Record<string, ModelBrandKey> = {
   claude: "claude",
   google: "gemini",
   gemini: "gemini",
+  antigravity: "antigravity",
   deepseek: "deepseek",
   zhipu: "zai",
   "z.ai": "zai",
@@ -116,6 +120,14 @@ const BADGE_BRAND_MAP: Record<string, ModelBrandKey> = {
   cohere: "cohere",
   perplexity: "perplexity",
 };
+
+function stripProviderPrefix(model: string): string {
+  const idx = model.indexOf("::");
+  if (idx > 0 && idx < model.length - 2) {
+    return model.slice(idx + 2);
+  }
+  return model;
+}
 
 function stripAgentHandlePrefix(handle: string): string {
   const cleaned = handle.trim().replace(/^@/, "");
@@ -140,9 +152,10 @@ function matchModelText(text: string): ModelBrandKey | null {
 /**
  * Resolves the official AI model/provider brand logo key.
  * Priority:
- * 1. Explicit `model` identifier or stripped `handle` (after any `<Agent>/` prefix),
- *    so mixed-vendor harnesses (Devin, OpenCode, ZCode) show the actual model's brand logo
- *    (e.g. `@ZCode/DeepSeek-V4.1-Flash` -> DeepSeek, `@Codex/GPT-6-Luna` -> OpenAI).
+ * 1. Explicit `model` identifier (model suffix after `provider::` first, then full string)
+ *    or stripped `handle` (after any `<Agent>/` prefix), so mixed-vendor harnesses
+ *    (Devin, OpenCode, ZCode, Antigravity) show the actual model's brand logo
+ *    (e.g. `@ZCode/DeepSeek-V4.1-Flash` -> DeepSeek, `openai-compat::glm-5` -> Z.ai).
  * 2. Provider `badge` hint (e.g. "Google" -> Gemini, "Anthropic" -> Claude).
  * 3. Underlying `agentId` fallback (used by Settings / Sidebar / Onboarding agent rows).
  */
@@ -153,6 +166,11 @@ export function resolveModelBrand({
   badge,
 }: ModelBrandQuery): ModelBrandKey {
   if (model) {
+    const strippedModel = stripProviderPrefix(model);
+    if (strippedModel !== model) {
+      const matchedStrippedModel = matchModelText(strippedModel);
+      if (matchedStrippedModel) return matchedStrippedModel;
+    }
     const matched = matchModelText(model);
     if (matched) return matched;
   }
@@ -189,6 +207,7 @@ export const MODEL_BRAND_LABELS: Record<ModelBrandKey, string> = {
   claude: "Claude",
   gemini: "Gemini",
   gemma: "Gemma",
+  antigravity: "Antigravity",
   zai: "Z.ai / GLM",
   devin: "Devin",
   opencode: "OpenCode",

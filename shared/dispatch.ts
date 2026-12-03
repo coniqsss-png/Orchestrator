@@ -93,6 +93,9 @@ export function detectDesignatedReporter(
       } else if (item.agentId === "opencode") {
         tokenSet.add("opencode");
         tokenSet.add("oc");
+      } else if (item.agentId === "antigravity") {
+        tokenSet.add("antigravity");
+        tokenSet.add("agy");
       }
     }
     for (const token of tokenSet) {

@@ -1,7 +1,10 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   LocalFileEntry,
   LocalFilePreviewResult,
@@ -129,6 +132,52 @@ export function safeExists(targetPath: string): boolean {
   }
 }
 
+function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return false;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function hasBinaryNullByte(buf: Buffer, maxInspectBytes = 8192): boolean {
+  const sampleLen = Math.min(buf.length, maxInspectBytes);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  // Walk back at most 3 trailing UTF-8 continuation bytes (10xxxxxx) to check if lead byte is truncated
+  let idx = buf.length - 1;
+  let continuations = 0;
+  while (idx >= 0 && continuations < 3 && (buf[idx] & 0xc0) === 0x80) {
+    idx -= 1;
+    continuations += 1;
+  }
+  if (idx < 0) return buf;
+  const lead = buf[idx];
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0) expectedLen = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf;
+
+  const actualLen = buf.length - idx;
+  return actualLen < expectedLen ? buf.subarray(0, idx) : buf;
+}
+
 function collectSubRootsFromHints(hintPaths: string[] | undefined, cwd?: string): string[] {
   if (!hintPaths || hintPaths.length === 0) return [];
   const roots: string[] = [];
@@ -160,11 +209,19 @@ function searchSubdirectories(
   maxDepth: number,
   maxDirsVisited = 180,
 ): string | null {
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: baseDir, depth: 0 }];
+  const resolvedBase = path.resolve(baseDir);
+  // Reject relative paths containing parent traversal segments during subdirectory scan
+  const segments = relPath.split(/[\\/]+/);
+  if (segments.includes("..")) {
+    return null;
+  }
+
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: resolvedBase, depth: 0 }];
+  let queueIdx = 0;
   let visited = 0;
 
-  while (queue.length > 0 && visited < maxDirsVisited) {
-    const current = queue.shift()!;
+  while (queueIdx < queue.length && visited < maxDirsVisited) {
+    const current = queue[queueIdx++]!;
     visited += 1;
 
     let entries: fs.Dirent[];
@@ -180,7 +237,7 @@ function searchSubdirectories(
 
       const childDir = path.join(current.dir, entry.name);
       const candidate = path.resolve(childDir, relPath);
-      if (safeExists(candidate)) {
+      if (isPathInsideOrEqual(candidate, resolvedBase) && safeExists(candidate)) {
         return candidate;
       }
 
@@ -196,7 +253,7 @@ function searchSubdirectories(
 /**
  * Resolves a local file/directory reference intelligently:
  * 1. Direct absolute or `~/` path.
- * 2. Direct relative path under `cwd`.
+ * 2. Direct relative path under `cwd` (contained within `cwd`).
  * 3. Relative path under monorepo sub-roots inferred from sibling `hintPaths` in the same message
  *    (so `src/main.js` next to `/repo/web-vue/src/permission.js` resolves to `/repo/web-vue/src/main.js`).
  * 4. Shallow subdirectory scan inside `cwd` (depth <= 2 for multi-segment, <= 3 for bare filenames).
@@ -206,6 +263,7 @@ export function resolveLocalTargetPath(
   cwd?: string,
   hintPaths?: string[],
 ): string | null {
+  if (typeof rawPath !== "string") return null;
   const cleaned = rawPath.trim().replace(/^file:\/\//i, "");
   if (!cleaned) return null;
 
@@ -218,17 +276,18 @@ export function resolveLocalTargetPath(
 
   const normalizedRel = expanded.replace(/^\.\//, "");
 
-  // 1. Direct relative to active workspace cwd
+  // 1. Direct relative to active workspace cwd (block escaping outside cwd via `..`)
   if (cwd) {
-    const direct = path.resolve(cwd, normalizedRel);
-    if (safeExists(direct)) return direct;
+    const resolvedCwd = path.resolve(cwd);
+    const direct = path.resolve(resolvedCwd, normalizedRel);
+    if (isPathInsideOrEqual(direct, resolvedCwd) && safeExists(direct)) return direct;
   }
 
   // 2. Sibling monorepo sub-roots from explicit paths mentioned in the same turn
   const hintRoots = collectSubRootsFromHints(hintPaths, cwd);
   for (const root of hintRoots) {
     const candidate = path.resolve(root, normalizedRel);
-    if (safeExists(candidate)) return candidate;
+    if (isPathInsideOrEqual(candidate, root) && safeExists(candidate)) return candidate;
   }
 
   // 3. Shallow subdirectory scan inside workspace cwd (handles monorepos with frontend/backend folders)
@@ -245,14 +304,16 @@ function toDisplayPath(resolvedPath: string, cwd?: string): string {
   if (cwd) {
     const normCwd = path.resolve(cwd);
     const normResolved = path.resolve(resolvedPath);
-    if (normResolved === normCwd) return path.basename(normCwd);
-    if (normResolved.startsWith(`${normCwd}${path.sep}`)) {
-      return normResolved.slice(normCwd.length + 1).replace(/\\/g, "/");
+    if (normResolved === normCwd) return path.basename(normCwd) || normCwd;
+    const prefix = normCwd.endsWith(path.sep) ? normCwd : `${normCwd}${path.sep}`;
+    if (normResolved.startsWith(prefix)) {
+      return normResolved.slice(prefix.length).replace(/\\/g, "/");
     }
   }
   const home = os.homedir();
-  if (resolvedPath.startsWith(`${home}${path.sep}`)) {
-    return `~/${resolvedPath.slice(home.length + 1)}`;
+  const homePrefix = home.endsWith(path.sep) ? home : `${home}${path.sep}`;
+  if (resolvedPath.startsWith(homePrefix)) {
+    return `~/${resolvedPath.slice(homePrefix.length)}`;
   }
   return resolvedPath;
 }
@@ -289,18 +350,29 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
       for (const dirent of dirents) {
         if (dirent.name === ".DS_Store") continue;
         const fullPath = path.join(resolved, dirent.name);
+        let isDirectory = dirent.isDirectory();
         let sizeBytes: number | undefined;
         if (dirent.isFile()) {
           try {
             sizeBytes = fs.statSync(fullPath).size;
           } catch {
-            // ignore stat error on broken symlink
+            // ignore stat error on race
+          }
+        } else if (dirent.isSymbolicLink()) {
+          try {
+            const targetStat = fs.statSync(fullPath);
+            isDirectory = targetStat.isDirectory();
+            if (targetStat.isFile()) {
+              sizeBytes = targetStat.size;
+            }
+          } catch {
+            // ignore broken symlink
           }
         }
         entries.push({
           name: dirent.name,
           path: fullPath,
-          isDirectory: dirent.isDirectory(),
+          isDirectory,
           sizeBytes,
         });
       }
@@ -328,6 +400,15 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
     }
   }
 
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      error: "不支持预览特殊文件类型（管道、套接字或设备文件）。",
+      resolvedPath: resolved,
+      displayPath,
+    };
+  }
+
   // Regular file preview
   try {
     const sizeBytes = stat.size;
@@ -339,16 +420,18 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
     if (mimeType && ext !== "svg") {
       if (sizeBytes <= MAX_IMAGE_BYTES) {
         const imgBuf = fs.readFileSync(resolved);
-        return {
-          ok: true,
-          kind: "file",
-          resolvedPath: resolved,
-          displayPath,
-          sizeBytes,
-          mimeType,
-          imageDataUrl: `data:${mimeType};base64,${imgBuf.toString("base64")}`,
-          binary: true,
-        };
+        if (imgBuf.length <= MAX_IMAGE_BYTES) {
+          return {
+            ok: true,
+            kind: "file",
+            resolvedPath: resolved,
+            displayPath,
+            sizeBytes: imgBuf.length,
+            mimeType,
+            imageDataUrl: `data:${mimeType};base64,${imgBuf.toString("base64")}`,
+            binary: true,
+          };
+        }
       }
       return {
         ok: true,
@@ -363,24 +446,20 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
 
     const readLen = Math.min(sizeBytes, MAX_READ_BYTES);
     const buffer = Buffer.alloc(readLen);
+    let totalRead = 0;
     const fd = fs.openSync(resolved, "r");
     try {
-      if (readLen > 0) {
-        fs.readSync(fd, buffer, 0, readLen, 0);
+      while (totalRead < readLen) {
+        const bytesRead = fs.readSync(fd, buffer, totalRead, readLen - totalRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
       }
     } finally {
       fs.closeSync(fd);
     }
 
-    // Detect binary files by inspecting first 8KB for NUL bytes
-    const sampleLen = Math.min(readLen, 8192);
-    let binary = false;
-    for (let i = 0; i < sampleLen; i += 1) {
-      if (buffer[i] === 0) {
-        binary = true;
-        break;
-      }
-    }
+    const rawSlice = buffer.subarray(0, totalRead);
+    const binary = hasBinaryNullByte(rawSlice, 8192);
 
     if (binary) {
       return {
@@ -395,9 +474,10 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
       };
     }
 
-    const rawText = buffer.toString("utf8");
-    const allLines = rawText.split(/\r?\n/);
     const truncatedByBytes = sizeBytes > MAX_READ_BYTES;
+    const textSlice = truncatedByBytes ? trimIncompleteUtf8Tail(rawSlice) : rawSlice;
+    const rawText = textSlice.toString("utf8");
+    const allLines = rawText.split(/\r?\n/);
     const truncatedByLines = allLines.length > MAX_PREVIEW_LINES;
     const content = truncatedByLines
       ? allLines.slice(0, MAX_PREVIEW_LINES).join("\n")
@@ -405,7 +485,7 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
 
     const svgDataUrl =
       ext === "svg" && sizeBytes <= MAX_READ_BYTES
-        ? `data:image/svg+xml;base64,${buffer.toString("base64")}`
+        ? `data:image/svg+xml;base64,${rawSlice.toString("base64")}`
         : undefined;
 
     return {
@@ -440,6 +520,37 @@ const DEFAULT_MAX_SEARCH_RESULTS = 160;
 const RG_CANDIDATES = ["rg", "/opt/homebrew/bin/rg", "/usr/local/bin/rg"];
 
 export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResult {
+  if (typeof input.content !== "string") {
+    return {
+      ok: false,
+      error: "文件内容必须是文本字符串。",
+    };
+  }
+  if (!input.cwd || typeof input.cwd !== "string" || !input.cwd.trim()) {
+    return {
+      ok: false,
+      error: "保存文件需要指定有效的工作区目录。",
+    };
+  }
+
+  let realCwd: string;
+  try {
+    const resolvedCwd = path.resolve(input.cwd);
+    const cwdStat = fs.statSync(resolvedCwd);
+    if (!cwdStat.isDirectory()) {
+      return {
+        ok: false,
+        error: "指定的工作区路径不是有效目录。",
+      };
+    }
+    realCwd = fs.realpathSync(resolvedCwd);
+  } catch {
+    return {
+      ok: false,
+      error: `工作区目录不存在：${input.cwd}`,
+    };
+  }
+
   const resolved = resolveLocalTargetPath(input.targetPath, input.cwd);
   if (!resolved) {
     return {
@@ -458,6 +569,56 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
       };
     }
 
+    const realTarget = fs.realpathSync(resolved);
+    if (!isPathStrictlyInside(realTarget, realCwd)) {
+      return {
+        ok: false,
+        resolvedPath: resolved,
+        error: "安全限制：仅允许在当前工作区目录内保存文件，工作区外文件请使用外部编辑器修改。",
+      };
+    }
+
+    // Refuse to overwrite binary or raster image files via the text editor
+    const ext = path.extname(realTarget).replace(/^\./, "").toLowerCase();
+    if (IMAGE_MIME_BY_EXT[ext] && ext !== "svg") {
+      return {
+        ok: false,
+        resolvedPath: resolved,
+        error: "目标文件为二进制图片，禁止通过文本编辑器覆写。",
+      };
+    }
+
+    if (input.content.includes("\0")) {
+      return {
+        ok: false,
+        resolvedPath: resolved,
+        error: "待保存内容包含二进制空字节 (NUL)，已阻止写入。",
+      };
+    }
+
+    const inspectLen = Math.min(stat.size, 8192);
+    if (inspectLen > 0) {
+      const sample = Buffer.alloc(inspectLen);
+      let readTotal = 0;
+      const checkFd = fs.openSync(realTarget, "r");
+      try {
+        while (readTotal < inspectLen) {
+          const n = fs.readSync(checkFd, sample, readTotal, inspectLen - readTotal, readTotal);
+          if (n <= 0) break;
+          readTotal += n;
+        }
+      } finally {
+        fs.closeSync(checkFd);
+      }
+      if (hasBinaryNullByte(sample.subarray(0, readTotal), 8192)) {
+        return {
+          ok: false,
+          resolvedPath: resolved,
+          error: "检测到目标文件为二进制文件，禁止通过文本编辑器覆写。",
+        };
+      }
+    }
+
     const buf = Buffer.from(input.content, "utf8");
     if (buf.byteLength > MAX_WRITE_BYTES) {
       return {
@@ -467,9 +628,39 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
       };
     }
 
-    const tmpPath = `${resolved}.${process.pid}.orch.tmp`;
-    fs.writeFileSync(tmpPath, buf);
-    fs.renameSync(tmpPath, resolved);
+    // Write atomically to `realTarget` (preserving symlinks inside workspace and file mode bits)
+    const tmpPath = `${realTarget}.${process.pid}.${randomUUID().slice(0, 8)}.orch.tmp`;
+    const fileMode = stat.mode & 0o777;
+    let writeFd: number | null = null;
+    try {
+      writeFd = fs.openSync(tmpPath, "w", fileMode || 0o644);
+      let written = 0;
+      while (written < buf.length) {
+        written += fs.writeSync(writeFd, buf, written, buf.length - written);
+      }
+      try {
+        fs.fsyncSync(writeFd);
+      } catch {
+        // ignore fsync unsupported
+      }
+      fs.closeSync(writeFd);
+      writeFd = null;
+      fs.renameSync(tmpPath, realTarget);
+    } catch (writeErr) {
+      if (writeFd !== null) {
+        try {
+          fs.closeSync(writeFd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      throw writeErr;
+    }
 
     return {
       ok: true,
@@ -486,14 +677,11 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
   }
 }
 
-function findRgBinary(): string | null {
-  for (const candidate of RG_CANDIDATES) {
-    if (candidate === "rg") {
-      return candidate;
-    }
-    if (safeExists(candidate)) return candidate;
-  }
-  return null;
+function byteOffsetToUtf16Column(lineText: string, byteOffset: number): number {
+  if (byteOffset <= 0) return 1;
+  const lineBuf = Buffer.from(lineText, "utf8");
+  if (byteOffset >= lineBuf.length) return lineText.length + 1;
+  return lineBuf.subarray(0, byteOffset).toString("utf8").length + 1;
 }
 
 async function searchWithRipgrep(
@@ -502,6 +690,7 @@ async function searchWithRipgrep(
   caseSensitive: boolean,
   maxResults: number,
 ): Promise<WorkspaceSearchResult | null> {
+  const resolvedCwd = path.resolve(cwd);
   const candidates = RG_CANDIDATES.filter((bin) => bin === "rg" || safeExists(bin));
   const args = [
     "--json",
@@ -522,81 +711,142 @@ async function searchWithRipgrep(
   }
   args.push("--", query, ".");
 
+  const MAX_RG_STDOUT_BYTES = 12 * 1024 * 1024;
+  const RG_TIMEOUT_MS = 8_000;
+
   for (const bin of candidates) {
-    const result = await new Promise<{ available: boolean; stdout: string; error?: string }>(
-      (resolve) => {
-        execFile(
-          bin,
-          args,
-          { cwd, maxBuffer: 6 * 1024 * 1024, timeout: 8_000 },
-          (error, stdout) => {
-            if (error) {
-              const code = (error as NodeJS.ErrnoException).code;
-              if (code === "ENOENT") {
-                resolve({ available: false, stdout: "" });
-                return;
-              }
-              // Exit code 1 means "no matches found" in ripgrep
-              if ((error as { code?: number }).code === 1) {
-                resolve({ available: true, stdout: stdout ?? "" });
-                return;
-              }
-              // Exit code 2 may still have partial stdout on unreadable dirs
-              if (stdout && stdout.trim().length > 0) {
-                resolve({ available: true, stdout });
-                return;
-              }
-              resolve({ available: false, stdout: "", error: error.message });
-              return;
-            }
-            resolve({ available: true, stdout: stdout ?? "" });
-          },
-        );
-      },
-    );
+    const result = await new Promise<{
+      available: boolean;
+      matches: WorkspaceSearchMatch[];
+      truncated: boolean;
+    }>((resolve) => {
+      const matches: WorkspaceSearchMatch[] = [];
+      let truncated = false;
+      let earlyStopped = false;
+      let timedOut = false;
+      let spawnFailedEnoent = false;
+      let receivedBytes = 0;
+      let settled = false;
+
+      const finish = (available: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ available, matches, truncated });
+      };
+
+      const child = spawn(bin, args, {
+        cwd: resolvedCwd,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+
+      const stopChild = () => {
+        earlyStopped = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        truncated = true;
+        stopChild();
+      }, RG_TIMEOUT_MS);
+      timer.unref();
+
+      const decoder = new StringDecoder("utf8");
+      let pendingLine = "";
+
+      const processLine = (rawLine: string) => {
+        if (!rawLine.trim()) return;
+        try {
+          const parsed = JSON.parse(rawLine) as {
+            type?: string;
+            data?: {
+              path?: { text?: string };
+              lines?: { text?: string };
+              line_number?: number;
+              submatches?: Array<{ start?: number }>;
+            };
+          };
+          if (parsed.type !== "match" || !parsed.data?.path?.text) return;
+          if (matches.length >= maxResults) {
+            truncated = true;
+            stopChild();
+            return;
+          }
+          const rel = parsed.data.path.text.replace(/^\.\//, "");
+          const fullPath = path.resolve(resolvedCwd, rel);
+          if (!isPathInsideOrEqual(fullPath, resolvedCwd)) return;
+          const rawLineText = (parsed.data.lines?.text ?? "").replace(/\r?\n$/, "");
+          const byteStart = parsed.data.submatches?.[0]?.start ?? 0;
+          const col = byteOffsetToUtf16Column(rawLineText, byteStart);
+          matches.push({
+            filePath: fullPath,
+            relativePath: rel.replace(/\\/g, "/"),
+            line: parsed.data.line_number ?? 1,
+            column: col,
+            preview: rawLineText.slice(0, 240),
+          });
+        } catch {
+          // Ignore malformed JSON line
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (earlyStopped) return;
+        receivedBytes += chunk.length;
+        const text = decoder.write(chunk);
+        pendingLine += text;
+        let nlIdx = pendingLine.indexOf("\n");
+        while (nlIdx !== -1) {
+          const line = pendingLine.slice(0, nlIdx);
+          pendingLine = pendingLine.slice(nlIdx + 1);
+          processLine(line);
+          if (earlyStopped) return;
+          nlIdx = pendingLine.indexOf("\n");
+        }
+        if (receivedBytes >= MAX_RG_STDOUT_BYTES) {
+          truncated = true;
+          stopChild();
+        }
+      });
+
+      child.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") {
+          spawnFailedEnoent = true;
+        }
+        finish(false);
+      });
+
+      child.on("close", (code) => {
+        if (spawnFailedEnoent) {
+          finish(false);
+          return;
+        }
+        if (!earlyStopped) {
+          pendingLine += decoder.end();
+          if (pendingLine.trim()) {
+            processLine(pendingLine);
+          }
+        }
+        // Exit code 0 = matches found; 1 = no matches; 2 = partial matches (e.g. permission denied on some dir)
+        if (earlyStopped || timedOut || code === 0 || code === 1 || matches.length > 0) {
+          finish(true);
+        } else {
+          finish(false);
+        }
+      });
+    });
 
     if (!result.available) continue;
 
-    const matches: WorkspaceSearchMatch[] = [];
-    let truncated = false;
-    for (const rawLine of result.stdout.split(/\r?\n/)) {
-      if (!rawLine.trim()) continue;
-      try {
-        const parsed = JSON.parse(rawLine) as {
-          type?: string;
-          data?: {
-            path?: { text?: string };
-            lines?: { text?: string };
-            line_number?: number;
-            submatches?: Array<{ start?: number }>;
-          };
-        };
-        if (parsed.type !== "match" || !parsed.data?.path?.text) continue;
-        if (matches.length >= maxResults) {
-          truncated = true;
-          break;
-        }
-        const rel = parsed.data.path.text.replace(/^\.\//, "");
-        const fullPath = path.resolve(cwd, rel);
-        const line = parsed.data.line_number ?? 1;
-        const col = (parsed.data.submatches?.[0]?.start ?? 0) + 1;
-        const preview = (parsed.data.lines?.text ?? "").replace(/\r?\n$/, "").slice(0, 240);
-        matches.push({
-          filePath: fullPath,
-          relativePath: rel.replace(/\\/g, "/"),
-          line,
-          column: col,
-          preview,
-        });
-      } catch {
-        // Ignore malformed JSON line
-      }
-    }
-
     return {
       ok: true,
-      matches,
-      truncated,
+      matches: result.matches,
+      truncated: result.truncated,
       engine: "rg",
     };
   }
@@ -604,25 +854,26 @@ async function searchWithRipgrep(
   return null;
 }
 
-function searchWithNodeFallback(
+async function searchWithNodeFallback(
   cwd: string,
   query: string,
   caseSensitive: boolean,
   maxResults: number,
-): WorkspaceSearchResult {
+): Promise<WorkspaceSearchResult> {
   const root = path.resolve(cwd);
   const needle = caseSensitive ? query : query.toLowerCase();
   const matches: WorkspaceSearchMatch[] = [];
   let truncated = false;
   const queue: string[] = [root];
+  let queueIdx = 0;
   let visitedFiles = 0;
   const MAX_VISITED_FILES = 4000;
 
-  while (queue.length > 0 && !truncated && visitedFiles < MAX_VISITED_FILES) {
-    const dir = queue.shift()!;
+  while (queueIdx < queue.length && !truncated && visitedFiles < MAX_VISITED_FILES) {
+    const dir = queue[queueIdx++]!;
     let dirents: fs.Dirent[];
     try {
-      dirents = fs.readdirSync(dir, { withFileTypes: true });
+      dirents = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -641,7 +892,7 @@ function searchWithNodeFallback(
 
       let stat: fs.Stats;
       try {
-        stat = fs.statSync(fullPath);
+        stat = await fsp.stat(fullPath);
       } catch {
         continue;
       }
@@ -649,21 +900,12 @@ function searchWithNodeFallback(
 
       let buf: Buffer;
       try {
-        buf = fs.readFileSync(fullPath);
+        buf = await fsp.readFile(fullPath);
       } catch {
         continue;
       }
 
-      // Skip binary files containing NUL bytes in first 4KB
-      const checkLen = Math.min(buf.length, 4096);
-      let isBinary = false;
-      for (let i = 0; i < checkLen; i += 1) {
-        if (buf[i] === 0) {
-          isBinary = true;
-          break;
-        }
-      }
-      if (isBinary) continue;
+      if (hasBinaryNullByte(buf, 4096)) continue;
 
       const text = buf.toString("utf8");
       const lines = text.split(/\r?\n/);
@@ -675,6 +917,10 @@ function searchWithNodeFallback(
         const haystack = caseSensitive ? lineText : lineText.toLowerCase();
         const colIdx = haystack.indexOf(needle);
         if (colIdx >= 0) {
+          if (fileMatches >= 20) {
+            truncated = true;
+            break;
+          }
           matches.push({
             filePath: fullPath,
             relativePath: relPath,
@@ -687,7 +933,6 @@ function searchWithNodeFallback(
             truncated = true;
             break;
           }
-          if (fileMatches >= 20) break;
         }
       }
     }
@@ -704,21 +949,31 @@ function searchWithNodeFallback(
 export async function searchWorkspaceContent(
   input: WorkspaceSearchRequest,
 ): Promise<WorkspaceSearchResult> {
+  if (typeof input.query !== "string" || typeof input.cwd !== "string") {
+    return { ok: false, matches: [], error: "无效的搜索参数。" };
+  }
   const query = input.query.trim();
   if (!query) {
     return { ok: true, matches: [] };
   }
   const cwd = path.resolve(input.cwd);
-  if (!safeExists(cwd)) {
+  try {
+    if (!fs.statSync(cwd).isDirectory()) {
+      return { ok: false, matches: [], error: `工作区路径不是有效目录：${input.cwd}` };
+    }
+  } catch {
     return { ok: false, matches: [], error: `工作区目录不存在：${input.cwd}` };
   }
-  const maxResults = Math.min(Math.max(input.maxResults ?? DEFAULT_MAX_SEARCH_RESULTS, 1), 500);
+
+  const rawMax =
+    typeof input.maxResults === "number" && Number.isFinite(input.maxResults)
+      ? Math.floor(input.maxResults)
+      : DEFAULT_MAX_SEARCH_RESULTS;
+  const maxResults = Math.min(Math.max(rawMax, 1), 500);
   const caseSensitive = Boolean(input.caseSensitive);
 
-  if (findRgBinary()) {
-    const rgResult = await searchWithRipgrep(cwd, query, caseSensitive, maxResults);
-    if (rgResult) return rgResult;
-  }
+  const rgResult = await searchWithRipgrep(cwd, query, caseSensitive, maxResults);
+  if (rgResult) return rgResult;
 
   return searchWithNodeFallback(cwd, query, caseSensitive, maxResults);
 }

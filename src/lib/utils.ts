@@ -19,17 +19,19 @@ export function formatRelativeTime(isoString: string): string {
 }
 
 export function formatDuration(durationMs?: number): string {
-  if (!durationMs || durationMs < 0) return "";
-  if (durationMs < 1000) return `${durationMs}ms`;
+  if (!durationMs || !Number.isFinite(durationMs) || durationMs < 0) return "";
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
   const seconds = durationMs / 1000;
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rem = Math.round(seconds % 60);
+  if (seconds < 59.95) return `${seconds.toFixed(1)}s`;
+  const totalSeconds = Math.round(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rem = totalSeconds % 60;
   return `${minutes}m ${rem}s`;
 }
 
 export function formatCompactTokens(value: number): string {
-  if (value >= 1_000_000) {
+  if (!Number.isFinite(value)) return "0";
+  if (value >= 999_500) {
     const millions = value / 1_000_000;
     return Number.isInteger(millions) || Math.abs(millions - 1) < 0.06
       ? `${Math.round(millions)}M`
@@ -41,7 +43,7 @@ export function formatCompactTokens(value: number): string {
       ? `${Math.round(thousands)}K`
       : `${thousands.toFixed(1)}K`;
   }
-  return String(value);
+  return String(Math.round(value));
 }
 
 export function getAgentMonogram(agentId?: AgentId): string {
@@ -52,6 +54,7 @@ export function getAgentMonogram(agentId?: AgentId): string {
   if (agentId === "opencode") return "OC";
   if (agentId === "qoder") return "QD";
   if (agentId === "devin") return "DV";
+  if (agentId === "antigravity") return "AG";
   return "AI";
 }
 
@@ -104,6 +107,11 @@ const AGENT_TONES: Record<AgentId | "default", AgentTone> = {
     soft: "bg-[#eef8ff] text-[#0369a1] ring-1 ring-inset ring-[#d2edff]",
     dot: "bg-[#0ea5e9]",
   },
+  antigravity: {
+    avatar: "bg-gradient-to-br from-[#4285f4] to-[#1a73e8] text-white",
+    soft: "bg-[#eef5ff] text-[#1a56db] ring-1 ring-inset ring-[#d6e6ff]",
+    dot: "bg-[#2563eb]",
+  },
   default: {
     avatar: "brand-gradient text-white",
     soft: "bg-brand-50 text-brand-700 ring-1 ring-inset ring-brand-100",
@@ -117,7 +125,13 @@ export function getAgentTone(agentId?: AgentId): AgentTone {
 
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
-    await navigator.clipboard.writeText(text);
+    const clipboard = (
+      globalThis.navigator as
+        | { clipboard?: { writeText?: (value: string) => Promise<void> } }
+        | undefined
+    )?.clipboard;
+    if (!clipboard?.writeText) return false;
+    await clipboard.writeText(text);
     return true;
   } catch {
     return false;

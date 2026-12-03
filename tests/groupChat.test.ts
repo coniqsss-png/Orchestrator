@@ -7,12 +7,15 @@ import { buildConversationRenderBlocks } from "../shared/dispatch";
 import {
   buildGroupChatPrompt,
   extractGroupNextSpeakers,
+  findMentionedModelsInOrder,
   hasBroadcastAllMention,
   isCasualGroupMessage,
   isGroupPauseCue,
   isMutualDiscussionPrompt,
   pickNextGroupSpeaker,
 } from "../electron/agents/groupProtocol";
+import { AgentOrchestrator } from "../electron/agents/registry";
+import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { LocalStore } from "../electron/store/LocalStore";
 import type { AgentDetection, AgentId, Turn } from "../shared/types";
 
@@ -110,6 +113,16 @@ const MOCK_DETECTIONS: Record<AgentId, AgentDetection> = {
   },
   devin: {
     id: "devin",
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
+  },
+  antigravity: {
+    id: "antigravity",
     status: "missing",
     binaryPath: null,
     runnerCommand: null,
@@ -603,5 +616,149 @@ describe("AI group chat protocol & turn routing", () => {
     expect(switched?.workspaceId).toBe(ws2.id);
     expect(switched?.memberSessionIds).toBeUndefined();
     expect(switched?.memberCursors).toBeUndefined();
+  });
+
+  it("matches group-aware family mentions, preserves inline addressing order, and honors pause cues", () => {
+    const devinHostedDeepSeek = {
+      ...ds,
+      agentId: "devin" as const,
+      participantKey: "devin::deepseek-v4.1-flash",
+      handle: "Devin/DeepSeek-V4.1-Flash",
+      model: "deepseek-v4.1-flash",
+      modelName: "DeepSeek-V4.1-Flash",
+      aliases: [],
+    };
+    const mixedRoster = [gpt, claude, devinHostedDeepSeek];
+
+    // Group-aware user @mention resolves `@DeepSeek` to the group member hosted on Devin
+    const resolvedUserMentions = findMentionedModelsInOrder(
+      "@DeepSeek,@Claude-Opus 讨论一下缓存策略",
+      mixedRoster,
+      { groupAware: true },
+    );
+    expect(resolvedUserMentions.map((m) => m.participantKey)).toEqual([
+      devinHostedDeepSeek.participantKey,
+      claude.participantKey,
+    ]);
+
+    // Left-to-right order is preserved when a single line addresses two peers of different token lengths
+    const orderedInline = extractGroupNextSpeakers(
+      "@DeepSeek 和 @Claude-Opus 你们怎么看？",
+      mixedRoster,
+      gpt.participantKey,
+    );
+    expect(orderedInline.map((m) => m.participantKey)).toEqual([
+      devinHostedDeepSeek.participantKey,
+      claude.participantKey,
+    ]);
+
+    // Explicit pause cue `@用户` halts next speaker extraction
+    expect(
+      extractGroupNextSpeakers(
+        "关于 @Claude-Opus 的建议我已经整理好，请拍板。\n@用户",
+        mixedRoster,
+        gpt.participantKey,
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps live group steer messages unread when an in-flight speaker finishes and skips errored members in cross-talk", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-group-orch-"));
+    tempDirs.push(tmpDir);
+    const store = new LocalStore(path.join(tmpDir, "state.json"));
+    const ws = store.addWorkspace(tmpDir);
+    const groupThread = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "实时插话与容错群",
+      groupMode: "round-robin",
+      groupMaxRounds: 2,
+      members: [
+        {
+          id: ds.participantKey,
+          handle: ds.handle,
+          role: "架构师",
+          agentId: ds.agentId,
+          model: ds.model,
+        },
+        {
+          id: gpt.participantKey,
+          handle: gpt.handle,
+          role: "后端",
+          agentId: gpt.agentId,
+          model: gpt.model,
+        },
+      ],
+    });
+
+    const orchestrator = new AgentOrchestrator(store);
+    const promptsByAgent: Record<string, string[]> = { "deepseek-harness": [], codex: [] };
+    let resolveFirstTurn!: () => void;
+    const firstTurnStarted = new Promise<void>((r) => {
+      resolveFirstTurn = r;
+    });
+    let allowFirstTurnFinish!: () => void;
+    const gateFirstTurn = new Promise<void>((r) => {
+      allowFirstTurnFinish = r;
+    });
+    let dshCalls = 0;
+
+    const makeMockAdapter = (id: AgentId): AgentAdapter => ({
+      id,
+      detect: async () => MOCK_DETECTIONS[id],
+      buildSpawnSpec: async () => ({ command: "mock", args: [], env: {}, preview: `mock ${id}` }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        promptsByAgent[id]?.push(input.prompt);
+        input.emit({ type: "session", sessionId: `sess_${id}` });
+        if (id === "deepseek-harness") {
+          dshCalls += 1;
+          if (dshCalls === 1) {
+            resolveFirstTurn();
+            await gateFirstTurn;
+            input.emit({ type: "text_delta", text: "第一轮先看状态层。" });
+          } else {
+            input.emit({ type: "text_delta", text: "收到安全焦点，已收敛。\n@用户" });
+          }
+        } else {
+          input.emit({ type: "text_delta", text: "后端收到。\n@用户" });
+        }
+        return { exitCode: 0, aborted: false, commandPreview: `mock ${id}` };
+      },
+    });
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(MOCK_DETECTIONS);
+    internals.adapters["deepseek-harness"] = makeMockAdapter("deepseek-harness");
+    internals.adapters.codex = makeMockAdapter("codex");
+
+    const finishedPromise = new Promise<void>((resolve) => {
+      const unsub = orchestrator.subscribe((ev) => {
+        if (ev.type === "turn-finished" && ev.threadId === groupThread.id) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    await orchestrator.sendMessage({
+      threadId: groupThread.id,
+      prompt: `@${ds.handle} 先分析状态层`,
+    });
+    await firstTurnStarted;
+
+    // Live user steer arrives while DeepSeek is mid-turn (non-interrupting)
+    await orchestrator.sendMessage({
+      threadId: groupThread.id,
+      prompt: `@${ds.handle} 重点补充安全边界`,
+      interrupt: false,
+    });
+    allowFirstTurnFinish();
+    await finishedPromise;
+
+    // DeepSeek's cursor must NOT have jumped past the steer user turn appended while it ran!
+    expect(promptsByAgent["deepseek-harness"]).toHaveLength(2);
+    expect(promptsByAgent["deepseek-harness"][1]).toContain("重点补充安全边界");
   });
 });

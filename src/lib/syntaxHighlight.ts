@@ -174,6 +174,48 @@ const SLASH_COMMENT_LANGS = new Set([
   "php",
 ]);
 
+const LANGUAGE_ALIASES: Record<string, string> = {
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  py: "python",
+  pyi: "python",
+  sh: "bash",
+  zsh: "bash",
+  shell: "bash",
+  yml: "yaml",
+  rs: "rust",
+  rb: "ruby",
+  kt: "kotlin",
+  kts: "kotlin",
+  cs: "csharp",
+  "c++": "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  h: "cpp",
+  hpp: "cpp",
+  scss: "css",
+  less: "css",
+  jsonc: "json",
+  json5: "json",
+};
+
+const MAX_HIGHLIGHT_LINE_LENGTH = 4_000;
+const TAG_STICKY_RE = /<\/?([A-Za-z][A-Za-z0-9._:-]*)/y;
+const NUMBER_STICKY_RE = /(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
+
+function nextNonSpaceChar(line: string, start: number): string {
+  let k = start;
+  const len = line.length;
+  while (k < len && (line[k] === " " || line[k] === "\t")) {
+    k += 1;
+  }
+  return k < len ? line[k] : "";
+}
+
 function pushToken(tokens: HighlightToken[], kind: HighlightTokenKind, text: string): void {
   if (!text) return;
   const prev = tokens[tokens.length - 1];
@@ -185,12 +227,16 @@ function pushToken(tokens: HighlightToken[], kind: HighlightTokenKind, text: str
 }
 
 /**
- * Lightweight, zero-dependency line tokenizer for the built-in File Viewer.
- * Designed for warm editorial light themes and ultra-fast rendering on 3000-line files.
+ * Lightweight, zero-dependency line tokenizer for the built-in File Viewer & code fences.
+ * Designed for warm editorial light themes and ultra-fast O(N) rendering on large files.
  */
 export function tokenizeCodeLine(line: string, language?: string): HighlightToken[] {
   if (!line) return [];
-  const lang = (language ?? "").toLowerCase();
+  if (line.length > MAX_HIGHLIGHT_LINE_LENGTH) {
+    return [{ kind: "plain", text: line }];
+  }
+  const rawLang = (language ?? "").trim().toLowerCase();
+  const lang = LANGUAGE_ALIASES[rawLang] ?? rawLang;
 
   // Diff files
   if (lang === "diff") {
@@ -298,7 +344,7 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
       }
       const slice = line.slice(i, j);
       // In JSON, quoted keys before `:` get property highlight
-      if (lang === "json" && ch === '"' && /^\s*:/.test(line.slice(j))) {
+      if (lang === "json" && ch === '"' && nextNonSpaceChar(line, j) === ":") {
         pushToken(tokens, "property", slice);
       } else {
         pushToken(tokens, "string", slice);
@@ -309,7 +355,8 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
 
     // HTML/JSX/Vue tags: `<div`, `</template`, `<MyComp`
     if (allowHtmlTags && ch === "<" && (next === "/" || /[A-Za-z]/.test(next ?? ""))) {
-      const tagMatch = /^<\/?([A-Za-z][A-Za-z0-9._:-]*)/.exec(line.slice(i));
+      TAG_STICKY_RE.lastIndex = i;
+      const tagMatch = TAG_STICKY_RE.exec(line);
       if (tagMatch) {
         const prefixLen = line[i + 1] === "/" ? 2 : 1;
         pushToken(tokens, "punctuation", line.slice(i, i + prefixLen));
@@ -321,9 +368,8 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
 
     // Numbers
     if (/\d/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
-      const numMatch = /^(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/.exec(
-        line.slice(i),
-      );
+      NUMBER_STICKY_RE.lastIndex = i;
+      const numMatch = NUMBER_STICKY_RE.exec(line);
       if (numMatch) {
         pushToken(tokens, "number", numMatch[0]);
         i += numMatch[0].length;
@@ -340,15 +386,15 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
         j += 1;
       }
       const word = line.slice(i, j);
-      const after = line.slice(j);
+      const afterChar = nextNonSpaceChar(line, j);
 
       if (CODE_KEYWORDS.has(word)) {
         pushToken(tokens, "keyword", word);
-      } else if (/^\s*\(/.test(after)) {
+      } else if (afterChar === "(") {
         pushToken(tokens, "function", word);
       } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) {
         pushToken(tokens, "type", word);
-      } else if (/^\s*:/.test(after) && (lang === "css" || lang === "typescript" || lang === "tsx")) {
+      } else if (afterChar === ":" && (lang === "css" || lang === "typescript" || lang === "tsx")) {
         pushToken(tokens, "property", word);
       } else {
         pushToken(tokens, "plain", word);

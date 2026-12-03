@@ -43,13 +43,20 @@ const MACOS_EDITORS: EditorCandidate[] = [
 
 async function tryLaunchEditor(filePath: string, line?: number): Promise<string | null> {
   if (process.platform !== "darwin") return null;
+  const safeLine =
+    typeof line === "number" && Number.isInteger(line) && line > 0 ? line : undefined;
 
   for (const editor of MACOS_EDITORS) {
     if (!safeExists(editor.binary)) continue;
     const launched = await new Promise<boolean>((resolve) => {
-      execFile(editor.binary, editor.buildArgs(filePath, line), (error) => {
-        resolve(!error);
-      });
+      execFile(
+        editor.binary,
+        editor.buildArgs(filePath, safeLine),
+        { timeout: 10_000 },
+        (error) => {
+          resolve(!error);
+        },
+      );
     });
     if (launched) return editor.name;
   }

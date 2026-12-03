@@ -200,6 +200,36 @@ describe("localPathResolver monorepo resolution & preview", () => {
     expect(pngPreview.mimeType).toBe("image/png");
     expect(pngPreview.imageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
   });
+
+  it("blocks relative path traversal outside cwd, resolves directory symlinks, and preserves UTF-8 boundaries on truncation", () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "orch-file-sec-"));
+    tempDirs.push(parent);
+    const workspace = path.join(parent, "workspace");
+    fs.mkdirSync(path.join(workspace, "sub"), { recursive: true });
+    const outsideSecret = path.join(parent, "outside.txt");
+    fs.writeFileSync(outsideSecret, "secret", "utf8");
+
+    // Relative traversal outside cwd must be blocked
+    expect(resolveLocalTargetPath("../outside.txt", workspace)).toBeNull();
+    expect(resolveLocalTargetPath("../../outside.txt", workspace)).toBeNull();
+
+    // Symlinked directory inside workspace reports isDirectory: true in directory listing
+    fs.symlinkSync(path.join(workspace, "sub"), path.join(workspace, "sub-link"));
+    const dirRes = readLocalTarget({ targetPath: workspace, cwd: workspace });
+    expect(dirRes.ok).toBe(true);
+    const linkEntry = dirRes.entries?.find((e) => e.name === "sub-link");
+    expect(linkEntry?.isDirectory).toBe(true);
+
+    // Large UTF-8 CJK file truncated at 256KB must not emit a broken trailing replacement char
+    const bigUtf8 = path.join(workspace, "big-cjk.txt");
+    // 1 byte ASCII prefix + 90,000 3-byte Chinese characters -> byte 262144 cuts mid-character
+    fs.writeFileSync(bigUtf8, `a${"中".repeat(90_000)}`, "utf8");
+    const bigPreview = readLocalTarget({ targetPath: "big-cjk.txt", cwd: workspace });
+    expect(bigPreview.ok).toBe(true);
+    expect(bigPreview.truncated).toBe(true);
+    expect(bigPreview.binary).toBe(false);
+    expect(bigPreview.content?.endsWith("\uFFFD")).toBe(false);
+  });
 });
 
 describe("syntaxHighlight tokenizeCodeLine", () => {

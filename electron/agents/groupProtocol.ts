@@ -8,8 +8,24 @@ import {
 import type { MentionableModel } from "../../shared/catalog";
 
 const EFFORT_SUFFIX_SOURCE = "(?:[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?";
+const MENTION_START_BOUNDARY = "(?:^|[\\s，。！？、；：（）()\\[\\]「」“”\"',;])";
 // Match punctuation/whitespace boundary, but never split version numbers like `@SWE-2.1` or `@GLM-5.3`
 const MENTION_END_BOUNDARY = "(?=$|[\\s，。！？、；：（）()\\[\\]「」“”\"',:;!?]|\\.(?![A-Za-z0-9]))";
+
+const GROUP_FAMILY_TOKENS = [
+  "deepseek",
+  "claude",
+  "gemini",
+  "codex",
+  "gpt",
+  "kimi",
+  "glm",
+  "qwen",
+  "grok",
+  "swe",
+  "minimax",
+  "doubao",
+] as const;
 
 function applyMentionEffort(item: MentionableModel, rawEffort?: string): MentionableModel {
   const parsed = parseReasoningEffortToken(rawEffort);
@@ -35,7 +51,10 @@ function applyMentionEffort(item: MentionableModel, rawEffort?: string): Mention
 }
 
 export function stripCodeBlocks(text: string): string {
-  return text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]+`/g, " ");
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`\n]+`/g, " ");
 }
 
 function escapeRegExp(value: string): string {
@@ -70,15 +89,18 @@ function buildMatchCandidates(catalog: MentionableModel[]): MatchCandidate[] {
 export function findMentionedModelsInOrder(
   prompt: string,
   catalog: MentionableModel[],
+  options?: { groupAware?: boolean },
 ): MentionableModel[] {
   if (catalog.length === 0) return [];
   const cleaned = stripCodeBlocks(prompt);
-  const candidates = buildMatchCandidates(catalog);
+  const candidates = options?.groupAware
+    ? buildGroupMatchCandidates(catalog)
+    : buildMatchCandidates(catalog);
 
   const hits: Array<{ index: number; item: MentionableModel }> = [];
   for (const { token, item } of candidates) {
     const regex = new RegExp(
-      `(?:^|[\\s，。！？、；：（）()\\[\\]「」“”"'])(@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE})${MENTION_END_BOUNDARY}`,
+      `${MENTION_START_BOUNDARY}(@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE})${MENTION_END_BOUNDARY}`,
       "gi",
     );
     let match: RegExpExecArray | null;
@@ -114,6 +136,7 @@ const PLATFORM_SHORT_ALIASES: Record<string, string[]> = {
   opencode: ["opencode", "oc"],
   qoder: ["qoder"],
   devin: ["devin"],
+  antigravity: ["antigravity", "agy"],
 };
 
 /**
@@ -248,7 +271,7 @@ export function extractAutoRelayTargets(
         "i",
       );
       const cueAfter = new RegExp(
-        `@${escaped}${EFFORT_SUFFIX_SOURCE}\\s*(?:请|帮|帮忙|负责|审查|复查|review|check|修复|修改|返工|继续|接手|看下|看一下|处理|执行|实现|排查|fix)`,
+        `${MENTION_START_BOUNDARY}@${escaped}${EFFORT_SUFFIX_SOURCE}(?:\\s+(?:review|check|fix)|\\s*(?:请|帮|帮忙|负责|审查|复查|修复|修改|返工|继续|接手|看下|看一下|处理|执行|实现|排查))`,
         "i",
       );
       const matchBefore = cueBefore.exec(normalizedLine);
@@ -405,7 +428,7 @@ export function buildCompactContextDigest(
 
   const joined = lines.join("\n");
   return joined.length > maxChars
-    ? `${joined.slice(0, maxChars - 24).trimEnd()}\n...(历史摘要已精简)`
+    ? `${joined.slice(0, Math.max(0, maxChars - 24)).trimEnd()}\n...(历史摘要已精简)`
     : joined;
 }
 
@@ -487,7 +510,7 @@ export function buildCollabPrompt(input: {
       "4. 成本与效率纪律：精准按需读取代码片段，避免反复全量读取同一文件、循环截图或重复重试被拒/失败的命令（若连续失败请直接记录受阻项）；改动后仅做一次必要验证即可收尾。",
       "</orchestrator_parallel>",
     ].join("\n");
-    return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n以下是最新对话：\n\n${deltaText}`;
+    return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 
   if (isFirstSessionTurn) {
@@ -502,7 +525,7 @@ export function buildCollabPrompt(input: {
       peerList ? `可随时 @ 接力或并行分派的其他模型：${peerList}。` : "",
       "协作规则：",
       "1. 所有模型共享同一本地工作区，对方修改后的代码可直接读取或通过 git diff 查看。",
-      "2. 顺序交接：若需交给单个模型继续处理（如分派子模块、审查、测试、返工），请在回复【最后一行单独起一行】写 `@目标代号 简明任务说明`，系统会自动唤醒对方（若用户指定由你在末尾统一汇报，请在交接说明中提醒对方完成后 `@${target.handle}` 交回汇总；严禁调用 `deepseek_task` 等外部桥接 MCP 或在终端内手动执行 `dsh` / `zcode` / `codex` / `devin` 备用入口，必须统一通过末尾 `@目标代号` 由宿主原生调度）。",
+      `2. 顺序交接：若需交给单个模型继续处理（如分派子模块、审查、测试、返工），请在回复【最后一行单独起一行】写 \`@目标代号 简明任务说明\`，系统会自动唤醒对方（若用户指定由你在末尾统一汇报，请在交接说明中提醒对方完成后 \`@${target.handle}\` 交回汇总；严禁调用 \`deepseek_task\` 等外部桥接 MCP 或在终端内手动执行 \`dsh\` / \`zcode\` / \`codex\` / \`devin\` 备用入口，必须统一通过末尾 \`@目标代号\` 由宿主原生调度）。`,
       "3. 并行分工：若你是统筹者并需要把多个独立子任务分派给多个模型并行执行，请【只完成分配给自己的那部分，切勿代替其他模型提前算出或编造它们的结果】，并在回复末尾连续多行分别写 `@模型A 子任务1`、`@模型B 子任务2`。系统会立即并行执行它们，并在全部完成后自动把真实结果交回给你做最终汇总汇报。",
       "4. 如果任务已完成或审查通过、需要向用户汇报最终结论，请直接向用户汇报，【不要】在回复末尾 @ 其他模型。",
       "5. 成本与效率纪律：严格对齐用户原始诉求的边界（例如用户只要求阅读/梳理代码结构时，切勿擅自加码要求下游模型跑全量构建、启停服务或跑集成测试）；精准按需读写，严禁反复全量读同一文件或死磕被拒命令（连续失败请直接说明）。",
@@ -582,21 +605,6 @@ export function isGroupPauseCue(replyText: string): boolean {
   return GROUP_PAUSE_CUE_RE.test(tail);
 }
 
-const GROUP_FAMILY_TOKENS = [
-  "deepseek",
-  "claude",
-  "gemini",
-  "codex",
-  "gpt",
-  "kimi",
-  "glm",
-  "qwen",
-  "grok",
-  "swe",
-  "minimax",
-  "doubao",
-] as const;
-
 function buildGroupMatchCandidates(others: MentionableModel[]): MatchCandidate[] {
   const base = buildMatchCandidates(others);
   const seenPairs = new Set(base.map((p) => `${p.item.participantKey}::${p.token.toLowerCase()}`));
@@ -652,6 +660,7 @@ export function extractGroupNextSpeakers(
   groupRoster: MentionableModel[],
   currentParticipantKey: string,
 ): MentionableModel[] {
+  if (isGroupPauseCue(replyText)) return [];
   const readyRoster = groupRoster.filter((item) => item.ready);
   if (readyRoster.length <= 1) return [];
 
@@ -686,17 +695,24 @@ export function extractGroupNextSpeakers(
     if (isPassiveOnly) continue;
     if (!looksInteractive && !(isLastLine || (isNearEnd && /^@/.test(line)))) continue;
 
+    const lineHits: Array<{ index: number; item: MentionableModel }> = [];
     for (const { token, item } of candidates) {
       if (seen.has(item.participantKey)) continue;
       const regex = new RegExp(
-        `(?:^|[\\s，。！？、；：（）()\\[\\]「」“”"'])@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
+        `${MENTION_START_BOUNDARY}@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
         "i",
       );
       const match = regex.exec(line);
       if (match) {
-        seen.add(item.participantKey);
-        addressed.push(applyMentionEffort(item, match[1]));
+        const atPos = match.index + match[0].indexOf("@");
+        lineHits.push({ index: atPos, item: applyMentionEffort(item, match[1]) });
       }
+    }
+    lineHits.sort((a, b) => a.index - b.index);
+    for (const hit of lineHits) {
+      if (seen.has(hit.item.participantKey)) continue;
+      seen.add(hit.item.participantKey);
+      addressed.push(hit.item);
     }
   }
 
