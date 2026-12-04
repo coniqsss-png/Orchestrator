@@ -1484,7 +1484,7 @@ export function FileViewerPanel({
     <div ref={panelRef} tabIndex={-1} className="flex min-h-0 flex-1 overflow-hidden bg-white outline-none">
       {/* Left Collapsible Workspace File Explorer / Full-Repo Content Search */}
       {treeOpen && (
-        <div className="flex w-[224px] shrink-0 flex-col border-r border-zinc-200/70 bg-zinc-50/55">
+        <div className="animate-panel-left-in flex w-[224px] shrink-0 flex-col border-r border-zinc-200/70 bg-zinc-50/55">
           <div className="flex items-center justify-between gap-1.5 border-b border-zinc-200/60 px-2 py-1.5">
             <div className="inline-flex items-center rounded-lg bg-zinc-200/55 p-0.5 text-[11px]">
               <button
@@ -2033,7 +2033,7 @@ export function FileViewerPanel({
 
         {/* Inline Non-Blocking Unsaved Changes Confirmation Banner */}
         {pendingUnsavedAction && pendingActionTab && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/85 px-3 py-2 text-[11.5px] text-amber-900">
+          <div className="animate-fade-in flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/85 px-3 py-2 text-[11.5px] text-amber-900">
             <div className="flex min-w-0 items-center gap-1.5">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
               <span className="truncate">
@@ -2083,7 +2083,7 @@ export function FileViewerPanel({
 
         {/* In-File Search Bar */}
         {findOpen && isSourceView && (
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/70 px-3 py-1.5 text-xs">
+          <div className="animate-fade-in flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/70 px-3 py-1.5 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
               <input
@@ -2145,7 +2145,7 @@ export function FileViewerPanel({
         )}
 
         {/* Main Viewer Body */}
-        <div className="min-h-0 flex-1 overflow-auto bg-white">
+        <div className="contain-pane min-h-0 flex-1 overflow-auto bg-white">
           {loadingTarget ? (
             <div className="flex h-full items-center justify-center gap-2 text-xs text-zinc-400">
               <Loader2 className="h-4 w-4 animate-spin text-brand-500" />

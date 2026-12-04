@@ -27,6 +27,7 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
@@ -111,6 +112,7 @@ export function GroupChatModal({
   onCreate,
   onUpdate,
 }: GroupChatModalProps) {
+  const presence = useAnimatedPresence(open, 150);
   const catalog = useMemo(() => buildMentionCatalog(detections), [detections]);
   const readyCatalog = useMemo(() => catalog.filter((item) => item.ready), [catalog]);
 
@@ -178,7 +180,7 @@ export function GroupChatModal({
     return groups;
   }, [readyCatalog, search]);
 
-  if (!open) return null;
+  if (!presence.mounted) return null;
 
   const selectedIds = new Set(members.map((m) => m.id));
   const catalogByKey = new Map(catalog.map((item) => [item.participantKey, item]));
@@ -299,11 +301,19 @@ export function GroupChatModal({
       onClick={() => {
         if (!submitting) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-6 backdrop-blur-[2px]"
+      className={cn(
+        "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-6 backdrop-blur-[2px]",
+        presence.stage === "enter"
+          ? "animate-backdrop-in"
+          : "pointer-events-none animate-backdrop-out",
+      )}
     >
       <div
         onClick={(event) => event.stopPropagation()}
-        className="animate-pop-in flex h-[min(86vh,720px)] w-[min(94vw,880px)] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-modal"
+        className={cn(
+          "gpu-layer flex h-[min(86vh,720px)] w-[min(94vw,880px)] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-modal",
+          presence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
+        )}
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-zinc-200/70 bg-zinc-50/70 px-5 py-3.5">
@@ -599,7 +609,7 @@ export function GroupChatModal({
                       return (
                         <div
                           key={member.id}
-                          className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-2.5"
+                          className="animate-pop-in rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-2.5"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2">
@@ -724,7 +734,7 @@ export function GroupChatModal({
         {/* Footer */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-200/70 bg-zinc-50/70 px-5 py-3">
           {errorMessage ? (
-            <span className="min-w-0 truncate text-[11.5px] font-medium text-rose-600">
+            <span className="animate-fade-in min-w-0 truncate text-[11.5px] font-medium text-rose-600">
               {errorMessage}
             </span>
           ) : (

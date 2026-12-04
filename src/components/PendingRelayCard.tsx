@@ -78,7 +78,7 @@ export function PendingRelayCard({
   };
 
   return (
-    <div className="animate-fade-in overflow-hidden rounded-2xl border border-brand-200/70 bg-white shadow-composer ring-4 ring-brand-500/5">
+    <div className="animate-pop-in overflow-hidden rounded-2xl border border-brand-200/70 bg-white shadow-composer ring-4 ring-brand-500/5">
       <div className="flex items-center justify-between gap-2 border-b border-brand-100/70 bg-brand-50/60 px-4 py-2.5 text-xs">
         <div className="flex items-center gap-2 font-semibold text-zinc-900">
           <ShieldAlert className="h-3.5 w-3.5 text-brand-600" />

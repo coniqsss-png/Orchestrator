@@ -25,6 +25,7 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn } from "../lib/utils";
 import { ModelLogoAvatar } from "./ModelLogo";
 
@@ -93,6 +94,12 @@ export const Sidebar = memo(function Sidebar({
   const [groupsCollapsed, setGroupsCollapsed] = useState(false);
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
+  const lastMenuWorkspaceIdRef = useRef<string | null>(null);
+  if (menuWorkspaceId) {
+    lastMenuWorkspaceIdRef.current = menuWorkspaceId;
+  }
+  const menuPresence = useAnimatedPresence(Boolean(menuWorkspaceId), 130);
+  const renderedMenuWorkspaceId = menuWorkspaceId ?? lastMenuWorkspaceIdRef.current;
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
@@ -278,7 +285,7 @@ export const Sidebar = memo(function Sidebar({
         )}
 
         {searchOpen ? (
-          <div className="relative my-0.5">
+          <div className="animate-pop-in relative my-0.5 origin-top">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               ref={searchInputRef}
@@ -292,7 +299,7 @@ export const Sidebar = memo(function Sidebar({
                 }
               }}
               placeholder="搜索标题或聊天记录…"
-              className="w-full rounded-[10px] border border-zinc-300/80 bg-white py-1.5 pr-7 pl-8 text-[13px] text-zinc-900 placeholder:text-zinc-400 focus:border-brand-400 focus:outline-none"
+              className="w-full rounded-[10px] border border-zinc-300/80 bg-white py-1.5 pr-7 pl-8 text-[13px] text-zinc-900 transition-[border-color,box-shadow] duration-150 placeholder:text-zinc-400 focus:border-brand-400 focus:shadow-glow focus:outline-none"
             />
             <button
               type="button"
@@ -301,7 +308,7 @@ export const Sidebar = memo(function Sidebar({
                 setSearchOpen(false);
               }}
               title="关闭搜索"
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-zinc-400 transition-colors hover:text-zinc-700"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -382,7 +389,7 @@ export const Sidebar = memo(function Sidebar({
                         onOpenCreateGroup(quickWorkspaceId);
                       }}
                       title="新建 AI 群聊"
-                      className="translate-x-1 rounded-md p-1 text-zinc-400 opacity-0 transition-all duration-200 ease-out group-hover:translate-x-0 group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
+                      className="translate-x-1 rounded-md p-1 text-zinc-400 opacity-0 transition-[transform,opacity,background-color,color] duration-200 ease-out group-hover:translate-x-0 group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -403,7 +410,7 @@ export const Sidebar = memo(function Sidebar({
                     <div
                       className={cn(
                         "sidebar-accordion-inner space-y-0.5 transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                        !lowerQuery && groupsCollapsed ? "-translate-y-1" : "translate-y-0",
+                        !lowerQuery && groupsCollapsed && "-translate-y-1",
                       )}
                     >
                       {matchedGroupThreads.map((thread) => {
@@ -417,7 +424,7 @@ export const Sidebar = memo(function Sidebar({
                             onClick={() => onSelectThread(thread.id)}
                             onDoubleClick={() => startRename(thread)}
                             className={cn(
-                              "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-[7px] transition-all duration-150 ease-out active:scale-[0.99]",
+                              "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-[7px] transition-[transform,background-color,color,box-shadow] duration-150 ease-out active:scale-[0.99]",
                               active
                                 ? "bg-white text-zinc-950 shadow-card ring-1 ring-zinc-200/80 ring-inset"
                                 : "text-zinc-800 hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-950",
@@ -569,17 +576,19 @@ export const Sidebar = memo(function Sidebar({
               {visibleWorkspaceGroups.map(({ workspace, sortedThreads }) => {
                 const isCollapsed = !lowerQuery && Boolean(collapsedWorkspaces[workspace.id]);
                 const menuOpen = menuWorkspaceId === workspace.id;
+                const menuMountedHere =
+                  menuPresence.mounted && renderedMenuWorkspaceId === workspace.id;
                 const hasActiveThread = sortedThreads.some((thread) => thread.id === activeThreadId);
                 const hasRunningThread = sortedThreads.some((thread) => runningSet.has(thread.id));
 
                 return (
                   <div
                     key={workspace.id}
-                    className={cn("group/ws animate-sidebar-item relative", menuOpen && "z-20")}
+                    className={cn("group/ws animate-sidebar-item relative", menuMountedHere && "z-20")}
                   >
                     <div
                       className={cn(
-                        "group relative flex items-center justify-between gap-1 rounded-[9px] px-2 py-[6px] transition-all duration-200 ease-out active:scale-[0.985]",
+                        "group relative flex items-center justify-between gap-1 rounded-[9px] px-2 py-[6px] transition-[transform,background-color] duration-200 ease-out active:scale-[0.985]",
                         hasActiveThread
                           ? "bg-black/[0.055] hover:bg-black/[0.075]"
                           : "bg-black/[0.035] hover:bg-black/[0.06]",
@@ -595,7 +604,7 @@ export const Sidebar = memo(function Sidebar({
                           <Folder
                             strokeWidth={1.75}
                             className={cn(
-                              "absolute h-[15px] w-[15px] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                              "absolute h-[15px] w-[15px] transition-[transform,opacity,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                               hasActiveThread
                                 ? "text-brand-600"
                                 : "text-zinc-600 group-hover:text-zinc-900",
@@ -605,7 +614,7 @@ export const Sidebar = memo(function Sidebar({
                           <FolderOpen
                             strokeWidth={1.75}
                             className={cn(
-                              "absolute h-[15px] w-[15px] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                              "absolute h-[15px] w-[15px] transition-[transform,opacity,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                               hasActiveThread
                                 ? "text-brand-600"
                                 : "text-zinc-600 group-hover:text-zinc-900",
@@ -625,7 +634,7 @@ export const Sidebar = memo(function Sidebar({
                         {sortedThreads.length > 0 && (
                           <span
                             className={cn(
-                              "shrink-0 text-[11px] font-normal text-zinc-400 tabular-nums transition-all duration-200 ease-out",
+                              "shrink-0 text-[11px] font-normal text-zinc-400 tabular-nums transition-[transform,opacity] duration-200 ease-out",
                               isCollapsed
                                 ? "max-w-8 scale-100 opacity-100"
                                 : "pointer-events-none max-w-0 scale-75 overflow-hidden opacity-0",
@@ -636,7 +645,7 @@ export const Sidebar = memo(function Sidebar({
                         )}
                         <ChevronRight
                           className={cn(
-                            "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:text-zinc-600",
+                            "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-[transform,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:text-zinc-600",
                             isCollapsed ? "rotate-0" : "rotate-90",
                           )}
                         />
@@ -644,7 +653,7 @@ export const Sidebar = memo(function Sidebar({
 
                       <div
                         className={cn(
-                          "flex shrink-0 items-center gap-0.5 text-zinc-500 transition-all duration-200 ease-out",
+                          "flex shrink-0 items-center gap-0.5 text-zinc-500 transition-[transform,opacity] duration-200 ease-out",
                           menuOpen
                             ? "translate-x-0 opacity-100"
                             : "translate-x-1 opacity-0 group-hover:translate-x-0 group-hover:opacity-100",
@@ -658,7 +667,7 @@ export const Sidebar = memo(function Sidebar({
                             onCreateThread(workspace.id);
                           }}
                           title="在此目录新建会话"
-                          className="rounded-md p-1 transition hover:bg-black/[0.07] hover:text-zinc-900 active:scale-90"
+                          className="rounded-md p-1 transition-colors hover:bg-black/[0.07] hover:text-zinc-900"
                         >
                           <Plus className="h-3.5 w-3.5" />
                         </button>
@@ -671,7 +680,7 @@ export const Sidebar = memo(function Sidebar({
                           }}
                           title="更多操作"
                           className={cn(
-                            "rounded-md p-1 transition hover:bg-black/[0.07] hover:text-zinc-900 active:scale-90",
+                            "rounded-md p-1 transition-colors hover:bg-black/[0.07] hover:text-zinc-900",
                             menuOpen && "bg-black/[0.08] text-zinc-900",
                           )}
                         >
@@ -679,10 +688,15 @@ export const Sidebar = memo(function Sidebar({
                         </button>
                       </div>
 
-                      {menuOpen && (
+                      {menuMountedHere && (
                         <div
                           ref={menuRef}
-                          className="animate-pop-in absolute top-full right-1 z-30 mt-1 w-48 rounded-xl border border-zinc-200/80 bg-white p-1 shadow-pop"
+                          className={cn(
+                            "gpu-layer absolute top-full right-1 z-30 mt-1 w-48 origin-top-right rounded-xl border border-zinc-200/80 bg-white p-1 shadow-pop",
+                            menuPresence.stage === "enter"
+                              ? "animate-pop-in"
+                              : "pointer-events-none animate-pop-out",
+                          )}
                         >
                           <button
                             type="button"
@@ -761,7 +775,7 @@ export const Sidebar = memo(function Sidebar({
                         <div
                           className={cn(
                             "sidebar-accordion-inner mt-1 ml-[15px] space-y-0.5 border-l pl-2 transition-[transform,border-color] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                            isCollapsed ? "-translate-y-1.5" : "translate-y-0",
+                            isCollapsed && "-translate-y-1.5",
                             hasActiveThread
                               ? "border-brand-500/25 group-hover/ws:border-brand-500/40"
                               : "border-black/[0.075] group-hover/ws:border-black/[0.15]",
@@ -771,7 +785,7 @@ export const Sidebar = memo(function Sidebar({
                             <button
                               type="button"
                               onClick={() => onCreateThread(workspace.id)}
-                              className="w-full rounded-[8px] px-2 py-[5.5px] text-left text-[12.5px] text-zinc-400 transition-all duration-150 ease-out hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-700 active:scale-[0.99]"
+                              className="w-full rounded-[8px] px-2 py-[5.5px] text-left text-[12.5px] text-zinc-400 transition-[transform,background-color,color] duration-150 ease-out hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-700"
                             >
                               + 新建会话
                             </button>
@@ -786,7 +800,7 @@ export const Sidebar = memo(function Sidebar({
                                   onClick={() => onSelectThread(thread.id)}
                                   onDoubleClick={() => startRename(thread)}
                                   className={cn(
-                                    "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 py-[5.5px] text-[13px] transition-all duration-150 ease-out active:scale-[0.99]",
+                                    "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 py-[5.5px] text-[13px] transition-[transform,background-color,color] duration-150 ease-out active:scale-[0.99]",
                                     active
                                       ? "bg-black/[0.07] font-medium text-zinc-950"
                                       : "font-normal text-zinc-700 hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-950",

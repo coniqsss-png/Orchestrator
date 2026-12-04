@@ -325,15 +325,36 @@ export class LocalStore {
             }))
         : [];
 
+      const defaultSlashCommands = createDefaultSlashCommands();
+      let slashCommands: SlashCommand[];
+      if (Array.isArray(parsed.slashCommands) && parsed.slashCommands.length > 0) {
+        const existingCommands = parsed.slashCommands.filter(
+          (cmd): cmd is SlashCommand =>
+            isPlainObject(cmd) &&
+            typeof cmd.id === "string" &&
+            typeof cmd.trigger === "string" &&
+            typeof cmd.template === "string",
+        );
+        const existingIds = new Set(existingCommands.map((cmd) => cmd.id));
+        const missingBuiltins = defaultSlashCommands.filter(
+          (cmd) => cmd.builtin === true && !existingIds.has(cmd.id),
+        );
+        if (missingBuiltins.length > 0) {
+          slashCommands = [...existingCommands, ...missingBuiltins];
+          this.loadedNeedsCompactSave = true;
+        } else {
+          slashCommands = existingCommands.length > 0 ? existingCommands : defaultSlashCommands;
+        }
+      } else {
+        slashCommands = defaultSlashCommands;
+      }
+
       return {
         version: 1,
         workspaces,
         threads,
         agentConfigs: mergedConfigs,
-        slashCommands:
-          Array.isArray(parsed.slashCommands) && parsed.slashCommands.length > 0
-            ? parsed.slashCommands
-            : createDefaultSlashCommands(),
+        slashCommands,
         preferences: mergedPreferences,
       };
     } catch {

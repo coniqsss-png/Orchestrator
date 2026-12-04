@@ -174,4 +174,57 @@ describe("LocalStore", () => {
     // Unknown agentId in updateAgentConfig throws a clean error
     expect(() => store.updateAgentConfig("bad-agent" as never, { model: "x" })).toThrow();
   });
+
+  it("non-destructively merges missing built-in slash commands while preserving user edits and custom commands", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-slash-merge-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+
+    // Seed an older state.json with only 2 legacy built-ins (one edited by user) + 1 custom command
+    const legacyState = {
+      version: 1,
+      workspaces: [],
+      threads: [],
+      slashCommands: [
+        {
+          id: "cmd_review",
+          trigger: "review",
+          label: "自定义审查标题",
+          description: "用户修改过的描述",
+          template: "用户自定义审查模板：\n",
+          builtin: true,
+        },
+        {
+          id: "cmd_custom_1",
+          trigger: "deploy",
+          label: "发布检查",
+          description: "团队自定义指令",
+          template: "执行发布前检查清单：\n",
+          builtin: false,
+        },
+      ],
+    };
+    fs.writeFileSync(filePath, JSON.stringify(legacyState), "utf8");
+
+    const store = new LocalStore(filePath);
+    const commands = store.getData().slashCommands;
+    const byId = new Map(commands.map((c) => [c.id, c]));
+
+    // Preserves user's edited built-in and custom command verbatim
+    expect(byId.get("cmd_review")?.label).toBe("自定义审查标题");
+    expect(byId.get("cmd_review")?.template).toBe("用户自定义审查模板：\n");
+    expect(byId.get("cmd_custom_1")?.trigger).toBe("deploy");
+
+    // Appends missing built-in commands (including new visual commands)
+    expect(byId.get("cmd_mindmap")?.trigger).toBe("mindmap");
+    expect(byId.get("cmd_flow")?.trigger).toBe("flow");
+    expect(byId.get("cmd_plan_map")?.trigger).toBe("plan-map");
+    expect(byId.get("cmd_fix")?.trigger).toBe("fix");
+
+    // Reloading confirms merged built-ins were persisted without duplication
+    const reloaded = new LocalStore(filePath).getData().slashCommands;
+    expect(reloaded.length).toBe(commands.length);
+    expect(reloaded.filter((c) => c.id === "cmd_review")).toHaveLength(1);
+    expect(reloaded.filter((c) => c.id === "cmd_mindmap")).toHaveLength(1);
+  });
 });

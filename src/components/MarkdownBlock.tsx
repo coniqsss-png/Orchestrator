@@ -8,8 +8,14 @@ import {
   splitPathAndLine,
 } from "../../shared/fileLinks";
 import { parseReasoningEffortToken, REASONING_EFFORT_LABELS } from "../../shared/types";
+import {
+  isVisualFenceLanguage,
+  parseVisualFenceBlock,
+  type VisualArtifact,
+} from "../../shared/visualBlocks";
 import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
 import { copyToClipboard } from "../lib/utils";
+import { VisualArtifactView } from "./VisualArtifactView";
 
 export interface FileLinkClickPayload {
   path: string;
@@ -29,45 +35,89 @@ interface InlineRenderContext {
 interface FenceBlock {
   type: "code" | "text";
   lang?: string;
+  meta?: string;
+  closed?: boolean;
   content: string;
 }
 
 function splitMarkdownBlocks(source: string): FenceBlock[] {
+  const lines = source.split(/\r?\n/);
   const blocks: FenceBlock[] = [];
-  const regex = /```([a-zA-Z0-9_.+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  let textLines: string[] = [];
 
-  while ((match = regex.exec(source)) !== null) {
-    if (match.index > lastIndex) {
-      blocks.push({ type: "text", content: source.slice(lastIndex, match.index) });
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceLang = "";
+  let fenceMeta = "";
+  let bodyLines: string[] = [];
+
+  const flushText = () => {
+    if (textLines.length === 0) return;
+    const joined = textLines.join("\n");
+    if (joined.length > 0) {
+      blocks.push({ type: "text", content: joined });
     }
-    blocks.push({
-      type: "code",
-      lang: match[1] || undefined,
-      content: match[2].replace(/\r?\n$/, ""),
-    });
-    lastIndex = regex.lastIndex;
-  }
+    textLines = [];
+  };
 
-  if (lastIndex < source.length) {
-    const tail = source.slice(lastIndex);
-    // Support unclosed code fences cleanly during live streaming
-    const openFence = /(^|\r?\n)```([a-zA-Z0-9_.+-]*)[ \t]*\r?\n([\s\S]*)$/.exec(tail);
-    if (openFence && openFence.index !== undefined) {
-      const beforeFence = tail.slice(0, openFence.index);
-      if (beforeFence) {
-        blocks.push({ type: "text", content: beforeFence });
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2].trim();
+        // Per CommonMark, backtick fence info strings cannot contain backticks
+        if (!(marker[0] === "`" && info.includes("`"))) {
+          flushText();
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          const parts = info.split(/\s+/).filter(Boolean);
+          fenceLang = parts[0] ?? "";
+          fenceMeta = parts.slice(1).join(" ");
+          bodyLines = [];
+          continue;
+        }
       }
+      textLines.push(line);
+      continue;
+    }
+
+    const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
       blocks.push({
         type: "code",
-        lang: openFence[2] || undefined,
-        content: openFence[3].replace(/\r?\n$/, ""),
+        lang: fenceLang || undefined,
+        meta: fenceMeta || undefined,
+        closed: true,
+        content: bodyLines.join("\n"),
       });
-    } else {
-      blocks.push({ type: "text", content: tail });
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
+      fenceLang = "";
+      fenceMeta = "";
+      bodyLines = [];
+      continue;
     }
+
+    bodyLines.push(line);
   }
+
+  if (inFence) {
+    // Support trailing unclosed code/visual fences cleanly during live streaming
+    blocks.push({
+      type: "code",
+      lang: fenceLang || undefined,
+      meta: fenceMeta || undefined,
+      closed: false,
+      content: bodyLines.join("\n"),
+    });
+  } else {
+    flushText();
+  }
+
   return blocks;
 }
 
@@ -757,14 +807,27 @@ function arraysShallowEqual(a: string[], b: string[]): boolean {
   return true;
 }
 
+type ResolvedBlock =
+  | { type: "text"; content: string }
+  | { type: "code"; lang?: string; content: string }
+  | { type: "visual"; artifact: VisualArtifact };
+
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   cwd,
+  turnId,
+  memberHandle,
   onOpenFile,
+  onOpenVisualArtifact,
+  onVisualPromptAction,
 }: {
   content: string;
   cwd?: string;
+  turnId?: string;
+  memberHandle?: string;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
+  onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
+  onVisualPromptAction?: (prompt: string) => void;
 }) {
   const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
   const prevHintsRef = useRef<string[]>([]);
@@ -782,9 +845,66 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     [cwd, hintPaths, onOpenFile],
   );
 
+  const prevVisualMapRef = useRef<Map<string, VisualArtifact>>(new Map());
+  const resolvedBlocks = useMemo<ResolvedBlock[]>(() => {
+    const idPrefix = turnId ?? "doc";
+    let visualIdx = 0;
+    const nextVisualMap = new Map<string, VisualArtifact>();
+    const result: ResolvedBlock[] = [];
+
+    for (const block of blocks) {
+      if (block.type === "text") {
+        result.push({ type: "text", content: block.content });
+        continue;
+      }
+      if (isVisualFenceLanguage(block.lang, block.content)) {
+        const artifactId = `${idPrefix}::vis_${visualIdx}`;
+        const parsed = parseVisualFenceBlock(block.lang, block.content, {
+          id: artifactId,
+          closed: block.closed ?? true,
+          meta: block.meta,
+          turnId,
+          memberHandle,
+        });
+        if (parsed) {
+          visualIdx += 1;
+          const prev = prevVisualMapRef.current.get(artifactId);
+          const stableArtifact =
+            prev &&
+            prev.raw === parsed.raw &&
+            prev.closed === parsed.closed &&
+            prev.lang === parsed.lang &&
+            prev.autoOpen === parsed.autoOpen &&
+            prev.memberHandle === parsed.memberHandle
+              ? prev
+              : parsed;
+          nextVisualMap.set(artifactId, stableArtifact);
+          result.push({ type: "visual", artifact: stableArtifact });
+          continue;
+        }
+      }
+      result.push({ type: "code", lang: block.lang, content: block.content });
+    }
+
+    prevVisualMapRef.current = nextVisualMap;
+    return result;
+  }, [blocks, turnId, memberHandle]);
+
   return (
     <div className="claude-prose space-y-2.5 text-[15px] leading-[1.78] text-zinc-800">
-      {blocks.map((block, index) => {
+      {resolvedBlocks.map((block, index) => {
+        if (block.type === "visual") {
+          return (
+            <div key={block.artifact.id} className="my-3 font-sans">
+              <VisualArtifactView
+                artifact={block.artifact}
+                mode="inline"
+                onOpenInCanvas={onOpenVisualArtifact}
+                onPromptAction={onVisualPromptAction}
+              />
+            </div>
+          );
+        }
         if (block.type === "code") {
           return <CodeFence key={index} lang={block.lang} content={block.content} />;
         }

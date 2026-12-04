@@ -10,6 +10,7 @@ import {
   GitBranch,
   Globe,
   Layers,
+  Network,
   RotateCcw,
   Save,
   Terminal,
@@ -27,16 +28,18 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import type { VisualArtifact } from "../../shared/visualBlocks";
 import { cn, formatCompactTokens } from "../lib/utils";
+import { CanvasPanel } from "./CanvasPanel";
 import { FileViewerPanel, type FileViewerOpenCommand } from "./FileViewerPanel";
 import { GitPanel } from "./GitPanel";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 import { PreviewPanel } from "./PreviewPanel";
 import { TerminalPane } from "./TerminalPane";
 
-export type WorkbenchTab = "files" | "preview" | "changes" | "terminal" | "context";
+export type WorkbenchTab = "files" | "canvas" | "preview" | "changes" | "terminal" | "context";
 
-interface WorkbenchPanelProps {
+export interface WorkbenchPanelProps {
   activeTab: WorkbenchTab;
   workspace: Workspace;
   effectiveCwd: string;
@@ -49,6 +52,10 @@ interface WorkbenchPanelProps {
   refreshSignal: number;
   fileOpenCommand?: FileViewerOpenCommand | null;
   searchFocusSignal?: number;
+  visualArtifacts?: VisualArtifact[];
+  activeVisualId?: string | null;
+  onSelectVisualId?: (id: string) => void;
+  onSendVisualPrompt?: (prompt: string) => void;
   onFileSaved?: () => void;
   onChangeTab: (tab: WorkbenchTab) => void;
   onUpdatePreviewState: (state: PreviewWorkspaceState) => void;
@@ -72,6 +79,7 @@ interface WorkbenchPanelProps {
 const MIN_WORKBENCH_WIDTH = 360;
 const MAX_WORKBENCH_WIDTH = 1040;
 const MAX_WORKBENCH_VIEWPORT_RATIO = 0.68;
+const EMPTY_VISUAL_ARTIFACTS: VisualArtifact[] = [];
 
 function clampWorkbenchWidth(candidate: number): number {
   const viewportMax =
@@ -101,6 +109,10 @@ export function WorkbenchPanel({
   refreshSignal,
   fileOpenCommand,
   searchFocusSignal,
+  visualArtifacts = EMPTY_VISUAL_ARTIFACTS,
+  activeVisualId = null,
+  onSelectVisualId,
+  onSendVisualPrompt,
   onFileSaved,
   onChangeTab,
   onUpdatePreviewState,
@@ -123,9 +135,11 @@ export function WorkbenchPanel({
   const [width, setWidth] = useState(() => clampWorkbenchWidth(580));
   const [resizing, setResizing] = useState(false);
 
-  // Lazy-mount Changes & Terminal tabs on first visit, then keep mounted so drafts/history persist across tab switches
+  // Lazy-mount Canvas, Changes & Terminal tabs on first visit, then keep mounted so state persists across tab switches
+  const [hasMountedCanvas, setHasMountedCanvas] = useState(() => activeTab === "canvas");
   const [hasMountedChanges, setHasMountedChanges] = useState(() => activeTab === "changes");
   const [hasMountedTerminal, setHasMountedTerminal] = useState(() => activeTab === "terminal");
+  const [localVisualId, setLocalVisualId] = useState<string | null>(null);
 
   const [dirtyFileCount, setDirtyFileCount] = useState(0);
   const [confirmCloseDirty, setConfirmCloseDirty] = useState(false);
@@ -137,6 +151,8 @@ export function WorkbenchPanel({
   const [rulesError, setRulesError] = useState<string | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);
 
+  const asideRef = useRef<HTMLElement>(null);
+  const liveWidthRef = useRef(width);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const rulesDirtyRef = useRef(false);
   const rulesDraftRef = useRef(rulesDraft);
@@ -147,6 +163,7 @@ export function WorkbenchPanel({
   const rulesSavedTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
+  liveWidthRef.current = width;
   rulesDraftRef.current = rulesDraft;
   workspaceRulesRef.current = workspace.rules;
   workspaceIdRef.current = workspace.id;
@@ -181,12 +198,14 @@ export function WorkbenchPanel({
 
   // Latch lazy-mounted tabs once visited
   useEffect(() => {
-    if (activeTab === "changes" && !hasMountedChanges) {
+    if (activeTab === "canvas" && !hasMountedCanvas) {
+      setHasMountedCanvas(true);
+    } else if (activeTab === "changes" && !hasMountedChanges) {
       setHasMountedChanges(true);
     } else if (activeTab === "terminal" && !hasMountedTerminal) {
       setHasMountedTerminal(true);
     }
-  }, [activeTab, hasMountedChanges, hasMountedTerminal]);
+  }, [activeTab, hasMountedCanvas, hasMountedChanges, hasMountedTerminal]);
 
   // Dismiss close-with-unsaved confirmation automatically once edits are saved or cleared
   useEffect(() => {
@@ -195,11 +214,15 @@ export function WorkbenchPanel({
     }
   }, [dirtyFileCount, confirmCloseDirty]);
 
-  // Reset close confirmation on workspace switch
+  // Reset close confirmation on workspace switch & local visual selection on thread switch
   useEffect(() => {
     setConfirmCloseDirty(false);
     setContextError(null);
   }, [workspace.id, effectiveCwd]);
+
+  useEffect(() => {
+    setLocalVisualId(null);
+  }, [thread.id]);
 
   // Reset rules draft & detect existing AGENTS.md when workspace / cwd changes
   useEffect(() => {
@@ -243,42 +266,63 @@ export function WorkbenchPanel({
     }
   }, [workspace.rules]);
 
-  const handleStartResize = useCallback(
-    (event: React.MouseEvent) => {
-      event.preventDefault();
-      resizeCleanupRef.current?.();
-      const startX = event.clientX;
-      const startWidth = width;
-      setResizing(true);
-      const prevUserSelect = document.body.style.userSelect;
-      const prevCursor = document.body.style.cursor;
-      document.body.style.userSelect = "none";
-      document.body.style.cursor = "col-resize";
+  const handleStartResize = useCallback((event: React.MouseEvent) => {
+    event.preventDefault();
+    resizeCleanupRef.current?.();
+    const startX = event.clientX;
+    const startWidth = liveWidthRef.current;
+    let pendingClientX = startX;
+    let rafId: number | null = null;
 
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        const delta = startX - moveEvent.clientX;
-        setWidth(clampWorkbenchWidth(startWidth + delta));
-      };
+    setResizing(true);
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
 
-      const cleanup = () => {
+    const applyWidth = (clientX: number) => {
+      const delta = startX - clientX;
+      const nextWidth = clampWorkbenchWidth(startWidth + delta);
+      liveWidthRef.current = nextWidth;
+      if (asideRef.current) {
+        asideRef.current.style.width = `${nextWidth}px`;
+      }
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      pendingClientX = moveEvent.clientX;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        applyWidth(pendingClientX);
+      });
+    };
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+        applyWidth(pendingClientX);
+      }
+      if (mountedRef.current) {
         setResizing(false);
-        document.body.style.userSelect = prevUserSelect;
-        document.body.style.cursor = prevCursor;
-        window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", cleanup);
-        window.removeEventListener("blur", cleanup);
-        if (resizeCleanupRef.current === cleanup) {
-          resizeCleanupRef.current = null;
-        }
-      };
+        setWidth(liveWidthRef.current);
+      }
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
 
-      resizeCleanupRef.current = cleanup;
-      window.addEventListener("mousemove", onMouseMove);
-      window.addEventListener("mouseup", cleanup);
-      window.addEventListener("blur", cleanup);
-    },
-    [width],
-  );
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove, { passive: true });
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
+  }, []);
 
   const sessionRows = useMemo(() => {
     const memberMap = thread.memberSessionIds ?? {};
@@ -371,16 +415,35 @@ export function WorkbenchPanel({
     [workspace, effectiveCwd],
   );
 
+  const visualStreaming = useMemo(
+    () => visualArtifacts.some((item) => !item.closed),
+    [visualArtifacts],
+  );
+
+  const resolvedVisualId = onSelectVisualId ? activeVisualId : localVisualId;
+  const handleSelectVisualArtifact = useCallback(
+    (id: string) => {
+      if (onSelectVisualId) onSelectVisualId(id);
+      else setLocalVisualId(id);
+    },
+    [onSelectVisualId],
+  );
+  const handleVisualPromptAction = onSendVisualPrompt ?? onSendErrorToComposer;
+
   return (
     <aside
+      ref={asideRef}
       style={{ width: `${width}px` }}
-      className="relative flex h-full shrink-0 flex-col overflow-hidden border-l border-zinc-200/80 bg-white"
+      className="contain-pane relative flex h-full shrink-0 flex-col overflow-hidden border-l border-zinc-200/80 bg-white"
     >
       {/* Smooth Left Edge Splitter */}
       <div
         onMouseDown={handleStartResize}
         title="拖动调整工作区宽度"
-        className="absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition hover:bg-brand-500/25"
+        className={cn(
+          "absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition-colors duration-150",
+          resizing ? "bg-brand-500/35" : "hover:bg-brand-500/25",
+        )}
       />
 
       {/* Unified h-12 Workbench Tab Bar */}
@@ -390,7 +453,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("files")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
               activeTab === "files"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -401,8 +464,36 @@ export function WorkbenchPanel({
             {dirtyFileCount > 0 && (
               <span
                 title={`${dirtyFileCount} 个文件有未保存改动`}
-                className="h-1.5 w-1.5 rounded-full bg-brand-500"
+                className="animate-badge-pop h-1.5 w-1.5 rounded-full bg-brand-500"
               />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangeTab("canvas")}
+            title="可视化图谱与思维导图 (⌘⇧M)"
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              activeTab === "canvas"
+                ? "bg-white text-zinc-900 shadow-card"
+                : "text-zinc-500 hover:text-zinc-900",
+            )}
+          >
+            {visualStreaming && (
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+            )}
+            <Network className="h-3.5 w-3.5" />
+            <span>图谱</span>
+            {visualArtifacts.length > 0 && (
+              <span
+                className={cn(
+                  "animate-badge-pop rounded-full px-1.5 font-mono text-[10px] font-semibold tabular-nums",
+                  activeTab === "canvas" ? "bg-zinc-200/80 text-zinc-700" : "bg-zinc-200/60 text-zinc-600",
+                )}
+              >
+                {visualArtifacts.length}
+              </span>
             )}
           </button>
 
@@ -410,7 +501,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("preview")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
               activeTab === "preview"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -427,7 +518,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("changes")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
               activeTab === "changes"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -438,7 +529,7 @@ export function WorkbenchPanel({
             {gitChangeCount > 0 && (
               <span
                 className={cn(
-                  "rounded-full px-1.5 font-mono text-[10px] font-semibold tabular-nums",
+                  "animate-badge-pop rounded-full px-1.5 font-mono text-[10px] font-semibold tabular-nums",
                   activeTab === "changes" ? "bg-zinc-200/80 text-zinc-700" : "bg-zinc-200/60 text-zinc-600",
                 )}
               >
@@ -451,7 +542,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("terminal")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
               activeTab === "terminal"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -466,7 +557,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => onChangeTab("context")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition",
+              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
               activeTab === "context"
                 ? "bg-white text-zinc-900 shadow-card"
                 : "text-zinc-500 hover:text-zinc-900",
@@ -487,7 +578,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => void api?.openInFinder(effectiveCwd)}
             title="在访达中打开当前工作目录"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
           >
             <FolderOpen className="h-3.5 w-3.5" />
           </button>
@@ -495,7 +586,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={() => void api?.openInTerminal(effectiveCwd)}
             title="在系统终端中打开"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
           >
             <Terminal className="h-3.5 w-3.5" />
           </button>
@@ -503,7 +594,7 @@ export function WorkbenchPanel({
             type="button"
             onClick={handleRequestClose}
             title="收起右侧工作台 (⌘\)"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -512,7 +603,7 @@ export function WorkbenchPanel({
 
       {/* Unsaved-File Guard Banner When Closing Workbench */}
       {confirmCloseDirty && dirtyFileCount > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-2 text-[11.5px] text-amber-900">
+        <div className="animate-fade-in flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-2 text-[11.5px] text-amber-900">
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
             <span className="truncate">
@@ -526,7 +617,7 @@ export function WorkbenchPanel({
                 setConfirmCloseDirty(false);
                 onChangeTab("files");
               }}
-              className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 shadow-card ring-1 ring-amber-300/80 ring-inset transition hover:bg-amber-50"
+              className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 shadow-card ring-1 ring-amber-300/80 ring-inset transition-colors hover:bg-amber-50"
             >
               返回保存
             </button>
@@ -536,7 +627,7 @@ export function WorkbenchPanel({
                 setConfirmCloseDirty(false);
                 onClose();
               }}
-              className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition hover:bg-rose-700"
+              className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition-colors hover:bg-rose-700"
             >
               仍要收起
             </button>
@@ -545,7 +636,12 @@ export function WorkbenchPanel({
       )}
 
       {/* Tab 0: Built-in File Explorer & Previewer (kept mounted to preserve open tabs, tree & drafts) */}
-      <div className={cn("min-h-0 flex-1 flex-col", activeTab === "files" ? "flex" : "hidden")}>
+      <div
+        className={cn(
+          "min-h-0 flex-1 flex-col",
+          activeTab === "files" ? "animate-tab-in flex" : "hidden",
+        )}
+      >
         <FileViewerPanel
           effectiveCwd={effectiveCwd}
           workspaceName={workspace.name}
@@ -559,8 +655,31 @@ export function WorkbenchPanel({
         />
       </div>
 
-      {/* Tab 1: Preview (kept mounted to preserve live webview state) */}
-      <div className={cn("min-h-0 flex-1 flex-col", activeTab === "preview" ? "flex" : "hidden")}>
+      {/* Tab 1: Interactive Visual Canvas (lazy-mounted on first visit, kept mounted to preserve zoom/pan/collapse state) */}
+      {hasMountedCanvas && (
+        <div
+          className={cn(
+            "min-h-0 flex-1 flex-col",
+            activeTab === "canvas" ? "animate-tab-in flex" : "hidden",
+          )}
+        >
+          <CanvasPanel
+            active={activeTab === "canvas"}
+            artifacts={visualArtifacts}
+            selectedArtifactId={resolvedVisualId}
+            onSelectArtifact={handleSelectVisualArtifact}
+            onPromptAction={handleVisualPromptAction}
+          />
+        </div>
+      )}
+
+      {/* Tab 2: Preview (kept mounted to preserve live webview state) */}
+      <div
+        className={cn(
+          "min-h-0 flex-1 flex-col",
+          activeTab === "preview" ? "animate-tab-in flex" : "hidden",
+        )}
+      >
         <PreviewPanel
           workspace={previewWorkspace}
           previewState={previewState}
@@ -575,7 +694,12 @@ export function WorkbenchPanel({
 
       {/* Tab 2: Git Changes & Worktree (lazy-mounted on first visit, kept mounted to preserve commit draft) */}
       {hasMountedChanges && (
-        <div className={cn("min-h-0 flex-1 flex-col", activeTab === "changes" ? "flex" : "hidden")}>
+        <div
+          className={cn(
+            "min-h-0 flex-1 flex-col",
+            activeTab === "changes" ? "animate-tab-in flex" : "hidden",
+          )}
+        >
           <GitPanel
             workspace={workspace}
             thread={thread}
@@ -594,7 +718,12 @@ export function WorkbenchPanel({
 
       {/* Tab 3: Built-in Interactive Terminal (lazy-mounted on first visit, kept mounted to preserve history & stopped state) */}
       {hasMountedTerminal && (
-        <div className={cn("min-h-0 flex-1 flex-col", activeTab === "terminal" ? "flex" : "hidden")}>
+        <div
+          className={cn(
+            "min-h-0 flex-1 flex-col",
+            activeTab === "terminal" ? "animate-tab-in flex" : "hidden",
+          )}
+        >
           <TerminalPane
             cwd={effectiveCwd}
             output={terminalOutput}
@@ -611,9 +740,9 @@ export function WorkbenchPanel({
 
       {/* Tab 4: Collaboration Sessions + Unified Project Rules (AGENTS.md) */}
       {activeTab === "context" && (
-        <div className="flex-1 space-y-3 overflow-y-auto bg-zinc-50/60 p-3.5">
+        <div className="animate-tab-in flex-1 space-y-3 overflow-y-auto bg-zinc-50/60 p-3.5">
           {contextError && (
-            <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-3 py-2 text-[11.5px] text-rose-700 shadow-card">
+            <div className="animate-fade-in flex items-start justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-3 py-2 text-[11.5px] text-rose-700 shadow-card">
               <div className="flex min-w-0 items-start gap-1.5">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
                 <span className="break-words">{contextError}</span>

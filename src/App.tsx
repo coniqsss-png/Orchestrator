@@ -9,6 +9,7 @@ import {
   Globe,
   Info,
   MessageSquarePlus,
+  Network,
   PanelLeft,
   PanelRight,
   Play,
@@ -46,6 +47,13 @@ import {
   type Turn,
   type Workspace,
 } from "../shared/types";
+import {
+  extractVisualArtifactsFromTurns,
+  type CompareData,
+  type FlowchartData,
+  type MindMapData,
+  type VisualArtifact,
+} from "../shared/visualBlocks";
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
@@ -57,6 +65,7 @@ import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
+import { useAnimatedPresence } from "./lib/motion";
 import { cn } from "./lib/utils";
 
 const TERMINAL_BUFFER_MAX = 80_000;
@@ -82,6 +91,37 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim() ? error.message : fallback;
 }
 
+const turnVisualArtifactsCache = new WeakMap<Turn, VisualArtifact[]>();
+
+function getVisualArtifactsForTurns(turns: Turn[]): VisualArtifact[] {
+  if (turns.length === 0) return [];
+  const results: VisualArtifact[] = [];
+  for (const turn of turns) {
+    if (turn.role !== "assistant" || !turn.content) continue;
+    let cached = turnVisualArtifactsCache.get(turn);
+    if (!cached) {
+      cached = extractVisualArtifactsFromTurns([turn]);
+      turnVisualArtifactsCache.set(turn, cached);
+    }
+    if (cached.length > 0) {
+      results.push(...cached);
+    }
+  }
+  return results;
+}
+
+function isVisualReadyForAutoOpen(artifact: VisualArtifact): boolean {
+  if (!artifact.autoOpen) return false;
+  if (artifact.closed) return true;
+  if (artifact.kind === "mindmap") {
+    return (artifact.data as MindMapData).nodeCount >= 4;
+  }
+  if (artifact.kind === "flowchart") {
+    return (artifact.data as FlowchartData).nodes.length >= 2;
+  }
+  return (artifact.data as CompareData).options.length >= 2;
+}
+
 export function App() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
@@ -105,6 +145,7 @@ export function App() {
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [compactingThreadId, setCompactingThreadId] = useState<string | null>(null);
   const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
+  const [activeVisualId, setActiveVisualId] = useState<string | null>(null);
   const [groupModal, setGroupModal] = useState<{
     open: boolean;
     workspaceId: string;
@@ -118,6 +159,8 @@ export function App() {
   const draftCounterRef = useRef(1);
   const fileCmdCounterRef = useRef(1);
   const headerRenameFinalizedRef = useRef(false);
+  const seenAutoOpenVisualIdsRef = useRef<Set<string>>(new Set());
+  const seenVisualThreadIdRef = useRef<string | null>(null);
   const pendingTurnUpdatesRef = useRef<Map<string, { threadId: string; turn: Turn }>>(new Map());
   const pendingTerminalChunksRef = useRef<Map<string, string>>(new Map());
 
@@ -347,6 +390,27 @@ export function App() {
   const effectiveCwd = activeThread?.worktreePath || activeWorkspace?.path || "";
   const isGroupChat = activeThread?.mode === "group";
 
+  const sidebarPresence = useAnimatedPresence(sidebarOpen, 160);
+  const showWorkbench = Boolean(activeThread && activeWorkspace && workbenchOpen);
+  const workbenchPresence = useAnimatedPresence(showWorkbench, 160);
+  const scrollBottomPresence = useAnimatedPresence(showScrollBottom, 130);
+  const lastWorkbenchCtxRef = useRef<{
+    thread: Thread;
+    workspace: Workspace;
+    effectiveCwd: string;
+  } | null>(null);
+  if (activeThread && activeWorkspace) {
+    lastWorkbenchCtxRef.current = {
+      thread: activeThread,
+      workspace: activeWorkspace,
+      effectiveCwd,
+    };
+  }
+  const renderedWorkbenchCtx =
+    activeThread && activeWorkspace
+      ? { thread: activeThread, workspace: activeWorkspace, effectiveCwd }
+      : lastWorkbenchCtxRef.current;
+
   const turnsWithSubsequentCodeChanges = useMemo(() => {
     const set = new Set<string>();
     if (!activeThread || activeThread.turns.length === 0) return set;
@@ -402,6 +466,66 @@ export function App() {
         : [],
     [activeThread],
   );
+
+  const activeThreadIdForVisuals = activeThread?.id ?? null;
+  const activeThreadTurns = activeThread?.turns;
+  const threadVisualArtifacts = useMemo(
+    () => (activeThreadTurns ? getVisualArtifactsForTurns(activeThreadTurns) : []),
+    [activeThreadTurns],
+  );
+
+  const hasStreamingVisual = useMemo(
+    () => threadVisualArtifacts.some((artifact) => !artifact.closed),
+    [threadVisualArtifacts],
+  );
+
+  useEffect(() => {
+    if (!activeThreadIdForVisuals) {
+      seenVisualThreadIdRef.current = null;
+      seenAutoOpenVisualIdsRef.current = new Set();
+      setActiveVisualId(null);
+      return;
+    }
+
+    // Seed all existing visual artifacts on initial load or thread switch so opening
+    // historical conversations never pops open the right Workbench unexpectedly.
+    if (seenVisualThreadIdRef.current !== activeThreadIdForVisuals) {
+      seenVisualThreadIdRef.current = activeThreadIdForVisuals;
+      seenAutoOpenVisualIdsRef.current = new Set(
+        threadVisualArtifacts.map((artifact) => artifact.id),
+      );
+      setActiveVisualId(threadVisualArtifacts[threadVisualArtifacts.length - 1]?.id ?? null);
+      return;
+    }
+
+    const readyToAutoOpen = threadVisualArtifacts.filter(
+      (artifact) =>
+        !seenAutoOpenVisualIdsRef.current.has(artifact.id) &&
+        isVisualReadyForAutoOpen(artifact),
+    );
+
+    if (readyToAutoOpen.length > 0) {
+      for (const artifact of readyToAutoOpen) {
+        seenAutoOpenVisualIdsRef.current.add(artifact.id);
+      }
+      const latest = readyToAutoOpen[readyToAutoOpen.length - 1];
+      setActiveVisualId(latest.id);
+      setWorkbenchTab("canvas");
+      setWorkbenchOpen(true);
+      return;
+    }
+
+    if (threadVisualArtifacts.length === 0) {
+      setActiveVisualId((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    setActiveVisualId((prev) =>
+      prev && threadVisualArtifacts.some((artifact) => artifact.id === prev)
+        ? prev
+        : threadVisualArtifacts[threadVisualArtifacts.length - 1].id,
+    );
+  }, [activeThreadIdForVisuals, threadVisualArtifacts]);
 
   const runningMemberKeys = useMemo(() => {
     const set = new Set<string>();
@@ -614,6 +738,20 @@ export function App() {
       value: text,
     });
   }, []);
+
+  const handleOpenVisualArtifact = useCallback((artifact: VisualArtifact) => {
+    seenAutoOpenVisualIdsRef.current.add(artifact.id);
+    setActiveVisualId(artifact.id);
+    setWorkbenchTab("canvas");
+    setWorkbenchOpen(true);
+  }, []);
+
+  const handleVisualPromptAction = useCallback(
+    (prompt: string) => {
+      dispatchDraftReplace(prompt);
+    },
+    [dispatchDraftReplace],
+  );
 
   const handleAdoptParallel = useCallback(
     (handle: string) => {
@@ -904,7 +1042,8 @@ export function App() {
 
   // macOS keyboard shortcuts:
   // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+E (Files), Cmd+Shift+F (Repo Search),
-  // Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal), Cmd+N (New Thread), Cmd+, (Settings)
+  // Cmd+Shift+M (Visual Canvas), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal),
+  // Cmd+N (New Thread), Cmd+, (Settings)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.metaKey || event.altKey || event.ctrlKey) return;
@@ -926,6 +1065,9 @@ export function App() {
         setWorkbenchTab("files");
         setWorkbenchOpen(true);
         setRepoSearchFocusTick((tick) => tick + 1);
+      } else if (key === "m" && event.shiftKey) {
+        event.preventDefault();
+        openOrToggleWorkbenchTab("canvas");
       } else if (key === "g" && event.shiftKey) {
         event.preventDefault();
         openOrToggleWorkbenchTab("changes");
@@ -1432,28 +1574,37 @@ export function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-canvas text-zinc-900">
+    <div className="relative flex h-full w-full overflow-hidden bg-canvas text-zinc-900">
       {/* Pane 1: Collapsible Antigravity Left Sidebar */}
-      {sidebarOpen && (
-        <Sidebar
-          workspaces={state.workspaces}
-          threads={state.threads}
-          activeThreadId={activeThreadId}
-          activeRunThreadIds={state.activeRunThreadIds}
-          detections={state.agentDetections}
-          scanning={scanning}
-          onSelectThread={setActiveThreadId}
-          onCreateThread={handleCreateThread}
-          onCreateWorktreeThread={handleCreateWorktreeThread}
-          onOpenCreateGroup={handleOpenCreateGroup}
-          onDeleteThread={handleDeleteThread}
-          onRenameThread={handleRenameThread}
-          onAddWorkspace={handleAddWorkspace}
-          onRemoveWorkspace={handleRemoveWorkspace}
-          onRescanAgents={handleRescanAgents}
-          onOpenSettings={handleOpenSettings}
-          onCollapse={handleCollapseSidebar}
-        />
+      {sidebarPresence.mounted && (
+        <div
+          className={cn(
+            "flex h-full shrink-0",
+            sidebarPresence.stage === "enter"
+              ? "animate-panel-left-in"
+              : "gpu-layer pointer-events-none absolute top-0 bottom-0 left-0 z-30 animate-panel-left-out shadow-pop",
+          )}
+        >
+          <Sidebar
+            workspaces={state.workspaces}
+            threads={state.threads}
+            activeThreadId={activeThreadId}
+            activeRunThreadIds={state.activeRunThreadIds}
+            detections={state.agentDetections}
+            scanning={scanning}
+            onSelectThread={setActiveThreadId}
+            onCreateThread={handleCreateThread}
+            onCreateWorktreeThread={handleCreateWorktreeThread}
+            onOpenCreateGroup={handleOpenCreateGroup}
+            onDeleteThread={handleDeleteThread}
+            onRenameThread={handleRenameThread}
+            onAddWorkspace={handleAddWorkspace}
+            onRemoveWorkspace={handleRemoveWorkspace}
+            onRescanAgents={handleRescanAgents}
+            onOpenSettings={handleOpenSettings}
+            onCollapse={handleCollapseSidebar}
+          />
+        </div>
       )}
 
       {/* Pane 2: Pure-White Edge-to-Edge Claude Desktop Main Canvas */}
@@ -1463,19 +1614,19 @@ export function App() {
             {/* Quiet Minimal Top Bar (borderless on empty state, hairline divider during active conversation) */}
             <header
               className={cn(
-                "drag-region flex h-12 shrink-0 items-center justify-between gap-3 bg-white pr-3",
+                "drag-region flex h-12 shrink-0 items-center justify-between gap-3 bg-white pr-3 transition-[border-color] duration-200",
                 isEmptyThread ? "border-b border-transparent" : "border-b border-zinc-100",
                 sidebarOpen ? "pl-5" : "pl-[74px]",
               )}
             >
               <div className="no-drag flex min-w-0 items-center gap-1.5">
                 {!sidebarOpen && (
-                  <>
+                  <div className="animate-fade-in flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => setSidebarOpen(true)}
                       title="展开侧边栏 (⌘B)"
-                      className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
+                      className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                     >
                       <PanelLeft className="h-4 w-4" />
                     </button>
@@ -1483,11 +1634,11 @@ export function App() {
                       type="button"
                       onClick={() => void handleCreateThread(activeWorkspace.id)}
                       title="新建会话 (⌘N)"
-                      className="mr-1 rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-950"
+                      className="mr-0.5 rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                     >
                       <MessageSquarePlus className="h-4 w-4" />
                     </button>
-                  </>
+                  </div>
                 )}
 
                 {!isEmptyThread && (
@@ -1618,10 +1769,40 @@ export function App() {
 
                 <button
                   type="button"
+                  onClick={() => openOrToggleWorkbenchTab("canvas")}
+                  title="可视化图谱与思维导图 (⌘⇧M)"
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    workbenchOpen && workbenchTab === "canvas"
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  {hasStreamingVisual && (
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+                  )}
+                  <Network className="h-4 w-4" />
+                  {!isEmptyThread && <span className="hidden @[640px]:inline">图谱</span>}
+                  {threadVisualArtifacts.length > 0 && (
+                    <span
+                      className={cn(
+                        "animate-badge-pop min-w-4 rounded-full px-1 text-center font-mono text-[10px] leading-4 font-semibold tabular-nums",
+                        workbenchOpen && workbenchTab === "canvas"
+                          ? "bg-brand-500 text-white"
+                          : "bg-brand-50 text-brand-700 ring-1 ring-brand-200/70 ring-inset",
+                      )}
+                    >
+                      {threadVisualArtifacts.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => openOrToggleWorkbenchTab("preview")}
                   title="内置浏览器与编译预览 (⌘⇧P)"
                   className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition-colors",
                     workbenchOpen && workbenchTab === "preview"
                       ? "bg-zinc-100 text-zinc-900"
                       : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
@@ -1639,7 +1820,7 @@ export function App() {
                   onClick={() => openOrToggleWorkbenchTab("changes")}
                   title="代码变更与 Git Diff (⌘⇧G)"
                   className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition",
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition-colors",
                     workbenchOpen && workbenchTab === "changes"
                       ? "bg-zinc-100 text-zinc-900"
                       : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900",
@@ -1648,7 +1829,7 @@ export function App() {
                   <GitBranch className="h-4 w-4" />
                   {!isEmptyThread && <span className="hidden @[640px]:inline">变更</span>}
                   {gitChangeCount > 0 && (
-                    <span className="min-w-4 rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] leading-4 font-semibold text-white tabular-nums">
+                    <span className="animate-badge-pop min-w-4 rounded-full bg-brand-500 px-1 text-center font-mono text-[10px] leading-4 font-semibold text-white tabular-nums">
                       {gitChangeCount}
                     </span>
                   )}
@@ -1799,7 +1980,10 @@ export function App() {
 
             {isEmptyThread ? (
               /* Claude Desktop Serene Centered Empty State (Single or Group Chat) */
-              <div className="animate-fade-in flex flex-1 flex-col items-center justify-center px-6 pb-20">
+              <div
+                key={`empty-${activeThread.id}`}
+                className="animate-fade-in flex flex-1 flex-col items-center justify-center px-6 pb-20"
+              >
                 {isGroupChat ? (
                   <div className="mb-6 flex w-full max-w-[660px] flex-col items-center text-center">
                     <div className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-3 py-1 text-[11.5px] font-medium text-brand-700 ring-1 ring-brand-100 ring-inset">
@@ -1946,13 +2130,14 @@ export function App() {
                   onWheel={cancelProgrammaticScroll}
                   onPointerDown={cancelProgrammaticScroll}
                   className={cn(
-                    "relative flex-1 overflow-y-auto px-6 py-6",
+                    "contain-pane relative flex-1 overflow-y-auto px-6 py-6",
                     isGroupChat ? "bg-[#f7f6f3]" : "bg-white",
                   )}
                 >
                   <div
+                    key={activeThread.id}
                     className={cn(
-                      "mx-auto w-full pb-4",
+                      "animate-tab-in mx-auto w-full pb-4",
                       isGroupChat ? "max-w-[780px] space-y-4" : "max-w-[1080px] space-y-6",
                     )}
                   >
@@ -1968,6 +2153,8 @@ export function App() {
                           onRollbackCheckpoint={handleRollbackCheckpoint}
                           onQuoteText={dispatchDraftReplace}
                           onOpenFile={handleOpenFileLink}
+                          onOpenVisualArtifact={handleOpenVisualArtifact}
+                          onVisualPromptAction={handleVisualPromptAction}
                           onForkThread={handleForkThread}
                         />
                       ) : block.kind === "parallel-compare" ? (
@@ -2022,6 +2209,8 @@ export function App() {
                                       onRollbackCheckpoint={handleRollbackCheckpoint}
                                       onQuoteText={dispatchDraftReplace}
                                       onOpenFile={handleOpenFileLink}
+                                      onOpenVisualArtifact={handleOpenVisualArtifact}
+                                      onVisualPromptAction={handleVisualPromptAction}
                                       onRetryTurn={handleRetryTurn}
                                       onForkThread={handleForkThread}
                                       onAdoptParallel={
@@ -2059,6 +2248,8 @@ export function App() {
                             onRollbackCheckpoint={handleRollbackCheckpoint}
                             onQuoteText={dispatchDraftReplace}
                             onOpenFile={handleOpenFileLink}
+                            onOpenVisualArtifact={handleOpenVisualArtifact}
+                            onVisualPromptAction={handleVisualPromptAction}
                             onRetryTurn={handleRetryTurn}
                             onEditAndResend={handleEditAndResend}
                             onForkThread={handleForkThread}
@@ -2079,7 +2270,7 @@ export function App() {
                     )}
 
                     {isGroupChat && isRunning && groupTypingTurns.length > 0 && (
-                      <div className="mx-auto flex w-full max-w-[780px] items-center gap-2 pl-12 text-xs text-zinc-500">
+                      <div className="animate-fade-in mx-auto flex w-full max-w-[780px] items-center gap-2 pl-12 text-xs text-zinc-500">
                         <div className="flex items-center -space-x-1">
                           {groupTypingTurns.slice(0, 4).map((t) => (
                             <ModelLogoAvatar
@@ -2111,14 +2302,14 @@ export function App() {
                     )}
 
                     {isGroupChat && !isRunning && activeThread.turns.length > 0 && (
-                      <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 rounded-2xl border border-zinc-200/80 bg-white/85 px-4 py-2.5 text-xs text-zinc-500 shadow-card">
+                      <div className="animate-fade-in mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 rounded-2xl border border-zinc-200/80 bg-white/85 px-4 py-2.5 text-xs text-zinc-500 shadow-card">
                         <span className="min-w-0 truncate">
                           本轮群聊暂告一段落 · 随时发消息加入讨论，或让 AI 们继续聊下去
                         </span>
                         <button
                           type="button"
                           onClick={() => void handleContinueGroupChat()}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 ring-1 ring-brand-200/80 transition ring-inset hover:bg-brand-100/70"
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 ring-1 ring-brand-200/80 transition-colors ring-inset hover:bg-brand-100/70"
                         >
                           <Play className="h-3 w-3" />
                           <span>继续讨论</span>
@@ -2130,12 +2321,17 @@ export function App() {
                   </div>
                 </div>
 
-                {showScrollBottom && (
+                {scrollBottomPresence.mounted && (
                   <div className="pointer-events-none absolute right-0 bottom-40 left-0 z-20 flex justify-center">
                     <button
                       type="button"
                       onClick={scrollToBottom}
-                      className="animate-pop-in pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-zinc-200/70 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-pop backdrop-blur-md transition hover:text-zinc-950"
+                      className={cn(
+                        "gpu-layer inline-flex items-center gap-1.5 rounded-full border border-zinc-200/70 bg-white/95 px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-pop backdrop-blur-md transition-colors hover:text-zinc-950",
+                        scrollBottomPresence.stage === "enter"
+                          ? "pointer-events-auto animate-pop-in"
+                          : "pointer-events-none animate-pop-out",
+                      )}
                     >
                       <ArrowDown className="h-3.5 w-3.5" />
                       <span>回到底部</span>
@@ -2315,51 +2511,61 @@ export function App() {
         )}
       </main>
 
-      {/* Pane 3: Flush Edge-to-Edge Resizable Right Workbench (Preview / Changes / Terminal / Context) */}
-      {activeThread && activeWorkspace && workbenchOpen && (
-        <div className="flex min-h-0 shrink-0">
+      {/* Pane 3: Flush Edge-to-Edge Resizable Right Workbench (Files / Canvas / Preview / Changes / Terminal / Context) */}
+      {workbenchPresence.mounted && renderedWorkbenchCtx && (
+        <div
+          className={cn(
+            "flex h-full min-h-0 shrink-0",
+            workbenchPresence.stage === "enter"
+              ? "animate-panel-right-in"
+              : "gpu-layer pointer-events-none absolute top-0 right-0 bottom-0 z-30 animate-panel-right-out shadow-pop",
+          )}
+        >
           <WorkbenchPanel
-          activeTab={workbenchTab}
-          workspace={activeWorkspace}
-          effectiveCwd={effectiveCwd}
-          thread={activeThread}
-          detections={state.agentDetections}
-          previewState={activePreviewState}
-          terminalOutput={terminalOutput}
-          terminalRunning={terminalRunning}
-          gitChangeCount={gitChangeCount}
-          refreshSignal={gitRefreshTick}
-          fileOpenCommand={fileOpenCommand}
-          searchFocusSignal={repoSearchFocusTick}
-          onFileSaved={() => setGitRefreshTick((tick) => tick + 1)}
-          onChangeTab={setWorkbenchTab}
-          onUpdatePreviewState={(nextState) =>
-            setPreviewStates((prev) => ({
-              ...prev,
-              [nextState.workspacePath]: nextState,
-            }))
-          }
-          onTerminalStart={handleTerminalStart}
-          onTerminalWrite={handleTerminalWrite}
-          onTerminalStop={handleTerminalStop}
-          onTerminalClear={handleTerminalClear}
-          onAttachScreenshot={dispatchAttachImage}
-          onSendErrorToComposer={dispatchDraftReplace}
-          onQuoteFileRef={dispatchFileQuoteInsert}
-          onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
-          onMentionHandle={dispatchMentionInsert}
-          onChangeMemberEffort={handleChangeMemberEffort}
-          onSaveWorkspaceRules={handleSaveWorkspaceRules}
-          onClearSession={handleClearSession}
-          onMergeWorktree={handleMergeWorktree}
-          onRemoveWorktree={handleRemoveWorktree}
-          onClose={() => setWorkbenchOpen(false)}
+            activeTab={workbenchTab}
+            workspace={renderedWorkbenchCtx.workspace}
+            effectiveCwd={renderedWorkbenchCtx.effectiveCwd}
+            thread={renderedWorkbenchCtx.thread}
+            detections={state.agentDetections}
+            previewState={activePreviewState}
+            terminalOutput={terminalOutput}
+            terminalRunning={terminalRunning}
+            gitChangeCount={gitChangeCount}
+            refreshSignal={gitRefreshTick}
+            fileOpenCommand={fileOpenCommand}
+            searchFocusSignal={repoSearchFocusTick}
+            visualArtifacts={threadVisualArtifacts}
+            activeVisualId={activeVisualId}
+            onSelectVisualId={setActiveVisualId}
+            onSendVisualPrompt={handleVisualPromptAction}
+            onFileSaved={() => setGitRefreshTick((tick) => tick + 1)}
+            onChangeTab={setWorkbenchTab}
+            onUpdatePreviewState={(nextState) =>
+              setPreviewStates((prev) => ({
+                ...prev,
+                [nextState.workspacePath]: nextState,
+              }))
+            }
+            onTerminalStart={handleTerminalStart}
+            onTerminalWrite={handleTerminalWrite}
+            onTerminalStop={handleTerminalStop}
+            onTerminalClear={handleTerminalClear}
+            onAttachScreenshot={dispatchAttachImage}
+            onSendErrorToComposer={dispatchDraftReplace}
+            onQuoteFileRef={dispatchFileQuoteInsert}
+            onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
+            onMentionHandle={dispatchMentionInsert}
+            onChangeMemberEffort={handleChangeMemberEffort}
+            onSaveWorkspaceRules={handleSaveWorkspaceRules}
+            onClearSession={handleClearSession}
+            onMergeWorktree={handleMergeWorktree}
+            onRemoveWorktree={handleRemoveWorktree}
+            onClose={() => setWorkbenchOpen(false)}
           />
         </div>
       )}
 
       <AgentSettingsModal
-        key={showSettings ? "open" : "closed"}
         open={showSettings}
         configs={state.agentConfigs}
         detections={state.agentDetections}

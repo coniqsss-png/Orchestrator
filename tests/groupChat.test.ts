@@ -761,4 +761,51 @@ describe("AI group chat protocol & turn routing", () => {
     expect(promptsByAgent["deepseek-harness"]).toHaveLength(2);
     expect(promptsByAgent["deepseek-harness"][1]).toContain("重点补充安全边界");
   });
+
+  it("gates visual canvas hints cleanly in group chat prompts (enabled on planning/topic, skipped on casual greetings and trivial edits)", () => {
+    const now = "2026-12-03T12:00:00.000Z";
+    const groupRoster = [
+      { participant: ds, role: "架构师" },
+      { participant: gpt, role: "后端" },
+    ];
+
+    const casualPrompt = buildGroupChatPrompt({
+      groupTitle: "架构评审群",
+      groupMode: "free",
+      groupTopic: "缓存架构设计",
+      target: ds,
+      roster: groupRoster,
+      isFirstSessionTurn: true,
+      deltaTurns: [{ id: "u1", role: "user", content: "你们好", status: "completed", startedAt: now }],
+      permissionMode: "plan",
+    });
+    expect(casualPrompt).not.toContain("<visual_canvas_hint>");
+
+    const trivialPrompt = buildGroupChatPrompt({
+      groupTitle: "日常修复群",
+      groupMode: "free",
+      target: ds,
+      roster: groupRoster,
+      isFirstSessionTurn: false,
+      deltaTurns: [
+        { id: "u2", role: "user", content: "修复登录按钮样式", status: "completed", startedAt: now },
+      ],
+      permissionMode: "edit",
+    });
+    expect(trivialPrompt).not.toContain("<visual_canvas_hint>");
+
+    const topicDrivenPrompt = buildGroupChatPrompt({
+      groupTitle: "架构评审群",
+      groupMode: "free",
+      groupTopic: "缓存架构设计",
+      target: ds,
+      roster: groupRoster,
+      isFirstSessionTurn: false,
+      deltaTurns: [
+        { id: "u3", role: "user", content: "大家先说说核心看法", status: "completed", startedAt: now },
+      ],
+      permissionMode: "edit",
+    });
+    expect(topicDrivenPrompt).toContain("<visual_canvas_hint>");
+  });
 });

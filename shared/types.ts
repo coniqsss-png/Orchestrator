@@ -857,5 +857,32 @@ export function createDefaultSlashCommands(): SlashCommand[] {
         "请检查当前工作区的 git diff，按严重程度列出潜在 Bug、类型问题、遗漏边界或代码风格建议；如无问题请给出简要提交说明。",
       builtin: true,
     },
+    {
+      id: "cmd_mindmap",
+      trigger: "mindmap",
+      label: "生成交互式思维导图",
+      description: "将需求拆解、代码架构或实现计划输出为交互式思维导图",
+      template:
+        "请用 `mindmap` 代码块（使用 `# 主题`、`## 分支` 和缩进 `- 子节点 — 简短说明 [重点/进行中/风险]` 层级结构）为以下内容生成清晰的交互式思维导图，并附上简明要点说明：\n",
+      builtin: true,
+    },
+    {
+      id: "cmd_flow",
+      trigger: "flow",
+      label: "生成架构 / 流程图",
+      description: "将系统架构、调用链路或状态流转可视化为交互式流程图",
+      template:
+        "请用 `flowchart` 代码块（使用 `flowchart LR` 或 `TD`，可配合 `subgraph` 分层、`[矩形]`/`{判断}`/`[(数据库)]`/`([起止])` 节点与 `-->|说明|` 连线）为以下内容绘制交互式架构/流程图：\n",
+      builtin: true,
+    },
+    {
+      id: "cmd_plan_map",
+      trigger: "plan-map",
+      label: "可视化方案对比与落地导图",
+      description: "先输出多方案对比卡片权衡利弊，再用思维导图拆解推荐方案的实施路径",
+      template:
+        "请先用 `compare` 代码块对比 2–3 个可行方案（每个方案以 `## 方案名 [推荐]` 开头，列出 `复杂度: ... | 风险: ...` 指标、优点/缺点与结论），再用 `mindmap` 代码块给出推荐方案的分阶段落地思维导图：\n",
+      builtin: true,
+    },
   ];
 }

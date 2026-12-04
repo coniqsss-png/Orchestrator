@@ -6,6 +6,7 @@ import {
   computeContextWindowTokens,
   computeThreadUsageSummary,
 } from "../../shared/usage";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoIcon } from "./ModelLogo";
 
@@ -61,6 +62,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   onClearSession,
 }: ContextWindowIndicatorProps) {
   const [open, setOpen] = useState(false);
+  const presence = useAnimatedPresence(open, 130);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const boundSessionId =
@@ -206,8 +208,13 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
         <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
       </button>
 
-      {open && (
-        <div className="animate-pop-in absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop">
+      {presence.mounted && (
+        <div
+          className={cn(
+            "gpu-layer absolute right-0 bottom-full z-40 mb-2 w-72 origin-bottom-right rounded-xl border border-zinc-200/70 bg-white p-3.5 shadow-pop",
+            presence.stage === "enter" ? "animate-pop-in" : "pointer-events-none animate-pop-out",
+          )}
+        >
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-zinc-900">上下文与缓存监控</span>
             <span className="text-zinc-500 tabular-nums">{detailPercentText}</span>

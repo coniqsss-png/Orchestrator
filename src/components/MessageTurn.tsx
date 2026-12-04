@@ -3,7 +3,6 @@ import {
   ArrowRight,
   AtSign,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   CornerUpLeft,
@@ -30,12 +29,15 @@ import {
   type Turn,
 } from "../../shared/types";
 import { computeCacheHitStats, computeEffectiveBillableTokens } from "../../shared/usage";
+import type { VisualArtifact } from "../../shared/visualBlocks";
+import { useAnimatedPresence } from "../lib/motion";
 import {
   cn,
   copyToClipboard,
   formatCompactTokens,
   formatDuration,
 } from "../lib/utils";
+import { CollapsibleSection } from "./CollapsibleSection";
 import { MarkdownBlock, renderTextWithMentions, type FileLinkClickPayload } from "./MarkdownBlock";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
@@ -89,13 +91,13 @@ const ToolCallRow = memo(function ToolCallRow({ item }: { item: ToolCallItem }) 
   const hasOutput = Boolean(item.output && item.output.trim().length > 0);
 
   return (
-    <div className="py-1.5 text-xs">
+    <div className="py-1 text-xs">
       <button
         type="button"
         disabled={!hasOutput}
         onClick={() => hasOutput && setExpanded((prev) => !prev)}
         className={cn(
-          "flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left transition",
+          "flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left transition-colors duration-150",
           hasOutput ? "cursor-pointer hover:bg-zinc-100" : "cursor-default",
         )}
       >
@@ -109,20 +111,21 @@ const ToolCallRow = memo(function ToolCallRow({ item }: { item: ToolCallItem }) 
           </span>
         )}
         {hasOutput && (
-          <span className="shrink-0 text-zinc-400">
-            {expanded ? (
-              <ChevronDown className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
+          <ChevronRight
+            className={cn(
+              "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              expanded && "rotate-90",
             )}
-          </span>
+          />
         )}
       </button>
 
-      {expanded && item.output && (
-        <pre className="mt-1.5 ml-6 max-h-44 overflow-auto rounded-lg border border-zinc-200/70 bg-zinc-50 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-600">
-          {item.output}
-        </pre>
+      {hasOutput && (
+        <CollapsibleSection open={expanded} unmountOnExit>
+          <pre className="mt-1.5 ml-6 max-h-44 overflow-auto rounded-lg border border-zinc-200/70 bg-zinc-50 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-600">
+            {item.output}
+          </pre>
+        </CollapsibleSection>
       )}
     </div>
   );
@@ -171,6 +174,8 @@ interface MessageTurnProps {
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
+  onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
+  onVisualPromptAction?: (prompt: string) => void;
   onRetryTurn?: (turnId: string, options?: { rollbackCode?: boolean }) => Promise<void>;
   onEditAndResend?: (
     userTurnId: string,
@@ -198,6 +203,8 @@ function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps
     prev.onQuoteText === next.onQuoteText &&
     prev.onAdoptParallel === next.onAdoptParallel &&
     prev.onOpenFile === next.onOpenFile &&
+    prev.onOpenVisualArtifact === next.onOpenVisualArtifact &&
+    prev.onVisualPromptAction === next.onVisualPromptAction &&
     prev.onRetryTurn === next.onRetryTurn &&
     prev.onEditAndResend === next.onEditAndResend &&
     prev.onForkThread === next.onForkThread
@@ -220,15 +227,30 @@ export const MessageTurn = memo(function MessageTurn({
   onQuoteText,
   onAdoptParallel,
   onOpenFile,
+  onOpenVisualArtifact,
+  onVisualPromptAction,
   onRetryTurn,
   onEditAndResend,
   onForkThread,
 }: MessageTurnProps) {
+  const [isFreshTurn] = useState(
+    () =>
+      turn.status === "running" ||
+      (Boolean(turn.startedAt) && Date.now() - Date.parse(turn.startedAt) < 2500),
+  );
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
   const [copied, setCopied] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
+  const lastPreviewImageRef = useRef<ImageAttachment | null>(null);
+  if (previewImage?.previewDataUrl) {
+    lastPreviewImageRef.current = previewImage;
+  }
+  const lightboxPresence = useAnimatedPresence(Boolean(previewImage?.previewDataUrl), 150);
+  const renderedPreviewImage = previewImage?.previewDataUrl
+    ? previewImage
+    : lastPreviewImageRef.current;
   const [showCheckpointDiff, setShowCheckpointDiff] = useState(false);
   const [checkpointDiffText, setCheckpointDiffText] = useState<string | null>(null);
   const [checkpointDiffError, setCheckpointDiffError] = useState<string | null>(null);
@@ -330,7 +352,12 @@ export const MessageTurn = memo(function MessageTurn({
       : undefined;
 
     return (
-      <div className="group animate-fade-in flex flex-col items-end space-y-1.5 pl-[14%]">
+      <div
+        className={cn(
+          "group flex flex-col items-end space-y-1.5 pl-[14%]",
+          isFreshTurn && "animate-msg-user",
+        )}
+      >
         {isGroupChat && (
           <div className="flex items-center gap-1.5 pr-1 text-[11px] text-zinc-400">
             {userTimeText && <span className="font-mono tabular-nums">{userTimeText}</span>}
@@ -345,7 +372,7 @@ export const MessageTurn = memo(function MessageTurn({
                 key={img.id}
                 type="button"
                 onClick={() => img.previewDataUrl && setPreviewImage(img)}
-                className="overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50 shadow-card transition hover:opacity-90"
+                className="overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50 shadow-card transition-[transform,opacity] duration-150 hover:scale-[1.015] hover:opacity-95"
               >
                 {img.previewDataUrl ? (
                   <img
@@ -362,7 +389,7 @@ export const MessageTurn = memo(function MessageTurn({
         )}
 
         {editingUser ? (
-          <div className="w-full max-w-[640px] rounded-2xl border border-zinc-200/90 bg-white p-3 shadow-card">
+          <div className="animate-pop-in w-full max-w-[640px] origin-top-right rounded-2xl border border-zinc-200/90 bg-white p-3 shadow-card">
             <textarea
               autoFocus
               rows={Math.min(8, Math.max(2, editDraft.split("\n").length + 1))}
@@ -448,10 +475,10 @@ export const MessageTurn = memo(function MessageTurn({
                   type="button"
                   onClick={() => void handleCopyUser()}
                   title="复制消息"
-                  className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                  className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
                 >
                   {copied ? (
-                    <Check className="h-3.5 w-3.5 text-brand-600" />
+                    <Check className="animate-badge-pop h-3.5 w-3.5 text-brand-600" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
@@ -474,25 +501,33 @@ export const MessageTurn = memo(function MessageTurn({
           )
         )}
 
-        {previewImage?.previewDataUrl && (
+        {lightboxPresence.mounted && renderedPreviewImage?.previewDataUrl && (
           <div
             onClick={() => setPreviewImage(null)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/40 p-8 backdrop-blur-sm"
+            className={cn(
+              "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/40 p-8 backdrop-blur-sm",
+              lightboxPresence.stage === "enter"
+                ? "animate-backdrop-in"
+                : "pointer-events-none animate-backdrop-out",
+            )}
           >
             <div
               onClick={(event) => event.stopPropagation()}
-              className="animate-pop-in relative max-h-[88vh] max-w-[88vw] overflow-hidden rounded-2xl bg-white p-2 shadow-modal"
+              className={cn(
+                "gpu-layer relative max-h-[88vh] max-w-[88vw] overflow-hidden rounded-2xl bg-white p-2 shadow-modal",
+                lightboxPresence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
+              )}
             >
               <button
                 type="button"
                 onClick={() => setPreviewImage(null)}
-                className="absolute top-3 right-3 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-900/80 text-white hover:bg-zinc-900"
+                className="absolute top-3 right-3 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-900/80 text-white transition-colors hover:bg-zinc-900"
               >
                 <X className="h-4 w-4" />
               </button>
               <img
-                src={previewImage.previewDataUrl}
-                alt={previewImage.name}
+                src={renderedPreviewImage.previewDataUrl}
+                alt={renderedPreviewImage.name}
                 className="max-h-[82vh] max-w-[84vw] rounded-xl object-contain"
               />
             </div>
@@ -792,38 +827,41 @@ export const MessageTurn = memo(function MessageTurn({
               <button
                 type="button"
                 onClick={() => setShowCompactedSummary((prev) => !prev)}
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-700 transition hover:bg-brand-100/60"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-700 transition-colors hover:bg-brand-100/60"
               >
                 <span>{showCompactedSummary ? "收起摘要" : "查看摘要"}</span>
-                {showCompactedSummary ? (
-                  <ChevronDown className="h-3 w-3" />
-                ) : (
-                  <ChevronRight className="h-3 w-3" />
-                )}
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    showCompactedSummary && "rotate-90",
+                  )}
+                />
               </button>
             )}
           </div>
-          {showCompactedSummary && turn.compactedSummary && (
-            <div className="max-h-72 overflow-y-auto border-t border-brand-100/80 bg-white/90 px-3.5 py-2.5 text-zinc-700">
-              <MarkdownBlock
-                content={turn.compactedSummary}
-                cwd={effectiveCwd}
-                onOpenFile={onOpenFile}
-              />
-            </div>
+          {turn.compactedSummary && (
+            <CollapsibleSection open={showCompactedSummary} unmountOnExit>
+              <div className="max-h-72 overflow-y-auto border-t border-brand-100/80 bg-white/90 px-3.5 py-2.5 text-zinc-700">
+                <MarkdownBlock
+                  content={turn.compactedSummary}
+                  cwd={effectiveCwd}
+                  onOpenFile={onOpenFile}
+                />
+              </div>
+            </CollapsibleSection>
           )}
         </div>
       )}
 
       {(hasThinking || toolCount > 0) && (
-        <div className="mb-3 space-y-2">
+        <div className="mb-3">
           <div className="flex flex-wrap items-center gap-2">
             {hasThinking && (
               <button
                 type="button"
                 onClick={() => setShowThinking((prev) => !prev)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition ring-inset",
+                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition-colors ring-inset",
                   showThinking
                     ? "bg-brand-50/70 text-zinc-900 ring-brand-100"
                     : "bg-white text-zinc-500 ring-zinc-200/80 hover:bg-zinc-50 hover:text-zinc-900",
@@ -834,11 +872,12 @@ export const MessageTurn = memo(function MessageTurn({
                 <span className="font-mono text-[10.5px] text-zinc-400 tabular-nums">
                   {turn.thinking!.trim().length} 字
                 </span>
-                {showThinking ? (
-                  <ChevronDown className="h-3 w-3 text-zinc-400" />
-                ) : (
-                  <ChevronRight className="h-3 w-3 text-zinc-400" />
-                )}
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    showThinking && "rotate-90",
+                  )}
+                />
               </button>
             )}
 
@@ -847,7 +886,7 @@ export const MessageTurn = memo(function MessageTurn({
                 type="button"
                 onClick={() => setShowTools((prev) => !prev)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition ring-inset",
+                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 transition-colors ring-inset",
                   showTools
                     ? "bg-zinc-100 text-zinc-900 ring-zinc-200"
                     : "bg-white text-zinc-500 ring-zinc-200/80 hover:bg-zinc-50 hover:text-zinc-900",
@@ -855,27 +894,32 @@ export const MessageTurn = memo(function MessageTurn({
               >
                 <Terminal className="h-3 w-3 text-zinc-400" />
                 <span>执行了 {toolCount} 项操作</span>
-                {showTools ? (
-                  <ChevronDown className="h-3 w-3 text-zinc-400" />
-                ) : (
-                  <ChevronRight className="h-3 w-3 text-zinc-400" />
-                )}
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    showTools && "rotate-90",
+                  )}
+                />
               </button>
             )}
           </div>
 
-          {showThinking && turn.thinking && (
-            <div className="max-h-60 overflow-y-auto rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-2 pr-3 pl-3.5 text-[12.5px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
-              {turn.thinking.trim()}
-            </div>
+          {hasThinking && turn.thinking && (
+            <CollapsibleSection open={showThinking}>
+              <div className="mt-2 max-h-60 overflow-y-auto rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-2 pr-3 pl-3.5 text-[12.5px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
+                {turn.thinking.trim()}
+              </div>
+            </CollapsibleSection>
           )}
 
-          {showTools && turn.toolCalls && turn.toolCalls.length > 0 && (
-            <div className="max-h-72 overflow-y-auto border-l-2 border-zinc-200/80 pl-2">
-              {turn.toolCalls.map((item) => (
-                <ToolCallRow key={item.id} item={item} />
-              ))}
-            </div>
+          {toolCount > 0 && turn.toolCalls && (
+            <CollapsibleSection open={showTools} unmountOnExit>
+              <div className="mt-2 max-h-72 overflow-y-auto border-l-2 border-zinc-200/80 pl-2">
+                {turn.toolCalls.map((item) => (
+                  <ToolCallRow key={item.id} item={item} />
+                ))}
+              </div>
+            </CollapsibleSection>
           )}
         </div>
       )}
@@ -884,7 +928,11 @@ export const MessageTurn = memo(function MessageTurn({
         <MarkdownBlock
           content={displayContent}
           cwd={effectiveCwd}
+          turnId={turn.id}
+          memberHandle={turn.memberHandle}
           onOpenFile={onOpenFile}
+          onOpenVisualArtifact={onOpenVisualArtifact}
+          onVisualPromptAction={onVisualPromptAction}
         />
       ) : isRunning ? (
         <div className="flex items-center gap-2.5 py-1 text-sm text-zinc-500">
@@ -925,12 +973,12 @@ export const MessageTurn = memo(function MessageTurn({
 
       {/* Per-Turn Checkpoint Diff & One-Click Rollback */}
       {!isRunning && turn.checkpoint && turn.checkpoint.changedFiles > 0 && (
-        <div className="mt-3 space-y-2">
+        <div className="mt-3">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/70 bg-zinc-50/70 px-3 py-2 text-xs">
             <button
               type="button"
               onClick={() => void handleToggleCheckpointDiff()}
-              className="inline-flex items-center gap-1.5 font-medium text-zinc-700 transition hover:text-zinc-950"
+              className="inline-flex items-center gap-1.5 font-medium text-zinc-700 transition-colors hover:text-zinc-950"
             >
               <FileDiff className="h-3.5 w-3.5 text-brand-500" />
               <span>本轮改动 {turn.checkpoint.changedFiles} 个文件</span>
@@ -938,11 +986,12 @@ export const MessageTurn = memo(function MessageTurn({
                 <span className="text-emerald-600">+{turn.checkpoint.insertions}</span>{" "}
                 <span className="text-rose-500">-{turn.checkpoint.deletions}</span>
               </span>
-              {showCheckpointDiff ? (
-                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
-              )}
+              <ChevronRight
+                className={cn(
+                  "h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  showCheckpointDiff && "rotate-90",
+                )}
+              />
             </button>
 
             <div className="flex items-center gap-1.5">
@@ -952,20 +1001,20 @@ export const MessageTurn = memo(function MessageTurn({
                 </span>
               ) : onRollbackCheckpoint ? (
                 confirmingRollback ? (
-                  <div className="flex items-center gap-1">
+                  <div className="animate-pop-in flex items-center gap-1">
                     <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
                     <button
                       type="button"
                       disabled={rollingBack}
                       onClick={() => void handleConfirmRollback()}
-                      className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                      className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50"
                     >
                       {rollingBack ? "回滚中…" : "确认回滚"}
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmingRollback(false)}
-                      className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-200/70"
+                      className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-200/70"
                     >
                       取消
                     </button>
@@ -975,7 +1024,7 @@ export const MessageTurn = memo(function MessageTurn({
                     type="button"
                     onClick={() => setConfirmingRollback(true)}
                     title="一键将工作区恢复到本轮模型修改之前的状态"
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:text-zinc-950"
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 shadow-card transition-colors hover:border-zinc-300 hover:text-zinc-950"
                   >
                     <Undo2 className="h-3 w-3" />
                     <span>回滚到此轮前</span>
@@ -985,8 +1034,8 @@ export const MessageTurn = memo(function MessageTurn({
             </div>
           </div>
 
-          {showCheckpointDiff && (
-            <div className="overflow-hidden rounded-xl border border-zinc-200/70 bg-white">
+          <CollapsibleSection open={showCheckpointDiff} unmountOnExit>
+            <div className="mt-2 overflow-hidden rounded-xl border border-zinc-200/70 bg-white">
               <div className="flex items-center justify-between border-b border-zinc-100 bg-zinc-50/70 px-3 py-1.5 text-[11px] text-zinc-500">
                 <span className="font-mono">Checkpoint Diff</span>
                 {onQuoteText && checkpointDiffText && (
@@ -997,7 +1046,7 @@ export const MessageTurn = memo(function MessageTurn({
                         `关于本轮改动：\n\`\`\`diff\n${checkpointDiffText.slice(0, 3000)}\n\`\`\`\n请帮我调整：`,
                       )
                     }
-                    className="rounded px-1.5 py-0.5 font-medium text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-950"
+                    className="rounded px-1.5 py-0.5 font-medium text-zinc-600 transition-colors hover:bg-zinc-200/70 hover:text-zinc-950"
                   >
                     引用 Diff 提问
                   </button>
@@ -1033,7 +1082,7 @@ export const MessageTurn = memo(function MessageTurn({
                         <button
                           type="button"
                           onClick={() => setShowFullDiff(true)}
-                          className="rounded-md bg-zinc-100 px-2.5 py-1 font-sans text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-200/80 hover:text-zinc-900"
+                          className="rounded-md bg-zinc-100 px-2.5 py-1 font-sans text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-200/80 hover:text-zinc-900"
                         >
                           展开剩余 {checkpointDiffLines.length - MAX_INITIAL_DIFF_LINES} 行差异
                         </button>
@@ -1045,21 +1094,21 @@ export const MessageTurn = memo(function MessageTurn({
                 )}
               </div>
             </div>
-          )}
+          </CollapsibleSection>
         </div>
       )}
 
       {!isGroupChat && !isRunning && hasActionBarContent && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 opacity-75 transition group-hover/turn:opacity-100">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 opacity-75 transition-opacity duration-150 group-hover/turn:opacity-100">
           <div className="flex flex-wrap items-center gap-1">
             {displayContent.trim().length > 0 && (
               <button
                 type="button"
                 onClick={() => void handleCopyReply()}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
               >
                 {copied ? (
-                  <Check className="h-3 w-3 text-brand-600" />
+                  <Check className="animate-badge-pop h-3 w-3 text-brand-600" />
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
@@ -1071,7 +1120,7 @@ export const MessageTurn = memo(function MessageTurn({
               <button
                 type="button"
                 onClick={() => onMentionHandle(mentionHandle)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
               >
                 <AtSign className="h-3 w-3" />
                 <span>继续追问</span>
@@ -1080,7 +1129,7 @@ export const MessageTurn = memo(function MessageTurn({
 
             {!disabledActions && onRetryTurn && (
               confirmingRetry ? (
-                <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-zinc-50 px-1.5 py-0.5 text-[11px]">
+                <div className="animate-pop-in inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-zinc-50 px-1.5 py-0.5 text-[11px]">
                   <button
                     type="button"
                     disabled={retrying}
@@ -1166,14 +1215,19 @@ export const MessageTurn = memo(function MessageTurn({
       : undefined;
 
     return (
-      <article className="group/turn animate-fade-in flex items-start gap-3 pr-[6%]">
+      <article
+        className={cn(
+          "group/turn flex items-start gap-3 pr-[6%]",
+          isFreshTurn && "animate-msg-assistant",
+        )}
+      >
         {/* Clickable IM Member Avatar (click to @mention like WeChat/Slack) */}
         <button
           type="button"
           onClick={() => mentionHandle && onMentionHandle?.(mentionHandle)}
           title={mentionHandle ? `点击 @${mentionHandle}` : groupNickname}
           className={cn(
-            "mt-0.5 shrink-0 rounded-full transition hover:scale-[1.04]",
+            "mt-0.5 shrink-0 rounded-full transition-transform duration-150 hover:scale-[1.04]",
             isRunning
               ? "ring-2 ring-brand-400/75 ring-offset-2 ring-offset-[#f7f6f3]"
               : "ring-1 ring-zinc-200/80",
@@ -1300,10 +1354,10 @@ export const MessageTurn = memo(function MessageTurn({
                 <button
                   type="button"
                   onClick={() => void handleCopyReply()}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white hover:text-zinc-900"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-white hover:text-zinc-900"
                 >
                   {copied ? (
-                    <Check className="h-3 w-3 text-brand-600" />
+                    <Check className="animate-badge-pop h-3 w-3 text-brand-600" />
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
@@ -1312,7 +1366,7 @@ export const MessageTurn = memo(function MessageTurn({
               )}
               {!disabledActions && onRetryTurn && (
                 confirmingRetry ? (
-                  <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[11px] shadow-card">
+                  <div className="animate-pop-in inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[11px] shadow-card">
                     <button
                       type="button"
                       disabled={retrying}
@@ -1370,7 +1424,7 @@ export const MessageTurn = memo(function MessageTurn({
   }
 
   return (
-    <div className="animate-fade-in">
+    <div className={cn(isFreshTurn && "animate-msg-assistant")}>
       {!isGroupChat && !suppressRelayBanner && !finalReportBadge && isRelayTurn && turn.triggeredByHandle && (
         <div className="my-3 flex flex-col items-center">
           <div className="flex w-full items-center gap-3">

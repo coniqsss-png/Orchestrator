@@ -2,10 +2,12 @@ import {
   AGENT_DESCRIPTORS,
   parseReasoningEffortToken,
   type GroupChatMode,
+  type PermissionMode,
   type ReasoningEffort,
   type Turn,
 } from "../../shared/types";
 import type { MentionableModel } from "../../shared/catalog";
+import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 
 const EFFORT_SUFFIX_SOURCE = "(?:[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?";
 const MENTION_START_BOUNDARY = "(?:^|[\\s，。！？、；：（）()\\[\\]「」“”\"',;])";
@@ -448,6 +450,23 @@ export function extractHandoffNote(replyText: string): string {
 }
 
 /**
+ * Concise prompt guidance (~150 tokens) injected ONLY when the user prompt or `plan` mode
+ * asks for design plans, architecture breakdowns, workflows, comparisons, or diagrams,
+ * so simple Q&A / bug-fix turns incur zero extra prompt tokens.
+ */
+export function buildVisualCanvasHint(): string {
+  return [
+    "<visual_canvas_hint>",
+    "输出规划、架构、流程或方案对比时，请主动附带对应围栏代码块（宿主将自动弹出交互画布，支持点击节点深入展开或采纳方案）：",
+    "- `mindmap`：`# 主题` / `## 分支` / 缩进 `- 节点 — 说明`，可选 `[done]`/`[wip]`/`[warn]`/`[highlight]`",
+    "- `flowchart`：`flowchart LR` 或 `TD`，如 `A[步骤] --> B{判断} -->|是| C([完成])`",
+    "- `compare`：`## 方案A [推荐]` + `+ 优点` / `- 缺点` + `复杂度: 低 | 风险: 中`",
+    "保持结构精炼（8–25 节点，除非要求勿输出超大图谱）。",
+    "</visual_canvas_hint>",
+  ].join("\n");
+}
+
+/**
  * Builds the token-efficient prompt when multiple models collaborate in a conversation:
  * - First turn of this model's native session: concise collaboration rules + optional project rules + available @handles + unread turns.
  * - Subsequent turns (native session resumed): ONLY incremental delta turns since this model's cursor!
@@ -462,6 +481,8 @@ export function buildCollabPrompt(input: {
   parallelPeers?: MentionableModel[];
   extraRelayNote?: string;
   compactedSummary?: string;
+  permissionMode?: PermissionMode;
+  includeVisualHint?: boolean;
 }): string {
   const {
     target,
@@ -473,6 +494,8 @@ export function buildCollabPrompt(input: {
     parallelPeers,
     extraRelayNote,
     compactedSummary,
+    permissionMode,
+    includeVisualHint,
   } = input;
   const meaningfulDelta = deltaTurns.filter(
     (t) =>
@@ -494,6 +517,13 @@ export function buildCollabPrompt(input: {
   const extraNoteBlock = extraRelayNote?.trim()
     ? `\n\n[用户放行交接时的补充要求]\n${extraRelayNote.trim()}`
     : "";
+  const latestUserText = [...deltaTurns].reverse().find((t) => t.role === "user")?.content ?? "";
+  const shouldIncludeVisual =
+    includeVisualHint ??
+    (permissionMode !== undefined
+      ? shouldAutoPromptVisualHint(latestUserText, permissionMode)
+      : false);
+  const visualHintBlock = shouldIncludeVisual ? `${buildVisualCanvasHint()}\n\n` : "";
 
   if (parallelPeers && parallelPeers.length > 1) {
     const others = parallelPeers
@@ -510,7 +540,7 @@ export function buildCollabPrompt(input: {
       "4. 成本与效率纪律：精准按需读取代码片段，避免反复全量读取同一文件、循环截图或重复重试被拒/失败的命令（若连续失败请直接记录受阻项）；改动后仅做一次必要验证即可收尾。",
       "</orchestrator_parallel>",
     ].join("\n");
-    return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
+    return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n${visualHintBlock}以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 
   if (isFirstSessionTurn) {
@@ -534,14 +564,14 @@ export function buildCollabPrompt(input: {
       .filter(Boolean)
       .join("\n");
 
-    return `${rulesBlock}${compactedBlock}${protocol}\n\n以下是尚未处理的最新对话：\n\n${deltaText}${extraNoteBlock}`;
+    return `${rulesBlock}${compactedBlock}${protocol}\n\n${visualHintBlock}以下是尚未处理的最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 
   const header = triggeredByHandle
     ? `[增量同步 · @${triggeredByHandle} 刚 @了你，以下是自你上次发言后的新消息]`
     : "[增量同步 · 以下是自你上次发言后的新消息]";
 
-  return `${header}\n\n${deltaText}${extraNoteBlock}`;
+  return `${header}\n\n${visualHintBlock}${deltaText}${extraNoteBlock}`;
 }
 
 const BROADCAST_ALL_RE =
@@ -842,6 +872,8 @@ export function buildGroupChatPrompt(input: {
   compactedSummary?: string;
   floorNote?: string;
   parallelPeers?: MentionableModel[];
+  permissionMode?: PermissionMode;
+  includeVisualHint?: boolean;
 }): string {
   const {
     groupTitle,
@@ -857,6 +889,8 @@ export function buildGroupChatPrompt(input: {
     compactedSummary,
     floorNote,
     parallelPeers,
+    permissionMode,
+    includeVisualHint,
   } = input;
 
   const meaningfulDelta = deltaTurns.filter(
@@ -878,6 +912,16 @@ export function buildGroupChatPrompt(input: {
       ? `<compacted_context>\n以下为本群历史会话精简摘要（旧会话已自动归档重置以节省 Token；本地磁盘代码变更均保留）：\n${compactedSummary.trim()}\n</compacted_context>\n\n`
       : "";
   const floorNoteBlock = floorNote?.trim() ? `\n\n[群聊主持提示：${floorNote.trim()}]` : "";
+  const latestUserText = [...deltaTurns].reverse().find((t) => t.role === "user")?.content ?? "";
+  const shouldIncludeVisual =
+    includeVisualHint ??
+    (permissionMode !== undefined && !isCasualGroupMessage(latestUserText)
+      ? shouldAutoPromptVisualHint(
+          [latestUserText, groupTopic ?? ""].filter(Boolean).join("\n"),
+          permissionMode,
+        )
+      : false);
+  const visualHintBlock = shouldIncludeVisual ? `${buildVisualCanvasHint()}\n\n` : "";
 
   if (isFirstSessionTurn) {
     const rosterLines = roster
@@ -919,7 +963,7 @@ export function buildGroupChatPrompt(input: {
       .filter(Boolean)
       .join("\n");
 
-    return `${rulesBlock}${compactedBlock}${protocol}\n\n以下是群聊最新消息：\n\n${deltaText}${floorNoteBlock}`;
+    return `${rulesBlock}${compactedBlock}${protocol}\n\n${visualHintBlock}以下是群聊最新消息：\n\n${deltaText}${floorNoteBlock}`;
   }
 
   const header =
@@ -929,5 +973,5 @@ export function buildGroupChatPrompt(input: {
         ? `[群聊新消息 · @${triggeredByHandle} 刚发言并点名了你]`
         : "[群聊新消息 · 以下是自你上次发言后的群内对话]";
 
-  return `${header}\n\n${deltaText}${floorNoteBlock}`;
+  return `${header}\n\n${visualHintBlock}${deltaText}${floorNoteBlock}`;
 }

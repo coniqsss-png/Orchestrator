@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, FileDiff, GitMerge, Loader2 } from "lucide-react";
+import { ChevronRight, FileDiff, GitMerge, Loader2 } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
+import type { VisualArtifact } from "../../shared/visualBlocks";
 import { cn, formatDuration } from "../lib/utils";
+import { CollapsibleSection } from "./CollapsibleSection";
 import type { FileLinkClickPayload } from "./MarkdownBlock";
 import { MessageTurn } from "./MessageTurn";
 import { ModelLogoIcon } from "./ModelLogo";
@@ -15,6 +17,8 @@ interface CollaborationProcessDrawerProps {
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
+  onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
+  onVisualPromptAction?: (prompt: string) => void;
   onForkThread?: (turnId: string) => Promise<void>;
 }
 
@@ -57,6 +61,8 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
   onRollbackCheckpoint,
   onQuoteText,
   onOpenFile,
+  onOpenVisualArtifact,
+  onVisualPromptAction,
   onForkThread,
 }: CollaborationProcessDrawerProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -193,16 +199,17 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
           <span className="font-medium text-zinc-600">
             {expanded ? "收起过程" : "查看中间汇报"}
           </span>
-          {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
-          )}
+          <ChevronRight
+            className={cn(
+              "h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              expanded && "rotate-90",
+            )}
+          />
         </div>
       </button>
 
-      {expanded && (
-        <div className="animate-fade-in mt-2.5 space-y-4 rounded-2xl border border-zinc-200/70 bg-zinc-50/60 p-4">
+      <CollapsibleSection open={expanded} unmountOnExit>
+        <div className="mt-2.5 space-y-4 rounded-2xl border border-zinc-200/70 bg-zinc-50/60 p-4">
           {chunks.map((chunk) =>
             chunk.kind === "parallel" ? (
               <div
@@ -222,6 +229,8 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                     onRollbackCheckpoint={onRollbackCheckpoint}
                     onQuoteText={onQuoteText}
                     onOpenFile={onOpenFile}
+                    onOpenVisualArtifact={onOpenVisualArtifact}
+                    onVisualPromptAction={onVisualPromptAction}
                     onForkThread={onForkThread}
                   />
                 ))}
@@ -238,12 +247,14 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                 onRollbackCheckpoint={onRollbackCheckpoint}
                 onQuoteText={onQuoteText}
                 onOpenFile={onOpenFile}
+                onOpenVisualArtifact={onOpenVisualArtifact}
+                onVisualPromptAction={onVisualPromptAction}
                 onForkThread={onForkThread}
               />
             ),
           )}
         </div>
-      )}
+      </CollapsibleSection>
     </div>
   );
 });

@@ -30,6 +30,7 @@ import {
   computeEffectiveBillableTokens,
   computeStepTotalTokens,
 } from "../../shared/usage";
+import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 import type { GitService } from "../git/GitService";
 import type { LocalStore } from "../store/LocalStore";
 import { AntigravityAdapter } from "./antigravityAdapter";
@@ -42,6 +43,7 @@ import {
   buildCompactContextDigest,
   buildGroupChatPrompt,
   buildModelCompactionPrompt,
+  buildVisualCanvasHint,
   extractAutoRelayTargets,
   extractGroupNextSpeakers,
   extractHandoffNote,
@@ -176,6 +178,15 @@ export function resolveEffectiveProjectRules(
     if (!text) continue;
     if (candidate.nativeSkip) return "";
     return text.slice(0, 6000);
+  }
+  return "";
+}
+
+function getLatestUserPrompt(turns: Turn[]): string {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role === "user") {
+      return turns[i].content;
+    }
   }
   return "";
 }
@@ -1309,6 +1320,10 @@ export class AgentOrchestrator {
           : effectiveTurns;
         const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
         const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, target.agentId);
+        const includeVisualHint = shouldAutoPromptVisualHint(
+          getLatestUserPrompt(latestThread.turns),
+          permissionMode,
+        );
 
         const effectivePrompt = buildCollabPrompt({
           target,
@@ -1319,6 +1334,7 @@ export class AgentOrchestrator {
           projectRules,
           parallelPeers: targets,
           compactedSummary,
+          includeVisualHint,
         });
 
         return this.runSingleTurn({
@@ -1491,6 +1507,12 @@ export class AgentOrchestrator {
             Boolean(extraRelayNote) ||
             (promptTurns.length > 1 && !existingSessionId);
 
+          const visualPromptSource = rawPrompt ?? getLatestUserPrompt(latestThread.turns);
+          const includeVisualHint = shouldAutoPromptVisualHint(
+            visualPromptSource,
+            permissionMode,
+          );
+
           let effectivePrompt: string;
           if (needsCollabEnvelope) {
             const hadPriorCollab =
@@ -1509,6 +1531,7 @@ export class AgentOrchestrator {
               projectRules,
               extraRelayNote,
               compactedSummary,
+              includeVisualHint,
             });
           } else {
             const base = rawPrompt ?? promptTurns[promptTurns.length - 1]?.content ?? "";
@@ -1520,6 +1543,9 @@ export class AgentOrchestrator {
               prefixBlocks.push(
                 `<compacted_context>\n以下为历史会话精简摘要（旧会话已自动归档重置以节省 Token；工作区所有代码变更均保留在本地磁盘，按需读取即可）：\n${compactedSummary}\n</compacted_context>`,
               );
+            }
+            if (shouldAutoPromptVisualHint(base, permissionMode)) {
+              prefixBlocks.push(buildVisualCanvasHint());
             }
             effectivePrompt =
               prefixBlocks.length > 0 ? `${prefixBlocks.join("\n\n")}\n\n${base}` : base;
@@ -1963,6 +1989,7 @@ export class AgentOrchestrator {
                 compactedSummary,
                 extraRelayNote:
                   "并行参与的各模型均已执行完毕，请结合上方各模型的实际产出做核对与整合，直接向用户汇报最终完整结果（不要再 @ 其他模型）。",
+                includeVisualHint: shouldAutoPromptVisualHint(promptText, permissionMode),
               });
 
               const summaryTurn = await this.runSingleTurn({
@@ -2313,6 +2340,7 @@ export class AgentOrchestrator {
     workspaceRules?: string;
     triggeredByHandle?: string;
     floorNote?: string;
+    includeVisualHint?: boolean;
     signal: AbortSignal;
   }): Promise<Turn[]> {
     const {
@@ -2328,6 +2356,7 @@ export class AgentOrchestrator {
       workspaceRules,
       triggeredByHandle,
       floorNote,
+      includeVisualHint,
       signal,
     } = params;
     const latestThread = this.store.getThread(threadId);
@@ -2336,6 +2365,14 @@ export class AgentOrchestrator {
     const parallelGroupId = `pg_${randomUUID().slice(0, 8)}`;
     const beforeTree = this.gitService ? await this.gitService.captureCheckpointTree(cwd) : null;
     const parallelParticipants = targets.map((t) => t.participant);
+    const latestUserPrompt = getLatestUserPrompt(latestThread.turns);
+    const effectiveVisualHint =
+      includeVisualHint ??
+      (!isCasualGroupMessage(latestUserPrompt) &&
+        shouldAutoPromptVisualHint(
+          [latestUserPrompt, groupTopic ?? ""].filter(Boolean).join("\n"),
+          permissionMode,
+        ));
 
     const results = await Promise.all(
       targets.map(async ({ participant, role }) => {
@@ -2373,6 +2410,7 @@ export class AgentOrchestrator {
           compactedSummary,
           floorNote,
           parallelPeers: parallelParticipants,
+          includeVisualHint: effectiveVisualHint,
         });
 
         return this.runSingleTurn({
@@ -2766,6 +2804,14 @@ export class AgentOrchestrator {
               spokeHandles.push(`@${member.participant.handle}`);
             }
 
+            const groupVisualPrompt = activePrompt ?? getLatestUserPrompt(latestThread.turns);
+            const includeGroupVisualHint =
+              !isCasualWave &&
+              shouldAutoPromptVisualHint(
+                [groupVisualPrompt, latestThread.groupTopic ?? ""].filter(Boolean).join("\n"),
+                activePermissionMode,
+              );
+
             const { stepController, dispose } = makeStepController();
             let finishedTurns: Turn[] = [];
             try {
@@ -2783,6 +2829,7 @@ export class AgentOrchestrator {
                   workspaceRules,
                   triggeredByHandle,
                   floorNote,
+                  includeVisualHint: includeGroupVisualHint,
                   signal: stepController.signal,
                 });
               } else {
@@ -2826,6 +2873,7 @@ export class AgentOrchestrator {
                   projectRules,
                   compactedSummary,
                   floorNote,
+                  includeVisualHint: includeGroupVisualHint,
                 });
 
                 const finished = await this.runSingleTurn({

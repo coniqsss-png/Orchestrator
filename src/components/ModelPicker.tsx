@@ -10,6 +10,7 @@ import {
   type ReasoningEffort,
   type Thread,
 } from "../../shared/types";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
@@ -96,6 +97,7 @@ export const ModelPicker = memo(function ModelPicker({
   onOpenSettings,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
+  const presence = useAnimatedPresence(open, 130);
   const [focusedAgent, setFocusedAgent] = useState<AgentId>(thread.agentId);
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
@@ -290,16 +292,23 @@ export const ModelPicker = memo(function ModelPicker({
         )}
       </button>
 
-      {open && (
+      {presence.mounted && (
         <div
           style={{
             height: `${popupBounds.height}px`,
             width: `${popupBounds.maxWidth}px`,
           }}
           className={cn(
-            "animate-pop-in absolute z-40 flex flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
-            direction === "down" ? "top-full mt-2" : "bottom-full mb-2",
+            "gpu-layer absolute z-40 flex flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+            direction === "down"
+              ? align === "right"
+                ? "top-full mt-2 origin-top-right"
+                : "top-full mt-2 origin-top-left"
+              : align === "right"
+                ? "bottom-full mb-2 origin-bottom-right"
+                : "bottom-full mb-2 origin-bottom-left",
             align === "right" ? "right-0" : "left-0",
+            presence.stage === "enter" ? "animate-pop-in" : "pointer-events-none animate-pop-out",
           )}
         >
           {/* Unified Two-Pane Surface: Ready Agents (Left Rail) + Models & Fixed-Height Effort Slot (Right Pane) */}
@@ -397,7 +406,10 @@ export const ModelPicker = memo(function ModelPicker({
                 )}
               </div>
 
-              <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
+              <div
+                key={effectiveFocusedAgent}
+                className="animate-tab-in min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5"
+              >
                 {agentModels.length === 0 ? (
                   <div className="px-3 py-6 text-center text-xs text-zinc-400">未找到匹配模型</div>
                 ) : (

@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { buildMentionCatalog } from "../shared/catalog";
 import {
   buildConversationRenderBlocks,
@@ -9,13 +12,28 @@ import {
 import {
   buildCollabPrompt,
   buildCompactContextDigest,
+  buildVisualCanvasHint,
   extractAutoRelayTarget,
   extractAutoRelayTargets,
   extractHandoffNote,
   findMentionedModelsInOrder,
   stripCodeBlocks,
 } from "../electron/agents/groupProtocol";
+import { AgentOrchestrator } from "../electron/agents/registry";
+import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
+import { LocalStore } from "../electron/store/LocalStore";
 import type { AgentDetection, AgentId, Turn } from "../shared/types";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 const MOCK_DETECTIONS: Record<AgentId, AgentDetection> = {
   "deepseek-harness": {
@@ -713,5 +731,143 @@ describe("dynamic @mention catalog & collaboration", () => {
       gpt.participantKey,
     );
     expect(validEng.map((m) => m.agentId)).toEqual(["claude-code"]);
+  });
+
+  it("injects concise visual canvas hint ONLY on planning/diagram/comparison prompts or plan mode", async () => {
+    const hint = buildVisualCanvasHint();
+    expect(hint).toContain("<visual_canvas_hint>");
+    expect(hint).toContain("mindmap");
+    expect(hint).toContain("flowchart");
+    expect(hint).toContain("compare");
+    expect(hint.length).toBeLessThan(420);
+
+    const ds = catalog.find((c) => c.agentId === "deepseek-harness")!;
+    const gpt = catalog.find((c) => c.agentId === "codex")!;
+    const now = new Date().toISOString();
+
+    const bugfixTurn: Turn = {
+      id: "u_bugfix",
+      role: "user",
+      content: "修复登录按钮样式",
+      status: "completed",
+      startedAt: now,
+    };
+    const archTurn: Turn = {
+      id: "u_arch",
+      role: "user",
+      content: "帮我出一套缓存架构方案",
+      status: "completed",
+      startedAt: now,
+    };
+    const mindmapTurn: Turn = {
+      id: "u_mindmap",
+      role: "user",
+      content: "画一个思维导图梳理模块职责",
+      status: "completed",
+      startedAt: now,
+    };
+
+    // Collab prompt: omitted on trivial bug-fix in edit mode, injected on planning/mindmap/plan mode
+    expect(
+      buildCollabPrompt({
+        target: ds,
+        peers: [ds, gpt],
+        isFirstSessionTurn: true,
+        deltaTurns: [bugfixTurn],
+        permissionMode: "edit",
+      }),
+    ).not.toContain("<visual_canvas_hint>");
+
+    expect(
+      buildCollabPrompt({
+        target: ds,
+        peers: [ds, gpt],
+        isFirstSessionTurn: true,
+        deltaTurns: [archTurn],
+        permissionMode: "edit",
+      }),
+    ).toContain("<visual_canvas_hint>");
+
+    expect(
+      buildCollabPrompt({
+        target: ds,
+        peers: [ds, gpt],
+        isFirstSessionTurn: false,
+        deltaTurns: [mindmapTurn],
+        permissionMode: "edit",
+      }),
+    ).toContain("<visual_canvas_hint>");
+
+    expect(
+      buildCollabPrompt({
+        target: ds,
+        peers: [ds, gpt],
+        isFirstSessionTurn: true,
+        deltaTurns: [bugfixTurn],
+        permissionMode: "plan",
+      }),
+    ).toContain("<visual_canvas_hint>");
+
+    // End-to-end single-agent fresh & resumed prompt wiring in AgentOrchestrator
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-visual-hint-"));
+    tempDirs.push(dir);
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "codex");
+    const orchestrator = new AgentOrchestrator(store);
+
+    const receivedPrompts: string[] = [];
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(MOCK_DETECTIONS);
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => MOCK_DETECTIONS.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        receivedPrompts.push(input.prompt);
+        input.emit({ type: "session", sessionId: "codex_sess_vis" });
+        input.emit({ type: "text_replace", text: "ok" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const runAndWait = async (prompt: string, permissionMode: "edit" | "plan") => {
+      const done = new Promise<void>((resolve) => {
+        const unsub = orchestrator.subscribe((ev) => {
+          if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      await orchestrator.sendMessage({
+        threadId: thread.id,
+        prompt,
+        agentId: "codex",
+        model: "gpt-6.1-sol",
+        permissionMode,
+      });
+      await done;
+    };
+
+    // 1. Fresh trivial prompt in edit mode -> zero extra tokens
+    await runAndWait("修复登录按钮样式", "edit");
+    expect(receivedPrompts[0]).toBe("修复登录按钮样式");
+
+    // 2. Resumed architecture planning prompt in edit mode -> visual hint injected
+    await runAndWait("帮我出一套缓存架构方案", "edit");
+    expect(receivedPrompts[1]).toContain("<visual_canvas_hint>");
+    expect(receivedPrompts[1]).toContain("帮我出一套缓存架构方案");
+
+    // 3. Resumed trivial prompt in edit mode -> back to zero extra tokens
+    await runAndWait("把间距改成 8px", "edit");
+    expect(receivedPrompts[2]).toBe("把间距改成 8px");
+
+    // 4. Resumed trivial prompt in plan mode -> visual hint injected
+    await runAndWait("修复登录按钮样式", "plan");
+    expect(receivedPrompts[3]).toContain("<visual_canvas_hint>");
   });
 });

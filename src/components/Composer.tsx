@@ -54,6 +54,7 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
@@ -247,6 +248,7 @@ const PermissionModePicker = memo(function PermissionModePicker({
   onChange: (mode: PermissionMode) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const presence = useAnimatedPresence(open, 130);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -273,17 +275,24 @@ const PermissionModePicker = memo(function PermissionModePicker({
         type="button"
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
       >
         <span>{PERMISSION_MODE_LABELS[value].label}</span>
       </button>
 
-      {open && (
+      {presence.mounted && (
         <div
           className={cn(
-            "animate-pop-in absolute z-40 max-h-[min(16rem,42vh)] w-60 overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
-            direction === "down" ? "top-full mt-2" : "bottom-full mb-2",
+            "gpu-layer absolute z-40 max-h-[min(16rem,42vh)] w-60 overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+            direction === "down"
+              ? align === "right"
+                ? "top-full mt-2 origin-top-right"
+                : "top-full mt-2 origin-top-left"
+              : align === "right"
+                ? "bottom-full mb-2 origin-bottom-right"
+                : "bottom-full mb-2 origin-bottom-left",
             align === "right" ? "right-0" : "left-0",
+            presence.stage === "enter" ? "animate-pop-in" : "pointer-events-none animate-pop-out",
           )}
         >
           <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">权限模式</div>
@@ -380,6 +389,7 @@ export const Composer = memo(function Composer({
 
   const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const workspaceMenuPresence = useAnimatedPresence(workspaceMenuOpen, 130);
   const [popoverMaxHeight, setPopoverMaxHeight] = useState(320);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1432,8 +1442,8 @@ export const Composer = memo(function Composer({
               ref={slashMenuRef}
               style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "animate-pop-in absolute left-0 z-40 flex w-[min(384px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
-                centered ? "top-full mt-2" : "bottom-full mb-2",
+                "gpu-layer animate-pop-in absolute left-0 z-40 flex w-[min(384px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
               )}
             >
               <div className="shrink-0 px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
@@ -1484,8 +1494,8 @@ export const Composer = memo(function Composer({
               ref={fileMenuRef}
               style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
-                centered ? "top-full mt-2" : "bottom-full mb-2",
+                "gpu-layer animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
               )}
             >
               <div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
@@ -1542,8 +1552,8 @@ export const Composer = memo(function Composer({
               ref={mentionMenuRef}
               style={{ maxHeight: `${popoverMaxHeight}px` }}
               className={cn(
-                "animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
-                centered ? "top-full mt-2" : "bottom-full mb-2",
+                "gpu-layer animate-pop-in absolute left-0 z-40 flex w-[min(420px,calc(100cqw-32px))] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-pop",
+                centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
               )}
             >
               <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -1733,15 +1743,15 @@ export const Composer = memo(function Composer({
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           className={cn(
-            "rounded-[20px] border bg-white transition duration-200",
+            "rounded-[20px] border bg-white transition-[border-color,box-shadow,background-color] duration-200",
             dragging
               ? "border-brand-400 bg-brand-50/40 shadow-composer ring-4 ring-brand-500/10"
-              : "border-zinc-200/95 shadow-composer focus-within:border-zinc-300",
+              : "border-zinc-200/95 shadow-composer focus-within:border-zinc-300 focus-within:shadow-[0_1px_2px_rgb(20_18_16/0.04),0_8px_24px_-8px_rgb(20_18_16/0.11)]",
           )}
         >
           {/* Live Running Strip (placed cleanly above textarea so bottom toolbar never overlaps) */}
           {isRunning && runningAssistantTurns.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-brand-50/45 px-4 py-2 text-[11px]">
+            <div className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-brand-50/45 px-4 py-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1.5 font-medium text-brand-700">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
@@ -1778,7 +1788,7 @@ export const Composer = memo(function Composer({
           {!isRunning && draftMentions.length > 0 && (
             <div
               ref={pipelineBarRef}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[11px]"
+              className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[11px]"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium text-zinc-400">
@@ -1934,7 +1944,7 @@ export const Composer = memo(function Composer({
               {attachments.map((image) => (
                 <div
                   key={image.id}
-                  className="group relative h-14 w-14 overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-50 shadow-card"
+                  className="group animate-pop-in relative h-14 w-14 overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-50 shadow-card"
                 >
                   {image.previewDataUrl ? (
                     <img
@@ -2093,7 +2103,7 @@ export const Composer = memo(function Composer({
                     type="button"
                     onClick={() => void onAbort().catch(() => {})}
                     title={isGroupChat ? "暂停群聊讨论" : "停止当前执行与后续接力"}
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition hover:bg-zinc-700"
+                    className="animate-badge-pop flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition-colors hover:bg-zinc-700"
                   >
                     <Square className="h-3 w-3 fill-current" />
                   </button>
@@ -2109,7 +2119,7 @@ export const Composer = memo(function Composer({
                     !targetReadyToSend
                   }
                   title="发送（Enter）"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition-[background-color,color,opacity] duration-150 hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
                 >
                   <ArrowUp className="h-4 w-4" />
                 </button>
@@ -2153,17 +2163,20 @@ export const Composer = memo(function Composer({
                 )}
                 <ChevronDown
                   className={cn(
-                    "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform",
+                    "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
                     workspaceMenuOpen && "rotate-180",
                   )}
                 />
               </button>
 
-              {workspaceMenuOpen && (
+              {workspaceMenuPresence.mounted && (
                 <div
                   className={cn(
-                    "animate-pop-in absolute left-0 z-50 w-72 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
-                    centered ? "top-full mt-2" : "bottom-full mb-2",
+                    "gpu-layer absolute left-0 z-50 w-72 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+                    centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
+                    workspaceMenuPresence.stage === "enter"
+                      ? "animate-pop-in"
+                      : "pointer-events-none animate-pop-out",
                   )}
                 >
                   <div className="flex items-center justify-between px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">

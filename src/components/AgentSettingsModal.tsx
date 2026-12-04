@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Check,
-  ChevronDown,
   ChevronRight,
   Eye,
   Plus,
@@ -24,7 +23,9 @@ import {
   type PermissionMode,
   type SlashCommand,
 } from "../../shared/types";
+import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
+import { CollapsibleSection } from "./CollapsibleSection";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
 interface AgentSettingsModalProps {
@@ -102,6 +103,7 @@ export function AgentSettingsModal({
   onUpdatePreferences,
   onSaveSlashCommands,
 }: AgentSettingsModalProps) {
+  const presence = useAnimatedPresence(open, 150);
   const [section, setSection] = useState<SettingsSection>(
     () =>
       AGENT_ORDER.find(
@@ -216,7 +218,7 @@ export function AgentSettingsModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose, saving, togglingAgent]);
 
-  if (!open) return null;
+  if (!presence.mounted) return null;
 
   const isAgentSection = section !== "commands" && section !== "general";
   const selectedAgent: AgentId = isAgentSection ? section : AGENT_ORDER[0];
@@ -368,11 +370,19 @@ export function AgentSettingsModal({
       onClick={() => {
         if (!saving && !togglingAgent) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]"
+      className={cn(
+        "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]",
+        presence.stage === "enter"
+          ? "animate-backdrop-in"
+          : "pointer-events-none animate-backdrop-out",
+      )}
     >
       <div
         onClick={(event) => event.stopPropagation()}
-        className="animate-pop-in flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-modal"
+        className={cn(
+          "gpu-layer flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-modal",
+          presence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
+        )}
       >
         <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-4">
           <div>
@@ -474,23 +484,24 @@ export function AgentSettingsModal({
                       <button
                         type="button"
                         onClick={() => setShowInactiveAgents((prev) => !prev)}
-                        className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-800"
+                        className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
                       >
                         <span className="inline-flex items-center gap-1.5">
-                          {inactiveExpanded ? (
-                            <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
-                          )}
+                          <ChevronRight
+                            className={cn(
+                              "h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                              inactiveExpanded && "rotate-90",
+                            )}
+                          />
                           <span>已停用 / 未就绪</span>
                         </span>
                         <span className="rounded-full bg-zinc-200/70 px-1.5 py-0 text-[10.5px] text-zinc-500 tabular-nums">
                           {inactiveAgentIds.length}
                         </span>
                       </button>
-                      {inactiveExpanded && (
+                      <CollapsibleSection open={inactiveExpanded}>
                         <div className="mt-1 space-y-1">{inactiveAgentIds.map(renderAgentItem)}</div>
-                      )}
+                      </CollapsibleSection>
                     </div>
                   )}
                 </>
@@ -532,19 +543,20 @@ export function AgentSettingsModal({
             </button>
           </div>
 
-          <div className="col-span-8 space-y-4 overflow-y-auto bg-white p-5">
+          <div className="col-span-8 overflow-y-auto bg-white p-5">
             {errorMessage && (
-              <div className="animate-fade-in flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/70 px-3.5 py-2 text-xs text-rose-700">
+              <div className="animate-fade-in mb-4 flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/70 px-3.5 py-2 text-xs text-rose-700">
                 <span>{errorMessage}</span>
                 <button
                   type="button"
                   onClick={() => setErrorMessage(null)}
-                  className="shrink-0 rounded p-0.5 text-rose-400 hover:text-rose-700"
+                  className="shrink-0 rounded p-0.5 text-rose-400 transition-colors hover:text-rose-700"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             )}
+            <div key={section} className="animate-tab-in space-y-4">
             {isAgentSection ? (
               <>
                 <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3.5">
@@ -951,7 +963,7 @@ export function AgentSettingsModal({
                     </button>
                   </div>
 
-                  {preferences.costGuardEnabled && (
+                  <CollapsibleSection open={preferences.costGuardEnabled}>
                     <div className="space-y-3 border-t border-zinc-200/70 pt-3">
                       <div className="rounded-lg border border-zinc-200/70 bg-white px-3 py-2 text-[11px] leading-relaxed text-zinc-500">
                         <span className="font-medium text-zinc-700">Harness 智能上下文管理已开启：</span>
@@ -1126,7 +1138,7 @@ export function AgentSettingsModal({
                         </div>
                       </div>
                     </div>
-                  )}
+                  </CollapsibleSection>
                 </div>
 
                 <div className="flex items-center justify-between gap-4 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4">
@@ -1205,6 +1217,7 @@ export function AgentSettingsModal({
                     <span>⌘\ · 展开/收起右侧工作台</span>
                     <span>⌘⇧E · 内置文件预览</span>
                     <span>⌘⇧F · 全仓库代码搜索</span>
+                    <span>⌘⇧M · 可视化图谱与思维导图</span>
                     <span>⌘⇧P · 预览浏览器</span>
                     <span>⌘⇧G · 代码变更 / Diff</span>
                     <span>⌘⇧T · 内置终端</span>
@@ -1214,6 +1227,7 @@ export function AgentSettingsModal({
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>

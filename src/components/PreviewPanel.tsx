@@ -31,6 +31,7 @@ import type {
   Workspace,
 } from "../../shared/types";
 import { cn } from "../lib/utils";
+import { CollapsibleSection } from "./CollapsibleSection";
 
 interface ElectronWebviewElement extends HTMLElement {
   src: string;
@@ -231,6 +232,8 @@ export function PreviewPanel({
   const [capturing, setCapturing] = useState(false);
   const [captureFlash, setCaptureFlash] = useState(false);
 
+  const asideRef = useRef<HTMLElement>(null);
+  const livePanelWidthRef = useRef(panelWidth);
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
   const webviewReadyRef = useRef(false);
   const webviewSrcRef = useRef("");
@@ -246,6 +249,7 @@ export function PreviewPanel({
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
 
+  livePanelWidthRef.current = panelWidth;
   webviewReadyRef.current = webviewReady;
   webviewSrcRef.current = webviewSrc;
   currentUrlRef.current = currentUrl;
@@ -646,45 +650,65 @@ export function PreviewPanel({
     };
   }, [webviewEl]);
 
-  // Smooth drag-resize splitter on left edge (with unmount cleanup)
-  const handleStartResize = useCallback(
-    (event: React.MouseEvent) => {
-      event.preventDefault();
-      resizeCleanupRef.current?.();
-      const startX = event.clientX;
-      const startWidth = panelWidth;
-      setResizing(true);
-      const prevUserSelect = document.body.style.userSelect;
-      const prevCursor = document.body.style.cursor;
-      document.body.style.userSelect = "none";
-      document.body.style.cursor = "col-resize";
+  // Smooth rAF-coalesced drag-resize splitter on left edge (zero React re-renders during drag)
+  const handleStartResize = useCallback((event: React.MouseEvent) => {
+    event.preventDefault();
+    resizeCleanupRef.current?.();
+    const startX = event.clientX;
+    const startWidth = livePanelWidthRef.current;
+    let pendingClientX = startX;
+    let rafId: number | null = null;
 
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        const delta = startX - moveEvent.clientX;
-        const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
-        const next = Math.max(360, Math.min(maxWidth, startWidth + delta));
-        setPanelWidth(next);
-      };
+    setResizing(true);
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
 
-      const cleanup = () => {
+    const applyWidth = (clientX: number) => {
+      const delta = startX - clientX;
+      const maxWidth = Math.min(1040, Math.floor(window.innerWidth * 0.68));
+      const next = Math.max(360, Math.min(maxWidth, startWidth + delta));
+      livePanelWidthRef.current = next;
+      if (asideRef.current) {
+        asideRef.current.style.width = `${next}px`;
+      }
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      pendingClientX = moveEvent.clientX;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        applyWidth(pendingClientX);
+      });
+    };
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+        applyWidth(pendingClientX);
+      }
+      if (mountedRef.current) {
         setResizing(false);
-        document.body.style.userSelect = prevUserSelect;
-        document.body.style.cursor = prevCursor;
-        window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", cleanup);
-        window.removeEventListener("blur", cleanup);
-        if (resizeCleanupRef.current === cleanup) {
-          resizeCleanupRef.current = null;
-        }
-      };
+        setPanelWidth(livePanelWidthRef.current);
+      }
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
 
-      resizeCleanupRef.current = cleanup;
-      window.addEventListener("mousemove", onMouseMove);
-      window.addEventListener("mouseup", cleanup);
-      window.addEventListener("blur", cleanup);
-    },
-    [panelWidth],
-  );
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove, { passive: true });
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
+  }, []);
 
   const navigateTo = (raw: string) => {
     const validated = normalizeAndValidateUrl(raw);
@@ -1157,7 +1181,7 @@ export function PreviewPanel({
       </div>
 
       {/* Optional Custom Command Drawer */}
-      {showCommandEditor && (
+      <CollapsibleSection open={showCommandEditor} className="shrink-0">
         <div className="space-y-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-2.5 text-xs">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div>
@@ -1189,7 +1213,7 @@ export function PreviewPanel({
             <button
               type="button"
               onClick={() => setShowCommandEditor(false)}
-              className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+              className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
             >
               收起
             </button>
@@ -1199,13 +1223,13 @@ export function PreviewPanel({
                 setShowCommandEditor(false);
                 void handleStartServer();
               }}
-              className="rounded-lg bg-brand-600 px-3 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
+              className="rounded-lg bg-brand-600 px-3 py-1 text-[11px] font-medium text-white shadow-card transition-colors hover:bg-brand-700"
             >
               用此命令启动
             </button>
           </div>
         </div>
-      )}
+      </CollapsibleSection>
 
       {/* Main Browser Viewport Area */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-zinc-50">
@@ -1377,7 +1401,7 @@ export function PreviewPanel({
 
       {/* Collapsible Server / Build / Console Drawer */}
       {showLogs && (
-        <div className="flex h-52 shrink-0 flex-col border-t border-zinc-200/70 bg-zinc-50/70">
+        <div className="animate-fade-in flex h-52 shrink-0 flex-col border-t border-zinc-200/70 bg-zinc-50/70">
           <div className="flex items-center justify-between border-b border-zinc-100 px-3 py-1.5 text-xs">
             <div className="flex items-center gap-0.5 rounded-lg bg-zinc-100 p-0.5">
               <button
@@ -1498,14 +1522,18 @@ export function PreviewPanel({
 
   return (
     <aside
+      ref={asideRef}
       style={{ width: `${panelWidth}px` }}
-      className="relative flex h-full shrink-0 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel"
+      className="contain-pane relative flex h-full shrink-0 flex-col overflow-hidden rounded-[14px] bg-white shadow-panel"
     >
       {/* Draggable Left Resize Splitter */}
       <div
         onMouseDown={handleStartResize}
         title="拖动调整预览宽度"
-        className="absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition hover:bg-brand-500/25"
+        className={cn(
+          "absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition-colors duration-150",
+          resizing ? "bg-brand-500/35" : "hover:bg-brand-500/25",
+        )}
       />
       {content}
     </aside>
