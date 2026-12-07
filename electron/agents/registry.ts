@@ -1412,7 +1412,11 @@ export class AgentOrchestrator {
           let hasModifiedFiles = false;
           let modifiedFileCount = 0;
           let treeCheckUncertain = false;
-          if (beforeTree && this.gitService) {
+          if (!beforeTree || !this.gitService) {
+            // Fail-closed: if we could not capture a pre-run Git tree snapshot, we cannot prove
+            // the workspace was untouched (even if the CLI emitted no structured tool_call events).
+            treeCheckUncertain = true;
+          } else {
             const midTree = await this.gitService.captureCheckpointTree(cwd);
             if (!midTree) {
               treeCheckUncertain = true;
@@ -1453,7 +1457,7 @@ export class AgentOrchestrator {
                 : hasModifiedFiles
                   ? "原会话已触达模型上下文上限；检测到工作区状态已发生变化（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。"
                   : treeCheckUncertain
-                    ? "原会话已触达模型上下文上限；未能确认工作区是否无改动，为避免重复执行副作用操作未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
+                    ? "原会话已触达模型上下文上限；未能获取完整的工作区 Git 快照以确认是否无改动，为避免重复执行副作用操作未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
                     : `原会话已触达模型上下文上限；本轮已执行可能产生副作用的命令或工具（${toolSummary || "非只读工具"}），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。`;
           } else {
             // Preserve failed attempt's consumption in auxiliary overhead WITHOUT mixing it into active contextTokens
@@ -1818,6 +1822,25 @@ export class AgentOrchestrator {
         error: winnerWt.status === "adopted" ? "该方案已采纳并合入。" : "该对比分支已被丢弃。",
       };
     }
+    if (winnerTurn.status !== "completed") {
+      const statusLabel =
+        winnerTurn.status === "aborted"
+          ? "已中止"
+          : winnerTurn.status === "error"
+            ? "执行失败"
+            : "尚未完成";
+      return {
+        ok: false,
+        error: `该并行方案${statusLabel}，不支持一键合入。你仍可展开查看 Diff 改动，或清理该批候选分支。`,
+      };
+    }
+    if (!winnerWt.baseBranch && !winnerWt.baseHead) {
+      return {
+        ok: false,
+        error:
+          "该并行方案生成于旧版本，未记录原目标分支信息；为防止误合到错误分支，已禁用一键合入。你仍可展开查看 Diff，或按需手工合入。",
+      };
+    }
 
     const workspace = this.store.getWorkspace(thread.workspaceId);
     const baseCwd =
@@ -1882,6 +1905,60 @@ export class AgentOrchestrator {
         ok: true,
         summary: mergeRes.summary ?? `已采纳并合入 @${winnerTurn.memberHandle ?? "模型"} 的独立分支改动`,
       };
+    } finally {
+      this.pendingMutatingThreads.delete(threadId);
+    }
+  }
+
+  async mergeWorktreeThread(
+    threadId: string,
+  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
+      return { ok: false, error: "当前 Worktree 会话正在执行或整理状态，请稍候再合并。" };
+    }
+    if (!this.gitService) {
+      return { ok: false, error: "当前环境未启用 Git 服务，无法合并 Worktree 分支。" };
+    }
+    const thread = this.store.getThread(threadId);
+    const workspace = thread ? this.store.getWorkspace(thread.workspaceId) : undefined;
+    if (!thread || !workspace || !thread.worktreeBranch) {
+      return { ok: false, error: "当前会话未绑定 Worktree 分支。" };
+    }
+
+    const assistantTurns = thread.turns.filter((t) => t.role === "assistant");
+    const latestAssistant = assistantTurns[assistantTurns.length - 1];
+    if (latestAssistant && latestAssistant.status !== "completed") {
+      const statusLabel =
+        latestAssistant.status === "aborted"
+          ? "已中止"
+          : latestAssistant.status === "error"
+            ? "执行失败"
+            : "尚未完成";
+      return {
+        ok: false,
+        error: `当前 Worktree 会话最近一轮执行${statusLabel}，不支持一键合入。你仍可在右侧 Git 面板查看 Diff，或确认并完成一轮执行后再合入。`,
+      };
+    }
+
+    if (!thread.worktreeBaseBranch && !thread.worktreeBaseHead) {
+      return {
+        ok: false,
+        error:
+          "该 Worktree 会话创建于旧版本，未记录原目标分支信息；为防止误合到错误分支，已禁用一键合入。你仍可在右侧 Git 面板查看 Diff 后按需手工合入。",
+      };
+    }
+
+    this.pendingMutatingThreads.add(threadId);
+    try {
+      return await this.gitService.mergeWorktree(
+        workspace.path,
+        thread.worktreeBranch,
+        thread.worktreePath,
+        {
+          expectedBaseBranch: thread.worktreeBaseBranch,
+          expectedBaseHead: thread.worktreeBaseBranch ? undefined : thread.worktreeBaseHead,
+        },
+      );
     } finally {
       this.pendingMutatingThreads.delete(threadId);
     }

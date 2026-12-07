@@ -494,7 +494,7 @@ export class LocalStore {
   createThread(
     workspaceId: string,
     preferredAgentId?: AgentId,
-    worktree?: { path: string; branch: string },
+    worktree?: { path: string; branch: string; baseBranch?: string; baseHead?: string },
   ): Thread {
     const agentId =
       preferredAgentId && AGENT_ORDER.includes(preferredAgentId) ? preferredAgentId : "deepseek-harness";
@@ -508,7 +508,14 @@ export class LocalStore {
       permissionMode: config.defaultMode,
       model: config.model,
       reasoningEffort: config.defaultEffort,
-      ...(worktree ? { worktreePath: worktree.path, worktreeBranch: worktree.branch } : {}),
+      ...(worktree
+        ? {
+            worktreePath: worktree.path,
+            worktreeBranch: worktree.branch,
+            ...(worktree.baseBranch ? { worktreeBaseBranch: worktree.baseBranch } : {}),
+            ...(worktree.baseHead ? { worktreeBaseHead: worktree.baseHead } : {}),
+          }
+        : {}),
       providerSessionIds: {},
       turns: [],
       createdAt: now,
@@ -575,6 +582,8 @@ export class LocalStore {
     if (!thread) return;
     delete thread.worktreePath;
     delete thread.worktreeBranch;
+    delete thread.worktreeBaseBranch;
+    delete thread.worktreeBaseHead;
     thread.updatedAt = new Date().toISOString();
     this.save();
   }
@@ -669,6 +678,8 @@ export class LocalStore {
       thread.workspaceId = patch.workspaceId;
       delete thread.worktreePath;
       delete thread.worktreeBranch;
+      delete thread.worktreeBaseBranch;
+      delete thread.worktreeBaseHead;
       // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
       thread.providerSessionIds = {};
       delete thread.memberSessionIds;
@@ -1080,6 +1091,8 @@ export class LocalStore {
       pendingRelay: undefined,
       worktreePath: undefined,
       worktreeBranch: undefined,
+      worktreeBaseBranch: undefined,
+      worktreeBaseHead: undefined,
       createdAt: now,
       updatedAt: now,
     };

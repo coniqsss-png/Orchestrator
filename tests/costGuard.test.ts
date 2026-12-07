@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import type {
   AgentRunResult,
   NormalizedAgentEvent,
 } from "../electron/agents/types";
+import { GitService } from "../electron/git/GitService";
 import { LocalStore } from "../electron/store/LocalStore";
 import type { AgentDetection, AgentId, Turn } from "../shared/types";
 import {
@@ -437,13 +439,22 @@ describe("Cost Guard usage telemetry & context compaction", () => {
 
   it("resets toolCalls/usage on context-overflow retry and isolates failing adapters in detectAll()", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-overflow-"));
-    tempDirs.push(dir);
-    const store = new LocalStore(path.join(dir, "state.json"));
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-overflow-store-"));
+    const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-overflow-wt-"));
+    tempDirs.push(dir, storeDir, wtDir);
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@orchestrator.local"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Orchestrator Test"], { cwd: dir, stdio: "ignore" });
+    fs.writeFileSync(path.join(dir, "README.md"), "# demo\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+
+    const store = new LocalStore(path.join(storeDir, "state.json"));
     const ws = store.addWorkspace(dir);
     const thread = store.createThread(ws.id, "codex");
     store.setProviderSessionId(thread.id, "codex", "stale_big_session", "codex::gpt-6.1-sol");
 
-    const orchestrator = new AgentOrchestrator(store);
+    const orchestrator = new AgentOrchestrator(store, new GitService(wtDir));
     const codexDet: AgentDetection = {
       id: "codex",
       status: "ready",

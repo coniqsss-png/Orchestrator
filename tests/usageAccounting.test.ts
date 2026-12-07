@@ -1142,4 +1142,147 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
     expect(mixedSummary.totalAssistantTurns).toBe(2);
     expect(mixedSummary.hasPartialUsageCoverage).toBe(true);
   });
+
+  it("pauses fail-closed on context overflow when pre-run Git snapshot is unavailable and CLI emits no tool events", async () => {
+    // Case A: Non-Git workspace (captureCheckpointTree returns null -> no beforeTree)
+    // AND CLI silently modifies a file without emitting any tool_call events!
+    const nonGitDir = makeTempDir("orch-nosnap-nongit-");
+    const targetFile = path.join(nonGitDir, "notes.txt");
+    fs.writeFileSync(targetFile, "initial\n", "utf8");
+    const storeDir = makeTempDir("orch-nosnap-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(makeTempDir("orch-nosnap-wt-"));
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(nonGitDir);
+    const thread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(thread.id, "codex", "sess_nosnap", "codex::gpt-6.1-sol");
+
+    const codexDet: AgentDetection = {
+      id: "codex",
+      status: "ready",
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "0.171.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "gpt-6.1-sol",
+          name: "GPT-6.1-Sol",
+          agentId: "codex",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections.codex = codexDet;
+
+    let nonGitAttempts = 0;
+    let resumePrompt = "";
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => codexDet,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        nonGitAttempts += 1;
+        if (nonGitAttempts === 1) {
+          // Silent file mutation WITHOUT emitting any tool_call event!
+          fs.appendFileSync(targetFile, `edit-${nonGitAttempts}\n`, "utf8");
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        resumePrompt = input.prompt;
+        expect(input.sessionId).toBeUndefined();
+        input.emit({ type: "session", sessionId: "sess_nosnap_resumed" });
+        input.emit({ type: "text_replace", text: "确认后继续完成。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const p1 = waitForFinish(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "追加记录",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p1;
+
+    // MUST pause fail-closed: NEVER auto-retry when pre-run Git snapshot is missing!
+    expect(nonGitAttempts).toBe(1);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("initial\nedit-1\n");
+
+    const afterPause = store.getThread(thread.id)!;
+    const pausedTurn = afterPause.turns.find((t) => t.role === "assistant")!;
+    expect(pausedTurn.status).toBe("aborted");
+    expect(pausedTurn.guardTriggered).toBe(true);
+    expect(pausedTurn.error).toContain("Git 快照");
+    expect(pausedTurn.error).toContain("未自动重跑");
+    expect(afterPause.memberSessionIds?.["codex::gpt-6.1-sol"]).toBeUndefined();
+    expect(afterPause.memberPendingCompaction?.["codex::gpt-6.1-sol"]).toBe(true);
+
+    // Sending "继续" resumes cleanly in a fresh compacted session
+    const p2 = waitForFinish(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "继续",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p2;
+    expect(nonGitAttempts).toBe(2);
+    expect(resumePrompt).toContain("<compacted_context>");
+
+    // Case B: Git repo where pre-run captureCheckpointTree fails (returns null) -> ALSO fails closed!
+    const repo = createTempGitRepo();
+    const failingSnapGit = new GitService(makeTempDir("orch-failsnap-wt-"));
+    failingSnapGit.captureCheckpointTree = async () => null;
+    const orchFailSnap = new AgentOrchestrator(store, failingSnapGit);
+    const internalsB = orchFailSnap as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internalsB.detections.codex = codexDet;
+
+    let failSnapAttempts = 0;
+    internalsB.adapters.codex = {
+      id: "codex",
+      detect: async () => codexDet,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        failSnapAttempts += 1;
+        fs.appendFileSync(path.join(repo, "src", "app.ts"), `// silent-${failSnapAttempts}\n`, "utf8");
+        input.emit({ type: "error", message: "prompt is too long: context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const wsB = store.addWorkspace(repo);
+    const threadB = store.createThread(wsB.id, "codex");
+    store.setProviderSessionId(threadB.id, "codex", "sess_failsnap", "codex::gpt-6.1-sol");
+
+    const pB = waitForFinish(orchFailSnap, threadB.id);
+    await orchFailSnap.sendMessage({
+      threadId: threadB.id,
+      prompt: "修改 app.ts",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pB;
+
+    expect(failSnapAttempts).toBe(1);
+    const appContent = fs.readFileSync(path.join(repo, "src", "app.ts"), "utf8");
+    expect(appContent).toContain("// silent-1");
+    expect(appContent).not.toContain("// silent-2");
+    const pausedTurnB = store.getThread(threadB.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(pausedTurnB.status).toBe("aborted");
+    expect(pausedTurnB.guardTriggered).toBe(true);
+    expect(pausedTurnB.error).toContain("未自动重跑");
+  });
 });

@@ -431,6 +431,10 @@ export interface Thread {
   pendingRelay?: PendingRelay | null;
   worktreePath?: string;
   worktreeBranch?: string;
+  /** Original branch checked out in the parent workspace when this worktree thread was created. */
+  worktreeBaseBranch?: string;
+  /** Original HEAD commit SHA when this worktree thread was created (used for detached HEAD guard). */
+  worktreeBaseHead?: string;
   providerSessionIds: Partial<Record<AgentId, string>>;
   memberSessionIds?: Record<string, string>;
   memberCursors?: Record<string, number>;

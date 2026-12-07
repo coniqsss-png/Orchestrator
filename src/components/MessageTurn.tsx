@@ -1265,6 +1265,26 @@ export const MessageTurn = memo(function MessageTurn({
                 <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2.5 py-1 text-[11.5px] text-zinc-400">
                   <span>已丢弃分支</span>
                 </span>
+              ) : turn.status !== "completed" ? (
+                <span
+                  title="仅成功完成的方案支持一键合入；未完成或已中止方案仅保留查看 Diff 与清理入口"
+                  className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2.5 py-1 text-[11.5px] text-zinc-500"
+                >
+                  <span>
+                    {turn.status === "aborted"
+                      ? "已中止 · 仅看 Diff"
+                      : turn.status === "error"
+                        ? "执行失败 · 仅看 Diff"
+                        : "未完成 · 仅看 Diff"}
+                  </span>
+                </span>
+              ) : !turn.parallelWorktree.baseBranch && !turn.parallelWorktree.baseHead ? (
+                <span
+                  title="升级前生成的旧版方案未记录原目标分支，为防误合已禁用一键合入；可查看上方 Diff 后按需手工合入"
+                  className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2.5 py-1 text-[11.5px] text-zinc-500"
+                >
+                  <span>旧版方案 · 仅看 Diff</span>
+                </span>
               ) : (
                 onAdoptParallelWorktree && (
                   <button
@@ -1277,7 +1297,11 @@ export const MessageTurn = memo(function MessageTurn({
                         if (mountedRef.current) setAdoptingWorktree(false);
                       });
                     }}
-                    title="将此模型独立 Worktree 分支的改动合入当前工作区，并自动清理其余候选分支"
+                    title={
+                      turn.parallelWorktree.baseBranch
+                        ? `将此模型独立 Worktree 分支的改动合入原分支 ${turn.parallelWorktree.baseBranch}，并自动清理其余候选分支`
+                        : "将此模型独立 Worktree 分支的改动合入原工作区，并自动清理其余候选分支"
+                    }
                     className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-50"
                   >
                     {adoptingWorktree ? (

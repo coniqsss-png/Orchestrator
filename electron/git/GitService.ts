@@ -346,7 +346,13 @@ export class GitService {
     try {
       const { stdout: gitIndexRel } = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
       const realIndex = path.resolve(cwd, gitIndexRel.trim());
-      await fs.copyFile(realIndex, tempIndex).catch(() => undefined);
+      const realStat = await fs.stat(realIndex).catch(() => null);
+      if (realStat) {
+        await fs.copyFile(realIndex, tempIndex).catch(() => undefined);
+        // Preserve the original index mtime so Git's racy-git check still catches same-second,
+        // same-size in-place edits instead of trusting a freshly-timestamped copy of the index.
+        await fs.utimes(tempIndex, realStat.atime, realStat.mtime).catch(() => undefined);
+      }
 
       const env = { GIT_INDEX_FILE: tempIndex };
       await runGit(cwd, ["add", "-A"], env);

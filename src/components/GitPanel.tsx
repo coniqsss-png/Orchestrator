@@ -512,76 +512,113 @@ export function GitPanel({
         </div>
       )}
 
-      {thread.worktreeBranch && (
-        <div className="rounded-xl border border-brand-100 bg-brand-50/40 p-3 shadow-card">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <GitMerge className="h-3.5 w-3.5 shrink-0 text-brand-600" />
-              <span className="truncate font-mono text-xs font-semibold text-zinc-900">
-                Worktree: {thread.worktreeBranch}
-              </span>
+      {thread.worktreeBranch &&
+        (() => {
+          const hasWorktreeBaseBinding = Boolean(
+            thread.worktreeBaseBranch || thread.worktreeBaseHead,
+          );
+          const assistantTurns = thread.turns.filter((item) => item.role === "assistant");
+          const latestAssistant = assistantTurns[assistantTurns.length - 1];
+          const latestAssistantIncomplete = Boolean(
+            latestAssistant && latestAssistant.status !== "completed",
+          );
+          const canOneClickMerge = hasWorktreeBaseBinding && !latestAssistantIncomplete;
+          const mergeBlockedHint = !hasWorktreeBaseBinding
+            ? "旧版隔离分支未记录原目标分支，为防误合已禁用一键合入；你仍可在下方查看 Diff 后手工合入。"
+            : latestAssistant?.status === "aborted"
+              ? "最近一轮执行已中止，不支持一键合入；可查看下方 Diff 或完成一轮执行后再合入。"
+              : latestAssistant?.status === "error"
+                ? "最近一轮执行失败，不支持一键合入；可查看下方 Diff 或修复并完成执行后再合入。"
+                : latestAssistant?.status === "running"
+                  ? "当前会话仍在执行中，完成后方可一键合入。"
+                  : undefined;
+
+          return (
+            <div className="rounded-xl border border-brand-100 bg-brand-50/40 p-3 shadow-card">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <GitMerge className="h-3.5 w-3.5 shrink-0 text-brand-600" />
+                  <span className="truncate font-mono text-xs font-semibold text-zinc-900">
+                    Worktree: {thread.worktreeBranch}
+                  </span>
+                </div>
+                <span className="shrink-0 rounded-full bg-brand-100/70 px-2 py-0.5 text-[10px] font-medium text-brand-700">
+                  {thread.worktreeBaseBranch ? `目标: ${thread.worktreeBaseBranch}` : "隔离分支"}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+                {mergeBlockedHint ??
+                  `本会话的修改在独立目录执行，不影响主工作区。提交改动后可一键合并回${
+                    thread.worktreeBaseBranch ? `原分支 ${thread.worktreeBaseBranch}` : "主分支"
+                  }。`}
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                {onMergeWorktree && canOneClickMerge && (
+                  <button
+                    type="button"
+                    disabled={worktreeBusy}
+                    onClick={async () => {
+                      setWorktreeBusy(true);
+                      setActionError(null);
+                      try {
+                        await onMergeWorktree();
+                      } catch (error) {
+                        if (mountedRef.current) {
+                          setActionError(formatGitError(error, "合并 Worktree 失败"));
+                        }
+                      } finally {
+                        if (mountedRef.current) {
+                          setWorktreeBusy(false);
+                        }
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
+                  >
+                    <GitMerge className="h-3 w-3" />
+                    <span>
+                      {thread.worktreeBaseBranch
+                        ? `合并回 ${thread.worktreeBaseBranch}`
+                        : "合并回主分支"}
+                    </span>
+                  </button>
+                )}
+                {onMergeWorktree && !canOneClickMerge && (
+                  <span
+                    title={mergeBlockedHint}
+                    className="inline-flex items-center gap-1 rounded-lg bg-zinc-100 px-2.5 py-1 text-[11px] text-zinc-500"
+                  >
+                    <span>{!hasWorktreeBaseBinding ? "旧版分支 · 仅看 Diff" : "未完成 · 仅看 Diff"}</span>
+                  </span>
+                )}
+                {onRemoveWorktree && (
+                  <button
+                    type="button"
+                    disabled={worktreeBusy}
+                    onClick={async () => {
+                      setWorktreeBusy(true);
+                      setActionError(null);
+                      try {
+                        await onRemoveWorktree();
+                      } catch (error) {
+                        if (mountedRef.current) {
+                          setActionError(formatGitError(error, "清理 Worktree 失败"));
+                        }
+                      } finally {
+                        if (mountedRef.current) {
+                          setWorktreeBusy(false);
+                        }
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>清理 Worktree</span>
+                  </button>
+                )}
+              </div>
             </div>
-            <span className="shrink-0 rounded-full bg-brand-100/70 px-2 py-0.5 text-[10px] font-medium text-brand-700">
-              隔离分支
-            </span>
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
-            本会话的修改在独立目录执行，不影响主工作区。提交改动后可一键合并回主分支。
-          </p>
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-            {onMergeWorktree && (
-              <button
-                type="button"
-                disabled={worktreeBusy}
-                onClick={async () => {
-                  setWorktreeBusy(true);
-                  setActionError(null);
-                  try {
-                    await onMergeWorktree();
-                  } catch (error) {
-                    if (mountedRef.current) {
-                      setActionError(formatGitError(error, "合并 Worktree 失败"));
-                    }
-                  } finally {
-                    if (mountedRef.current) {
-                      setWorktreeBusy(false);
-                    }
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
-              >
-                <GitMerge className="h-3 w-3" />
-                <span>合并回主分支</span>
-              </button>
-            )}
-            {onRemoveWorktree && (
-              <button
-                type="button"
-                disabled={worktreeBusy}
-                onClick={async () => {
-                  setWorktreeBusy(true);
-                  setActionError(null);
-                  try {
-                    await onRemoveWorktree();
-                  } catch (error) {
-                    if (mountedRef.current) {
-                      setActionError(formatGitError(error, "清理 Worktree 失败"));
-                    }
-                  } finally {
-                    if (mountedRef.current) {
-                      setWorktreeBusy(false);
-                    }
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
-              >
-                <Trash2 className="h-3 w-3" />
-                <span>清理 Worktree</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {actionError && (
         <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/80 px-3 py-2 text-[11.5px] leading-relaxed text-rose-700 shadow-card">

@@ -772,4 +772,277 @@ describe("End-to-end Orchestrator workflows", () => {
       "Math.max(value, max)",
     );
   });
+
+  it("forbids one-click merge on legacy pre-upgrade schemes without base branch while preserving Diff viewing, and guards thread-level worktree merges too", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-legacy-wt-");
+    const storeDir = makeTempDir("orch-e2e-legacy-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    const makeAdapter = (agentId: AgentId, tag: string): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          `// ${tag}\nexport function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }\n`,
+          "utf8",
+        );
+        input.emit({ type: "text_replace", text: `完成 ${tag}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+    internals.adapters.codex = makeAdapter("codex", "Legacy Codex");
+    internals.adapters["deepseek-harness"] = makeAdapter("deepseek-harness", "Legacy DeepSeek");
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行修复 clamp",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    await done;
+
+    // Simulate a pre-upgrade persisted state where baseBranch and baseHead were never saved
+    const wtTurn = store
+      .getThread(thread.id)!
+      .turns.find((t) => t.agentId === "deepseek-harness" && t.parallelWorktree)!;
+    store.updateTurn(
+      thread.id,
+      wtTurn.id,
+      (t) => {
+        if (t.parallelWorktree) {
+          delete t.parallelWorktree.baseBranch;
+          delete t.parallelWorktree.baseHead;
+        }
+      },
+      true,
+    );
+
+    // Switch to another branch and attempt one-click adoption -> MUST be rejected!
+    execFileSync("git", ["checkout", "-b", "feature/wrong-target"], { cwd: repo, stdio: "ignore" });
+    const legacyAdoptRes = await orchestrator.adoptParallelWorktree(thread.id, wtTurn.id);
+    expect(legacyAdoptRes.ok).toBe(false);
+    expect(legacyAdoptRes.error).toContain("旧版本");
+    expect(legacyAdoptRes.error).toContain("禁用一键合入");
+
+    // Switching back to main STILL forbids blind one-click merge on legacy schemes lacking origin metadata
+    execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "ignore" });
+    const legacyOnMainRes = await orchestrator.adoptParallelWorktree(thread.id, wtTurn.id);
+    expect(legacyOnMainRes.ok).toBe(false);
+    expect(legacyOnMainRes.error).toContain("旧版本");
+
+    // Main and other branch are untouched, candidate worktree stays active, and Diff viewing still works!
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+    const diffText = await gitService.getCheckpointDiff(
+      repo,
+      wtTurn.checkpoint!.beforeTree,
+      wtTurn.checkpoint!.afterTree,
+    );
+    expect(diffText).toContain("Legacy DeepSeek");
+
+    // Thread-level worktree merge guard:
+    // 1) Legacy thread-level worktree without worktreeBaseBranch/worktreeBaseHead is rejected
+    const createdLegacyWt = await gitService.createWorktree(repo, "legacy-thread");
+    expect(createdLegacyWt.ok).toBe(true);
+    const legacyWtThread = store.createThread(ws.id, "codex", {
+      path: createdLegacyWt.worktreePath!,
+      branch: createdLegacyWt.branch!,
+    });
+    const legacyThreadMergeRes = await orchestrator.mergeWorktreeThread(legacyWtThread.id);
+    expect(legacyThreadMergeRes.ok).toBe(false);
+    expect(legacyThreadMergeRes.error).toContain("旧版本");
+
+    // 2) Modern thread-level worktree with baseBranch blocks merge after branch switch and merges on main
+    const headRef = await gitService.getHeadRef(repo);
+    const createdModernWt = await gitService.createWorktree(repo, "modern-thread");
+    expect(createdModernWt.ok).toBe(true);
+    fs.writeFileSync(
+      path.join(createdModernWt.worktreePath!, "src", "clamp.mjs"),
+      "// Modern WT Fix\nexport function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }\n",
+      "utf8",
+    );
+    const modernWtThread = store.createThread(ws.id, "codex", {
+      path: createdModernWt.worktreePath!,
+      branch: createdModernWt.branch!,
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+
+    execFileSync("git", ["checkout", "feature/wrong-target"], { cwd: repo, stdio: "ignore" });
+    const blockedModernRes = await orchestrator.mergeWorktreeThread(modernWtThread.id);
+    expect(blockedModernRes.ok).toBe(false);
+    expect(blockedModernRes.error).toContain("feature/wrong-target");
+    expect(blockedModernRes.error).toContain("main");
+
+    execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "ignore" });
+    const okModernRes = await orchestrator.mergeWorktreeThread(modernWtThread.id);
+    expect(okModernRes.ok).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain("Modern WT Fix");
+  });
+
+  it("blocks one-click merge on aborted or failed parallel and thread-level worktrees while keeping Diff viewing and completed candidate adoption working", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-aborted-wt-");
+    const storeDir = makeTempDir("orch-e2e-aborted-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    // Codex writes partial code and aborts; Claude writes broken code and errors; DeepSeek completes cleanly
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          "// Partial aborted edit\nexport function clamp(v, min, max) { return v; }\n",
+          "utf8",
+        );
+        input.emit({ type: "text_replace", text: "执行中途被中止。" });
+        return { exitCode: null, aborted: true, commandPreview: "codex" };
+      },
+    };
+    internals.adapters["claude-code"] = {
+      id: "claude-code",
+      detect: async () => detections["claude-code"],
+      buildSpawnSpec: async () => ({ command: "claude", args: [], env: {}, preview: "claude" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          "// Failed edit\nexport function clamp() { throw new Error('broken'); }\n",
+          "utf8",
+        );
+        input.emit({ type: "error", message: "simulated CLI crash" });
+        return { exitCode: 1, aborted: false, commandPreview: "claude" };
+      },
+    };
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      detect: async () => detections["deepseek-harness"],
+      buildSpawnSpec: async () => ({ command: "dsh", args: [], env: {}, preview: "dsh" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          "// Completed DeepSeek Fix\nexport function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }\n",
+          "utf8",
+        );
+        input.emit({ type: "text_replace", text: "完整修复完成。" });
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @Claude Opus @DeepSeek-V4.1-Flash 并行修复 clamp",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    await done;
+
+    const afterRun = store.getThread(thread.id)!;
+    const abortedTurn = afterRun.turns.find((t) => t.agentId === "codex")!;
+    const failedTurn = afterRun.turns.find((t) => t.agentId === "claude-code")!;
+    const completedTurn = afterRun.turns.find((t) => t.agentId === "deepseek-harness")!;
+
+    expect(abortedTurn.status).toBe("aborted");
+    expect(abortedTurn.parallelWorktree?.status).toBe("active");
+    expect(failedTurn.status).toBe("error");
+    expect(failedTurn.parallelWorktree?.status).toBe("active");
+    expect(completedTurn.status).toBe("completed");
+    expect(completedTurn.parallelWorktree?.status).toBe("active");
+
+    // 1. Aborted candidate MUST be rejected from one-click merge, while Diff stays inspectable
+    const adoptAbortedRes = await orchestrator.adoptParallelWorktree(thread.id, abortedTurn.id);
+    expect(adoptAbortedRes.ok).toBe(false);
+    expect(adoptAbortedRes.error).toContain("已中止");
+    expect(adoptAbortedRes.error).toContain("不支持一键合入");
+    const abortedDiff = await gitService.getCheckpointDiff(
+      repo,
+      abortedTurn.checkpoint!.beforeTree,
+      abortedTurn.checkpoint!.afterTree,
+    );
+    expect(abortedDiff).toContain("Partial aborted edit");
+
+    // 2. Failed candidate MUST also be rejected from one-click merge
+    const adoptFailedRes = await orchestrator.adoptParallelWorktree(thread.id, failedTurn.id);
+    expect(adoptFailedRes.ok).toBe(false);
+    expect(adoptFailedRes.error).toContain("执行失败");
+
+    // Main workspace is still untouched
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+
+    // 3. Completed candidate STILL adopts cleanly and cleans up all sibling worktrees
+    const adoptCompletedRes = await orchestrator.adoptParallelWorktree(thread.id, completedTurn.id);
+    expect(adoptCompletedRes.ok).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Completed DeepSeek Fix",
+    );
+    expect(fs.existsSync(abortedTurn.parallelWorktree!.path)).toBe(false);
+    expect(fs.existsSync(failedTurn.parallelWorktree!.path)).toBe(false);
+    expect(fs.existsSync(completedTurn.parallelWorktree!.path)).toBe(false);
+
+    // 4. Thread-level worktree whose latest assistant turn was aborted MUST also refuse one-click merge
+    const headRef = await gitService.getHeadRef(repo);
+    const createdWt = await gitService.createWorktree(repo, "aborted-thread");
+    expect(createdWt.ok).toBe(true);
+    const abortedWtThread = store.createThread(ws.id, "codex", {
+      path: createdWt.worktreePath!,
+      branch: createdWt.branch!,
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+    const pAbortWt = waitForTurnFinished(orchestrator, abortedWtThread.id);
+    await orchestrator.sendMessage({
+      threadId: abortedWtThread.id,
+      prompt: "开始改代码但中途停止",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pAbortWt;
+
+    const mergeAbortedThreadRes = await orchestrator.mergeWorktreeThread(abortedWtThread.id);
+    expect(mergeAbortedThreadRes.ok).toBe(false);
+    expect(mergeAbortedThreadRes.error).toContain("已中止");
+  });
 });

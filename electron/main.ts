@@ -452,6 +452,7 @@ function registerIpcHandlers(): void {
       if (!workspace) {
         return { ok: false, error: "项目目录不存在。" };
       }
+      const headRef = await gitService.getHeadRef(workspace.path);
       const created = await gitService.createWorktree(workspace.path, branchHint);
       if (!created.ok || !created.worktreePath || !created.branch) {
         return { ok: false, error: created.error ?? "创建 Worktree 失败。" };
@@ -467,6 +468,8 @@ function registerIpcHandlers(): void {
         const thread = store.createThread(workspaceId, chosenAgent, {
           path: created.worktreePath,
           branch: created.branch,
+          ...(headRef.branch ? { baseBranch: headRef.branch } : {}),
+          ...(headRef.headSha ? { baseHead: headRef.headSha } : {}),
         });
         return { ok: true, state: buildStateSnapshot(), thread };
       } catch (error) {
@@ -482,16 +485,10 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:merge-worktree-thread", async (_event, threadId: string) => {
-    const thread = isNonEmptyString(threadId) ? store.getThread(threadId) : undefined;
-    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
-    if (!thread || !workspace || !thread.worktreeBranch) {
+    if (!isNonEmptyString(threadId)) {
       return { ok: false, error: "当前会话未绑定 Worktree 分支。", state: buildStateSnapshot() };
     }
-    const result = await gitService.mergeWorktree(
-      workspace.path,
-      thread.worktreeBranch,
-      thread.worktreePath,
-    );
+    const result = await orchestrator.mergeWorktreeThread(threadId);
     return { ...result, state: buildStateSnapshot() };
   });
 
