@@ -1820,6 +1820,13 @@ export class AgentOrchestrator {
     }
 
     const headRef = await this.gitService.getHeadRef(baseCwd);
+    if (!headRef.headSha) {
+      return {
+        ok: false,
+        error: "无法锁定当前基准提交 SHA，已取消创建并行 Worktree。",
+      };
+    }
+    const lockedBaseSha = headRef.headSha;
     const worktrees = new Map<string, AllocatedParallelWorktree>();
     for (let idx = 0; idx < targets.length; idx += 1) {
       const target = targets[idx];
@@ -1829,7 +1836,9 @@ export class AgentOrchestrator {
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-+|-+$/g, "")
           .slice(0, 18) || `m${idx + 1}`;
-      const created = await this.gitService.createWorktree(baseCwd, `cmp-${hintSlug}`);
+      const created = await this.gitService.createWorktree(baseCwd, `cmp-${hintSlug}`, {
+        startPoint: lockedBaseSha,
+      });
       if (!created.ok || !created.worktreePath || !created.branch) {
         // Clean up any already-created worktrees in this batch so nothing leaks
         for (const allocated of worktrees.values()) {
@@ -1846,7 +1855,7 @@ export class AgentOrchestrator {
         worktreePath: created.worktreePath,
         branch: created.branch,
         ...(headRef.branch ? { baseBranch: headRef.branch } : {}),
-        ...(headRef.headSha ? { baseHead: headRef.headSha } : {}),
+        baseHead: lockedBaseSha,
       });
     }
 

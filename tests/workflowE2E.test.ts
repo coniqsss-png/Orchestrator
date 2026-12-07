@@ -1242,4 +1242,108 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(observedDraftPresence).toHaveLength(2);
     expect(observedDraftPresence.every((item) => item.cwd !== repo && item.hasDraft)).toBe(true);
   });
+
+  it("pins all parallel candidate worktrees in a batch to the exact same locked base commit SHA even if a new commit lands on main mid-allocation", async () => {
+    const repo = createSampleBuggyRepo();
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    const worktreeRoot = makeTempDir("orch-e2e-pinsha-wt-");
+    const storeDir = makeTempDir("orch-e2e-pinsha-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+
+    // Intercept createWorktree to simulate a concurrent commit landing on main
+    // strictly BETWEEN creating candidate 1's worktree and candidate 2's worktree!
+    const origCreateWorktree = gitService.createWorktree.bind(gitService);
+    let createdCount = 0;
+    let concurrentMainHead = "";
+    gitService.createWorktree = async (repoCwd, branchHint, options) => {
+      const res = await origCreateWorktree(repoCwd, branchHint, options);
+      createdCount += 1;
+      if (createdCount === 1) {
+        fs.writeFileSync(
+          path.join(repo, "src", "concurrent-commit.mjs"),
+          "export const concurrent = true;\n",
+          "utf8",
+        );
+        execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+        execFileSync("git", ["commit", "-m", "concurrent commit mid-batch"], {
+          cwd: repo,
+          stdio: "ignore",
+        });
+        concurrentMainHead = execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: repo,
+          encoding: "utf8",
+        }).trim();
+      }
+      return res;
+    };
+
+    const orchestrator = new AgentOrchestrator(store, gitService);
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    const observedCandidateHeads: Array<{ agentId: AgentId; headSha: string; hasConcurrentFile: boolean }> = [];
+    const makeHeadSpyAdapter = (agentId: AgentId): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: input.cwd,
+          encoding: "utf8",
+        }).trim();
+        const hasConcurrentFile = fs.existsSync(
+          path.join(input.cwd, "src", "concurrent-commit.mjs"),
+        );
+        observedCandidateHeads.push({ agentId, headSha, hasConcurrentFile });
+        input.emit({ type: "text_replace", text: `${agentId} head=${headSha}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+    internals.adapters.codex = makeHeadSpyAdapter("codex");
+    internals.adapters["deepseek-harness"] = makeHeadSpyAdapter("deepseek-harness");
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const res = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行修改 clamp",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(res.ok).toBe(true);
+    await done;
+
+    // Confirm the concurrent commit actually advanced main HEAD between the 2 worktree creations
+    expect(concurrentMainHead).toBeTruthy();
+    expect(concurrentMainHead).not.toBe(initialHead);
+
+    // BOTH parallel candidates MUST have started from the exact same locked initialHead SHA
+    // and NEITHER may contain the concurrent commit's file!
+    expect(observedCandidateHeads).toHaveLength(2);
+    for (const obs of observedCandidateHeads) {
+      expect(obs.headSha).toBe(initialHead);
+      expect(obs.hasConcurrentFile).toBe(false);
+    }
+
+    const wtTurns = store
+      .getThread(thread.id)!
+      .turns.filter((t) => Boolean(t.parallelWorktree));
+    expect(wtTurns).toHaveLength(2);
+    expect(wtTurns.every((t) => t.parallelWorktree?.baseHead === initialHead)).toBe(true);
+  });
 });

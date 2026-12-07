@@ -595,13 +595,17 @@ export class GitService {
   async createWorktree(
     repoCwd: string,
     branchHint?: string,
+    options?: { startPoint?: string },
   ): Promise<{ ok: boolean; worktreePath?: string; branch?: string; error?: string }> {
     const check = await this.canCreateWorktree(repoCwd);
     if (!check.ok) {
       return { ok: false, error: check.error };
     }
+    const startPoint = options?.startPoint?.trim();
+    if (startPoint && !isValidGitSha(startPoint)) {
+      return { ok: false, error: `无效的基准提交 SHA：${startPoint}` };
+    }
     try {
-
       const rawSlug =
         (branchHint ?? "task")
           .trim()
@@ -619,7 +623,11 @@ export class GitService {
       await fs.mkdir(this.worktreeBaseDir, { recursive: true });
       const worktreePath = path.join(this.worktreeBaseDir, `${repoName}-${rawSlug}-${suffix}`);
 
-      await runGit(repoCwd, ["worktree", "add", "-b", branch, "--", worktreePath]);
+      const addArgs = ["worktree", "add", "-b", branch, "--", worktreePath];
+      if (startPoint) {
+        addArgs.push(startPoint);
+      }
+      await runGit(repoCwd, addArgs);
       return { ok: true, worktreePath, branch };
     } catch (error) {
       return {

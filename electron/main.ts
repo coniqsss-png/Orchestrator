@@ -453,7 +453,11 @@ function registerIpcHandlers(): void {
         return { ok: false, error: "项目目录不存在。" };
       }
       const headRef = await gitService.getHeadRef(workspace.path);
-      const created = await gitService.createWorktree(workspace.path, branchHint);
+      const created = await gitService.createWorktree(
+        workspace.path,
+        branchHint,
+        headRef.headSha ? { startPoint: headRef.headSha } : undefined,
+      );
       if (!created.ok || !created.worktreePath || !created.branch) {
         return { ok: false, error: created.error ?? "创建 Worktree 失败。" };
       }
