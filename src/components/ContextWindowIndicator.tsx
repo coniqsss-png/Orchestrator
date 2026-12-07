@@ -92,23 +92,38 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   }, [thread.turns, thread.agentId, activeParticipantKey, boundSessionId]);
 
   const latestUsage = latestTurnInfo?.usage;
-  const usedTokens = computeContextWindowTokens(
+  const trustedUsedTokens = computeContextWindowTokens(
     latestUsage,
     latestTurnInfo?.agentId ?? thread.agentId,
     contextWindow,
   );
+  const isContextUnknown = trustedUsedTokens === null && Boolean(latestUsage || boundSessionId);
+  const usedTokens = trustedUsedTokens ?? 0;
   const latestCacheStats = useMemo(
     () => computeCacheHitStats(latestUsage, latestTurnInfo?.agentId ?? thread.agentId),
     [latestUsage, latestTurnInfo?.agentId, thread.agentId],
   );
   const threadSummary = useMemo(() => computeThreadUsageSummary(thread.turns), [thread.turns]);
 
-  const ratio = contextWindow > 0 ? Math.min(1, usedTokens / contextWindow) : 0;
+  const ratio =
+    trustedUsedTokens !== null && contextWindow > 0
+      ? Math.min(1, trustedUsedTokens / contextWindow)
+      : 0;
   const percent = ratio * 100;
-  const percentText =
-    percent === 0 ? "0%" : percent < 1 ? "<1%" : `${Math.round(percent)}%`;
-  const detailPercentText =
-    percent === 0 ? "0%" : percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
+  const percentText = isContextUnknown
+    ? "未知"
+    : percent === 0
+      ? "0%"
+      : percent < 1
+        ? "<1%"
+        : `${Math.round(percent)}%`;
+  const detailPercentText = isContextUnknown
+    ? "未知"
+    : percent === 0
+      ? "0%"
+      : percent < 0.1
+        ? "<0.1%"
+        : `${percent.toFixed(1)}%`;
 
   const autoCompactCeiling =
     autoCompactThresholdTokens > 0
@@ -118,7 +133,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
         : 0;
   const highWaterTokens =
     autoCompactCeiling > 0 ? autoCompactCeiling * 0.9 : contextWindow * 0.85;
-  const isHighWater = usedTokens > 0 && usedTokens >= highWaterTokens;
+  const isHighWater = trustedUsedTokens !== null && trustedUsedTokens >= highWaterTokens;
 
   useEffect(() => {
     if (!open) return;
@@ -165,9 +180,17 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
         title={
           compacting
             ? "正在由模型提炼高密度工程状态摘要…"
-            : `上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
-                latestCacheStats ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%` : ""
-              }`
+            : isContextUnknown
+              ? `上下文占用：未知（该 CLI 仅上报累计用量，将继续复用原会话）${
+                  latestCacheStats
+                    ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
+                    : ""
+                }`
+              : `上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
+                  latestCacheStats
+                    ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
+                    : ""
+                }`
         }
         className={cn(
           "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition hover:bg-zinc-100 hover:text-zinc-900",
@@ -233,6 +256,12 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             </div>
           )}
 
+          {isContextUnknown && !pendingCompaction && (
+            <div className="mt-2.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-600">
+              当前 CLI 未上报单次请求上下文占用（仅提供累计用量），将保持原会话续接，不会按估算值误压缩。
+            </div>
+          )}
+
           {pendingCompaction && (
             <div className="mt-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-emerald-700">
               智能工程摘要已就绪：下条消息将在全新低消耗窗口无缝续接。
@@ -259,7 +288,9 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             <div className="flex items-center justify-between">
               <span className="text-zinc-400">当前上下文</span>
               <span className="text-zinc-800 tabular-nums">
-                {formatCompactTokens(usedTokens)} / {formatCompactTokens(contextWindow)}
+                {isContextUnknown
+                  ? `未知 / ${formatCompactTokens(contextWindow)}`
+                  : `${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}`}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -273,8 +304,8 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
               </span>
             </div>
 
-            {latestCacheStats && (
-              <div className="flex items-center justify-between">
+            {latestCacheStats ? (
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-zinc-400">最近缓存命中率</span>
                 <span
                   className={cn(
@@ -287,8 +318,20 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                   )}
                 >
                   {Math.round(latestCacheStats.hitRate * 100)}%
+                  {latestCacheStats.isPartialCoverage &&
+                  latestCacheStats.reportedCalls !== undefined &&
+                  latestCacheStats.totalCalls !== undefined
+                    ? ` (${latestCacheStats.reportedCalls}/${latestCacheStats.totalCalls}步)`
+                    : ""}
                 </span>
               </div>
+            ) : (
+              latestUsage && (
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">最近缓存命中率</span>
+                  <span className="text-zinc-400">未知（未上报）</span>
+                </div>
+              )
             )}
 
             {latestUsage && (
@@ -314,8 +357,13 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
 
             {threadSummary.totalCumulativeTokens > 0 && (
               <div className="mt-2 space-y-1.5 border-t border-zinc-100 pt-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">本会话原始累计</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">
+                    本会话原始累计
+                    {threadSummary.hasPartialUsageCoverage
+                      ? ` (${threadSummary.usageReportedTurns}/${threadSummary.totalAssistantTurns}轮)`
+                      : ""}
+                  </span>
                   <span className="text-zinc-600 tabular-nums">
                     {formatCompactTokens(threadSummary.totalCumulativeTokens)} tok
                   </span>
@@ -337,13 +385,19 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                     </span>
                   </div>
                 )}
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">累计 API 步数 / 缓存</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">
+                    {threadSummary.totalApiCalls > 0 ? "累计请求 / 缓存" : "缓存命中统计"}
+                  </span>
                   <span className="text-zinc-600 tabular-nums">
-                    {threadSummary.totalApiCalls} 步
+                    {threadSummary.totalApiCalls > 0 ? `${threadSummary.totalApiCalls} 次 · ` : ""}
                     {threadSummary.overallCacheHitRate !== null
-                      ? ` · ${Math.round(threadSummary.overallCacheHitRate * 100)}%`
-                      : ""}
+                      ? `${Math.round(threadSummary.overallCacheHitRate * 100)}%${
+                          threadSummary.hasPartialCacheCoverage
+                            ? ` (${threadSummary.cacheReportedTurns}/${threadSummary.totalAssistantTurns}轮)`
+                            : ""
+                        }`
+                      : "缓存未知"}
                   </span>
                 </div>
                 <div className="pt-0.5 text-[10px] leading-snug text-zinc-400">

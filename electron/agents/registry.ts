@@ -22,15 +22,20 @@ import {
   type ReasoningEffort,
   type RelayMode,
   type SendMessageInput,
+  type SessionUsageSnapshot,
   type StreamEvent,
   type Thread,
   type ToolCallItem,
   type Turn,
+  type UsageStats,
 } from "../../shared/types";
 import {
   computeContextWindowTokens,
   computeEffectiveBillableTokens,
+  computeStepPromptTokens,
   computeStepTotalTokens,
+  computeTurnTotalTokens,
+  usesUncachedInputSemantics,
 } from "../../shared/usage";
 import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 import type { GitService } from "../git/GitService";
@@ -211,6 +216,283 @@ function formatTokensCompact(value: number): string {
 const STALE_CACHE_MIN_CONTEXT_TOKENS = 40_000;
 const DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT = 5;
 const DOOM_LOOP_REPEATED_CALL_LIMIT = 6;
+const MUTATING_TOOL_NAME_RE =
+  /(?:edit|write|patch|create|delete|remove|rename|file_change|apply_patch|bash|shell|exec|command_execution|run_command|terminal)/i;
+
+interface AuxiliaryUsageOverhead {
+  totalTokens: number;
+  billableTokens: number;
+}
+
+type RawSessionSnapshot = NonNullable<UsageStats["sessionSnapshot"]>;
+
+function computeSessionSnapshotDelta(
+  current: RawSessionSnapshot,
+  baseline: SessionUsageSnapshot | undefined,
+  currentSessionId: string | undefined,
+  wasResumedSession: boolean,
+  agentId: AgentId,
+): UsageStats {
+  const uncached = usesUncachedInputSemantics(
+    {
+      inputTokens: current.inputTokens,
+      outputTokens: current.outputTokens,
+      cacheReadTokens: current.cacheReadTokens,
+      cacheWriteTokens: current.cacheWriteTokens,
+      totalTokens: current.totalTokens,
+    },
+    agentId,
+    false,
+  );
+
+  // Case 1: Brand-new native session (not `--resume`), baseline is genuinely 0
+  if (!wasResumedSession) {
+    const cumIn = current.inputTokens;
+    const cumOut = current.outputTokens;
+    const cumCr = current.cacheReadTokens;
+    const cumCw = current.cacheWriteTokens;
+    const cumTotal =
+      current.totalTokens ??
+      (cumIn !== undefined || cumOut !== undefined
+        ? (cumIn ?? 0) + (cumOut ?? 0) + (uncached ? (cumCr ?? 0) + (cumCw ?? 0) : 0)
+        : undefined);
+    return {
+      scope: "turn-cumulative",
+      ...(cumIn !== undefined ? { cumulativeInputTokens: cumIn } : {}),
+      ...(cumOut !== undefined ? { cumulativeOutputTokens: cumOut } : {}),
+      ...(cumCr !== undefined ? { cumulativeCacheReadTokens: cumCr } : {}),
+      ...(cumCw !== undefined ? { cumulativeCacheWriteTokens: cumCw } : {}),
+      ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
+      sessionSnapshot: current,
+    };
+  }
+
+  // Case 2: Resumed session with a reliable prior snapshot for the EXACT SAME native sessionId
+  if (baseline && currentSessionId && baseline.sessionId === currentSessionId) {
+    const isMonotonic =
+      (current.inputTokens === undefined ||
+        baseline.inputTokens === undefined ||
+        current.inputTokens >= baseline.inputTokens) &&
+      (current.outputTokens === undefined ||
+        baseline.outputTokens === undefined ||
+        current.outputTokens >= baseline.outputTokens) &&
+      (current.cacheReadTokens === undefined ||
+        baseline.cacheReadTokens === undefined ||
+        current.cacheReadTokens >= baseline.cacheReadTokens) &&
+      (current.cacheWriteTokens === undefined ||
+        baseline.cacheWriteTokens === undefined ||
+        current.cacheWriteTokens >= baseline.cacheWriteTokens) &&
+      (current.totalTokens === undefined ||
+        baseline.totalTokens === undefined ||
+        current.totalTokens >= baseline.totalTokens);
+
+    if (isMonotonic) {
+      const dIn =
+        current.inputTokens !== undefined && baseline.inputTokens !== undefined
+          ? current.inputTokens - baseline.inputTokens
+          : undefined;
+      const dOut =
+        current.outputTokens !== undefined && baseline.outputTokens !== undefined
+          ? current.outputTokens - baseline.outputTokens
+          : undefined;
+      const dCr =
+        current.cacheReadTokens !== undefined && baseline.cacheReadTokens !== undefined
+          ? current.cacheReadTokens - baseline.cacheReadTokens
+          : undefined;
+      const dCw =
+        current.cacheWriteTokens !== undefined && baseline.cacheWriteTokens !== undefined
+          ? current.cacheWriteTokens - baseline.cacheWriteTokens
+          : undefined;
+      const dTotal =
+        current.totalTokens !== undefined && baseline.totalTokens !== undefined
+          ? current.totalTokens - baseline.totalTokens
+          : dIn !== undefined || dOut !== undefined
+            ? (dIn ?? 0) + (dOut ?? 0) + (uncached ? (dCr ?? 0) + (dCw ?? 0) : 0)
+            : undefined;
+
+      if (dTotal !== undefined || dIn !== undefined || dOut !== undefined) {
+        return {
+          scope: "turn-cumulative",
+          ...(dIn !== undefined ? { cumulativeInputTokens: dIn } : {}),
+          ...(dOut !== undefined ? { cumulativeOutputTokens: dOut } : {}),
+          ...(dCr !== undefined ? { cumulativeCacheReadTokens: dCr } : {}),
+          ...(dCw !== undefined ? { cumulativeCacheWriteTokens: dCw } : {}),
+          ...(dTotal !== undefined ? { cumulativeTotalTokens: dTotal } : {}),
+          sessionSnapshot: current,
+        };
+      }
+    }
+  }
+
+  // Case 3: Resumed session with no reliable baseline -> mark turn consumption unknown, never double-count history
+  return {
+    scope: "session-cumulative",
+    turnUsageUnknown: true,
+    sessionSnapshot: current,
+  };
+}
+
+function mergeIncomingUsage(params: {
+  prev: UsageStats | undefined;
+  incoming: UsageStats;
+  agentId: AgentId;
+  sawRequestScopeUsage: boolean;
+  baselineSnapshot: SessionUsageSnapshot | undefined;
+  currentSessionId: string | undefined;
+  wasResumedSession: boolean;
+}): {
+  next: UsageStats;
+  sawRequestScopeUsage: boolean;
+  sessionSnapshot?: RawSessionSnapshot;
+} {
+  const {
+    prev,
+    incoming,
+    agentId,
+    sawRequestScopeUsage,
+    baselineSnapshot,
+    currentSessionId,
+    wasResumedSession,
+  } = params;
+
+  // 1. Conversation/session-cumulative snapshot (e.g. Antigravity `result.usage`, Devin `final_metrics`)
+  if (incoming.scope === "session-cumulative" && incoming.sessionSnapshot) {
+    const snap = incoming.sessionSnapshot;
+    if (sawRequestScopeUsage && prev) {
+      return {
+        next: { ...prev, sessionSnapshot: snap },
+        sawRequestScopeUsage: true,
+        sessionSnapshot: snap,
+      };
+    }
+    const resolved = computeSessionSnapshotDelta(
+      snap,
+      baselineSnapshot,
+      currentSessionId,
+      wasResumedSession,
+      agentId,
+    );
+    return {
+      next: resolved,
+      sawRequestScopeUsage: false,
+      sessionSnapshot: snap,
+    };
+  }
+
+  // 2. Authoritative turn-cumulative summary (Codex `turn.completed`, ZCode, Claude/Qoder `result`, Devin ATIF steps)
+  const isTurnCumulative =
+    incoming.scope === "turn-cumulative" ||
+    (incoming.scope === undefined &&
+      (incoming.cumulativeTotalTokens !== undefined || incoming.apiCalls !== undefined));
+
+  if (isTurnCumulative) {
+    if (sawRequestScopeUsage && prev) {
+      // Keep last individual request's trusted context occupancy & per-request cache coverage,
+      // while adopting authoritative turn-cumulative totals without zero-filling missing cache fields.
+      return {
+        next: {
+          ...prev,
+          scope: prev.scope ?? "request",
+          ...(prev.contextTokens !== undefined ? { contextTokens: prev.contextTokens } : {}),
+          cumulativeInputTokens: incoming.cumulativeInputTokens ?? prev.cumulativeInputTokens,
+          cumulativeOutputTokens: incoming.cumulativeOutputTokens ?? prev.cumulativeOutputTokens,
+          ...(incoming.cumulativeCacheReadTokens !== undefined ||
+          prev.cumulativeCacheReadTokens !== undefined
+            ? {
+                cumulativeCacheReadTokens:
+                  incoming.cumulativeCacheReadTokens ?? prev.cumulativeCacheReadTokens,
+              }
+            : {}),
+          ...(incoming.cumulativeCacheWriteTokens !== undefined ||
+          prev.cumulativeCacheWriteTokens !== undefined
+            ? {
+                cumulativeCacheWriteTokens:
+                  incoming.cumulativeCacheWriteTokens ?? prev.cumulativeCacheWriteTokens,
+              }
+            : {}),
+          cumulativeTotalTokens: incoming.cumulativeTotalTokens ?? prev.cumulativeTotalTokens,
+          ...(incoming.apiCalls !== undefined || prev.apiCalls !== undefined
+            ? { apiCalls: Math.max(incoming.apiCalls ?? 0, prev.apiCalls ?? 0) }
+            : {}),
+          ...(incoming.completedToolCalls !== undefined || prev.completedToolCalls !== undefined
+            ? { completedToolCalls: incoming.completedToolCalls ?? prev.completedToolCalls }
+            : {}),
+        },
+        sawRequestScopeUsage: true,
+      };
+    }
+    return {
+      next: incoming,
+      sawRequestScopeUsage: false,
+    };
+  }
+
+  // 3. Single LLM request (`scope: "request"` or legacy per-step usage)
+  const stepIn = incoming.inputTokens ?? 0;
+  const stepOut = incoming.outputTokens ?? 0;
+  const stepTotal = computeStepTotalTokens(incoming, agentId);
+  const stepContextTokens = incoming.contextTokens ?? (stepTotal > 0 ? stepTotal : undefined);
+  const stepPromptTokens = computeStepPromptTokens(incoming, agentId);
+  const hasStepCache =
+    incoming.cacheReadTokens !== undefined || incoming.cacheWriteTokens !== undefined;
+
+  const prevCalls = prev?.apiCalls ?? (prev && sawRequestScopeUsage ? 1 : 0);
+  const prevCumIn = prev?.cumulativeInputTokens ?? (sawRequestScopeUsage ? prev?.inputTokens ?? 0 : 0);
+  const prevCumOut =
+    prev?.cumulativeOutputTokens ?? (sawRequestScopeUsage ? prev?.outputTokens ?? 0 : 0);
+  const prevCumTotal =
+    prev?.cumulativeTotalTokens ??
+    (prev && sawRequestScopeUsage ? computeStepTotalTokens(prev, agentId) : 0);
+
+  // Never zero-fill unreported cache fields: keep undefined until explicitly reported by the CLI.
+  const nextCumCacheRead =
+    prev?.cumulativeCacheReadTokens !== undefined || incoming.cacheReadTokens !== undefined
+      ? (prev?.cumulativeCacheReadTokens ?? 0) + (incoming.cacheReadTokens ?? 0)
+      : undefined;
+  const nextCumCacheWrite =
+    prev?.cumulativeCacheWriteTokens !== undefined || incoming.cacheWriteTokens !== undefined
+      ? (prev?.cumulativeCacheWriteTokens ?? 0) + (incoming.cacheWriteTokens ?? 0)
+      : undefined;
+
+  const prevCacheCalls = prev?.cacheReportedCalls ?? 0;
+  const prevCachePrompt = prev?.cacheReportedPromptTokens ?? 0;
+  const prevCacheRead = prev?.cacheReportedReadTokens ?? 0;
+  const nextCacheCalls = hasStepCache ? prevCacheCalls + 1 : prevCacheCalls;
+  const nextCachePrompt = hasStepCache ? prevCachePrompt + stepPromptTokens : prevCachePrompt;
+  const nextCacheRead = hasStepCache
+    ? prevCacheRead + (incoming.cacheReadTokens ?? 0)
+    : prevCacheRead;
+
+  return {
+    next: {
+      scope: "request",
+      ...(stepContextTokens !== undefined ? { contextTokens: stepContextTokens } : {}),
+      ...(incoming.inputTokens !== undefined ? { inputTokens: incoming.inputTokens } : {}),
+      ...(incoming.outputTokens !== undefined ? { outputTokens: incoming.outputTokens } : {}),
+      totalTokens: stepTotal,
+      ...(incoming.cacheReadTokens !== undefined
+        ? { cacheReadTokens: incoming.cacheReadTokens }
+        : {}),
+      ...(incoming.cacheWriteTokens !== undefined
+        ? { cacheWriteTokens: incoming.cacheWriteTokens }
+        : {}),
+      cumulativeInputTokens: prevCumIn + stepIn,
+      cumulativeOutputTokens: prevCumOut + stepOut,
+      ...(nextCumCacheRead !== undefined ? { cumulativeCacheReadTokens: nextCumCacheRead } : {}),
+      ...(nextCumCacheWrite !== undefined ? { cumulativeCacheWriteTokens: nextCumCacheWrite } : {}),
+      cumulativeTotalTokens: prevCumTotal + stepTotal,
+      apiCalls: prevCalls + 1,
+      cacheReportedCalls: nextCacheCalls,
+      ...(nextCacheCalls > 0
+        ? {
+            cacheReportedPromptTokens: nextCachePrompt,
+            cacheReportedReadTokens: nextCacheRead,
+          }
+        : {}),
+    },
+    sawRequestScopeUsage: true,
+  };
+}
 
 interface PendingGroupSteer {
   prompt: string;
@@ -420,11 +702,21 @@ export class AgentOrchestrator {
     participant: MentionableModel;
     permissionMode: PermissionMode;
     sessionId?: string;
+    baselineSnapshot?: SessionUsageSnapshot;
     fallbackTurns: Turn[];
     focusNote?: string;
     signal?: AbortSignal;
-  }): Promise<{ summary: string; byModel: boolean }> {
-    const { cwd, participant, permissionMode, sessionId, fallbackTurns, focusNote, signal } = params;
+  }): Promise<{ summary: string; byModel: boolean; overhead?: AuxiliaryUsageOverhead }> {
+    const {
+      cwd,
+      participant,
+      permissionMode,
+      sessionId,
+      baselineSnapshot,
+      fallbackTurns,
+      focusNote,
+      signal,
+    } = params;
     const fallback = buildCompactContextDigest(fallbackTurns, 10_000, focusNote);
     if (!sessionId || signal?.aborted) {
       return { summary: fallback, byModel: false };
@@ -442,6 +734,8 @@ export class AgentOrchestrator {
 
     let collected = "";
     let toolCallAttempted = false;
+    let summaryUsage: UsageStats | undefined;
+    let sawRequestUsage = false;
     try {
       const result = await adapter.runTurn({
         cwd,
@@ -459,6 +753,20 @@ export class AgentOrchestrator {
             controller.abort();
             return;
           }
+          if (event.type === "usage") {
+            const merged = mergeIncomingUsage({
+              prev: summaryUsage,
+              incoming: event.usage,
+              agentId: participant.agentId,
+              sawRequestScopeUsage: sawRequestUsage,
+              baselineSnapshot,
+              currentSessionId: sessionId,
+              wasResumedSession: true,
+            });
+            summaryUsage = merged.next;
+            sawRequestUsage = merged.sawRequestScopeUsage;
+            return;
+          }
           if (event.type === "text_delta") {
             collected += event.text;
           } else if (event.type === "text_replace") {
@@ -466,6 +774,12 @@ export class AgentOrchestrator {
           }
         },
       });
+      const auxTotal = computeTurnTotalTokens(summaryUsage, participant.agentId) ?? 0;
+      const auxBillable = computeEffectiveBillableTokens(summaryUsage, participant.agentId);
+      const overhead: AuxiliaryUsageOverhead | undefined =
+        auxTotal > 0 || auxBillable > 0
+          ? { totalTokens: auxTotal, billableTokens: auxBillable }
+          : undefined;
       const cleaned = collected
         .replace(/^<session_compaction_summary>\s*/i, "")
         .replace(/\s*<\/session_compaction_summary>$/i, "")
@@ -476,8 +790,9 @@ export class AgentOrchestrator {
         (result.exitCode === 0 || result.exitCode === null) &&
         cleaned.length >= 80
       ) {
-        return { summary: cleaned, byModel: true };
+        return { summary: cleaned, byModel: true, overhead };
       }
+      return { summary: fallback, byModel: false, overhead };
     } catch {
       // Fall back cleanly to local structured digest
     } finally {
@@ -487,14 +802,24 @@ export class AgentOrchestrator {
       }
     }
 
-    return { summary: fallback, byModel: false };
+    const auxTotal = computeTurnTotalTokens(summaryUsage, participant.agentId) ?? 0;
+    const auxBillable = computeEffectiveBillableTokens(summaryUsage, participant.agentId);
+    const overhead: AuxiliaryUsageOverhead | undefined =
+      auxTotal > 0 || auxBillable > 0
+        ? { totalTokens: auxTotal, billableTokens: auxBillable }
+        : undefined;
+    return { summary: fallback, byModel: false, overhead };
   }
 
   /**
    * Mature-harness context compaction & optional idle rollover:
    * - If user manually requested `/compact` (with precomputed model summary), or
-   * - Active context reached ~85% of the model's real contextWindow,
+   * - TRUSTED active context occupancy reached ~85% of the model's real contextWindow,
    * distill a structured engineering checkpoint via the warm session and roll over cleanly.
+   *
+   * Safety invariant: when active context occupancy is UNKNOWN (e.g. Codex/ZCode turn-cumulative
+   * or Antigravity session-cumulative only), NEVER guess or discard a healthy native sessionId;
+   * reuse the session until the CLI explicitly reports context overflow.
    */
   private async prepareParticipantSession(
     thread: Thread,
@@ -507,6 +832,7 @@ export class AgentOrchestrator {
     existingSessionId?: string;
     compactedSummary?: string;
     compactedNotice?: string;
+    compactionOverhead?: AuxiliaryUsageOverhead;
   }> {
     const existingSessionId = getParticipantSessionId(thread, participant);
     const prefs = this.store.getData().preferences;
@@ -530,10 +856,14 @@ export class AgentOrchestrator {
       return { existingSessionId };
     }
 
-    let lastCtx = thread.memberContextTokens?.[key] ?? 0;
+    const storedCtx = thread.memberContextTokens?.[key];
+    let lastCtx: number | null =
+      typeof storedCtx === "number" && Number.isFinite(storedCtx) && storedCtx > 0
+        ? storedCtx
+        : null;
     let lastActiveIso = thread.memberLastActiveAt?.[key];
 
-    if (lastCtx <= 0 || !lastActiveIso) {
+    if (lastCtx === null || !lastActiveIso) {
       for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
         const t = thread.turns[i];
         if (t.role !== "assistant") continue;
@@ -541,7 +871,7 @@ export class AgentOrchestrator {
           t.memberId === key ||
           (t.agentId === participant.agentId && t.providerSessionId === existingSessionId);
         if (!matches) continue;
-        if (lastCtx <= 0 && t.usage) {
+        if (lastCtx === null && t.usage) {
           lastCtx = computeContextWindowTokens(t.usage, t.agentId, participant.contextWindow);
         }
         if (!lastActiveIso) {
@@ -551,18 +881,25 @@ export class AgentOrchestrator {
       }
     }
 
+    // No trusted active context occupancy (cumulative-only CLI or unreported): keep original sessionId!
+    if (lastCtx === null || lastCtx <= 0) {
+      return { existingSessionId };
+    }
+
     const idleMinutes = lastActiveIso
       ? Math.max(0, (Date.now() - new Date(lastActiveIso).getTime()) / 60_000)
       : 0;
     const autoCompactCeiling = this.resolveAutoCompactCeiling(prefs, participant);
     const modelWindow = participant.contextWindow ?? 200_000;
+    const baselineSnapshot = thread.memberSessionUsageSnapshots?.[key];
 
     if (autoCompactCeiling > 0 && lastCtx >= autoCompactCeiling) {
-      const { summary, byModel } = await this.summarizeSessionViaModel({
+      const { summary, byModel, overhead } = await this.summarizeSessionViaModel({
         cwd,
         participant,
         permissionMode,
         sessionId: existingSessionId,
+        baselineSnapshot,
         fallbackTurns: earlierTurns,
         signal,
       });
@@ -582,6 +919,7 @@ export class AgentOrchestrator {
         compactedNotice: byModel
           ? `上下文已达窗口 ${pct}%（${formatTokensCompact(lastCtx)} / ${formatTokensCompact(modelWindow)}），已由模型在热缓存中自动提炼结构化工程摘要并无缝切换新窗口。`
           : `上下文已达窗口 ${pct}%（${formatTokensCompact(lastCtx)} / ${formatTokensCompact(modelWindow)}），已自动提炼结构化工程摘要并无缝切换新窗口。`,
+        compactionOverhead: overhead,
       };
     }
 
@@ -590,11 +928,12 @@ export class AgentOrchestrator {
       idleMinutes >= prefs.staleCacheMinutes &&
       lastCtx >= STALE_CACHE_MIN_CONTEXT_TOKENS
     ) {
-      const { summary } = await this.summarizeSessionViaModel({
+      const { summary, overhead } = await this.summarizeSessionViaModel({
         cwd,
         participant,
         permissionMode,
         sessionId: existingSessionId,
+        baselineSnapshot,
         fallbackTurns: earlierTurns,
         signal,
       });
@@ -611,6 +950,7 @@ export class AgentOrchestrator {
         existingSessionId: undefined,
         compactedSummary: summary || undefined,
         compactedNotice: `距上次活跃已空闲 ${Math.round(idleMinutes)} 分钟且旧上下文达 ${formatTokensCompact(lastCtx)}，已自动提炼结构化摘要切换新窗口。`,
+        compactionOverhead: overhead,
       };
     }
 
@@ -628,6 +968,7 @@ export class AgentOrchestrator {
     existingSessionId?: string;
     compactedNotice?: string;
     compactedSummary?: string;
+    compactionOverhead?: AuxiliaryUsageOverhead;
     triggeredByHandle?: string;
     autoRelayStep?: number;
     parallelGroupId?: string;
@@ -647,6 +988,7 @@ export class AgentOrchestrator {
       existingSessionId,
       compactedNotice,
       compactedSummary,
+      compactionOverhead,
       triggeredByHandle,
       autoRelayStep,
       parallelGroupId,
@@ -723,6 +1065,21 @@ export class AgentOrchestrator {
       signal.addEventListener("abort", onParentAbort, { once: true });
     }
 
+    const initialThreadForBaseline = this.store.getThread(threadId);
+    const baselineSnapshot = !ephemeralSession
+      ? initialThreadForBaseline?.memberSessionUsageSnapshots?.[participant.participantKey]
+      : undefined;
+    let activeResumedSession = Boolean(existingSessionId);
+    let sawRequestScopeUsage = false;
+    let latestSessionSnapshot: RawSessionSnapshot | undefined;
+    let overflowPausedAfterEdits = false;
+    let overflowPauseMessage: string | undefined;
+    let overflowPauseDigest: string | undefined;
+    const auxiliaryOverhead: AuxiliaryUsageOverhead = {
+      totalTokens: compactionOverhead?.totalTokens ?? 0,
+      billableTokens: compactionOverhead?.billableTokens ?? 0,
+    };
+
     let guardReason: string | null = null;
     let consecutiveToolErrors = 0;
     let lastToolSig = "";
@@ -743,6 +1100,8 @@ export class AgentOrchestrator {
       repeatedTextLineCount = 0;
       seenToolIds.clear();
       settledToolIds.clear();
+      sawRequestScopeUsage = false;
+      latestSessionSnapshot = undefined;
     };
 
     const flushDeltaBroadcast = () => {
@@ -863,61 +1222,31 @@ export class AgentOrchestrator {
               break;
             }
             case "usage": {
-              const incoming = event.usage;
-              const prev = turn.usage;
-              // If adapter emits authoritative cumulative summary (e.g. Devin ATIF or Claude `result`),
-              // avoid double-counting while keeping last-step context window size when already tracked.
-              if (incoming.cumulativeTotalTokens !== undefined || incoming.apiCalls !== undefined) {
-                const isSummaryOnly =
-                  Boolean(prev?.totalTokens && (prev.apiCalls ?? 0) >= 1) &&
-                  Math.max(incoming.apiCalls ?? 1, prev?.apiCalls ?? 1) > 1 &&
-                  incoming.inputTokens === incoming.cumulativeInputTokens;
-                turn.usage = isSummaryOnly && prev
-                  ? {
-                      inputTokens: prev.inputTokens,
-                      outputTokens: prev.outputTokens,
-                      totalTokens: prev.totalTokens,
-                      cacheReadTokens: prev.cacheReadTokens,
-                      cacheWriteTokens: prev.cacheWriteTokens,
-                      cumulativeInputTokens: incoming.cumulativeInputTokens,
-                      cumulativeOutputTokens: incoming.cumulativeOutputTokens,
-                      cumulativeCacheReadTokens: incoming.cumulativeCacheReadTokens,
-                      cumulativeCacheWriteTokens:
-                        incoming.cumulativeCacheWriteTokens ?? prev.cumulativeCacheWriteTokens,
-                      cumulativeTotalTokens: incoming.cumulativeTotalTokens,
-                      apiCalls: Math.max(incoming.apiCalls ?? 1, prev.apiCalls ?? 1),
-                    }
-                  : incoming;
-              } else {
-                const stepIn = incoming.inputTokens ?? 0;
-                const stepOut = incoming.outputTokens ?? 0;
-                const stepCacheRead = incoming.cacheReadTokens ?? 0;
-                const stepCacheWrite = incoming.cacheWriteTokens ?? 0;
-                const stepTotal = computeStepTotalTokens(incoming, participant.agentId);
-                const prevCalls = prev?.apiCalls ?? (prev ? 1 : 0);
-                const prevCumIn = prev?.cumulativeInputTokens ?? prev?.inputTokens ?? 0;
-                const prevCumOut = prev?.cumulativeOutputTokens ?? prev?.outputTokens ?? 0;
-                const prevCumCacheRead =
-                  prev?.cumulativeCacheReadTokens ?? prev?.cacheReadTokens ?? 0;
-                const prevCumCacheWrite =
-                  prev?.cumulativeCacheWriteTokens ?? prev?.cacheWriteTokens ?? 0;
-                const prevCumTotal =
-                  prev?.cumulativeTotalTokens ??
-                  (prev ? computeStepTotalTokens(prev, participant.agentId) : 0);
-
-                turn.usage = {
-                  ...incoming,
-                  totalTokens: stepTotal,
-                  cumulativeInputTokens: prevCumIn + stepIn,
-                  cumulativeOutputTokens: prevCumOut + stepOut,
-                  cumulativeCacheReadTokens: prevCumCacheRead + stepCacheRead,
-                  ...(prevCumCacheWrite + stepCacheWrite > 0
-                    ? { cumulativeCacheWriteTokens: prevCumCacheWrite + stepCacheWrite }
-                    : {}),
-                  cumulativeTotalTokens: prevCumTotal + stepTotal,
-                  apiCalls: prevCalls + 1,
-                };
+              const merged = mergeIncomingUsage({
+                prev: turn.usage,
+                incoming: event.usage,
+                agentId: participant.agentId,
+                sawRequestScopeUsage,
+                baselineSnapshot: activeResumedSession ? baselineSnapshot : undefined,
+                currentSessionId: turn.providerSessionId ?? existingSessionId,
+                wasResumedSession: activeResumedSession,
+              });
+              sawRequestScopeUsage = merged.sawRequestScopeUsage;
+              if (merged.sessionSnapshot) {
+                latestSessionSnapshot = merged.sessionSnapshot;
               }
+              turn.usage =
+                auxiliaryOverhead.totalTokens > 0 || auxiliaryOverhead.billableTokens > 0
+                  ? {
+                      ...merged.next,
+                      ...(auxiliaryOverhead.totalTokens > 0
+                        ? { auxiliaryTotalTokens: auxiliaryOverhead.totalTokens }
+                        : {}),
+                      ...(auxiliaryOverhead.billableTokens > 0
+                        ? { auxiliaryBillableTokens: auxiliaryOverhead.billableTokens }
+                        : {}),
+                    }
+                  : merged.next;
               break;
             }
             case "error":
@@ -985,6 +1314,7 @@ export class AgentOrchestrator {
           );
         } else if (
           !isFreeModel &&
+          !updated.usage?.turnUsageUnknown &&
           prefs.maxCumulativeTokensPerTurn > 0 &&
           billableTokens >= prefs.maxCumulativeTokensPerTurn
         ) {
@@ -1045,9 +1375,12 @@ export class AgentOrchestrator {
             emit: applyEvent,
           });
 
-      // Reactive overflow auto-compaction & retry (like Claude Code's prompt-too-long recovery):
-      // if resuming a heavy session hit the provider's hard context ceiling, automatically
-      // synthesize a structured engineering digest and retry once on a clean session.
+      // Reactive overflow auto-compaction & safe recovery:
+      // - If the turn has NOT modified workspace files yet, synthesize a structured digest and
+      //   retry once on a clean session (rolling failed-attempt tokens into auxiliary consumption).
+      // - If the turn HAS ALREADY modified workspace files, DO NOT automatically re-run the whole
+      //   turn (to avoid duplicate edits/side effects): preserve edits, archive the overflowed
+      //   session with a prepared digest, and ask the user to confirm and continue cleanly.
       if (existingSessionId && !result.aborted && !turnAbortController.signal.aborted) {
         const snapshotThread = this.store.getThread(threadId);
         const snapshotTurn = snapshotThread?.turns.find((t) => t.id === assistantTurnId);
@@ -1056,62 +1389,114 @@ export class AgentOrchestrator {
         }`;
         if (this.isContextOverflowError(combinedErr)) {
           flushDeltaBroadcast();
-          resetTurnTracking();
-          this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
-          const earlierTurns = (snapshotThread?.turns ?? []).filter(
-            (t) => t.id !== assistantTurnId,
-          );
-          const overflowDigest = buildCompactContextDigest(earlierTurns, 10_000);
-          const retryPrompt = overflowDigest
-            ? `<compacted_context>\n以下为历史会话结构化工程摘要（原会话触达最大上下文上限已自动归档重置；本地磁盘代码改动均保留）：\n${overflowDigest}\n</compacted_context>\n\n${effectivePrompt}`
-            : effectivePrompt;
-          const retrySpec = await adapter.buildSpawnSpec({
-            cwd,
-            prompt: retryPrompt,
-            attachments,
-            permissionMode,
-            model: participant.model,
-            reasoningEffort: participant.reasoningEffort,
-            sessionId: undefined,
-            config,
-          });
-          const resetTurn = this.store.updateTurn(
-            threadId,
-            assistantTurnId,
-            (turn) => {
-              turn.content = "";
-              turn.thinking = "";
-              turn.toolCalls = [];
-              turn.usage = undefined;
-              turn.error = undefined;
-              turn.guardTriggered = undefined;
-              turn.providerSessionId = undefined;
-              turn.commandPreview = retrySpec.preview;
-              turn.compactedNotice =
-                "原会话已触达模型最大上下文上限，已自动提炼结构化工程摘要并无缝切换新窗口重试。";
-              if (overflowDigest) {
-                turn.compactedSummary = overflowDigest;
+
+          let hasModifiedFiles = false;
+          let modifiedFileCount = 0;
+          if (beforeTree && this.gitService) {
+            const midTree = await this.gitService.captureCheckpointTree(cwd);
+            if (midTree && midTree !== beforeTree) {
+              const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
+              if (midStats.changedFiles > 0) {
+                hasModifiedFiles = true;
+                modifiedFileCount = midStats.changedFiles;
               }
-            },
-            true,
-          );
-          if (resetTurn) {
-            this.broadcast({ type: "turn-updated", threadId, turn: resetTurn });
+            }
+          } else if (snapshotTurn?.toolCalls?.some((tc) => MUTATING_TOOL_NAME_RE.test(tc.name))) {
+            hasModifiedFiles = true;
           }
-          result = turnAbortController.signal.aborted
-            ? { exitCode: null, aborted: true, commandPreview: retrySpec.preview }
-            : await adapter.runTurn({
-                cwd,
-                prompt: retryPrompt,
-                attachments,
-                permissionMode,
-                model: participant.model,
-                reasoningEffort: participant.reasoningEffort,
-                sessionId: undefined,
-                config,
-                signal: turnAbortController.signal,
-                emit: applyEvent,
-              });
+
+          if (hasModifiedFiles) {
+            const digest = buildCompactContextDigest(snapshotThread?.turns ?? [], 10_000);
+            if (!ephemeralSession) {
+              this.store.compactThreadSession(
+                threadId,
+                participant.agentId,
+                participant.participantKey,
+                digest,
+              );
+            }
+            overflowPausedAfterEdits = true;
+            overflowPauseDigest = digest || undefined;
+            overflowPauseMessage =
+              modifiedFileCount > 0
+                ? `原会话已触达模型上下文上限；本轮已修改 ${modifiedFileCount} 个工作区文件（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。`
+                : "原会话已触达模型上下文上限；本轮已执行写操作或命令（已完成改动均保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。";
+          } else {
+            // Preserve failed attempt's consumption in auxiliary overhead WITHOUT mixing it into active contextTokens
+            if (snapshotTurn?.usage) {
+              const attemptTotal = computeTurnTotalTokens(snapshotTurn.usage, participant.agentId);
+              const attemptBillable = computeEffectiveBillableTokens(
+                snapshotTurn.usage,
+                participant.agentId,
+              );
+              const priorAuxTotal = snapshotTurn.usage.auxiliaryTotalTokens ?? 0;
+              const priorAuxBillable = snapshotTurn.usage.auxiliaryBillableTokens ?? 0;
+              if (attemptTotal !== null && attemptTotal > priorAuxTotal) {
+                auxiliaryOverhead.totalTokens += attemptTotal - priorAuxTotal;
+              }
+              if (attemptBillable > priorAuxBillable) {
+                auxiliaryOverhead.billableTokens += attemptBillable - priorAuxBillable;
+              }
+            }
+
+            resetTurnTracking();
+            activeResumedSession = false;
+            this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
+            const earlierTurns = (snapshotThread?.turns ?? []).filter(
+              (t) => t.id !== assistantTurnId,
+            );
+            const overflowDigest = buildCompactContextDigest(earlierTurns, 10_000);
+            const retryPrompt = overflowDigest
+              ? `<compacted_context>\n以下为历史会话结构化工程摘要（原会话触达最大上下文上限已自动归档重置；本地磁盘代码改动均保留）：\n${overflowDigest}\n</compacted_context>\n\n${effectivePrompt}`
+              : effectivePrompt;
+            const retrySpec = await adapter.buildSpawnSpec({
+              cwd,
+              prompt: retryPrompt,
+              attachments,
+              permissionMode,
+              model: participant.model,
+              reasoningEffort: participant.reasoningEffort,
+              sessionId: undefined,
+              config,
+            });
+            const resetTurn = this.store.updateTurn(
+              threadId,
+              assistantTurnId,
+              (turn) => {
+                turn.content = "";
+                turn.thinking = "";
+                turn.toolCalls = [];
+                turn.usage = undefined;
+                turn.error = undefined;
+                turn.guardTriggered = undefined;
+                turn.providerSessionId = undefined;
+                turn.commandPreview = retrySpec.preview;
+                turn.compactedNotice =
+                  "原会话已触达模型最大上下文上限，已自动提炼结构化工程摘要并无缝切换新窗口重试。";
+                if (overflowDigest) {
+                  turn.compactedSummary = overflowDigest;
+                }
+              },
+              true,
+            );
+            if (resetTurn) {
+              this.broadcast({ type: "turn-updated", threadId, turn: resetTurn });
+            }
+            result = turnAbortController.signal.aborted
+              ? { exitCode: null, aborted: true, commandPreview: retrySpec.preview }
+              : await adapter.runTurn({
+                  cwd,
+                  prompt: retryPrompt,
+                  attachments,
+                  permissionMode,
+                  model: participant.model,
+                  reasoningEffort: participant.reasoningEffort,
+                  sessionId: undefined,
+                  config,
+                  signal: turnAbortController.signal,
+                  emit: applyEvent,
+                });
+          }
         }
       }
 
@@ -1152,9 +1537,29 @@ export class AgentOrchestrator {
                 : item,
             );
           }
+          if (auxiliaryOverhead.totalTokens > 0 || auxiliaryOverhead.billableTokens > 0) {
+            turn.usage = {
+              ...(turn.usage ?? {}),
+              ...(auxiliaryOverhead.totalTokens > 0
+                ? { auxiliaryTotalTokens: auxiliaryOverhead.totalTokens }
+                : {}),
+              ...(auxiliaryOverhead.billableTokens > 0
+                ? { auxiliaryBillableTokens: auxiliaryOverhead.billableTokens }
+                : {}),
+            };
+          }
           // Never retroactively abort a turn whose CLI process already exited cleanly (exitCode === 0, !aborted)
           // e.g. Devin emitting its ATIF export usage after process exit!
-          if (guardReason && result.aborted) {
+          if (overflowPausedAfterEdits && overflowPauseMessage) {
+            turn.status = "aborted";
+            turn.guardTriggered = true;
+            turn.error = overflowPauseMessage;
+            turn.compactedNotice =
+              "原会话已触达上下文上限；已保留当前改动并归档会话，回复「继续」即可在新窗口续接。";
+            if (overflowPauseDigest) {
+              turn.compactedSummary = overflowPauseDigest;
+            }
+          } else if (guardReason && result.aborted) {
             turn.status = "aborted";
             turn.guardTriggered = true;
             turn.error = guardReason;
@@ -1177,13 +1582,26 @@ export class AgentOrchestrator {
         true,
       );
 
-      if (!ephemeralSession && finalTurn && (finalTurn.status === "completed" || finalTurn.guardTriggered)) {
+      if (
+        !ephemeralSession &&
+        !overflowPausedAfterEdits &&
+        finalTurn &&
+        (finalTurn.status === "completed" || finalTurn.guardTriggered)
+      ) {
         const ctxTokens = computeContextWindowTokens(
           finalTurn.usage,
           participant.agentId,
           participant.contextWindow,
         );
         this.store.recordMemberActivity(threadId, participant.participantKey, ctxTokens);
+
+        const activeSessId = finalTurn.providerSessionId ?? existingSessionId;
+        if (latestSessionSnapshot && activeSessId) {
+          this.store.setMemberSessionUsageSnapshot(threadId, participant.participantKey, {
+            sessionId: activeSessId,
+            ...latestSessionSnapshot,
+          });
+        }
       }
 
       if (finalTurn?.status === "completed") {
@@ -1554,6 +1972,7 @@ export class AgentOrchestrator {
           let existingSessionId: string | undefined;
           let compactedSummary: string | undefined;
           let compactedNotice: string | undefined;
+          let compactionOverhead: AuxiliaryUsageOverhead | undefined;
           let promptTurns: Turn[];
 
           if (allocatedWt) {
@@ -1576,6 +1995,7 @@ export class AgentOrchestrator {
             existingSessionId = prepared.existingSessionId;
             compactedSummary = prepared.compactedSummary;
             compactedNotice = prepared.compactedNotice;
+            compactionOverhead = prepared.compactionOverhead;
             const resumedTurns = existingSessionId
               ? effectiveTurns.filter((t) => t.memberId !== target.participantKey)
               : effectiveTurns;
@@ -1621,6 +2041,7 @@ export class AgentOrchestrator {
             existingSessionId,
             compactedNotice,
             compactedSummary,
+            compactionOverhead,
             triggeredByHandle,
             autoRelayStep,
             parallelGroupId,
@@ -1779,7 +2200,7 @@ export class AgentOrchestrator {
           const effectiveTurns =
             deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
 
-          const { existingSessionId, compactedSummary, compactedNotice } =
+          const { existingSessionId, compactedSummary, compactedNotice, compactionOverhead } =
             await this.prepareParticipantSession(
               latestThread,
               current,
@@ -1858,6 +2279,7 @@ export class AgentOrchestrator {
             existingSessionId,
             compactedNotice,
             compactedSummary,
+            compactionOverhead,
             triggeredByHandle,
             autoRelayStep: hop > 0 ? hop : undefined,
             signal: controller.signal,
@@ -1989,7 +2411,7 @@ export class AgentOrchestrator {
                 const deltaTurns = workerThread.turns.slice(safeCursor);
                 const effectiveTurns =
                   deltaTurns.length > 0 ? deltaTurns : workerThread.turns.slice(-1);
-                const { existingSessionId, compactedSummary, compactedNotice } =
+                const { existingSessionId, compactedSummary, compactedNotice, compactionOverhead } =
                   await this.prepareParticipantSession(
                     workerThread,
                     worker,
@@ -2032,6 +2454,7 @@ export class AgentOrchestrator {
                   existingSessionId,
                   compactedNotice,
                   compactedSummary,
+                  compactionOverhead,
                   triggeredByHandle: coordinator.handle,
                   autoRelayStep: hop + 1,
                   signal: controller.signal,
@@ -2336,7 +2759,7 @@ export class AgentOrchestrator {
               const deltaTurns = postBatchThread.turns.slice(safeCursor);
               const effectiveTurns =
                 deltaTurns.length > 0 ? deltaTurns : postBatchThread.turns.slice(-parallelTargets.length);
-              const { existingSessionId, compactedSummary, compactedNotice } =
+              const { existingSessionId, compactedSummary, compactedNotice, compactionOverhead } =
                 await this.prepareParticipantSession(
                   postBatchThread,
                   designatedReporter,
@@ -2382,6 +2805,7 @@ export class AgentOrchestrator {
                 existingSessionId,
                 compactedNotice,
                 compactedSummary,
+                compactionOverhead,
                 triggeredByHandle: parallelTargets
                   .filter((t) => t.participantKey !== designatedReporter.participantKey)
                   .map((t) => t.handle)
@@ -2648,6 +3072,7 @@ export class AgentOrchestrator {
           participant,
           permissionMode: thread.permissionMode,
           sessionId: existingSessionId,
+          baselineSnapshot: thread.memberSessionUsageSnapshots?.[key],
           fallbackTurns: thread.turns,
           focusNote,
           signal: controller.signal,
@@ -2786,7 +3211,7 @@ export class AgentOrchestrator {
         const deltaTurns = latestThread.turns.slice(safeCursor);
         const effectiveTurns = deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
 
-        const { existingSessionId, compactedSummary, compactedNotice } =
+        const { existingSessionId, compactedSummary, compactedNotice, compactionOverhead } =
           await this.prepareParticipantSession(
             latestThread,
             participant,
@@ -2830,6 +3255,7 @@ export class AgentOrchestrator {
           existingSessionId,
           compactedNotice,
           compactedSummary,
+          compactionOverhead,
           triggeredByHandle,
           parallelGroupId,
           skipCheckpoint: true,
@@ -3247,7 +3673,7 @@ export class AgentOrchestrator {
                 const effectiveTurns =
                   deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
 
-                const { existingSessionId, compactedSummary, compactedNotice } =
+                const { existingSessionId, compactedSummary, compactedNotice, compactionOverhead } =
                   await this.prepareParticipantSession(
                     latestThread,
                     participant,
@@ -3293,6 +3719,7 @@ export class AgentOrchestrator {
                   existingSessionId,
                   compactedNotice,
                   compactedSummary,
+                  compactionOverhead,
                   triggeredByHandle,
                   autoRelayStep: spokenInWave > 0 ? spokenInWave : undefined,
                   signal: stepController.signal,

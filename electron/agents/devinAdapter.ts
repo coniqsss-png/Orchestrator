@@ -345,66 +345,94 @@ export function parseDevinExportJson(raw: string): {
     // `final_metrics` would double-count all earlier resumed turns!).
     const canFallbackToFinalMetrics = !hasStepMetrics && lastUserIdx < 0;
 
-    // Some Devin model backends (e.g. SWE-2.1) omit `cached_tokens` per step while `final_metrics`
-    // fills `total_cached_tokens: 0`. Only emit cache telemetry when steps actually report it.
-    const hasExplicitStepCache = stepsWithMetrics.some((s) => readCached(s.metrics) !== undefined);
+    // Only aggregate cache telemetry across steps that explicitly reported it (including explicit 0);
+    // never zero-fill steps that omitted cache fields.
+    const cacheReportedSteps = stepsWithMetrics.filter(
+      (s) => readCached(s.metrics) !== undefined,
+    );
+    const hasExplicitStepCache = cacheReportedSteps.length > 0;
 
-    const lastPrompt =
-      lastMetrics?.prompt_tokens ?? (canFallbackToFinalMetrics ? fm?.total_prompt_tokens : undefined);
-    const lastCompletion =
-      lastMetrics?.completion_tokens ??
-      (canFallbackToFinalMetrics ? fm?.total_completion_tokens : undefined);
-    const lastCached = hasStepMetrics
-      ? hasExplicitStepCache
-        ? (readCached(lastMetrics) ?? 0)
-        : undefined
-      : canFallbackToFinalMetrics
-        ? (fm?.total_cached_tokens ?? fm?.total_cache_read_tokens)
-        : undefined;
-    const lastTotal =
-      lastPrompt !== undefined || lastCompletion !== undefined
-        ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
-        : undefined;
-
-    let cumPrompt: number | undefined;
-    let cumCompletion: number | undefined;
-    let cumCached: number | undefined;
     if (hasStepMetrics) {
-      cumPrompt = stepsWithMetrics.reduce((sum, s) => sum + (s.metrics?.prompt_tokens ?? 0), 0);
-      cumCompletion = stepsWithMetrics.reduce(
+      const lastPrompt = lastMetrics?.prompt_tokens;
+      const lastCompletion = lastMetrics?.completion_tokens;
+      const lastCached = readCached(lastMetrics);
+      const lastTotal =
+        lastPrompt !== undefined || lastCompletion !== undefined
+          ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
+          : undefined;
+
+      const cumPrompt = stepsWithMetrics.reduce((sum, s) => sum + (s.metrics?.prompt_tokens ?? 0), 0);
+      const cumCompletion = stepsWithMetrics.reduce(
         (sum, s) => sum + (s.metrics?.completion_tokens ?? 0),
         0,
       );
-      if (hasExplicitStepCache) {
-        cumCached = stepsWithMetrics.reduce((sum, s) => sum + (readCached(s.metrics) ?? 0), 0);
-      }
-    } else if (canFallbackToFinalMetrics && fm) {
-      cumPrompt = fm.total_prompt_tokens;
-      cumCompletion = fm.total_completion_tokens;
-      cumCached = fm.total_cached_tokens ?? fm.total_cache_read_tokens;
+      const cumTotal = cumPrompt + cumCompletion;
+      const cacheReportedPromptTokens = hasExplicitStepCache
+        ? cacheReportedSteps.reduce((sum, s) => {
+            const p = s.metrics?.prompt_tokens ?? 0;
+            const c = readCached(s.metrics) ?? 0;
+            return sum + Math.max(p, c);
+          }, 0)
+        : undefined;
+      const cacheReportedReadTokens = hasExplicitStepCache
+        ? cacheReportedSteps.reduce((sum, s) => sum + (readCached(s.metrics) ?? 0), 0)
+        : undefined;
+
+      const usage: UsageStats | undefined =
+        lastTotal !== undefined || cumTotal > 0
+          ? {
+              scope: "turn-cumulative",
+              ...(lastTotal !== undefined ? { contextTokens: lastTotal } : {}),
+              ...(lastPrompt !== undefined ? { inputTokens: lastPrompt } : {}),
+              ...(lastCompletion !== undefined ? { outputTokens: lastCompletion } : {}),
+              ...(lastTotal !== undefined ? { totalTokens: lastTotal } : {}),
+              ...(lastCached !== undefined ? { cacheReadTokens: lastCached } : {}),
+              cumulativeInputTokens: cumPrompt,
+              cumulativeOutputTokens: cumCompletion,
+              ...(cacheReportedReadTokens !== undefined
+                ? { cumulativeCacheReadTokens: cacheReportedReadTokens }
+                : {}),
+              cumulativeTotalTokens: cumTotal,
+              apiCalls: stepsWithMetrics.length,
+              ...(hasExplicitStepCache
+                ? {
+                    cacheReportedCalls: cacheReportedSteps.length,
+                    cacheReportedPromptTokens,
+                    cacheReportedReadTokens,
+                  }
+                : {}),
+            }
+          : undefined;
+
+      return { sessionId, usage };
     }
 
-    const cumTotal =
-      cumPrompt !== undefined || cumCompletion !== undefined
-        ? (cumPrompt ?? 0) + (cumCompletion ?? 0)
-        : undefined;
+    if (canFallbackToFinalMetrics && fm) {
+      const snapPrompt = fm.total_prompt_tokens;
+      const snapCompletion = fm.total_completion_tokens;
+      const snapCached = fm.total_cached_tokens ?? fm.total_cache_read_tokens;
+      const snapTotal =
+        snapPrompt !== undefined || snapCompletion !== undefined
+          ? (snapPrompt ?? 0) + (snapCompletion ?? 0)
+          : undefined;
 
-    const usage: UsageStats | undefined =
-      lastTotal !== undefined || cumTotal !== undefined
-        ? {
-            inputTokens: lastPrompt,
-            outputTokens: lastCompletion,
-            totalTokens: lastTotal ?? cumTotal,
-            ...(lastCached !== undefined ? { cacheReadTokens: lastCached } : {}),
-            ...(cumPrompt !== undefined ? { cumulativeInputTokens: cumPrompt } : {}),
-            ...(cumCompletion !== undefined ? { cumulativeOutputTokens: cumCompletion } : {}),
-            ...(cumCached !== undefined ? { cumulativeCacheReadTokens: cumCached } : {}),
-            ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
-            ...(hasStepMetrics ? { apiCalls: stepsWithMetrics.length } : {}),
-          }
-        : undefined;
+      const usage: UsageStats | undefined =
+        snapTotal !== undefined
+          ? {
+              scope: "session-cumulative",
+              sessionSnapshot: {
+                ...(snapPrompt !== undefined ? { inputTokens: snapPrompt } : {}),
+                ...(snapCompletion !== undefined ? { outputTokens: snapCompletion } : {}),
+                ...(snapCached !== undefined ? { cacheReadTokens: snapCached } : {}),
+                totalTokens: snapTotal,
+              },
+            }
+          : undefined;
 
-    return { sessionId, usage };
+      return { sessionId, usage };
+    }
+
+    return { sessionId };
   } catch {
     return {};
   }

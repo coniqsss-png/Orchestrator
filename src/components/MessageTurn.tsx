@@ -29,7 +29,12 @@ import {
   type ToolCallItem,
   type Turn,
 } from "../../shared/types";
-import { computeCacheHitStats, computeEffectiveBillableTokens } from "../../shared/usage";
+import {
+  computeCacheHitStats,
+  computeContextWindowTokens,
+  computeEffectiveBillableTokens,
+  computeTurnTotalTokens,
+} from "../../shared/usage";
 import type { VisualArtifact } from "../../shared/visualBlocks";
 import { useAnimatedPresence } from "../lib/motion";
 import {
@@ -628,28 +633,44 @@ export const MessageTurn = memo(function MessageTurn({
     }
   };
 
-  const totalTokens =
-    turn.usage?.totalTokens ??
-    ((turn.usage?.inputTokens ?? 0) + (turn.usage?.outputTokens ?? 0) || undefined);
-  const cumulativeTokens = turn.usage?.cumulativeTotalTokens;
+  const contextTokens = computeContextWindowTokens(turn.usage, turn.agentId);
+  const turnTotalTokens = computeTurnTotalTokens(turn.usage, turn.agentId);
   const apiCalls = turn.usage?.apiCalls;
+  const completedToolCalls = turn.usage?.completedToolCalls;
+  const isTurnUsageUnknown = Boolean(turn.usage?.turnUsageUnknown);
   const hasMultiStepUsage = Boolean(
-    apiCalls && apiCalls > 1 && cumulativeTokens && cumulativeTokens > 0,
+    apiCalls && apiCalls > 1 && turnTotalTokens !== null && turnTotalTokens > 0,
   );
   const cacheStats = computeCacheHitStats(turn.usage, turn.agentId);
   const cachePct = cacheStats ? Math.round(cacheStats.hitRate * 100) : null;
   const effectiveBillable = computeEffectiveBillableTokens(turn.usage, turn.agentId);
   const usageTooltip = turn.usage
     ? [
-        totalTokens ? `末步上下文: ${formatCompactTokens(totalTokens)} tok` : "",
-        apiCalls ? `API 步数: ${apiCalls} 次` : "",
-        cumulativeTokens ? `原始累计: ${formatCompactTokens(cumulativeTokens)} tok` : "",
+        contextTokens !== null
+          ? `当前上下文占用: ${formatCompactTokens(contextTokens)} tok`
+          : "当前上下文占用: 未知（仅累计口径）",
+        apiCalls ? `模型请求: ${apiCalls} 次` : "",
+        completedToolCalls ? `工具完成: ${completedToolCalls} 次` : "",
+        isTurnUsageUnknown
+          ? "本轮消耗: 未知（缺少同会话上次快照基线，未重复计入历史）"
+          : turnTotalTokens !== null && turnTotalTokens > 0
+            ? `本轮累计: ${formatCompactTokens(turnTotalTokens)} tok`
+            : "",
+        turn.usage.auxiliaryTotalTokens
+          ? `含摘要/重试消耗: ${formatCompactTokens(turn.usage.auxiliaryTotalTokens)} tok（不计入上下文占用）`
+          : "",
         effectiveBillable > 0
           ? `估算加权用量: ~${formatCompactTokens(effectiveBillable)} tok（本地权重参考，非订阅额度）`
           : "",
         cacheStats && cachePct !== null
-          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入估算减负约 ${Math.round(cacheStats.hitRate * 90)}%)`
-          : "",
+          ? `缓存命中率: ${cachePct}%${
+              cacheStats.isPartialCoverage &&
+              cacheStats.reportedCalls !== undefined &&
+              cacheStats.totalCalls !== undefined
+                ? `（已上报 ${cacheStats.reportedCalls}/${cacheStats.totalCalls} 次请求）`
+                : ""
+            } (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入估算减负约 ${Math.round(cacheStats.hitRate * 90)}%)`
+          : "缓存命中率: 未知（未上报）",
         turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens
           ? `输出: ${formatCompactTokens(
               turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens ?? 0,
@@ -784,19 +805,23 @@ export const MessageTurn = memo(function MessageTurn({
             title={usageTooltip}
           >
             {durationText && <span>{durationText}</span>}
-            {hasMultiStepUsage ? (
+            {isTurnUsageUnknown ? (
+              <span>用量未知</span>
+            ) : hasMultiStepUsage ? (
               <span>
                 {compactParallel
-                  ? `${apiCalls}步 · ${formatCompactTokens(cumulativeTokens!)}`
-                  : `${apiCalls}步 · 累计 ${formatCompactTokens(cumulativeTokens!)} tok`}
+                  ? `${apiCalls}步 · ${formatCompactTokens(turnTotalTokens!)}`
+                  : `${apiCalls}步 · 累计 ${formatCompactTokens(turnTotalTokens!)} tok`}
               </span>
             ) : (
-              totalTokens !== undefined &&
-              totalTokens > 0 && (
+              turnTotalTokens !== null &&
+              turnTotalTokens > 0 && (
                 <span>
                   {compactParallel
-                    ? formatCompactTokens(totalTokens)
-                    : `${formatCompactTokens(totalTokens)} tok`}
+                    ? formatCompactTokens(turnTotalTokens)
+                    : contextTokens === null
+                      ? `累计 ${formatCompactTokens(turnTotalTokens)} tok`
+                      : `${formatCompactTokens(turnTotalTokens)} tok`}
                 </span>
               )
             )}
@@ -812,7 +837,13 @@ export const MessageTurn = memo(function MessageTurn({
                   ? `低缓存 ${cachePct}%`
                   : compactParallel
                     ? `${cachePct}%`
-                    : `缓存 ${cachePct}%`}
+                    : `缓存 ${cachePct}%${
+                        cacheStats.isPartialCoverage &&
+                        cacheStats.reportedCalls !== undefined &&
+                        cacheStats.totalCalls !== undefined
+                          ? ` (${cacheStats.reportedCalls}/${cacheStats.totalCalls})`
+                          : ""
+                      }`}
               </span>
             )}
           </div>
@@ -1360,13 +1391,15 @@ export const MessageTurn = memo(function MessageTurn({
               ) : (
                 <div className="flex items-center gap-1.5" title={usageTooltip}>
                   {durationText && <span>{durationText}</span>}
-                  {hasMultiStepUsage ? (
+                  {isTurnUsageUnknown ? (
+                    <span>用量未知</span>
+                  ) : hasMultiStepUsage ? (
                     <span>
-                      {apiCalls}步 · {formatCompactTokens(cumulativeTokens!)}
+                      {apiCalls}步 · {formatCompactTokens(turnTotalTokens!)}
                     </span>
                   ) : (
-                    totalTokens !== undefined &&
-                    totalTokens > 0 && <span>{formatCompactTokens(totalTokens)}</span>
+                    turnTotalTokens !== null &&
+                    turnTotalTokens > 0 && <span>{formatCompactTokens(turnTotalTokens)}</span>
                   )}
                   {cacheStats && cachePct !== null && cacheStats.totalPromptTokens >= 5_000 && (
                     <span

@@ -313,6 +313,10 @@ function extractUsage(record: JsonRecord, agentId?: AgentId): UsageStats | undef
     anthropicCacheRead !== undefined ||
     anthropicCacheWrite !== undefined ||
     Boolean(agentId && UNCACHED_INPUT_USAGE_AGENTS.has(agentId));
+  const explicitContextTokens =
+    asNumber(container.context_tokens) ??
+    asNumber(container.contextTokens) ??
+    asNumber(container.current_context_tokens);
   const explicitTotal = asNumber(container.total_tokens) ?? asNumber(container.totalTokens);
   const computedTotal =
     inputTokens !== undefined && outputTokens !== undefined
@@ -325,15 +329,51 @@ function extractUsage(record: JsonRecord, agentId?: AgentId): UsageStats | undef
       ? explicitTotal
       : computedTotal;
 
-  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) {
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    totalTokens === undefined &&
+    explicitContextTokens === undefined
+  ) {
     return undefined;
   }
   return {
-    inputTokens,
-    outputTokens,
-    totalTokens,
+    ...(explicitContextTokens !== undefined ? { contextTokens: explicitContextTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+  };
+}
+
+function toTurnCumulativeUsage(
+  usage: UsageStats,
+  extra?: { apiCalls?: number; completedToolCalls?: number },
+): UsageStats {
+  const cumIn = usage.inputTokens;
+  const cumOut = usage.outputTokens;
+  const cumCacheRead = usage.cacheReadTokens;
+  const cumCacheWrite = usage.cacheWriteTokens;
+  const cumTotal =
+    usage.totalTokens ??
+    (cumIn !== undefined || cumOut !== undefined
+      ? (cumIn ?? 0) + (cumOut ?? 0)
+      : undefined);
+
+  return {
+    scope: "turn-cumulative",
+    // Preserve explicit provider-reported active context occupancy if present; never guess from cumulative totals.
+    ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
+    ...(cumIn !== undefined ? { cumulativeInputTokens: cumIn } : {}),
+    ...(cumOut !== undefined ? { cumulativeOutputTokens: cumOut } : {}),
+    ...(cumCacheRead !== undefined ? { cumulativeCacheReadTokens: cumCacheRead } : {}),
+    ...(cumCacheWrite !== undefined ? { cumulativeCacheWriteTokens: cumCacheWrite } : {}),
+    ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
+    ...(extra?.apiCalls !== undefined ? { apiCalls: extra.apiCalls } : {}),
+    ...(extra?.completedToolCalls !== undefined && extra.completedToolCalls > 0
+      ? { completedToolCalls: extra.completedToolCalls }
+      : {}),
   };
 }
 
@@ -477,28 +517,15 @@ function normalizeCodexEvent(
   if (type === "turn.completed") {
     const usage = extractUsage(record, "codex");
     if (usage) {
-      const observedCalls = (streamState?.toolSteps ?? 0) + 1;
-      if (observedCalls > 1) {
-        const cumIn = usage.inputTokens ?? 0;
-        const cumOut = usage.outputTokens ?? 0;
-        const cumCacheRead = usage.cacheReadTokens ?? 0;
-        const cumCacheWrite = usage.cacheWriteTokens ?? 0;
-        const cumTotal = usage.totalTokens ?? cumIn + cumOut;
-        events.push({
-          type: "usage",
-          usage: {
-            ...usage,
-            cumulativeInputTokens: cumIn,
-            cumulativeOutputTokens: cumOut,
-            cumulativeCacheReadTokens: cumCacheRead,
-            ...(cumCacheWrite > 0 ? { cumulativeCacheWriteTokens: cumCacheWrite } : {}),
-            cumulativeTotalTokens: cumTotal,
-            apiCalls: observedCalls,
-          },
-        });
-      } else {
-        events.push({ type: "usage", usage });
-      }
+      // Codex `turn.completed` emits turn-cumulative usage across all internal model calls.
+      // Track completed tool executions separately and NEVER infer `apiCalls` or active `contextTokens`.
+      const completedToolCalls = streamState?.toolSteps ?? 0;
+      events.push({
+        type: "usage",
+        usage: toTurnCumulativeUsage(usage, {
+          ...(completedToolCalls > 0 ? { completedToolCalls } : {}),
+        }),
+      });
     }
     return events;
   }
@@ -525,12 +552,27 @@ function normalizeGenericJsonEvent(
     events.push({ type: "session", sessionId });
   }
 
+  const rawType = (asString(record.type) ?? asString(record.event) ?? asString(record.kind) ?? "").toLowerCase();
   const usage = extractUsage(record, agentId);
   if (usage) {
-    events.push({ type: "usage", usage });
+    const isTurnSummary =
+      agentId === "zcode" ||
+      ["result", "final", "turn.completed", "run.completed", "completed"].includes(rawType);
+    if (isTurnSummary) {
+      events.push({ type: "usage", usage: toTurnCumulativeUsage(usage) });
+    } else {
+      events.push({
+        type: "usage",
+        usage: {
+          ...usage,
+          scope: "request",
+          ...(usage.contextTokens !== undefined || usage.totalTokens !== undefined
+            ? { contextTokens: usage.contextTokens ?? usage.totalTokens }
+            : {}),
+        },
+      });
+    }
   }
-
-  const rawType = (asString(record.type) ?? asString(record.event) ?? asString(record.kind) ?? "").toLowerCase();
   const payload = isRecord(record.data) ? record.data : record;
   const errRecord = isRecord(payload.error) ? payload.error : isRecord(record.error) ? record.error : undefined;
   const explicitErrorText =
@@ -791,7 +833,16 @@ function normalizeClaudeStyleEvent(
         if (msgId && seenMessageIds) {
           seenMessageIds.add(msgId);
         }
-        events.push({ type: "usage", usage: msgUsage });
+        events.push({
+          type: "usage",
+          usage: {
+            ...msgUsage,
+            scope: "request",
+            ...(msgUsage.contextTokens !== undefined || msgUsage.totalTokens !== undefined
+              ? { contextTokens: msgUsage.contextTokens ?? msgUsage.totalTokens }
+              : {}),
+          },
+        });
       }
     }
 
@@ -862,23 +913,11 @@ function normalizeClaudeStyleEvent(
     const usage = extractUsage(record, options.agentId);
     if (usage) {
       const numTurns = asNumber(record.num_turns);
-      const cumIn = usage.inputTokens ?? 0;
-      const cumOut = usage.outputTokens ?? 0;
-      const cumCacheRead = usage.cacheReadTokens ?? 0;
-      const cumCacheWrite = usage.cacheWriteTokens ?? 0;
-      const cumTotal =
-        usage.totalTokens ?? cumIn + cumOut + cumCacheRead + cumCacheWrite;
       events.push({
         type: "usage",
-        usage: {
-          ...usage,
-          cumulativeInputTokens: cumIn,
-          cumulativeOutputTokens: cumOut,
-          cumulativeCacheReadTokens: cumCacheRead,
-          ...(cumCacheWrite > 0 ? { cumulativeCacheWriteTokens: cumCacheWrite } : {}),
-          cumulativeTotalTokens: cumTotal,
-          apiCalls: numTurns ?? 1,
-        },
+        usage: toTurnCumulativeUsage(usage, {
+          ...(numTurns !== undefined ? { apiCalls: numTurns } : {}),
+        }),
       });
     }
 
@@ -1026,9 +1065,11 @@ function normalizeOpenCodeEvent(
       events.push({
         type: "usage",
         usage: {
-          inputTokens,
-          outputTokens,
-          totalTokens,
+          scope: "request",
+          ...(totalTokens !== undefined ? { contextTokens: totalTokens } : {}),
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
           ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
           ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
         },
@@ -1139,7 +1180,14 @@ function normalizeAntigravityEvent(
                 streamState.seenAntigravityUsageSteps.add(stepIdx);
               }
             }
-            events.push({ type: "usage", usage });
+            events.push({
+              type: "usage",
+              usage: {
+                ...usage,
+                scope: "request",
+                ...(usage.totalTokens !== undefined ? { contextTokens: usage.totalTokens } : {}),
+              },
+            });
           }
         }
       }
@@ -1221,12 +1269,26 @@ function normalizeAntigravityEvent(
       return events;
     }
 
-    // `result.usage` in `agy` is conversation-cumulative across `--resume` turns;
-    // only use it as a fallback when no per-step `agent_response` usage was emitted.
-    if (!streamState?.sawAntigravityStepUsage && isRecord(res.usage)) {
+    // `result.usage` in `agy` is ALWAYS a conversation-cumulative snapshot across `--resume` turns.
+    // Emit it strictly with `scope: "session-cumulative"` so `registry.ts` can update the baseline
+    // snapshot and (only when per-step usage was absent AND a reliable same-session baseline exists)
+    // estimate turn consumption via snapshot delta without double-counting history.
+    if (isRecord(res.usage)) {
       const usage = extractAntigravityUsage(res.usage);
       if (usage && (usage.totalTokens ?? 0) > 0) {
-        events.push({ type: "usage", usage });
+        events.push({
+          type: "usage",
+          usage: {
+            scope: "session-cumulative",
+            sessionSnapshot: {
+              ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+              ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+              ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
+              ...(usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+              ...(usage.totalTokens !== undefined ? { totalTokens: usage.totalTokens } : {}),
+            },
+          },
+        });
       }
     }
 

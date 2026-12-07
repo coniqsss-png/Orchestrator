@@ -14,6 +14,7 @@ import {
   type PendingRelay,
   type PermissionMode,
   type ReasoningEffort,
+  type SessionUsageSnapshot,
   type SlashCommand,
   type Thread,
   type Turn,
@@ -674,6 +675,7 @@ export class LocalStore {
       delete thread.memberCursors;
       delete thread.memberLastActiveAt;
       delete thread.memberContextTokens;
+      delete thread.memberSessionUsageSnapshots;
       delete thread.memberPendingCompaction;
       delete thread.memberCompactedSummaries;
       thread.pendingRelay = undefined;
@@ -764,6 +766,11 @@ export class LocalStore {
           if (!validIds.has(id)) delete thread.memberContextTokens[id];
         }
       }
+      if (thread.memberSessionUsageSnapshots) {
+        for (const id of Object.keys(thread.memberSessionUsageSnapshots)) {
+          if (!validIds.has(id)) delete thread.memberSessionUsageSnapshots[id];
+        }
+      }
       if (thread.memberPendingCompaction) {
         for (const id of Object.keys(thread.memberPendingCompaction)) {
           if (!validIds.has(id)) delete thread.memberPendingCompaction[id];
@@ -819,6 +826,7 @@ export class LocalStore {
       if (thread.memberCursors) delete thread.memberCursors[key];
       if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
       if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+      if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
       if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[key];
       if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[key];
     };
@@ -842,6 +850,7 @@ export class LocalStore {
         thread.memberCursors,
         thread.memberLastActiveAt,
         thread.memberContextTokens,
+        thread.memberSessionUsageSnapshots,
         thread.memberPendingCompaction,
         thread.memberCompactedSummaries,
       ]) {
@@ -886,6 +895,7 @@ export class LocalStore {
     }
     if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
     if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+    if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
     thread.memberCursors = {
       ...(thread.memberCursors ?? {}),
       [key]: thread.turns.length,
@@ -906,7 +916,11 @@ export class LocalStore {
     this.save();
   }
 
-  recordMemberActivity(threadId: string, participantKey: string, contextTokens?: number): void {
+  recordMemberActivity(
+    threadId: string,
+    participantKey: string,
+    contextTokens?: number | null,
+  ): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return;
     const now = new Date().toISOString();
@@ -919,6 +933,8 @@ export class LocalStore {
         ...(thread.memberContextTokens ?? {}),
         [participantKey]: Math.round(contextTokens),
       };
+    } else if (contextTokens === null && thread.memberContextTokens) {
+      delete thread.memberContextTokens[participantKey];
     }
     if (thread.memberPendingCompaction?.[participantKey]) {
       delete thread.memberPendingCompaction[participantKey];
@@ -926,6 +942,26 @@ export class LocalStore {
     if (thread.memberCompactedSummaries?.[participantKey]) {
       delete thread.memberCompactedSummaries[participantKey];
     }
+    thread.updatedAt = now;
+    this.save();
+  }
+
+  setMemberSessionUsageSnapshot(
+    threadId: string,
+    participantKey: string,
+    snapshot: SessionUsageSnapshot,
+  ): void {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread || !snapshot.sessionId.trim()) return;
+    const now = new Date().toISOString();
+    thread.memberSessionUsageSnapshots = {
+      ...(thread.memberSessionUsageSnapshots ?? {}),
+      [participantKey]: {
+        ...snapshot,
+        sessionId: snapshot.sessionId.trim(),
+        updatedAt: snapshot.updatedAt ?? now,
+      },
+    };
     thread.updatedAt = now;
     this.save();
   }
@@ -985,6 +1021,7 @@ export class LocalStore {
     thread.memberCursors = {};
     thread.memberLastActiveAt = {};
     thread.memberContextTokens = {};
+    thread.memberSessionUsageSnapshots = {};
     thread.memberPendingCompaction = {};
     thread.memberCompactedSummaries = {};
     thread.pendingRelay = undefined;
@@ -1037,6 +1074,7 @@ export class LocalStore {
       memberCursors: {},
       memberLastActiveAt: {},
       memberContextTokens: {},
+      memberSessionUsageSnapshots: {},
       memberPendingCompaction: {},
       memberCompactedSummaries: {},
       pendingRelay: undefined,

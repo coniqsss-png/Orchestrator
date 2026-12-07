@@ -426,6 +426,8 @@ describe("CLI argument builders", () => {
     );
     expect(parsedExport.sessionId).toBe("booming-vinyl");
     expect(parsedExport.usage).toEqual({
+      scope: "turn-cumulative",
+      contextTokens: 12206,
       inputTokens: 12191,
       outputTokens: 15,
       totalTokens: 12206,
@@ -435,6 +437,9 @@ describe("CLI argument builders", () => {
       cumulativeCacheReadTokens: 11520,
       cumulativeTotalTokens: 24390,
       apiCalls: 2,
+      cacheReportedCalls: 2,
+      cacheReportedPromptTokens: 24362,
+      cacheReportedReadTokens: 11520,
     });
 
     // Resumed Devin export slices strictly from the latest `source: "user"` turn boundary
@@ -465,6 +470,8 @@ describe("CLI argument builders", () => {
       }),
     );
     expect(resumedSweExport.usage).toEqual({
+      scope: "turn-cumulative",
+      contextTokens: 13000,
       inputTokens: 12971,
       outputTokens: 29,
       totalTokens: 13000,

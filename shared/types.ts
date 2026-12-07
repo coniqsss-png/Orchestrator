@@ -313,7 +313,23 @@ export interface ToolCallItem {
   status: "running" | "done" | "error";
 }
 
+export type UsageScope = "request" | "turn-cumulative" | "session-cumulative";
+
+export interface SessionUsageSnapshot {
+  sessionId: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
+  updatedAt?: string;
+}
+
 export interface UsageStats {
+  /** Scope of the emitted usage payload: single LLM request, turn cumulative, or conversation/session cumulative. */
+  scope?: UsageScope;
+  /** Trusted active context window occupancy from a single LLM request (undefined when unknown). */
+  contextTokens?: number;
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
@@ -324,7 +340,23 @@ export interface UsageStats {
   cumulativeCacheReadTokens?: number;
   cumulativeCacheWriteTokens?: number;
   cumulativeTotalTokens?: number;
+  /** Number of LLM API requests in this turn (never inferred from tool calls). */
   apiCalls?: number;
+  /** Number of completed tool executions observed in this turn (tracked separately from apiCalls). */
+  completedToolCalls?: number;
+  /** Count of requests in this turn that explicitly reported cache telemetry (including explicit 0). */
+  cacheReportedCalls?: number;
+  /** Sum of prompt tokens across ONLY the requests that explicitly reported cache telemetry. */
+  cacheReportedPromptTokens?: number;
+  /** Sum of cache-read tokens across ONLY the requests that explicitly reported cache telemetry. */
+  cacheReportedReadTokens?: number;
+  /** True when per-turn consumption could not be determined reliably (e.g. session-cumulative without baseline). */
+  turnUsageUnknown?: boolean;
+  /** Raw conversation-cumulative snapshot from session-cumulative CLIs (e.g. Antigravity result.usage). */
+  sessionSnapshot?: Omit<SessionUsageSnapshot, "sessionId" | "updatedAt">;
+  /** Extra tokens spent on auto-compaction summary or pre-retry overflow attempts (counted in consumption, never contextTokens). */
+  auxiliaryTotalTokens?: number;
+  auxiliaryBillableTokens?: number;
 }
 
 export interface RawEventEntry {
@@ -401,6 +433,7 @@ export interface Thread {
   memberEfforts?: Record<string, ReasoningEffort>;
   memberLastActiveAt?: Record<string, string>;
   memberContextTokens?: Record<string, number>;
+  memberSessionUsageSnapshots?: Record<string, SessionUsageSnapshot>;
   memberPendingCompaction?: Record<string, boolean>;
   memberCompactedSummaries?: Record<string, string>;
   turns: Turn[];

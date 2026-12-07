@@ -78,25 +78,32 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(zcodeCache).not.toBeNull();
     expect(zcodeCache!.totalPromptTokens).toBe(5_653_196);
     expect(zcodeCache!.hitRate).toBeCloseTo(0.9896, 3);
-    // ZCode & Codex emit turn-cumulative totals: context window footprint must strip repeated cache reads
-    expect(computeContextWindowTokens(zcodeUsage, "zcode", 200_000)).toBeLessThanOrEqual(110_000);
+    // ZCode & Codex emit turn-cumulative totals only: active context window occupancy is unknown (`null`)
+    // rather than fabricating a guess that could prematurely compact a healthy session.
+    expect(computeContextWindowTokens(zcodeUsage, "zcode", 200_000)).toBeNull();
 
-    // Real Codex GPT-6-Luna turn (682K cumulative across internal rounds on a 272K window model)
+    // Real Codex turn (682K cumulative across internal rounds on a 272K window model) -> unknown active context
     const codexCumulativeTurn = {
-      inputTokens: 678_485,
-      outputTokens: 3_544,
-      totalTokens: 682_029,
-      cacheReadTokens: 549_248,
-      apiCalls: 1,
+      scope: "turn-cumulative" as const,
+      cumulativeInputTokens: 678_485,
+      cumulativeOutputTokens: 3_544,
+      cumulativeTotalTokens: 682_029,
+      cumulativeCacheReadTokens: 549_248,
     };
-    const codexCtx = computeContextWindowTokens(codexCumulativeTurn, "codex", 272_000);
-    expect(codexCtx).toBeLessThanOrEqual(160_000);
-    expect(codexCtx).toBeGreaterThan(100_000);
+    expect(computeContextWindowTokens(codexCumulativeTurn, "codex", 272_000)).toBeNull();
 
-    // Normal 1-step Codex turn (20.6K) keeps exact step total
+    // Legacy Codex turn without explicit contextTokens also stays unknown (`null`)
     expect(
       computeContextWindowTokens(
         { inputTokens: 20_004, outputTokens: 629, totalTokens: 20_633, cacheReadTokens: 7_808 },
+        "codex",
+        272_000,
+      ),
+    ).toBeNull();
+    // Explicit trusted `contextTokens` IS honored when reported
+    expect(
+      computeContextWindowTokens(
+        { scope: "turn-cumulative", contextTokens: 20_633, cumulativeTotalTokens: 45_000 },
         "codex",
         272_000,
       ),
@@ -505,6 +512,8 @@ describe("Cost Guard usage telemetry & context compaction", () => {
     expect(lastTurn.content).toBe("Recovered cleanly.");
     expect(lastTurn.toolCalls).toEqual([]);
     expect(lastTurn.usage?.cumulativeTotalTokens).toBe(4_100);
+    expect(lastTurn.usage?.auxiliaryTotalTokens).toBe(280_010);
+    expect(computeContextWindowTokens(lastTurn.usage, "codex", 272_000)).toBe(4_100);
     expect(lastTurn.providerSessionId).toBe("fresh_sess");
 
     // Isolates a throwing adapter during detectAll() so other adapters still report cleanly

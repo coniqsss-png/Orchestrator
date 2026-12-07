@@ -25,7 +25,13 @@ describe("AgentStdoutParser", () => {
       { type: "session", sessionId: "sess_f994bd6a" },
       {
         type: "usage",
-        usage: { inputTokens: 100, outputTokens: 14, totalTokens: 114, cacheWriteTokens: 80 },
+        usage: {
+          scope: "turn-cumulative",
+          cumulativeInputTokens: 100,
+          cumulativeOutputTokens: 14,
+          cumulativeTotalTokens: 114,
+          cumulativeCacheWriteTokens: 80,
+        },
       },
       { type: "text_replace", text: "你好。有什么需要做的？" },
     ]);
@@ -117,7 +123,17 @@ describe("normalizeAgentLine", () => {
           usage: { input_tokens: 120, output_tokens: 45 },
         }),
       ),
-    ).toEqual([{ type: "usage", usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 } }]);
+    ).toEqual([
+      {
+        type: "usage",
+        usage: {
+          scope: "turn-cumulative",
+          cumulativeInputTokens: 120,
+          cumulativeOutputTokens: 45,
+          cumulativeTotalTokens: 165,
+        },
+      },
+    ]);
   });
 
   it("falls back cleanly for plain text output", () => {
@@ -219,7 +235,14 @@ describe("normalizeAgentLine", () => {
     expect(received).toContainEqual({ type: "text_delta", text: "All green." });
     expect(received).toContainEqual({
       type: "usage",
-      usage: { inputTokens: 300, outputTokens: 80, totalTokens: 500, cacheReadTokens: 100 },
+      usage: {
+        scope: "request",
+        contextTokens: 500,
+        inputTokens: 300,
+        outputTokens: 80,
+        totalTokens: 500,
+        cacheReadTokens: 100,
+      },
     });
   });
 
@@ -283,11 +306,37 @@ describe("normalizeAgentLine", () => {
     expect(usages).toEqual([
       {
         type: "usage",
-        usage: { inputTokens: 10827, outputTokens: 244, cacheReadTokens: 0, totalTokens: 11071 },
+        usage: {
+          scope: "request",
+          contextTokens: 11071,
+          inputTokens: 10827,
+          outputTokens: 244,
+          cacheReadTokens: 0,
+          totalTokens: 11071,
+        },
       },
       {
         type: "usage",
-        usage: { inputTokens: 3107, outputTokens: 636, cacheReadTokens: 8778, totalTokens: 12521 },
+        usage: {
+          scope: "request",
+          contextTokens: 12521,
+          inputTokens: 3107,
+          outputTokens: 636,
+          cacheReadTokens: 8778,
+          totalTokens: 12521,
+        },
+      },
+      {
+        type: "usage",
+        usage: {
+          scope: "session-cumulative",
+          sessionSnapshot: {
+            inputTokens: 23726,
+            outputTokens: 885,
+            cacheReadTokens: 8778,
+            totalTokens: 33389,
+          },
+        },
       },
     ]);
   });
@@ -342,7 +391,14 @@ describe("normalizeAgentLine", () => {
     );
     expect(dshUsageEvents).toContainEqual({
       type: "usage",
-      usage: { inputTokens: 160, outputTokens: 616, cacheReadTokens: 73_600, totalTokens: 74_376 },
+      usage: {
+        scope: "request",
+        contextTokens: 74_376,
+        inputTokens: 160,
+        outputTokens: 616,
+        cacheReadTokens: 73_600,
+        totalTokens: 74_376,
+      },
     });
 
     // Generic top-level error object without `type: "error"` is surfaced cleanly
@@ -400,7 +456,14 @@ describe("normalizeAgentLine", () => {
     expect(agyEvents.filter((e) => e.type === "usage")).toEqual([
       {
         type: "usage",
-        usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 200, totalTokens: 350 },
+        usage: {
+          scope: "request",
+          contextTokens: 350,
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: 200,
+          totalTokens: 350,
+        },
       },
     ]);
     expect(agyEvents).toContainEqual({ type: "error", message: "rate limit" });
