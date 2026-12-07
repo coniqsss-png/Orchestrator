@@ -501,6 +501,7 @@ async function discoverAntigravityModels(
 
 export class AntigravityAdapter implements AgentAdapter {
   readonly id = "antigravity" as const;
+  readonly readOnlyEnforcement = "cli-plan" as const;
   private cachedVariantMap: AntigravityVariantMap = { ...FALLBACK_VARIANT_MAP };
   private cachedDefaultModelMap: Record<string, string> = {};
 

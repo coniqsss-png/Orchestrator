@@ -248,6 +248,7 @@ async function discoverOpenCodeModels(
 
 export class OpenCodeAdapter implements AgentAdapter {
   readonly id = "opencode" as const;
+  readonly readOnlyEnforcement = "cli-plan" as const;
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

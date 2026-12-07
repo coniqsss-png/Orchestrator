@@ -30,8 +30,8 @@ Orchestrator 不是简单的多模型聊天壳，也不依赖远程中转服务�
 - **随时 `@` 跨模型增量交接**：在输入框使用 `@模型`（支持 `@模型:high` 临时指定思考强度）把进度交接给另一模型，系统仅同步未读增量消息并保留各自原生 Session 与 KV 缓存。
 - **顺序接力与人工门禁**：支持「自动放行 / 确认放行 / 仅手动」三种交接策略；确认放行卡片支持临时修改接棒模型、思考强度与接棒权限（`仅规划 → 自动编辑`），并支持折叠中间过程突出最终汇报。
 - **安全并行对比（默认只读 / 可选独立 Worktree）**：
-  - **只读对比（默认）**：同时向 2+ 模型派发同题方案或分析时，强制以 `仅规划（plan）` 只读模式运行，防止多个模型同时改写同一工作目录；分栏展示结果并支持「采纳此方案」继续落地。
-  - **分 Worktree 改代码（显式开启）**：在 Git 仓库中可一键切换为每模型分配独立临时 Worktree 分支，各模型互不覆盖、各自记录独立 Checkpoint Diff；审阅后点「采纳并合入代码」仅合入赢家改动并自动清理其余分支，也可一键「丢弃全部分支」。
+  - **只读对比（默认）**：同时向 2+ 模型派发同题方案或分析时，默认以 `仅规划（plan）` 模式运行（沙箱只读或 CLI 规划模式，视具体 CLI 能力而定），避免多个模型同时改写同一目录；**不具备原生只读/规划模式的 CLI（如 Devin）已被禁止进入共享目录的只读对比**，需切到独立 Worktree 隔离运行。
+  - **分 Worktree 改代码（显式开启）**：在干净的 Git 仓库中可一键切换为每模型从同一锁定提交 SHA 分配独立临时 Worktree 分支，各模型互不覆盖、各自记录独立 Checkpoint Diff；审阅后点「采纳并合入代码」仅合入并清理赢家分支，其余候选分支保留供参考或显式确认后再清理。
 - **独立 AI 群聊**：
   - 最多同时拉入 6 位不同平台的 AI 成员，自定义群聊主题与成员角色分工（架构师、前端、后端、审查官等）。
   - 支持 **自由讨论**（群内自由 `@` 接力互聊）、**轮流发言**（按序接龙）、**全员齐答**（并行只读独立回复）三种模式。
@@ -42,16 +42,16 @@ Orchestrator 不是简单的多模型聊天壳，也不依赖远程中转服务�
 ### 2. 八大本地编码智能体统一适配
 自动检测本机已安装的 CLI、可用模型列表、上下文窗口大小、视觉支持与思考强度（`off` / `low` / `medium` / `high` / `xhigh` / `max`），并支持在设置中一键启用/停用或覆盖路径、附加参数与环境变量。
 
-| 智能体 | 默认自动检测位置 | 调用方式 | 原生多轮恢复 |
-| --- | --- | --- | --- |
-| **DeepSeek Harness** | `dsh`（PATH）或 `/Applications/DeepSeek Harness.app/.../dsh` | `dsh --profile headless --json` | `--session-id` |
-| **ZCode** | `zcode`（PATH）或 `/Applications/ZCode.app/.../zcode.cjs` | `zcode -p <prompt> --json --cwd <dir> --mode <mode>` | `--resume` |
-| **Codex** | `codex`（PATH / Homebrew / ChatGPT.app 内置） | `codex exec --json --cd <dir>` | `codex exec resume <id>` |
-| **Claude Code** | `claude`（PATH / Homebrew / `~/.local/bin`） | `claude -p --output-format stream-json --verbose` | `--resume` |
-| **Antigravity** | `agy`（PATH / `~/.local/bin/agy` / `Antigravity.app`） | `agy -p <prompt> --output-format stream-json` | `--resume` |
-| **OpenCode** | `opencode`（PATH / Homebrew） | `opencode run --format json --dir <dir> --thinking` | `--session` |
-| **Qoder** | `qodercli`（PATH / `~/.local/bin/qodercli`） | `qodercli -p <prompt> --output-format stream-json` | `--resume` |
-| **Devin** | `devin`（PATH / `~/.local/bin/devin`） | `devin --print -- <prompt>` | `--resume` |
+| 智能体 | 默认自动检测位置 | 调用方式 | 原生多轮恢复 | `plan` 模式只读边界 |
+| --- | --- | --- | --- | --- |
+| **DeepSeek Harness** | `dsh`（PATH）或 `/Applications/DeepSeek Harness.app/.../dsh` | `dsh --profile headless --json` | `--session-id` | 沙箱只读（`--sandbox read-only`） |
+| **ZCode** | `zcode`（PATH）或 `/Applications/ZCode.app/.../zcode.cjs` | `zcode -p <prompt> --json --cwd <dir> --mode <mode>` | `--resume` | CLI 规划模式（`--mode plan`） |
+| **Codex** | `codex`（PATH / Homebrew / ChatGPT.app 内置） | `codex exec --json --cd <dir>` | `codex exec resume <id>` | 沙箱只读（`--sandbox read-only`） |
+| **Claude Code** | `claude`（PATH / Homebrew / `~/.local/bin`） | `claude -p --output-format stream-json --verbose` | `--resume` | CLI 规划模式（`--permission-mode plan`） |
+| **Antigravity** | `agy`（PATH / `~/.local/bin/agy` / `Antigravity.app`） | `agy -p <prompt> --output-format stream-json` | `--resume` | CLI 规划模式（`--mode plan`） |
+| **OpenCode** | `opencode`（PATH / Homebrew） | `opencode run --format json --dir <dir> --thinking` | `--session` | CLI 规划代理（`--agent plan`） |
+| **Qoder** | `qodercli`（PATH / `~/.local/bin/qodercli`） | `qodercli -p <prompt> --output-format stream-json` | `--resume` | CLI 规划模式（`--permission-mode plan`） |
+| **Devin** | `devin`（PATH / `~/.local/bin/devin`） | `devin --print -- <prompt>` | `--resume` | **无原生只读 CLI 模式**（仅提示词约束；禁止进入共享目录只读对比，需使用独立 Worktree） |
 
 > **合规说明**：所有适配器均通过各厂商公开的本地 CLI 及其自身认证状态运行，不绕过认证、不抓包、不中转凭证。若 CLI 安装在非默认位置，可在「工作台设置（`⌘,`）」中自定义路径与环境变量。
 

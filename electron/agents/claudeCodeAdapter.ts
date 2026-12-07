@@ -187,6 +187,7 @@ function buildClaudeModelList(config: AgentConfig): ModelOption[] {
 
 export class ClaudeCodeAdapter implements AgentAdapter {
   readonly id = "claude-code" as const;
+  readonly readOnlyEnforcement = "cli-plan" as const;
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

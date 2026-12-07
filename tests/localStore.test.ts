@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { LocalStore } from "../electron/store/LocalStore";
+import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
 
 const tempDirs: string[] = [];
 
@@ -226,5 +226,91 @@ describe("LocalStore", () => {
     expect(reloaded.length).toBe(commands.length);
     expect(reloaded.filter((c) => c.id === "cmd_review")).toHaveLength(1);
     expect(reloaded.filter((c) => c.id === "cmd_mindmap")).toHaveLength(1);
+  });
+
+  it("blocks concurrent dual-instance overwrites of state.json while allowing sequential reloads", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-conflict-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+
+    // Two concurrent LocalStore instances load the same state file
+    const storeA = new LocalStore(filePath);
+    const storeB = new LocalStore(filePath);
+
+    // Instance A writes first -> succeeds
+    const wsA = storeA.addWorkspace(path.join(dir, "project-a"));
+    expect(wsA.path).toBe(path.join(dir, "project-a"));
+
+    // Instance B has a stale view and attempts to write -> MUST throw LocalStoreConflictError
+    // instead of silently overwriting Instance A's workspace!
+    expect(() => storeB.addWorkspace(path.join(dir, "project-b"))).toThrow(LocalStoreConflictError);
+
+    // Re-opening from disk confirms Instance A's data is 100% intact (never clobbered by B)
+    const reopened = new LocalStore(filePath);
+    expect(reopened.getData().workspaces.map((w) => w.path)).toEqual([path.join(dir, "project-a")]);
+
+    // Sequential write from the freshly reloaded store succeeds cleanly
+    reopened.addWorkspace(path.join(dir, "project-c"));
+    const finalCheck = new LocalStore(filePath);
+    expect(finalCheck.getData().workspaces.map((w) => w.path)).toEqual([
+      path.join(dir, "project-c"),
+      path.join(dir, "project-a"),
+    ]);
+    // Write lock file must be cleaned up
+    expect(fs.existsSync(`${filePath}.write.lock`)).toBe(false);
+  });
+
+  it("clears worktree-bound CLI sessions, cursors, and usage snapshots on clearThreadWorktree while preserving chat turns", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-wt-unbind-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+
+    const store = new LocalStore(filePath);
+    const ws = store.addWorkspace(path.join(dir, "main-repo"));
+    const wtPath = path.join(dir, "wt-branch");
+    const thread = store.createThread(ws.id, "codex", {
+      path: wtPath,
+      branch: "orch/fix-1",
+      baseBranch: "main",
+      baseHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+
+    store.appendTurn(thread.id, {
+      id: "t_user_1",
+      role: "user",
+      content: "修复问题",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+    store.setProviderSessionId(thread.id, "codex", "sess_wt_provider", undefined, wtPath);
+    store.setProviderSessionId(thread.id, "codex", "sess_wt_member", "codex::gpt-5", wtPath);
+    store.setMemberCursor(thread.id, "codex::gpt-5", 1);
+    store.recordMemberActivity(thread.id, "codex::gpt-5", 12_000);
+    store.setMemberSessionUsageSnapshot(thread.id, "codex::gpt-5", {
+      sessionId: "sess_wt_member",
+      cwd: wtPath,
+      inputTokens: 10_000,
+      outputTokens: 500,
+    });
+
+    store.clearThreadWorktree(thread.id);
+
+    const reloaded = new LocalStore(filePath).getThread(thread.id)!;
+    // Chat history MUST remain intact
+    expect(reloaded.turns).toHaveLength(1);
+    expect(reloaded.turns[0].content).toBe("修复问题");
+    // Worktree metadata & all old CLI session bindings MUST be cleared
+    expect(reloaded.worktreePath).toBeUndefined();
+    expect(reloaded.worktreeBranch).toBeUndefined();
+    expect(reloaded.worktreeBaseBranch).toBeUndefined();
+    expect(reloaded.worktreeBaseHead).toBeUndefined();
+    expect(reloaded.providerSessionIds).toEqual({});
+    expect(reloaded.providerSessionCwds).toBeUndefined();
+    expect(reloaded.memberSessionIds).toBeUndefined();
+    expect(reloaded.memberSessionCwds).toBeUndefined();
+    expect(reloaded.memberCursors).toBeUndefined();
+    expect(reloaded.memberContextTokens).toBeUndefined();
+    expect(reloaded.memberSessionUsageSnapshots).toBeUndefined();
   });
 });

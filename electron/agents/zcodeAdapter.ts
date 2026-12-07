@@ -587,6 +587,7 @@ export function buildZCodeArgs(input: {
 
 export class ZCodeAdapter implements AgentAdapter {
   readonly id = "zcode" as const;
+  readonly readOnlyEnforcement = "cli-plan" as const;
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

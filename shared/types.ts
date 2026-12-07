@@ -58,6 +58,14 @@ export interface ImageAttachment {
   previewDataUrl?: string;
 }
 
+/**
+ * How reliably a CLI adapter enforces read-only execution in `plan` mode:
+ * - "sandbox": OS/CLI sandbox enforces read-only filesystem access (e.g. Codex / DeepSeek `--sandbox read-only`).
+ * - "cli-plan": CLI provides a dedicated non-writing `plan` permission mode/agent.
+ * - "none": CLI has NO native read-only/plan mode (must NOT join shared-directory read-only parallel compares).
+ */
+export type ReadOnlyEnforcementLevel = "sandbox" | "cli-plan" | "none";
+
 export interface AgentDescriptor {
   id: AgentId;
   name: string;
@@ -65,6 +73,8 @@ export interface AgentDescriptor {
   accentColor: string;
   tagline: string;
   supportedModes: PermissionMode[];
+  readOnlyEnforcement: ReadOnlyEnforcementLevel;
+  readOnlyDetail: string;
   installHint: string;
   defaultBinaryHint: string;
   supportsModelOverride: boolean;
@@ -78,6 +88,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "OpenAI Codex CLI（exec --json + 原生会话恢复）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "sandbox",
+    readOnlyDetail: "CLI 沙箱只读（--sandbox read-only）",
     installHint: "已安装 ChatGPT.app 时将自动检测内置 codex CLI，或运行 npm i -g @openai/codex",
     defaultBinaryHint: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     supportsModelOverride: true,
@@ -89,6 +101,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "DeepSeek Harness CLI（dsh --profile headless --json）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "sandbox",
+    readOnlyDetail: "CLI 沙箱只读（--sandbox read-only）",
     installHint: "已安装 DeepSeek Harness.app 时将自动检测内置 dsh CLI",
     defaultBinaryHint: "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
     supportsModelOverride: true,
@@ -100,6 +114,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "ZCode CLI（zcode -p --json + 多权限模式与会话恢复）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "cli-plan",
+    readOnlyDetail: "CLI 规划权限模式（--mode plan）",
     installHint: "已安装 ZCode.app 时将自动检测内置 zcode.cjs CLI",
     defaultBinaryHint: "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
     supportsModelOverride: false,
@@ -111,6 +127,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "Anthropic Claude Code CLI（claude -p --output-format stream-json + 会话恢复）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "cli-plan",
+    readOnlyDetail: "CLI 规划权限模式（--permission-mode plan）",
     installHint: "运行 npm i -g @anthropic-ai/claude-code 或 brew install claude-code",
     defaultBinaryHint: "/opt/homebrew/bin/claude",
     supportsModelOverride: true,
@@ -122,6 +140,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "OpenCode CLI（opencode run --format json + 多供应商模型自动发现）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "cli-plan",
+    readOnlyDetail: "CLI 规划代理模式（--agent plan）",
     installHint: "运行 brew install anomalyco/tap/opencode 或 curl -fsSL https://opencode.ai/install | bash",
     defaultBinaryHint: "/opt/homebrew/bin/opencode",
     supportsModelOverride: true,
@@ -133,6 +153,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "Qoder CLI（qodercli -p --output-format stream-json + 思考强度与会话恢复）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "cli-plan",
+    readOnlyDetail: "CLI 规划权限模式（--permission-mode plan）",
     installHint: "运行 curl -fsSL https://qoder.com/install | bash 或 npm i -g @qoder-ai/qodercli",
     defaultBinaryHint: "~/.local/bin/qodercli",
     supportsModelOverride: true,
@@ -144,6 +166,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "Cognition Devin CLI（devin --print + 多模型与权限模式）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "none",
+    readOnlyDetail: "无原生只读 CLI 模式（plan 映射为 --permission-mode auto，不参与共享目录只读对比）",
     installHint: "运行 curl -fsSL https://cli.devin.ai/install.sh | bash 安装 Cognition Devin CLI",
     defaultBinaryHint: "~/.local/bin/devin",
     supportsModelOverride: true,
@@ -155,6 +179,8 @@ export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
     accentColor: "#18181b",
     tagline: "Google Antigravity 官方 CLI（agy -p --output-format stream-json + 沙箱与会话恢复）",
     supportedModes: ["default", "edit", "full-auto", "plan"],
+    readOnlyEnforcement: "cli-plan",
+    readOnlyDetail: "CLI 规划权限模式（--mode plan）",
     installHint: "安装官方 Google Antigravity CLI（agy）并完成本机登录后点击重新检测，详见 https://antigravity.google/docs/cli/reference.md",
     defaultBinaryHint: "~/.local/bin/agy",
     supportsModelOverride: true,
@@ -321,6 +347,7 @@ export type UsageScope = "request" | "turn-cumulative" | "session-cumulative";
 
 export interface SessionUsageSnapshot {
   sessionId: string;
+  cwd?: string;
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -436,7 +463,9 @@ export interface Thread {
   /** Original HEAD commit SHA when this worktree thread was created (used for detached HEAD guard). */
   worktreeBaseHead?: string;
   providerSessionIds: Partial<Record<AgentId, string>>;
+  providerSessionCwds?: Partial<Record<AgentId, string>>;
   memberSessionIds?: Record<string, string>;
+  memberSessionCwds?: Record<string, string>;
   memberCursors?: Record<string, number>;
   memberEfforts?: Record<string, ReasoningEffort>;
   memberLastActiveAt?: Record<string, string>;
@@ -483,6 +512,19 @@ export interface GitCommitResult {
   hash?: string;
   summary?: string;
   error?: string;
+}
+
+export interface WorktreeSafetySummary {
+  worktreePath: string;
+  branch?: string;
+  exists: boolean;
+  uncommittedCount: number;
+  untrackedCount: number;
+  unmergedCommitCount: number;
+  samplePaths: string[];
+  unmergedCommitSubjects: string[];
+  hasPotentialDataLoss: boolean;
+  warning?: string;
 }
 
 export type PreviewServerStatus = "idle" | "starting" | "running" | "stopped" | "error";
@@ -648,7 +690,16 @@ export interface OrchestratorApi {
 
   pickWorkspaceFolder(): Promise<string | null>;
   addWorkspace(folderPath: string): Promise<AppStateSnapshot>;
-  removeWorkspace(workspaceId: string): Promise<AppStateSnapshot>;
+  removeWorkspace(
+    workspaceId: string,
+    options?: { force?: boolean; keepWorktrees?: boolean },
+  ): Promise<{
+    ok: boolean;
+    requiresForce?: boolean;
+    safetyItems?: WorktreeSafetySummary[];
+    error?: string;
+    state: AppStateSnapshot;
+  }>;
 
   pickImages(): Promise<ImageAttachment[]>;
   importImagePaths(filePaths: string[]): Promise<ImageAttachment[]>;
@@ -665,7 +716,14 @@ export interface OrchestratorApi {
   ): Promise<{ ok: boolean; summary?: string; error?: string; state: AppStateSnapshot }>;
   removeWorktreeThread(
     threadId: string,
-  ): Promise<{ ok: boolean; error?: string; state: AppStateSnapshot }>;
+    options?: { force?: boolean },
+  ): Promise<{
+    ok: boolean;
+    requiresForce?: boolean;
+    safety?: WorktreeSafetySummary;
+    error?: string;
+    state: AppStateSnapshot;
+  }>;
   renameThread(threadId: string, title: string): Promise<AppStateSnapshot>;
   updateThreadSettings(
     threadId: string,
@@ -690,7 +748,16 @@ export interface OrchestratorApi {
       >
     >,
   ): Promise<AppStateSnapshot>;
-  deleteThread(threadId: string): Promise<AppStateSnapshot>;
+  deleteThread(
+    threadId: string,
+    options?: { force?: boolean; keepWorktrees?: boolean },
+  ): Promise<{
+    ok: boolean;
+    requiresForce?: boolean;
+    safetyItems?: WorktreeSafetySummary[];
+    error?: string;
+    state: AppStateSnapshot;
+  }>;
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): Promise<AppStateSnapshot>;
   compactThreadSession(
     threadId: string,
@@ -731,11 +798,25 @@ export interface OrchestratorApi {
   adoptParallelWorktree(
     threadId: string,
     turnId: string,
-  ): Promise<{ ok: boolean; summary?: string; error?: string; state?: AppStateSnapshot }>;
+  ): Promise<{
+    ok: boolean;
+    summary?: string;
+    remainingCandidates?: number;
+    cleanupWarning?: string;
+    error?: string;
+    state?: AppStateSnapshot;
+  }>;
   discardParallelWorktrees(
     threadId: string,
     parallelGroupId: string,
-  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+    options?: { force?: boolean },
+  ): Promise<{
+    ok: boolean;
+    requiresForce?: boolean;
+    safetyItems?: WorktreeSafetySummary[];
+    error?: string;
+    state?: AppStateSnapshot;
+  }>;
 
   getGitStatus(cwd: string): Promise<GitStatusSnapshot>;
   getGitDiff(cwd: string, filePath?: string, staged?: boolean): Promise<string>;

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,11 +23,40 @@ import {
 
 export interface PersistedData {
   version: 1;
+  /** Monotonic save revision used to detect and block concurrent multi-instance overwrites. */
+  revision?: number;
   workspaces: Workspace[];
   threads: Thread[];
   agentConfigs: Record<AgentId, AgentConfig>;
   slashCommands: SlashCommand[];
   preferences: AppPreferences;
+}
+
+export class LocalStoreConflictError extends Error {
+  readonly filePath: string;
+
+  constructor(filePath: string) {
+    super(
+      `状态文件已被另一个 Orchestrator 实例修改（${filePath}），已阻止覆盖写入以保护历史数据。请只保留单个实例运行后重试。`,
+    );
+    this.name = "LocalStoreConflictError";
+    this.filePath = filePath;
+  }
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
 }
 
 const MAX_TOOL_INPUT_CHARS = 2_400;
@@ -194,10 +223,15 @@ export class LocalStore {
   private readonly filePath: string;
   private data: PersistedData;
   private loadedNeedsCompactSave = false;
+  private lastKnownDiskHash: string | null = null;
 
   constructor(customFilePath?: string) {
-    this.filePath = customFilePath ?? path.join(os.homedir(), ".orchestrator", "state.json");
-    if (!customFilePath) {
+    const envDataDir = process.env.ORCHESTRATOR_DATA_DIR?.trim();
+    const defaultDir = envDataDir
+      ? path.resolve(envDataDir)
+      : path.join(os.homedir(), ".orchestrator");
+    this.filePath = customFilePath ?? path.join(defaultDir, "state.json");
+    if (!customFilePath && !envDataDir) {
       this.migrateLegacyStateIfNeeded();
     }
     this.data = this.load();
@@ -232,9 +266,12 @@ export class LocalStore {
     const defaults = this.createEmpty();
     try {
       if (!fs.existsSync(this.filePath)) {
+        this.lastKnownDiskHash = null;
         return defaults;
       }
-      const raw = fs.readFileSync(this.filePath, "utf8");
+      const rawBuf = fs.readFileSync(this.filePath);
+      this.lastKnownDiskHash = sha256Buffer(rawBuf);
+      const raw = rawBuf.toString("utf8");
       if (raw.includes('\n  "version"')) {
         this.loadedNeedsCompactSave = true;
       }
@@ -352,6 +389,10 @@ export class LocalStore {
 
       return {
         version: 1,
+        revision:
+          typeof parsed.revision === "number" && Number.isFinite(parsed.revision)
+            ? Math.max(0, Math.floor(parsed.revision))
+            : 0,
         workspaces,
         threads,
         agentConfigs: mergedConfigs,
@@ -367,6 +408,7 @@ export class LocalStore {
   private createEmpty(): PersistedData {
     return {
       version: 1,
+      revision: 0,
       workspaces: [],
       threads: [],
       agentConfigs: createDefaultAgentConfigs(),
@@ -404,13 +446,68 @@ export class LocalStore {
     }
   }
 
+  private acquireWriteLock(lockPath: string): number {
+    const deadline = Date.now() + 500;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    while (true) {
+      try {
+        const lockFd = fs.openSync(lockPath, "wx", 0o600);
+        fs.writeSync(
+          lockFd,
+          JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }),
+          0,
+          "utf8",
+        );
+        return lockFd;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") {
+          throw error;
+        }
+        // Recover stale lock left behind by a crashed process
+        try {
+          const stat = fs.statSync(lockPath);
+          const rawLock = fs.readFileSync(lockPath, "utf8");
+          const parsedLock = JSON.parse(rawLock) as { pid?: number; acquiredAt?: number };
+          const ownerDead =
+            typeof parsedLock.pid === "number" && !isProcessAlive(parsedLock.pid);
+          const tooOld = Date.now() - stat.mtimeMs > 10_000;
+          if (ownerDead || tooOld) {
+            fs.rmSync(lockPath, { force: true });
+            continue;
+          }
+        } catch {
+          // Lock disappeared or is being written right now; retry briefly
+        }
+        if (Date.now() >= deadline) {
+          throw new LocalStoreConflictError(this.filePath);
+        }
+        Atomics.wait(sleepBuf, 0, 0, 15);
+      }
+    }
+  }
+
   private save(): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
+    const lockPath = `${this.filePath}.write.lock`;
+    const lockFd = this.acquireWriteLock(lockPath);
     const tmpPath = `${this.filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-    const payload = Buffer.from(JSON.stringify(this.data), "utf8");
     let fd: number | null = null;
     try {
+      // Optimistic concurrency guard: never silently clobber writes from another LocalStore instance
+      const currentDiskHash = fs.existsSync(this.filePath)
+        ? sha256Buffer(fs.readFileSync(this.filePath))
+        : null;
+      if (currentDiskHash !== this.lastKnownDiskHash) {
+        throw new LocalStoreConflictError(this.filePath);
+      }
+
+      const nextRevision = (this.data.revision ?? 0) + 1;
+      const payload = Buffer.from(
+        JSON.stringify({ ...this.data, revision: nextRevision }),
+        "utf8",
+      );
       fd = fs.openSync(tmpPath, "w", 0o600);
       let written = 0;
       while (written < payload.length) {
@@ -424,6 +521,8 @@ export class LocalStore {
       fs.closeSync(fd);
       fd = null;
       fs.renameSync(tmpPath, this.filePath);
+      this.data.revision = nextRevision;
+      this.lastKnownDiskHash = sha256Buffer(payload);
     } catch (error) {
       if (fd !== null) {
         try {
@@ -438,6 +537,17 @@ export class LocalStore {
         // ignore cleanup error
       }
       throw error;
+    } finally {
+      try {
+        fs.closeSync(lockFd);
+      } catch {
+        // ignore close error
+      }
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
     }
   }
 
@@ -584,6 +694,18 @@ export class LocalStore {
     delete thread.worktreeBranch;
     delete thread.worktreeBaseBranch;
     delete thread.worktreeBaseHead;
+    // Reset CLI session bindings & usage baselines tied to the old worktree cwd while preserving chat turns
+    thread.providerSessionIds = {};
+    delete thread.providerSessionCwds;
+    delete thread.memberSessionIds;
+    delete thread.memberSessionCwds;
+    delete thread.memberCursors;
+    delete thread.memberLastActiveAt;
+    delete thread.memberContextTokens;
+    delete thread.memberSessionUsageSnapshots;
+    delete thread.memberPendingCompaction;
+    delete thread.memberCompactedSummaries;
+    thread.pendingRelay = undefined;
     thread.updatedAt = new Date().toISOString();
     this.save();
   }
@@ -682,7 +804,9 @@ export class LocalStore {
       delete thread.worktreeBaseHead;
       // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
       thread.providerSessionIds = {};
+      delete thread.providerSessionCwds;
       delete thread.memberSessionIds;
+      delete thread.memberSessionCwds;
       delete thread.memberCursors;
       delete thread.memberLastActiveAt;
       delete thread.memberContextTokens;
@@ -834,6 +958,7 @@ export class LocalStore {
     if (!thread) return;
     const deleteMemberKey = (key: string) => {
       if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+      if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
       if (thread.memberCursors) delete thread.memberCursors[key];
       if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
       if (thread.memberContextTokens) delete thread.memberContextTokens[key];
@@ -851,13 +976,16 @@ export class LocalStore {
           thread.members?.[0]?.id === memberId);
       if (isPrimaryMember) {
         delete thread.providerSessionIds[agentId];
+        if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
       }
     } else {
       delete thread.providerSessionIds[agentId];
+      if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
       const prefix = `${agentId}::`;
       const keysToClear = new Set<string>([agentId, `${agentId}::${thread.model || ""}`]);
       for (const map of [
         thread.memberSessionIds,
+        thread.memberSessionCwds,
         thread.memberCursors,
         thread.memberLastActiveAt,
         thread.memberContextTokens,
@@ -894,6 +1022,7 @@ export class LocalStore {
     if (!thread) return;
     const key = memberId ?? `${agentId}::${thread.model || ""}`;
     if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+    if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
     const isPrimaryMember =
       thread.agentId === agentId &&
       (!memberId ||
@@ -903,6 +1032,7 @@ export class LocalStore {
         thread.members?.[0]?.id === memberId);
     if (isPrimaryMember) {
       delete thread.providerSessionIds[agentId];
+      if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
     }
     if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
     if (thread.memberContextTokens) delete thread.memberContextTokens[key];
@@ -970,6 +1100,7 @@ export class LocalStore {
       [participantKey]: {
         ...snapshot,
         sessionId: snapshot.sessionId.trim(),
+        ...(snapshot.cwd?.trim() ? { cwd: path.resolve(snapshot.cwd.trim()) } : {}),
         updatedAt: snapshot.updatedAt ?? now,
       },
     };
@@ -1081,7 +1212,9 @@ export class LocalStore {
       title: `${baseTitle} · 分叉`,
       turns: clonedTurns,
       providerSessionIds: {},
+      providerSessionCwds: {},
       memberSessionIds: {},
+      memberSessionCwds: {},
       memberCursors: {},
       memberLastActiveAt: {},
       memberContextTokens: {},
@@ -1102,19 +1235,44 @@ export class LocalStore {
     return structuredClone(forked);
   }
 
-  setProviderSessionId(threadId: string, agentId: AgentId, sessionId: string, memberId?: string): void {
+  setProviderSessionId(
+    threadId: string,
+    agentId: AgentId,
+    sessionId: string,
+    memberId?: string,
+    cwd?: string,
+  ): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
     const trimmed = sessionId.trim();
     if (!thread || !trimmed) return;
+    const normalizedCwd = cwd?.trim() ? path.resolve(cwd.trim()) : undefined;
     if (memberId) {
-      if (thread.memberSessionIds?.[memberId] === trimmed) return;
+      const sameSession = thread.memberSessionIds?.[memberId] === trimmed;
+      const sameCwd =
+        normalizedCwd === undefined || thread.memberSessionCwds?.[memberId] === normalizedCwd;
+      if (sameSession && sameCwd) return;
       thread.memberSessionIds = {
         ...(thread.memberSessionIds ?? {}),
         [memberId]: trimmed,
       };
+      if (normalizedCwd) {
+        thread.memberSessionCwds = {
+          ...(thread.memberSessionCwds ?? {}),
+          [memberId]: normalizedCwd,
+        };
+      }
     } else {
-      if (thread.providerSessionIds[agentId] === trimmed) return;
+      const sameSession = thread.providerSessionIds[agentId] === trimmed;
+      const sameCwd =
+        normalizedCwd === undefined || thread.providerSessionCwds?.[agentId] === normalizedCwd;
+      if (sameSession && sameCwd) return;
       thread.providerSessionIds[agentId] = trimmed;
+      if (normalizedCwd) {
+        thread.providerSessionCwds = {
+          ...(thread.providerSessionCwds ?? {}),
+          [agentId]: normalizedCwd,
+        };
+      }
     }
     thread.updatedAt = new Date().toISOString();
     this.save();

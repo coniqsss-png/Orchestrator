@@ -9,7 +9,8 @@ const api: OrchestratorApi = {
 
   pickWorkspaceFolder: () => ipcRenderer.invoke("orchestrator:pick-workspace-folder"),
   addWorkspace: (folderPath) => ipcRenderer.invoke("orchestrator:add-workspace", folderPath),
-  removeWorkspace: (workspaceId) => ipcRenderer.invoke("orchestrator:remove-workspace", workspaceId),
+  removeWorkspace: (workspaceId, options) =>
+    ipcRenderer.invoke("orchestrator:remove-workspace", workspaceId, options),
 
   pickImages: () => ipcRenderer.invoke("orchestrator:pick-images"),
   importImagePaths: (filePaths) => ipcRenderer.invoke("orchestrator:import-image-paths", filePaths),
@@ -23,12 +24,13 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:create-worktree-thread", workspaceId, branchHint),
   mergeWorktreeThread: (threadId) =>
     ipcRenderer.invoke("orchestrator:merge-worktree-thread", threadId),
-  removeWorktreeThread: (threadId) =>
-    ipcRenderer.invoke("orchestrator:remove-worktree-thread", threadId),
+  removeWorktreeThread: (threadId, options) =>
+    ipcRenderer.invoke("orchestrator:remove-worktree-thread", threadId, options),
   renameThread: (threadId, title) => ipcRenderer.invoke("orchestrator:rename-thread", threadId, title),
   updateThreadSettings: (threadId, patch) =>
     ipcRenderer.invoke("orchestrator:update-thread-settings", threadId, patch),
-  deleteThread: (threadId) => ipcRenderer.invoke("orchestrator:delete-thread", threadId),
+  deleteThread: (threadId, options) =>
+    ipcRenderer.invoke("orchestrator:delete-thread", threadId, options),
   clearThreadSession: (threadId, agentId, memberId) =>
     ipcRenderer.invoke("orchestrator:clear-thread-session", threadId, agentId, memberId),
   compactThreadSession: (threadId, agentId, memberId, focusNote) =>
@@ -50,8 +52,8 @@ const api: OrchestratorApi = {
   cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
   adoptParallelWorktree: (threadId, turnId) =>
     ipcRenderer.invoke("orchestrator:adopt-parallel-worktree", threadId, turnId),
-  discardParallelWorktrees: (threadId, parallelGroupId) =>
-    ipcRenderer.invoke("orchestrator:discard-parallel-worktrees", threadId, parallelGroupId),
+  discardParallelWorktrees: (threadId, parallelGroupId, options) =>
+    ipcRenderer.invoke("orchestrator:discard-parallel-worktrees", threadId, parallelGroupId, options),
 
   getGitStatus: (cwd) => ipcRenderer.invoke("orchestrator:git-status", cwd),
   getGitDiff: (cwd, filePath, staged) =>

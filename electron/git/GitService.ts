@@ -4,7 +4,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { GitCommitResult, GitFileChange, GitStatusSnapshot } from "../../shared/types";
+import type {
+  GitCommitResult,
+  GitFileChange,
+  GitStatusSnapshot,
+  WorktreeSafetySummary,
+} from "../../shared/types";
 
 const execFileAsync = promisify(execFile);
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -730,39 +735,253 @@ export class GitService {
     }
   }
 
+  async inspectWorktreeSafety(
+    repoCwd: string,
+    worktreePath: string,
+    branch?: string,
+    options?: { baseBranch?: string; baseHead?: string },
+  ): Promise<WorktreeSafetySummary> {
+    const resolvedWorktree = path.resolve(worktreePath);
+    const exists = await fs.access(resolvedWorktree).then(
+      () => true,
+      () => false,
+    );
+
+    let uncommittedCount = 0;
+    let untrackedCount = 0;
+    let statusFailed = false;
+    const samplePaths: string[] = [];
+
+    if (exists) {
+      try {
+        const { stdout } = await runGit(resolvedWorktree, [
+          "-c",
+          "core.quotepath=false",
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=all",
+        ]);
+        const parsed = parsePorcelainStatusZ(stdout);
+        for (const file of parsed.files) {
+          if (file.untracked) {
+            untrackedCount += 1;
+          } else {
+            uncommittedCount += 1;
+          }
+          if (samplePaths.length < 5) {
+            samplePaths.push(file.path);
+          }
+        }
+      } catch {
+        // Fail-closed: if the directory still exists on disk and git status failed, treat as unsafe
+        statusFailed = true;
+      }
+    }
+
+    let unmergedCommitCount = 0;
+    const unmergedCommitSubjects: string[] = [];
+    if (branch && !branch.startsWith("-") && !/[\0\r\n]/.test(branch)) {
+      const branchRef = `refs/heads/${branch}`;
+      const branchExists = await runGit(repoCwd, ["show-ref", "--verify", "--quiet", branchRef])
+        .then(() => true)
+        .catch(() => false);
+      if (branchExists) {
+        let baseRef: string | null = null;
+        if (options?.baseBranch && !options.baseBranch.startsWith("-")) {
+          const candidateRef = `refs/heads/${options.baseBranch}`;
+          const baseExists = await runGit(repoCwd, ["show-ref", "--verify", "--quiet", candidateRef])
+            .then(() => true)
+            .catch(() => false);
+          if (baseExists) baseRef = candidateRef;
+        }
+        if (!baseRef && options?.baseHead && isValidGitSha(options.baseHead)) {
+          baseRef = options.baseHead;
+        }
+        if (!baseRef) {
+          baseRef = "HEAD";
+        }
+        try {
+          const { stdout } = await runGit(repoCwd, [
+            "log",
+            "--format=%s",
+            `${baseRef}..${branchRef}`,
+          ]);
+          const subjects = stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          unmergedCommitCount = subjects.length;
+          unmergedCommitSubjects.push(...subjects.slice(0, 5));
+        } catch {
+          // If comparison base cannot be resolved, check if the branch is not an ancestor of HEAD
+          const mergedIntoHead = await runGit(repoCwd, [
+            "merge-base",
+            "--is-ancestor",
+            branchRef,
+            "HEAD",
+          ])
+            .then(() => true)
+            .catch(() => false);
+          if (!mergedIntoHead) {
+            unmergedCommitCount = 1;
+            unmergedCommitSubjects.push("(存在未确认合入的分支提交)");
+          }
+        }
+      }
+    }
+
+    const hasPotentialDataLoss =
+      statusFailed || uncommittedCount > 0 || untrackedCount > 0 || unmergedCommitCount > 0;
+    const parts: string[] = [];
+    if (uncommittedCount > 0) parts.push(`${uncommittedCount} 处未提交改动`);
+    if (untrackedCount > 0) parts.push(`${untrackedCount} 个未跟踪文件`);
+    if (unmergedCommitCount > 0) parts.push(`${unmergedCommitCount} 个未合入提交`);
+    if (statusFailed) parts.push("无法读取隔离目录 Git 状态（可能存在未保存文件）");
+
+    const sampleDesc = samplePaths.length > 0 ? `（如 ${samplePaths.slice(0, 3).join("、")}）` : "";
+    const branchDesc = branch ? `「${branch}」` : "";
+    const warning = hasPotentialDataLoss
+      ? `Worktree ${branchDesc}包含 ${parts.join("、")}${sampleDesc}，默认已拦截清理以防永久丢失代码。请先提交/合入或导出备份，确认无需保留后再选择强制丢弃。`
+      : undefined;
+
+    return {
+      worktreePath: resolvedWorktree,
+      ...(branch ? { branch } : {}),
+      exists,
+      uncommittedCount,
+      untrackedCount,
+      unmergedCommitCount,
+      samplePaths,
+      unmergedCommitSubjects,
+      hasPotentialDataLoss,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
   async removeWorktree(
     repoCwd: string,
     worktreePath: string,
     branch?: string,
-  ): Promise<{ ok: boolean; error?: string }> {
+    options?: { force?: boolean; baseBranch?: string; baseHead?: string },
+  ): Promise<{
+    ok: boolean;
+    requiresForce?: boolean;
+    safety?: WorktreeSafetySummary;
+    error?: string;
+  }> {
     if (typeof worktreePath !== "string" || !worktreePath.trim()) {
       return { ok: false, error: "无效的 Worktree 路径。" };
     }
     const resolvedWorktree = path.resolve(worktreePath);
+    const force = Boolean(options?.force);
+
+    // P0 safety invariant: refuse deleting any worktree that holds uncommitted edits,
+    // untracked files, or unmerged commits unless the caller explicitly sets `force: true`.
+    if (!force) {
+      const safety = await this.inspectWorktreeSafety(repoCwd, resolvedWorktree, branch, {
+        baseBranch: options?.baseBranch,
+        baseHead: options?.baseHead,
+      });
+      if (safety.hasPotentialDataLoss) {
+        return {
+          ok: false,
+          requiresForce: true,
+          safety,
+          error:
+            safety.warning ??
+            "该 Worktree 包含未提交改动、未跟踪文件或未合入提交，已拦截清理。请确认保留或显式选择强制丢弃。",
+        };
+      }
+    }
+
     try {
-      await runGit(repoCwd, ["worktree", "remove", "--force", "--", resolvedWorktree]).catch(
-        async (removeError) => {
-          const stillExists = await fs.access(resolvedWorktree).then(
-            () => true,
-            () => false,
-          );
-          if (stillExists) {
-            // Only force-delete directory directly if strictly inside managed worktrees root
-            if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
-              throw removeError;
-            }
-            await fs.rm(resolvedWorktree, { recursive: true, force: true });
-          }
-          await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
-        },
+      const existedBefore = await fs.access(resolvedWorktree).then(
+        () => true,
+        () => false,
       );
+
+      if (existedBefore) {
+        const removeArgs = force
+          ? ["worktree", "remove", "--force", "--", resolvedWorktree]
+          : ["worktree", "remove", "--", resolvedWorktree];
+        await runGit(repoCwd, removeArgs).catch(async (removeError) => {
+          if (!force) {
+            throw removeError;
+          }
+          // Only force-delete directory directly if strictly inside managed worktrees root
+          if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
+            throw removeError;
+          }
+          await fs.rm(resolvedWorktree, { recursive: true, force: true });
+          await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
+        });
+      } else {
+        await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
+      }
+
+      const stillExists = await fs.access(resolvedWorktree).then(
+        () => true,
+        () => false,
+      );
+      if (stillExists) {
+        return {
+          ok: false,
+          error: `清理 Worktree 目录失败，目录仍存在于磁盘：${resolvedWorktree}`,
+        };
+      }
+
       if (branch && !branch.startsWith("-") && !/[\0\r\n]/.test(branch)) {
-        await runGit(repoCwd, ["branch", "-D", "--", branch]).catch(() => undefined);
+        const branchRef = `refs/heads/${branch}`;
+        const branchExists = await runGit(repoCwd, ["show-ref", "--verify", "--quiet", branchRef])
+          .then(() => true)
+          .catch(() => false);
+        if (branchExists) {
+          const deleteFlag = force ? "-D" : "-d";
+          try {
+            await runGit(repoCwd, ["branch", deleteFlag, "--", branch]);
+          } catch (branchError) {
+            if (!force) {
+              // If merged into baseBranch (checked by inspectWorktreeSafety above) while HEAD is elsewhere,
+              // check ancestor against baseBranch before failing
+              const mergedIntoBase =
+                options?.baseBranch && !options.baseBranch.startsWith("-")
+                  ? await runGit(repoCwd, [
+                      "merge-base",
+                      "--is-ancestor",
+                      branchRef,
+                      `refs/heads/${options.baseBranch}`,
+                    ])
+                      .then(() => true)
+                      .catch(() => false)
+                  : false;
+              if (mergedIntoBase) {
+                await runGit(repoCwd, ["branch", "-D", "--", branch]);
+              } else {
+                return {
+                  ok: false,
+                  requiresForce: true,
+                  error: `Worktree 分支「${branch}」尚有未合入提交，已保留分支防止丢失：${
+                    branchError instanceof Error ? branchError.message : String(branchError)
+                  }`,
+                };
+              }
+            } else {
+              return {
+                ok: false,
+                error: `删除 Worktree 分支「${branch}」失败：${
+                  branchError instanceof Error ? branchError.message : String(branchError)
+                }`,
+              };
+            }
+          }
+        }
       }
       return { ok: true };
     } catch (error) {
       return {
         ok: false,
+        ...(!force ? { requiresForce: true } : {}),
         error: error instanceof Error ? error.message : String(error),
       };
     }

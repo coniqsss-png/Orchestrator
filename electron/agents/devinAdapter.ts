@@ -559,6 +559,7 @@ async function discoverDevinModels(
 
 export class DevinAdapter implements AgentAdapter {
   readonly id = "devin" as const;
+  readonly readOnlyEnforcement = "none" as const;
   private cachedVariantMap: DevinVariantMap = {};
   private cachedDefaultUidMap: Record<string, string> = {};
 

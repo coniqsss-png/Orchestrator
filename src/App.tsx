@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   Columns2,
   Download,
@@ -47,6 +48,7 @@ import {
   type Thread,
   type Turn,
   type Workspace,
+  type WorktreeSafetySummary,
 } from "../shared/types";
 import {
   extractVisualArtifactsFromTurns,
@@ -152,6 +154,16 @@ export function App() {
     workspaceId: string;
     editingThreadId: string | null;
   }>({ open: false, workspaceId: "", editingThreadId: null });
+  const [worktreeConfirmDialog, setWorktreeConfirmDialog] = useState<{
+    kind: "remove-worktree" | "discard-parallel" | "delete-thread" | "remove-workspace";
+    title: string;
+    message: string;
+    safetyItems: WorktreeSafetySummary[];
+    threadId?: string;
+    workspaceId?: string;
+    parallelGroupId?: string;
+    busy?: boolean;
+  } | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -775,7 +787,11 @@ export function App() {
           return;
         }
         setGitRefreshTick((tick) => tick + 1);
-        setBannerMessage(res.summary ?? "已采纳并合入胜出方案的代码改动，其余对比分支已清理。");
+        const msgParts = [
+          res.summary ?? "已采纳并合入胜出方案的代码改动。",
+          res.cleanupWarning,
+        ].filter(Boolean);
+        setBannerMessage(msgParts.join(" "));
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "合入胜出方案分支失败。"));
       }
@@ -784,20 +800,33 @@ export function App() {
   );
 
   const handleDiscardParallelWorktrees = useCallback(
-    async (parallelGroupId: string) => {
+    async (parallelGroupId: string, options?: { force?: boolean }) => {
       if (!api || !activeThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.discardParallelWorktrees(activeThreadId, parallelGroupId);
+        const res = await api.discardParallelWorktrees(activeThreadId, parallelGroupId, options);
         if (res.state) {
           setState(res.state);
         }
         if (!res.ok) {
+          if (res.requiresForce && !options?.force) {
+            setWorktreeConfirmDialog({
+              kind: "discard-parallel",
+              title: "确认丢弃候选 Worktree 分支？",
+              message:
+                res.error ??
+                "候选 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
+              safetyItems: res.safetyItems ?? [],
+              threadId: activeThreadId,
+              parallelGroupId,
+            });
+            return;
+          }
           setBannerMessage(res.error ?? "清理对比分支失败。");
           return;
         }
         setGitRefreshTick((tick) => tick + 1);
-        setBannerMessage("已丢弃并清理该批并行对比的所有临时 Worktree 分支。");
+        setBannerMessage("已清理该批并行对比的临时 Worktree 分支。");
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "清理对比分支失败。"));
       }
@@ -895,15 +924,31 @@ export function App() {
   }, []);
 
   const handleDeleteThread = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, options?: { force?: boolean; keepWorktrees?: boolean }) => {
       if (!api) return;
       try {
-        const nextState = await api.deleteThread(threadId);
-        setState(nextState);
+        const res = await api.deleteThread(threadId, options);
+        setState(res.state);
+        if (!res.ok) {
+          if (res.requiresForce && !options?.force && !options?.keepWorktrees) {
+            setWorktreeConfirmDialog({
+              kind: "delete-thread",
+              title: "删除会话前发现未保存的 Worktree 改动",
+              message:
+                res.error ??
+                "该会话关联的 Worktree 中包含未提交改动或未合入提交，已拦截删除。",
+              safetyItems: res.safetyItems ?? [],
+              threadId,
+            });
+            return;
+          }
+          setBannerMessage(res.error ?? "删除会话失败。");
+          return;
+        }
         setActiveThreadId((prev) =>
-          prev && nextState.threads.some((t) => t.id === prev)
+          prev && res.state.threads.some((t) => t.id === prev)
             ? prev
-            : (nextState.threads[0]?.id ?? null),
+            : (res.state.threads[0]?.id ?? null),
         );
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "删除会话失败。"));
@@ -926,15 +971,31 @@ export function App() {
   );
 
   const handleRemoveWorkspace = useCallback(
-    async (workspaceId: string) => {
+    async (workspaceId: string, options?: { force?: boolean; keepWorktrees?: boolean }) => {
       if (!api) return;
       try {
-        const nextState = await api.removeWorkspace(workspaceId);
-        setState(nextState);
+        const res = await api.removeWorkspace(workspaceId, options);
+        setState(res.state);
+        if (!res.ok) {
+          if (res.requiresForce && !options?.force && !options?.keepWorktrees) {
+            setWorktreeConfirmDialog({
+              kind: "remove-workspace",
+              title: "移除工作区前发现未保存的 Worktree 改动",
+              message:
+                res.error ??
+                "该工作区下存在含未提交改动或未合入提交的 Worktree，已拦截移除。",
+              safetyItems: res.safetyItems ?? [],
+              workspaceId,
+            });
+            return;
+          }
+          setBannerMessage(res.error ?? "移除工作区失败。");
+          return;
+        }
         setActiveThreadId((prev) =>
-          prev && nextState.threads.some((t) => t.id === prev)
+          prev && res.state.threads.some((t) => t.id === prev)
             ? prev
-            : (nextState.threads[0]?.id ?? null),
+            : (res.state.threads[0]?.id ?? null),
         );
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "移除工作区失败。"));
@@ -1491,20 +1552,57 @@ export function App() {
     }
   };
 
-  const handleRemoveWorktree = async () => {
+  const handleRemoveWorktree = async (options?: { force?: boolean }) => {
     if (!activeThread) return;
     setBannerMessage(null);
     try {
-      const res = await api.removeWorktreeThread(activeThread.id);
+      const res = await api.removeWorktreeThread(activeThread.id, options);
       setState(res.state);
       setGitRefreshTick((tick) => tick + 1);
       if (!res.ok) {
+        if (res.requiresForce && !options?.force) {
+          setWorktreeConfirmDialog({
+            kind: "remove-worktree",
+            title: "确认清理并丢弃隔离 Worktree 改动？",
+            message:
+              res.error ??
+              "该 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
+            safetyItems: res.safety ? [res.safety] : [],
+            threadId: activeThread.id,
+          });
+          return;
+        }
         setBannerMessage(res.error ?? "清理 Worktree 失败");
       } else {
-        setBannerMessage("已清理隔离 Worktree，该会话已切回主工作区。");
+        setBannerMessage("已清理隔离 Worktree 并重置旧会话绑定，该会话已切回主工作区。");
       }
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "清理 Worktree 失败。"));
+    }
+  };
+
+  const handleConfirmWorktreeAction = async (mode: "force" | "keepWorktrees") => {
+    if (!worktreeConfirmDialog || worktreeConfirmDialog.busy) return;
+    const dialog = worktreeConfirmDialog;
+    setWorktreeConfirmDialog((prev) => (prev ? { ...prev, busy: true } : null));
+    try {
+      if (dialog.kind === "remove-worktree") {
+        await handleRemoveWorktree({ force: true });
+      } else if (dialog.kind === "discard-parallel" && dialog.parallelGroupId) {
+        await handleDiscardParallelWorktrees(dialog.parallelGroupId, { force: true });
+      } else if (dialog.kind === "delete-thread" && dialog.threadId) {
+        await handleDeleteThread(
+          dialog.threadId,
+          mode === "keepWorktrees" ? { keepWorktrees: true } : { force: true },
+        );
+      } else if (dialog.kind === "remove-workspace" && dialog.workspaceId) {
+        await handleRemoveWorkspace(
+          dialog.workspaceId,
+          mode === "keepWorktrees" ? { keepWorktrees: true } : { force: true },
+        );
+      }
+    } finally {
+      setWorktreeConfirmDialog(null);
     }
   };
 
@@ -2263,11 +2361,17 @@ export function App() {
                                       onClick={() =>
                                         void handleDiscardParallelWorktrees(block.groupId)
                                       }
-                                      title="不采纳任何实现，清理本批所有临时对比 Worktree 分支"
+                                      title="清理本批尚未合入的临时对比 Worktree 分支（含未保存改动时会先弹出确认）"
                                       className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-zinc-500 transition hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50"
                                     >
                                       <X className="h-3 w-3" />
-                                      <span>丢弃全部分支</span>
+                                      <span>
+                                        {block.turns.some(
+                                          (item) => item.parallelWorktree?.status === "adopted",
+                                        )
+                                          ? "清理剩余候选分支"
+                                          : "清理候选分支"}
+                                      </span>
                                     </button>
                                   )}
                                 </div>
@@ -2678,6 +2782,111 @@ export function App() {
         onCreate={handleCreateGroupThread}
         onUpdate={handleUpdateGroupThread}
       />
+
+      {worktreeConfirmDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-4 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!worktreeConfirmDialog.busy) setWorktreeConfirmDialog(null);
+          }}
+        >
+          <div
+            className="animate-pop-in w-full max-w-lg rounded-2xl border border-zinc-200/90 bg-white p-5 shadow-pop"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600 ring-1 ring-amber-200/80 ring-inset">
+                <AlertTriangle className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-[15px] font-semibold text-zinc-950">
+                  {worktreeConfirmDialog.title}
+                </h3>
+                <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-600">
+                  {worktreeConfirmDialog.message}
+                </p>
+              </div>
+            </div>
+
+            {worktreeConfirmDialog.safetyItems.length > 0 && (
+              <div className="mt-3.5 max-h-56 space-y-2 overflow-y-auto rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3">
+                {worktreeConfirmDialog.safetyItems.map((item) => (
+                  <div
+                    key={`${item.worktreePath}-${item.branch ?? ""}`}
+                    className="rounded-lg bg-white p-2.5 text-[11.5px] ring-1 ring-zinc-200/70 ring-inset"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-mono font-semibold text-zinc-900">
+                        {item.branch ?? "隔离 Worktree"}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                        {item.uncommittedCount > 0 && (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700">
+                            {item.uncommittedCount} 处未提交
+                          </span>
+                        )}
+                        {item.untrackedCount > 0 && (
+                          <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700">
+                            {item.untrackedCount} 个未跟踪文件
+                          </span>
+                        )}
+                        {item.unmergedCommitCount > 0 && (
+                          <span className="rounded bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700">
+                            {item.unmergedCommitCount} 个未合入提交
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[10.5px] text-zinc-400">
+                      {item.worktreePath}
+                    </div>
+                    {item.samplePaths.length > 0 && (
+                      <div className="mt-1.5 text-[11px] text-zinc-600">
+                        涉及文件：{item.samplePaths.join("、")}
+                      </div>
+                    )}
+                    {item.unmergedCommitSubjects.length > 0 && (
+                      <div className="mt-1 text-[11px] text-zinc-600">
+                        未合入提交：{item.unmergedCommitSubjects.join("；")}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={worktreeConfirmDialog.busy}
+                onClick={() => setWorktreeConfirmDialog(null)}
+                className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-50"
+              >
+                取消保留
+              </button>
+              {(worktreeConfirmDialog.kind === "delete-thread" ||
+                worktreeConfirmDialog.kind === "remove-workspace") && (
+                <button
+                  type="button"
+                  disabled={worktreeConfirmDialog.busy}
+                  onClick={() => void handleConfirmWorktreeAction("keepWorktrees")}
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-xs font-medium text-zinc-800 transition hover:bg-zinc-100 disabled:opacity-50"
+                >
+                  仅删记录（保留磁盘分支）
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={worktreeConfirmDialog.busy}
+                onClick={() => void handleConfirmWorktreeAction("force")}
+                className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-rose-700 disabled:opacity-50"
+              >
+                {worktreeConfirmDialog.busy ? "处理中…" : "确认永久丢弃改动"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

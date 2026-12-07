@@ -21,6 +21,7 @@ import {
   type StreamEvent,
   type Thread,
   type WorkspaceSearchRequest,
+  type WorktreeSafetySummary,
 } from "../shared/types";
 import { AgentOrchestrator } from "./agents/registry";
 import { AttachmentStore } from "./attachments/AttachmentStore";
@@ -35,12 +36,40 @@ import { PreviewService } from "./preview/PreviewService";
 import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
 import { TerminalService } from "./terminal/TerminalService";
 
-const store = new LocalStore();
-const gitService = new GitService();
-const orchestrator = new AgentOrchestrator(store, gitService);
-const attachmentStore = new AttachmentStore();
-const previewService = new PreviewService();
-const terminalService = new TerminalService();
+app.setName("Orchestrator");
+const customDataDir = process.env.ORCHESTRATOR_DATA_DIR?.trim();
+if (customDataDir) {
+  app.setPath("userData", path.resolve(customDataDir));
+}
+
+// Acquire single-instance lock BEFORE loading or writing LocalStore/state.json
+// so two GUI instances can never race on or overwrite the same persisted history.
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.exit(0);
+}
+
+let store!: LocalStore;
+let gitService!: GitService;
+let orchestrator!: AgentOrchestrator;
+let attachmentStore!: AttachmentStore;
+let previewService!: PreviewService;
+let terminalService!: TerminalService;
+
+if (hasSingleInstanceLock) {
+  const customStatePath = customDataDir
+    ? path.join(path.resolve(customDataDir), "state.json")
+    : undefined;
+  const customWorktreeDir = customDataDir
+    ? path.join(path.resolve(customDataDir), "worktrees")
+    : undefined;
+  store = new LocalStore(customStatePath);
+  gitService = new GitService(customWorktreeDir);
+  orchestrator = new AgentOrchestrator(store, gitService);
+  attachmentStore = new AttachmentStore();
+  previewService = new PreviewService();
+  terminalService = new TerminalService();
+}
 
 function buildStateSnapshot(): AppStateSnapshot {
   const persisted = store.getData();
@@ -389,31 +418,106 @@ function registerIpcHandlers(): void {
     return attachmentStore.saveDataUrl(dataUrl, name);
   });
 
-  ipcMain.handle("orchestrator:remove-workspace", async (_event, workspaceId: string) => {
-    if (!isNonEmptyString(workspaceId)) {
-      return buildStateSnapshot();
-    }
-    const workspace = store.getWorkspace(workspaceId);
-    const threads = store.getData().threads.filter((item) => item.workspaceId === workspaceId);
-    for (const thread of threads) {
-      orchestrator.abortThread(thread.id);
-      await orchestrator.cleanupParallelWorktreesForTurns(
-        thread.turns,
-        thread.worktreePath ?? workspace?.path,
-      );
-      if (thread.worktreePath && workspace) {
-        terminalService.dispose(thread.worktreePath);
-        await previewService.stopWorkspace(thread.worktreePath);
-        await gitService.removeWorktree(workspace.path, thread.worktreePath, thread.worktreeBranch);
+  ipcMain.handle(
+    "orchestrator:remove-workspace",
+    async (_event, workspaceId: string, options?: { force?: boolean; keepWorktrees?: boolean }) => {
+      if (!isNonEmptyString(workspaceId)) {
+        return { ok: false, error: "无效的工作区 ID。", state: buildStateSnapshot() };
       }
-    }
-    if (workspace) {
-      terminalService.dispose(workspace.path);
-      await previewService.stopWorkspace(workspace.path);
-    }
-    store.removeWorkspace(workspaceId);
-    return buildStateSnapshot();
-  });
+      const workspace = store.getWorkspace(workspaceId);
+      const threads = store.getData().threads.filter((item) => item.workspaceId === workspaceId);
+      const force = Boolean(options?.force);
+      const keepWorktrees = Boolean(options?.keepWorktrees);
+
+      if (!keepWorktrees) {
+        if (!force) {
+          const safetyItems: WorktreeSafetySummary[] = [];
+          for (const thread of threads) {
+            const parRisky = await orchestrator.inspectParallelWorktreesSafety(
+              thread.turns,
+              thread.worktreePath ?? workspace?.path,
+            );
+            safetyItems.push(...parRisky);
+            if (thread.worktreePath && workspace) {
+              const wtSafety = await gitService.inspectWorktreeSafety(
+                workspace.path,
+                thread.worktreePath,
+                thread.worktreeBranch,
+                {
+                  baseBranch: thread.worktreeBaseBranch,
+                  baseHead: thread.worktreeBaseHead,
+                },
+              );
+              if (wtSafety.hasPotentialDataLoss) {
+                safetyItems.push(wtSafety);
+              }
+            }
+          }
+          if (safetyItems.length > 0) {
+            return {
+              ok: false,
+              requiresForce: true,
+              safetyItems,
+              error: `该工作区下有 ${safetyItems.length} 个 Worktree 含有未提交改动、未跟踪文件或未合入提交，已拦截移除。你可以选择保留磁盘上的 Worktree 分支，或确认后强制丢弃。`,
+              state: buildStateSnapshot(),
+            };
+          }
+        }
+
+        const cleanupErrors: string[] = [];
+        for (const thread of threads) {
+          orchestrator.abortThread(thread.id);
+          const parRes = await orchestrator.cleanupParallelWorktreesForTurns(
+            thread.turns,
+            thread.worktreePath ?? workspace?.path,
+            { force },
+          );
+          if (!parRes.ok && parRes.error) {
+            cleanupErrors.push(parRes.error);
+          }
+          if (thread.worktreePath && workspace) {
+            terminalService.dispose(thread.worktreePath);
+            await previewService.stopWorkspace(thread.worktreePath);
+            const wtRes = await gitService.removeWorktree(
+              workspace.path,
+              thread.worktreePath,
+              thread.worktreeBranch,
+              {
+                force,
+                baseBranch: thread.worktreeBaseBranch,
+                baseHead: thread.worktreeBaseHead,
+              },
+            );
+            if (!wtRes.ok && wtRes.error) {
+              cleanupErrors.push(wtRes.error);
+            }
+          }
+        }
+        if (cleanupErrors.length > 0) {
+          return {
+            ok: false,
+            error: `部分 Worktree 清理失败，已停止移除工作区以防失去追踪：${cleanupErrors.join("；")}`,
+            state: buildStateSnapshot(),
+          };
+        }
+      } else {
+        for (const thread of threads) {
+          orchestrator.abortThread(thread.id);
+          if (thread.worktreePath) {
+            terminalService.dispose(thread.worktreePath);
+            await previewService.stopWorkspace(thread.worktreePath);
+          }
+        }
+      }
+
+      if (workspace) {
+        terminalService.dispose(workspace.path);
+        await previewService.stopWorkspace(workspace.path);
+      }
+      store.removeWorkspace(workspaceId);
+      return { ok: true, state: buildStateSnapshot() };
+    },
+  );
 
   ipcMain.handle(
     "orchestrator:create-thread",
@@ -496,25 +600,56 @@ function registerIpcHandlers(): void {
     return { ...result, state: buildStateSnapshot() };
   });
 
-  ipcMain.handle("orchestrator:remove-worktree-thread", async (_event, threadId: string) => {
-    const thread = isNonEmptyString(threadId) ? store.getThread(threadId) : undefined;
-    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
-    if (!thread || !workspace || !thread.worktreePath) {
-      return { ok: false, error: "当前会话未绑定 Worktree。", state: buildStateSnapshot() };
-    }
-    orchestrator.abortThread(threadId);
-    terminalService.dispose(thread.worktreePath);
-    await previewService.stopWorkspace(thread.worktreePath);
-    const result = await gitService.removeWorktree(
-      workspace.path,
-      thread.worktreePath,
-      thread.worktreeBranch,
-    );
-    if (result.ok) {
-      store.clearThreadWorktree(threadId);
-    }
-    return { ...result, state: buildStateSnapshot() };
-  });
+  ipcMain.handle(
+    "orchestrator:remove-worktree-thread",
+    async (_event, threadId: string, options?: { force?: boolean }) => {
+      const thread = isNonEmptyString(threadId) ? store.getThread(threadId) : undefined;
+      const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
+      if (!thread || !workspace || !thread.worktreePath) {
+        return { ok: false, error: "当前会话未绑定 Worktree。", state: buildStateSnapshot() };
+      }
+      const force = Boolean(options?.force);
+      if (!force) {
+        const safety = await gitService.inspectWorktreeSafety(
+          workspace.path,
+          thread.worktreePath,
+          thread.worktreeBranch,
+          {
+            baseBranch: thread.worktreeBaseBranch,
+            baseHead: thread.worktreeBaseHead,
+          },
+        );
+        if (safety.hasPotentialDataLoss) {
+          return {
+            ok: false,
+            requiresForce: true,
+            safety,
+            error:
+              safety.warning ??
+              "该 Worktree 包含未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
+            state: buildStateSnapshot(),
+          };
+        }
+      }
+      orchestrator.abortThread(threadId);
+      terminalService.dispose(thread.worktreePath);
+      await previewService.stopWorkspace(thread.worktreePath);
+      const result = await gitService.removeWorktree(
+        workspace.path,
+        thread.worktreePath,
+        thread.worktreeBranch,
+        {
+          force,
+          baseBranch: thread.worktreeBaseBranch,
+          baseHead: thread.worktreeBaseHead,
+        },
+      );
+      if (result.ok) {
+        store.clearThreadWorktree(threadId);
+      }
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
 
   ipcMain.handle("orchestrator:rename-thread", async (_event, threadId: string, title: string) => {
     store.renameThread(threadId, title);
@@ -552,27 +687,100 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("orchestrator:delete-thread", async (_event, threadId: string) => {
-    if (!isNonEmptyString(threadId)) {
-      return buildStateSnapshot();
-    }
-    const thread = store.getThread(threadId);
-    const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
-    orchestrator.abortThread(threadId);
-    if (thread) {
-      await orchestrator.cleanupParallelWorktreesForTurns(
-        thread.turns,
-        thread.worktreePath ?? workspace?.path,
-      );
-    }
-    if (thread?.worktreePath && workspace) {
-      terminalService.dispose(thread.worktreePath);
-      await previewService.stopWorkspace(thread.worktreePath);
-      await gitService.removeWorktree(workspace.path, thread.worktreePath, thread.worktreeBranch);
-    }
-    store.deleteThread(threadId);
-    return buildStateSnapshot();
-  });
+  ipcMain.handle(
+    "orchestrator:delete-thread",
+    async (_event, threadId: string, options?: { force?: boolean; keepWorktrees?: boolean }) => {
+      if (!isNonEmptyString(threadId)) {
+        return { ok: false, error: "无效的会话 ID。", state: buildStateSnapshot() };
+      }
+      const thread = store.getThread(threadId);
+      const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
+      const force = Boolean(options?.force);
+      const keepWorktrees = Boolean(options?.keepWorktrees);
+
+      if (thread && !keepWorktrees) {
+        if (!force) {
+          const safetyItems: WorktreeSafetySummary[] = [];
+          const parRisky = await orchestrator.inspectParallelWorktreesSafety(
+            thread.turns,
+            thread.worktreePath ?? workspace?.path,
+          );
+          safetyItems.push(...parRisky);
+          if (thread.worktreePath && workspace) {
+            const wtSafety = await gitService.inspectWorktreeSafety(
+              workspace.path,
+              thread.worktreePath,
+              thread.worktreeBranch,
+              {
+                baseBranch: thread.worktreeBaseBranch,
+                baseHead: thread.worktreeBaseHead,
+              },
+            );
+            if (wtSafety.hasPotentialDataLoss) {
+              safetyItems.push(wtSafety);
+            }
+          }
+          if (safetyItems.length > 0) {
+            return {
+              ok: false,
+              requiresForce: true,
+              safetyItems,
+              error:
+                safetyItems.length === 1
+                  ? (safetyItems[0]?.warning ??
+                    "该会话关联的 Worktree 包含未提交或未合入改动，已拦截删除。")
+                  : `该会话关联的 ${safetyItems.length} 个 Worktree 包含未提交改动、未跟踪文件或未合入提交，已拦截删除。`,
+              state: buildStateSnapshot(),
+            };
+          }
+        }
+
+        orchestrator.abortThread(threadId);
+        const cleanupErrors: string[] = [];
+        const parRes = await orchestrator.cleanupParallelWorktreesForTurns(
+          thread.turns,
+          thread.worktreePath ?? workspace?.path,
+          { force },
+        );
+        if (!parRes.ok && parRes.error) {
+          cleanupErrors.push(parRes.error);
+        }
+        if (thread.worktreePath && workspace) {
+          terminalService.dispose(thread.worktreePath);
+          await previewService.stopWorkspace(thread.worktreePath);
+          const wtRes = await gitService.removeWorktree(
+            workspace.path,
+            thread.worktreePath,
+            thread.worktreeBranch,
+            {
+              force,
+              baseBranch: thread.worktreeBaseBranch,
+              baseHead: thread.worktreeBaseHead,
+            },
+          );
+          if (!wtRes.ok && wtRes.error) {
+            cleanupErrors.push(wtRes.error);
+          }
+        }
+        if (cleanupErrors.length > 0) {
+          return {
+            ok: false,
+            error: `清理关联 Worktree 失败，已保留会话记录以免代码失去追踪：${cleanupErrors.join("；")}`,
+            state: buildStateSnapshot(),
+          };
+        }
+      } else {
+        orchestrator.abortThread(threadId);
+        if (thread?.worktreePath) {
+          terminalService.dispose(thread.worktreePath);
+          await previewService.stopWorkspace(thread.worktreePath);
+        }
+      }
+
+      store.deleteThread(threadId);
+      return { ok: true, state: buildStateSnapshot() };
+    },
+  );
 
   ipcMain.handle(
     "orchestrator:clear-thread-session",
@@ -716,11 +924,15 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:discard-parallel-worktrees",
-    async (_event, threadId: string, parallelGroupId: string) => {
+    async (_event, threadId: string, parallelGroupId: string, options?: { force?: boolean }) => {
       if (!isNonEmptyString(threadId) || !isNonEmptyString(parallelGroupId)) {
         return { ok: false, error: "清理对比分支参数无效。" };
       }
-      const result = await orchestrator.discardParallelWorktrees(threadId, parallelGroupId);
+      const result = await orchestrator.discardParallelWorktrees(
+        threadId,
+        parallelGroupId,
+        options,
+      );
       return { ...result, state: buildStateSnapshot() };
     },
   );
@@ -1018,44 +1230,56 @@ function registerIpcHandlers(): void {
   );
 }
 
-app.setName("Orchestrator");
+if (hasSingleInstanceLock) {
+  app.on("second-instance", () => {
+    const win = BrowserWindow.getAllWindows().find((item) => !item.isDestroyed());
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    } else if (app.isReady()) {
+      createMainWindow();
+    }
+  });
 
-app
-  .whenReady()
-  .then(() => {
-    if (process.platform === "darwin" && !app.isPackaged) {
-      const devIconPath = resolveAppIconPath();
-      if (devIconPath) {
-        const iconImg = nativeImage.createFromPath(devIconPath);
-        if (!iconImg.isEmpty()) {
-          app.dock?.setIcon(iconImg);
+  app
+    .whenReady()
+    .then(() => {
+      if (process.platform === "darwin" && !app.isPackaged) {
+        const devIconPath = resolveAppIconPath();
+        if (devIconPath) {
+          const iconImg = nativeImage.createFromPath(devIconPath);
+          if (!iconImg.isEmpty()) {
+            app.dock?.setIcon(iconImg);
+          }
         }
       }
-    }
-    registerIpcHandlers();
-    orchestrator.subscribe(broadcastToRenderers);
-    orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);
-    previewService.subscribe((state) => {
-      broadcastToRenderers({ type: "preview-updated", state });
-    });
-    terminalService.subscribe((event) => {
-      broadcastToRenderers(event);
-    });
-    createMainWindow();
-    void orchestrator.detectAll();
+      registerIpcHandlers();
+      orchestrator.subscribe(broadcastToRenderers);
+      orchestrator.onRunComplete(showDesktopNotificationIfUnfocused);
+      previewService.subscribe((state) => {
+        broadcastToRenderers({ type: "preview-updated", state });
+      });
+      terminalService.subscribe((event) => {
+        broadcastToRenderers(event);
+      });
+      createMainWindow();
+      void orchestrator.detectAll();
 
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
+      app.on("activate", () => {
+        if (BrowserWindow.getAllWindows().length === 0) {
+          createMainWindow();
+        }
+      });
+    })
+    .catch((error) => {
+      console.error("[main] Failed to initialize application:", error);
     });
-  })
-  .catch((error) => {
-    console.error("[main] Failed to initialize application:", error);
-  });
+}
 
 let quitCleanupTriggered = false;
 function cleanupChildProcesses(force: boolean): void {
+  if (!hasSingleInstanceLock) return;
   if (!force && quitCleanupTriggered) return;
   quitCleanupTriggered = true;
   orchestrator.abortAll();

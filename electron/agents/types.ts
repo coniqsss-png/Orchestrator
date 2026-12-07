@@ -10,6 +10,7 @@ import type {
   AgentId,
   ImageAttachment,
   PermissionMode,
+  ReadOnlyEnforcementLevel,
   ReasoningEffort,
   ToolCallItem,
   UsageStats,
@@ -57,6 +58,8 @@ export interface AgentRunResult {
 
 export interface AgentAdapter {
   readonly id: AgentId;
+  /** How reliably this CLI enforces read-only behavior when `permissionMode === "plan"`. */
+  readonly readOnlyEnforcement?: ReadOnlyEnforcementLevel;
   detect(config: AgentConfig): Promise<AgentDetection>;
   buildSpawnSpec(input: Omit<AgentRunInput, "signal" | "emit">): Promise<AgentSpawnSpec>;
   runTurn(input: AgentRunInput): Promise<AgentRunResult>;

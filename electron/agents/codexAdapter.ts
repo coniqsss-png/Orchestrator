@@ -217,6 +217,7 @@ export function buildCodexArgs(input: {
 
 export class CodexAdapter implements AgentAdapter {
   readonly id = "codex" as const;
+  readonly readOnlyEnforcement = "sandbox" as const;
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

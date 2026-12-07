@@ -527,6 +527,7 @@ export function buildDeepSeekHarnessArgs(input: {
 
 export class DeepSeekHarnessAdapter implements AgentAdapter {
   readonly id = "deepseek-harness" as const;
+  readonly readOnlyEnforcement = "sandbox" as const;
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

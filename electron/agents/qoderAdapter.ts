@@ -225,6 +225,7 @@ async function discoverQoderModels(
 
 export class QoderAdapter implements AgentAdapter {
   readonly id = "qoder" as const;
+  readonly readOnlyEnforcement = "cli-plan" as const;
   private verifiedBinaryPath: string | null = null;
   private verifiedConfigBinary = "";
 

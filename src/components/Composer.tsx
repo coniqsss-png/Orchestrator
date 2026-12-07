@@ -2002,6 +2002,19 @@ export const Composer = memo(function Composer({
                   )}
                   {!isGroupChat &&
                     dispatchMode === "parallel" &&
+                    (parallelWriteMode === "read-only" || !gitBranch) &&
+                    draftMentions.some(
+                      (m) => AGENT_DESCRIPTORS[m.agentId].readOnlyEnforcement === "none",
+                    ) && (
+                      <span
+                        title="Devin CLI 无原生只读/规划模式（plan 映射为 --permission-mode auto），不可参与共享目录只读对比；请切换为「分 Worktree 改代码」或更换支持只读模式的模型"
+                        className="inline-flex items-center rounded-md bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
+                      >
+                        含无原生只读 CLI（如 Devin），请改用「分 Worktree」或换模型
+                      </span>
+                    )}
+                  {!isGroupChat &&
+                    dispatchMode === "parallel" &&
                     parallelWriteMode === "worktree" &&
                     gitBranch &&
                     gitChangeCount > 0 && (
@@ -2445,7 +2458,17 @@ export const Composer = memo(function Composer({
               />
             )}
 
-            <div className="hidden @[500px]:block">
+            <div className="hidden items-center gap-1 @[500px]:flex">
+              {!isGroupChat &&
+                thread.permissionMode === "plan" &&
+                descriptor.readOnlyEnforcement === "none" && (
+                  <span
+                    title={descriptor.readOnlyDetail}
+                    className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
+                  >
+                    无 CLI 只读限制
+                  </span>
+                )}
               <PermissionModePicker
                 modes={descriptor.supportedModes}
                 value={thread.permissionMode}

@@ -1299,8 +1299,8 @@ export const MessageTurn = memo(function MessageTurn({
                     }}
                     title={
                       turn.parallelWorktree.baseBranch
-                        ? `将此模型独立 Worktree 分支的改动合入原分支 ${turn.parallelWorktree.baseBranch}，并自动清理其余候选分支`
-                        : "将此模型独立 Worktree 分支的改动合入原工作区，并自动清理其余候选分支"
+                        ? `将此模型独立 Worktree 分支的改动合入原分支 ${turn.parallelWorktree.baseBranch}（其余候选分支会先保留供参考，确认后可手动清理）`
+                        : "将此模型独立 Worktree 分支的改动合入原工作区（其余候选分支会先保留供参考，确认后可手动清理）"
                     }
                     className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-50"
                   >

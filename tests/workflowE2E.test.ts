@@ -7,7 +7,7 @@ import { AgentOrchestrator } from "../electron/agents/registry";
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { GitService } from "../electron/git/GitService";
 import { LocalStore } from "../electron/store/LocalStore";
-import type { AgentDetection, AgentId, PermissionMode } from "../shared/types";
+import { AGENT_DESCRIPTORS, type AgentDetection, type AgentId, type PermissionMode } from "../shared/types";
 
 const tempDirs: string[] = [];
 
@@ -500,15 +500,17 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(dsDiff).toContain("DeepSeek winner");
     expect(dsDiff).not.toContain("Codex candidate");
 
-    // Adopt DeepSeek's winning worktree -> merges ONLY DeepSeek's edit & cleans up BOTH worktrees
+    // Adopt DeepSeek's winning worktree -> merges & cleans ONLY winner while preserving sibling candidate for safety
     const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
     expect(adoptRes.ok).toBe(true);
+    expect(adoptRes.remainingCandidates).toBe(1);
 
     const mainContent = fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8");
     expect(mainContent).toContain("DeepSeek winner");
     expect(mainContent).not.toContain("Codex candidate");
-    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(false);
     expect(fs.existsSync(dsWtTurn.parallelWorktree!.path)).toBe(false);
+    // Sibling candidate is preserved until explicitly discarded so unmerged code is never silently wiped
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(true);
 
     const afterAdopt = store.getThread(thread.id)!;
     expect(
@@ -516,6 +518,28 @@ describe("End-to-end Orchestrator workflows", () => {
     ).toBe("adopted");
     expect(
       afterAdopt.turns.find((t) => t.id === codexWtTurn.id)?.parallelWorktree?.status,
+    ).toBe("active");
+
+    // Default discard of remaining dirty sibling requires explicit force confirmation
+    const safeDiscardSibling = await orchestrator.discardParallelWorktrees(
+      thread.id,
+      codexWtTurn.parallelGroupId!,
+    );
+    expect(safeDiscardSibling.ok).toBe(false);
+    expect(safeDiscardSibling.requiresForce).toBe(true);
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(true);
+
+    // Explicit force discard removes the remaining sibling cleanly
+    const forceDiscardSibling = await orchestrator.discardParallelWorktrees(
+      thread.id,
+      codexWtTurn.parallelGroupId!,
+      { force: true },
+    );
+    expect(forceDiscardSibling.ok).toBe(true);
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(false);
+    expect(
+      store.getThread(thread.id)!.turns.find((t) => t.id === codexWtTurn.id)?.parallelWorktree
+        ?.status,
     ).toBe("discarded");
 
     // Passing tests on main repo after adopting winner
@@ -525,7 +549,7 @@ describe("End-to-end Orchestrator workflows", () => {
     }).trim();
     expect(mainTestOut).toBe("ALL_TESTS_PASSED");
 
-    // 2c. Discard all active worktrees without touching main repo
+    // 2c. Discard all active worktrees without touching main repo (safe guard -> explicit force)
     const wtDone2 = waitForTurnFinished(orchestrator, thread.id);
     const wtRes2 = await orchestrator.sendMessage({
       threadId: thread.id,
@@ -543,7 +567,12 @@ describe("End-to-end Orchestrator workflows", () => {
     );
     expect(activeBatchTurns).toHaveLength(2);
     const groupId = activeBatchTurns[0].parallelGroupId!;
-    const discardRes = await orchestrator.discardParallelWorktrees(thread.id, groupId);
+    const blockedDiscardRes = await orchestrator.discardParallelWorktrees(thread.id, groupId);
+    expect(blockedDiscardRes.ok).toBe(false);
+    expect(blockedDiscardRes.requiresForce).toBe(true);
+    const discardRes = await orchestrator.discardParallelWorktrees(thread.id, groupId, {
+      force: true,
+    });
     expect(discardRes.ok).toBe(true);
     for (const t of activeBatchTurns) {
       expect(fs.existsSync(t.parallelWorktree!.path)).toBe(false);
@@ -763,8 +792,9 @@ describe("End-to-end Orchestrator workflows", () => {
       encoding: "utf8",
     }).trim();
     expect(mainTestOut).toBe("ALL_TESTS_PASSED");
-    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(false);
     expect(fs.existsSync(dsWtTurn.parallelWorktree!.path)).toBe(false);
+    // Sibling candidate remains preserved until explicitly discarded
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(true);
 
     // Verify feature/other-branch was never polluted by the adoption
     execFileSync("git", ["checkout", "feature/other-branch"], { cwd: repo, stdio: "ignore" });
@@ -1012,15 +1042,15 @@ describe("End-to-end Orchestrator workflows", () => {
       "Math.max(value, max)",
     );
 
-    // 3. Completed candidate STILL adopts cleanly and cleans up all sibling worktrees
+    // 3. Completed candidate STILL adopts cleanly while preserving sibling candidates until explicit discard
     const adoptCompletedRes = await orchestrator.adoptParallelWorktree(thread.id, completedTurn.id);
     expect(adoptCompletedRes.ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
       "Completed DeepSeek Fix",
     );
-    expect(fs.existsSync(abortedTurn.parallelWorktree!.path)).toBe(false);
-    expect(fs.existsSync(failedTurn.parallelWorktree!.path)).toBe(false);
     expect(fs.existsSync(completedTurn.parallelWorktree!.path)).toBe(false);
+    expect(fs.existsSync(abortedTurn.parallelWorktree!.path)).toBe(true);
+    expect(fs.existsSync(failedTurn.parallelWorktree!.path)).toBe(true);
 
     // 4. Thread-level worktree whose latest assistant turn was aborted MUST also refuse one-click merge
     const headRef = await gitService.getHeadRef(repo);
@@ -1345,5 +1375,314 @@ describe("End-to-end Orchestrator workflows", () => {
       .turns.filter((t) => Boolean(t.parallelWorktree));
     expect(wtTurns).toHaveLength(2);
     expect(wtTurns.every((t) => t.parallelWorktree?.baseHead === initialHead)).toBe(true);
+  });
+
+  it("refuses deleting worktrees with uncommitted/untracked/unmerged changes by default and never marks failed removals as discarded", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-safe-rm-wt-");
+    const storeDir = makeTempDir("orch-e2e-safe-rm-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+
+    // 1. Worktree with uncommitted edit + untracked file MUST be refused without `force: true`
+    const created = await gitService.createWorktree(repo, "unsaved-work");
+    expect(created.ok).toBe(true);
+    const wtPath = created.worktreePath!;
+    const wtBranch = created.branch!;
+    fs.writeFileSync(path.join(wtPath, "src", "clamp.mjs"), "// uncommitted edit\n", "utf8");
+    fs.writeFileSync(path.join(wtPath, "untracked-notes.md"), "important draft\n", "utf8");
+
+    const blockedDirty = await gitService.removeWorktree(repo, wtPath, wtBranch, {
+      baseBranch: "main",
+    });
+    expect(blockedDirty.ok).toBe(false);
+    expect(blockedDirty.requiresForce).toBe(true);
+    expect(blockedDirty.safety?.uncommittedCount).toBe(1);
+    expect(blockedDirty.safety?.untrackedCount).toBe(1);
+    expect(blockedDirty.safety?.samplePaths).toContain("untracked-notes.md");
+    // Files and directory MUST remain completely intact
+    expect(fs.existsSync(path.join(wtPath, "untracked-notes.md"))).toBe(true);
+
+    // 2. Even after committing inside the worktree, unmerged commits MUST STILL be refused by default
+    execFileSync("git", ["add", "-A"], { cwd: wtPath, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "unmerged feature commit"], {
+      cwd: wtPath,
+      stdio: "ignore",
+    });
+    const blockedUnmerged = await gitService.removeWorktree(repo, wtPath, wtBranch, {
+      baseBranch: "main",
+    });
+    expect(blockedUnmerged.ok).toBe(false);
+    expect(blockedUnmerged.requiresForce).toBe(true);
+    expect(blockedUnmerged.safety?.unmergedCommitCount).toBe(1);
+    expect(blockedUnmerged.safety?.unmergedCommitSubjects[0]).toBe("unmerged feature commit");
+    expect(fs.existsSync(wtPath)).toBe(true);
+
+    // 3. Explicit force: true succeeds cleanly
+    const forced = await gitService.removeWorktree(repo, wtPath, wtBranch, {
+      force: true,
+      baseBranch: "main",
+    });
+    expect(forced.ok).toBe(true);
+    expect(fs.existsSync(wtPath)).toBe(false);
+
+    // 4. If removeWorktree fails during discardParallelWorktrees, candidate MUST stay "active" (never marked "discarded")
+    const orchestrator = new AgentOrchestrator(store, gitService);
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+    const makeNoopAdapter = (agentId: AgentId): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        input.emit({ type: "text_replace", text: "ok" });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+    internals.adapters.codex = makeNoopAdapter("codex");
+    internals.adapters["deepseek-harness"] = makeNoopAdapter("deepseek-harness");
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行测试清理失败",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    await done;
+
+    const wtTurns = store.getThread(thread.id)!.turns.filter((t) => Boolean(t.parallelWorktree));
+    const groupId = wtTurns[0].parallelGroupId!;
+    const origRemove = gitService.removeWorktree.bind(gitService);
+    gitService.removeWorktree = async () => ({ ok: false, error: "simulated EACCES" });
+
+    const failDiscard = await orchestrator.discardParallelWorktrees(thread.id, groupId, {
+      force: true,
+    });
+    expect(failDiscard.ok).toBe(false);
+    expect(failDiscard.error).toContain("simulated EACCES");
+    const afterFailedDiscard = store
+      .getThread(thread.id)!
+      .turns.filter((t) => t.parallelGroupId === groupId);
+    expect(afterFailedDiscard.every((t) => t.parallelWorktree?.status === "active")).toBe(true);
+
+    // Restore removeWorktree so afterEach cleanup is tidy
+    gitService.removeWorktree = origRemove;
+    const realDiscard = await orchestrator.discardParallelWorktrees(thread.id, groupId, {
+      force: true,
+    });
+    expect(realDiscard.ok).toBe(true);
+  });
+
+  it("blocks Devin (no native read-only CLI mode) from shared-directory read-only parallel compare while allowing isolated worktree mode", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-devin-ro-wt-");
+    const storeDir = makeTempDir("orch-e2e-devin-ro-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    expect(AGENT_DESCRIPTORS.codex.readOnlyEnforcement).toBe("sandbox");
+    expect(AGENT_DESCRIPTORS["deepseek-harness"].readOnlyEnforcement).toBe("sandbox");
+    expect(AGENT_DESCRIPTORS["claude-code"].readOnlyEnforcement).toBe("cli-plan");
+    expect(AGENT_DESCRIPTORS.devin.readOnlyEnforcement).toBe("none");
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+
+    const detections = makeReadyDetections();
+    detections.devin = {
+      id: "devin",
+      status: "ready",
+      binaryPath: "/devin",
+      runnerCommand: "/devin",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "devin-swe",
+          name: "Devin SWE",
+          agentId: "devin",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    let devinRuns = 0;
+    const devinCwds: string[] = [];
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        input.emit({ type: "text_replace", text: "codex ok" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    internals.adapters.devin = {
+      id: "devin",
+      readOnlyEnforcement: "none",
+      detect: async () => detections.devin,
+      buildSpawnSpec: async () => ({ command: "devin", args: [], env: {}, preview: "devin" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        devinRuns += 1;
+        devinCwds.push(input.cwd);
+        input.emit({ type: "text_replace", text: "devin isolated ok" });
+        return { exitCode: 0, aborted: false, commandPreview: "devin" };
+      },
+    };
+
+    // 1. Default shared-directory read-only parallel compare MUST reject Devin
+    const blockedRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @Devin SWE 对比分析 src/clamp.mjs",
+      permissionMode: "plan",
+      dispatchMode: "parallel",
+    });
+    expect(blockedRes.ok).toBe(false);
+    expect(blockedRes.error).toContain("原生只读");
+    expect(blockedRes.error).toContain("Worktree");
+    expect(devinRuns).toBe(0);
+    expect(store.getThread(thread.id)?.turns).toHaveLength(0);
+
+    // 2. Explicit isolated worktree mode IS allowed because Devin gets its own isolated worktree copy
+    const wtDone = waitForTurnFinished(orchestrator, thread.id);
+    const wtRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @Devin SWE 隔离实现 clamp 修复",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(wtRes.ok).toBe(true);
+    await wtDone;
+    expect(devinRuns).toBe(1);
+    expect(devinCwds[0]).not.toBe(repo);
+  });
+
+  it("never reuses old worktree CLI sessions after worktree unbind or across mismatched working directories", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-unbind-sess-wt-");
+    const storeDir = makeTempDir("orch-e2e-unbind-sess-store-");
+    const stateFile = path.join(storeDir, "state.json");
+    const store = new LocalStore(stateFile);
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const headRef = await gitService.getHeadRef(repo);
+    const createdWt = await gitService.createWorktree(repo, "sess-bind");
+    expect(createdWt.ok).toBe(true);
+    const wtPath = createdWt.worktreePath!;
+
+    const thread = store.createThread(ws.id, "codex", {
+      path: wtPath,
+      branch: createdWt.branch!,
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+    store.updateThreadSettings(thread.id, { model: "gpt-6.1-sol", permissionMode: "edit" });
+
+    const detections = makeReadyDetections();
+    const seenCalls: Array<{ cwd: string; sessionId?: string }> = [];
+    const wireCodex = (orch: AgentOrchestrator, sessToEmit: string) => {
+      const internals = orch as unknown as {
+        adapters: Record<AgentId, AgentAdapter>;
+        detections: Record<AgentId, AgentDetection>;
+      };
+      internals.detections = detections;
+      internals.adapters.codex = {
+        id: "codex",
+        readOnlyEnforcement: "sandbox",
+        detect: async () => detections.codex,
+        buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+        runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+          seenCalls.push({ cwd: input.cwd, sessionId: input.sessionId });
+          input.emit({ type: "session", sessionId: sessToEmit });
+          input.emit({ type: "text_replace", text: `reply in ${path.basename(input.cwd)}` });
+          return { exitCode: 0, aborted: false, commandPreview: "codex" };
+        },
+      };
+    };
+
+    wireCodex(orchestrator, "sess_bound_to_wt");
+
+    // Turn 1 inside worktree establishes session bound to wtPath
+    const p1 = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "第一轮在 worktree",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p1;
+
+    expect(seenCalls[0]).toEqual({ cwd: wtPath, sessionId: undefined });
+    const afterT1 = store.getThread(thread.id)!;
+    expect(afterT1.memberSessionIds?.["codex::gpt-6.1-sol"]).toBe("sess_bound_to_wt");
+    expect(afterT1.memberSessionCwds?.["codex::gpt-6.1-sol"]).toBe(path.resolve(wtPath));
+
+    // Unbind worktree (clean worktree removed & cleared), then reload state from disk
+    const rmRes = await gitService.removeWorktree(repo, wtPath, createdWt.branch!, {
+      baseBranch: "main",
+    });
+    expect(rmRes.ok).toBe(true);
+    store.clearThreadWorktree(thread.id);
+
+    const reloadedStore = new LocalStore(stateFile);
+    const reloadedOrch = new AgentOrchestrator(reloadedStore, gitService);
+    wireCodex(reloadedOrch, "sess_fresh_in_main");
+
+    // Turn 2 runs in main workspace -> MUST start a fresh session (sessionId === undefined), NEVER resume sess_bound_to_wt!
+    const p2 = waitForTurnFinished(reloadedOrch, thread.id);
+    await reloadedOrch.sendMessage({
+      threadId: thread.id,
+      prompt: "解绑后在主工作区继续",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p2;
+
+    expect(seenCalls[1]).toEqual({ cwd: repo, sessionId: undefined });
+    const afterT2 = reloadedStore.getThread(thread.id)!;
+    expect(afterT2.turns.filter((t) => t.role === "assistant")).toHaveLength(2);
+    expect(afterT2.memberSessionIds?.["codex::gpt-6.1-sol"]).toBe("sess_fresh_in_main");
+    expect(afterT2.memberSessionCwds?.["codex::gpt-6.1-sol"]).toBe(path.resolve(repo));
+
+    // Defense in depth: even if a stale session bound to another cwd somehow remained in state,
+    // getParticipantSessionId refuses to resume it when effectiveCwd differs!
+    reloadedStore.setProviderSessionId(
+      thread.id,
+      "codex",
+      "sess_stale_other_dir",
+      "codex::gpt-6.1-sol",
+      "/tmp/other-worktree-dir",
+    );
+    const p3 = waitForTurnFinished(reloadedOrch, thread.id);
+    await reloadedOrch.sendMessage({
+      threadId: thread.id,
+      prompt: "跨目录防误续接检查",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p3;
+    expect(seenCalls[2]).toEqual({ cwd: repo, sessionId: undefined });
   });
 });
