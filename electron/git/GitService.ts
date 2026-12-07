@@ -564,6 +564,34 @@ export class GitService {
     }
   }
 
+  async getDirtyWorkingTreeSummary(
+    repoCwd: string,
+  ): Promise<{ dirty: boolean; count: number; samples: string[]; error?: string }> {
+    try {
+      const { stdout } = await runGit(repoCwd, [
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+      ]);
+      const parsed = parsePorcelainStatusZ(stdout);
+      return {
+        dirty: parsed.files.length > 0,
+        count: parsed.files.length,
+        samples: parsed.files.slice(0, 3).map((item) => item.path),
+      };
+    } catch (error) {
+      return {
+        dirty: true,
+        count: 0,
+        samples: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   async createWorktree(
     repoCwd: string,
     branchHint?: string,
@@ -706,11 +734,17 @@ export class GitService {
     try {
       await runGit(repoCwd, ["worktree", "remove", "--force", "--", resolvedWorktree]).catch(
         async (removeError) => {
-          // Only force-delete directory directly if strictly inside managed worktrees root
-          if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
-            throw removeError;
+          const stillExists = await fs.access(resolvedWorktree).then(
+            () => true,
+            () => false,
+          );
+          if (stillExists) {
+            // Only force-delete directory directly if strictly inside managed worktrees root
+            if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
+              throw removeError;
+            }
+            await fs.rm(resolvedWorktree, { recursive: true, force: true });
           }
-          await fs.rm(resolvedWorktree, { recursive: true, force: true });
           await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
         },
       );

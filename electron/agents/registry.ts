@@ -230,6 +230,57 @@ function isStrictlyReadOnlyToolCall(toolCall: ToolCallItem): boolean {
   return STRICT_READ_ONLY_TOOL_NAME_RE.test(normalized);
 }
 
+function isValidGitWorktreeDir(dirPath: string): boolean {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return false;
+  try {
+    if (!fs.statSync(trimmed).isDirectory()) return false;
+    const gitMarkerPath = path.join(trimmed, ".git");
+    const markerStat = fs.statSync(gitMarkerPath);
+    if (markerStat.isDirectory()) return true;
+    if (markerStat.isFile()) {
+      const content = fs.readFileSync(gitMarkerPath, "utf8");
+      const match = content.match(/^gitdir:\s*(.+)$/m);
+      if (match?.[1]) {
+        const gitDirTarget = path.resolve(trimmed, match[1].trim());
+        return fs.existsSync(gitDirTarget);
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the execution working directory for a thread.
+ * Fail-closed invariant: if the thread is bound to an isolated Git worktree and that worktree
+ * directory has been removed or invalidated, NEVER silently fall back to the main workspace!
+ */
+function resolveThreadExecutionCwd(
+  thread: Thread,
+  workspacePath: string,
+): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (!thread.worktreePath && !thread.worktreeBranch) {
+    return { ok: true, cwd: workspacePath };
+  }
+  const wtPath = thread.worktreePath?.trim();
+  if (!wtPath) {
+    return {
+      ok: false,
+      error:
+        "当前会话绑定了隔离 Worktree 分支，但隔离目录路径缺失；为防止改动意外写入主工作区已停止执行。请先清理 Worktree 解除绑定，或新建隔离 Worktree 会话。",
+    };
+  }
+  if (!isValidGitWorktreeDir(wtPath)) {
+    return {
+      ok: false,
+      error: `当前会话绑定的隔离 Worktree 目录已不存在或已失效（${wtPath}），为防止改动意外写入主工作区已停止执行。请点击右侧 Git 面板「清理 Worktree」解除绑定后再在主工作区运行，或新建隔离 Worktree 会话。`,
+    };
+  }
+  return { ok: true, cwd: wtPath };
+}
+
 interface AllocatedParallelWorktree {
   worktreePath: string;
   branch: string;
@@ -1752,6 +1803,22 @@ export class AgentOrchestrator {
       };
     }
 
+    const dirtySummary = await this.gitService.getDirtyWorkingTreeSummary(baseCwd);
+    if (dirtySummary.dirty) {
+      if (dirtySummary.error) {
+        return {
+          ok: false,
+          error: `无法检查当前工作区是否存在未提交改动（${dirtySummary.error}）；为避免并行候选遗漏未提交文件，已拦截开启「分 Worktree 改代码」。请确认 Git 状态后重试，或切换为「只读对比」。`,
+        };
+      }
+      const sampleText =
+        dirtySummary.samples.length > 0 ? `（如 ${dirtySummary.samples.join("、")}）` : "";
+      return {
+        ok: false,
+        error: `当前工作区存在 ${dirtySummary.count} 处未提交改动或未跟踪文件${sampleText}。Git Worktree 仅基于已提交的 HEAD 创建，并行候选目录将看不到这些文件，且后续采纳合入也可能产生冲突。请先提交或清理改动后再开启「分 Worktree 改代码」，或切换为「只读对比」。`,
+      };
+    }
+
     const headRef = await this.gitService.getHeadRef(baseCwd);
     const worktrees = new Map<string, AllocatedParallelWorktree>();
     for (let idx = 0; idx < targets.length; idx += 1) {
@@ -1843,11 +1910,22 @@ export class AgentOrchestrator {
     }
 
     const workspace = this.store.getWorkspace(thread.workspaceId);
-    const baseCwd =
-      winnerWt.baseCwd ||
-      (thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace?.path);
+    let baseCwd: string | undefined;
+    if (winnerWt.baseCwd) {
+      if (!isValidGitWorktreeDir(winnerWt.baseCwd)) {
+        return {
+          ok: false,
+          error: `原目标工作区目录已不存在或已失效（${winnerWt.baseCwd}），为防止误合已停止操作。`,
+        };
+      }
+      baseCwd = winnerWt.baseCwd;
+    } else if (workspace?.path) {
+      const resolved = resolveThreadExecutionCwd(thread, workspace.path);
+      if (!resolved.ok) {
+        return { ok: false, error: resolved.error };
+      }
+      baseCwd = resolved.cwd;
+    }
     if (!baseCwd) {
       return { ok: false, error: "无法定位目标工作区目录。" };
     }
@@ -1946,6 +2024,11 @@ export class AgentOrchestrator {
         error:
           "该 Worktree 会话创建于旧版本，未记录原目标分支信息；为防止误合到错误分支，已禁用一键合入。你仍可在右侧 Git 面板查看 Diff 后按需手工合入。",
       };
+    }
+
+    const resolvedWt = resolveThreadExecutionCwd(thread, workspace.path);
+    if (!resolvedWt.ok) {
+      return { ok: false, error: resolvedWt.error };
     }
 
     this.pendingMutatingThreads.add(threadId);
@@ -2762,6 +2845,12 @@ export class AgentOrchestrator {
       });
     }
 
+    const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
+    if (!resolvedCwd.ok) {
+      return { ok: false, error: resolvedCwd.error };
+    }
+    const effectiveCwd = resolvedCwd.cwd;
+
     // Clear any stale pending relay when user sends a new message
     if (thread.pendingRelay) {
       const cleared = this.store.setPendingRelay(thread.id, null);
@@ -2769,11 +2858,6 @@ export class AgentOrchestrator {
         this.broadcast({ type: "thread-updated", thread: cleared });
       }
     }
-
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace.path;
 
     const catalog = buildMentionCatalog(this.detections);
     const selectedAgentId = input.agentId ?? thread.agentId;
@@ -3052,6 +3136,11 @@ export class AgentOrchestrator {
     if (!workspace) {
       return { ok: false, error: "关联的工作区不存在。" };
     }
+    const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
+    if (!resolvedCwd.ok) {
+      return { ok: false, error: resolvedCwd.error };
+    }
+    const effectiveCwd = resolvedCwd.cwd;
 
     const pending = thread.pendingRelay;
     const cleared = this.store.setPendingRelay(thread.id, null);
@@ -3098,10 +3187,6 @@ export class AgentOrchestrator {
       explicitEffort: Boolean(chosenEffort),
     };
 
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace.path;
     const defaultParticipant = resolveDefaultParticipant(
       catalog,
       thread.agentId,
@@ -3158,10 +3243,14 @@ export class AgentOrchestrator {
     const thread = this.store.getThread(threadId);
     if (!thread) return;
     const workspace = this.store.getWorkspace(thread.workspaceId);
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace?.path;
+    let effectiveCwd: string | undefined;
+    if (workspace?.path) {
+      const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
+      if (!resolvedCwd.ok) return;
+      effectiveCwd = resolvedCwd.cwd;
+    } else if (thread.worktreePath || thread.worktreeBranch) {
+      return;
+    }
 
     const catalog = buildMentionCatalog(this.detections);
     const defaultParticipant = resolveDefaultParticipant(
@@ -3441,6 +3530,12 @@ export class AgentOrchestrator {
       dispatchMode,
     } = params;
 
+    const resolvedCwd = resolveThreadExecutionCwd(thread, workspacePath);
+    if (!resolvedCwd.ok) {
+      return { ok: false, error: resolvedCwd.error };
+    }
+    const effectiveCwd = resolvedCwd.cwd;
+
     const catalog = buildMentionCatalog(this.detections);
     const fullRoster = this.resolveGroupRoster(thread, catalog);
     const readyRoster = fullRoster.filter((item) => item.participant.ready);
@@ -3467,11 +3562,6 @@ export class AgentOrchestrator {
     };
     this.store.appendTurn(thread.id, userTurn);
     this.broadcast({ type: "turn-started", threadId: thread.id, turn: userTurn });
-
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspacePath;
 
     this.executeGroupChatLoop({
       threadId: thread.id,
@@ -3528,10 +3618,11 @@ export class AgentOrchestrator {
           )
         : undefined) ?? readyRoster[(lastIdx + 1) % readyRoster.length];
 
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace.path;
+    const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
+    if (!resolvedCwd.ok) {
+      return { ok: false, error: resolvedCwd.error };
+    }
+    const effectiveCwd = resolvedCwd.cwd;
 
     this.executeGroupChatLoop({
       threadId: thread.id,
@@ -4190,10 +4281,11 @@ export class AgentOrchestrator {
     if (!workspace) {
       return { ok: false, error: "关联的工作区目录不存在。" };
     }
-    const effectiveCwd =
-      thread.worktreePath && fs.existsSync(thread.worktreePath)
-        ? thread.worktreePath
-        : workspace.path;
+    const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
+    if (!resolvedCwd.ok) {
+      return { ok: false, error: resolvedCwd.error };
+    }
+    const effectiveCwd = resolvedCwd.cwd;
 
     const sourceUserTurn = thread.turns[userIdx];
     const discardedTurns = thread.turns.slice(userIdx);

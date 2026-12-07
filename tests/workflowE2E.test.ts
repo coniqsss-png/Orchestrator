@@ -1045,4 +1045,201 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(mergeAbortedThreadRes.ok).toBe(false);
     expect(mergeAbortedThreadRes.error).toContain("已中止");
   });
+
+  it("refuses to execute or silently fall back to the main workspace when a thread's bound worktree directory is removed", async () => {
+    const repo = createSampleBuggyRepo();
+    const headRef = await new GitService(makeTempDir("orch-e2e-deadwt-head-")).getHeadRef(repo);
+    const worktreeRoot = makeTempDir("orch-e2e-deadwt-wt-");
+    const storeDir = makeTempDir("orch-e2e-deadwt-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const createdWt = await gitService.createWorktree(repo, "isolated-task");
+    expect(createdWt.ok).toBe(true);
+    expect(createdWt.worktreePath).toBeTruthy();
+
+    const thread = store.createThread(ws.id, "codex", {
+      path: createdWt.worktreePath!,
+      branch: createdWt.branch!,
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    let adapterRuns = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        adapterRuns += 1;
+        fs.writeFileSync(path.join(input.cwd, "leaked-to-main.txt"), "SHOULD_NEVER_EXIST\n", "utf8");
+        input.emit({ type: "text_replace", text: "wrote leaked file" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    // Externally remove the bound worktree directory
+    execFileSync("git", ["worktree", "remove", "--force", createdWt.worktreePath!], {
+      cwd: repo,
+      stdio: "ignore",
+    });
+    expect(fs.existsSync(createdWt.worktreePath!)).toBe(false);
+
+    // 1. sendMessage MUST fail closed without running the adapter or writing to the main repo!
+    const sendRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "创建一个新测试文件",
+      permissionMode: "edit",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    expect(sendRes.ok).toBe(false);
+    expect(sendRes.error).toContain("已不存在或已失效");
+    expect(sendRes.error).toContain("主工作区");
+    expect(adapterRuns).toBe(0);
+    expect(fs.existsSync(path.join(repo, "leaked-to-main.txt"))).toBe(false);
+    expect(store.getThread(thread.id)?.turns).toHaveLength(0);
+
+    // 2. confirmPendingRelay MUST also fail closed if the bound worktree disappeared
+    store.setPendingRelay(thread.id, {
+      fromHandle: "GPT-6.1-Sol",
+      fromPermissionMode: "plan",
+      toParticipantKey: "codex::gpt-6.1-sol",
+      toHandle: "GPT-6.1-Sol",
+      toAgentId: "codex",
+      toModel: "gpt-6.1-sol",
+      suggestedPermissionMode: "edit",
+      supportedEfforts: ["high"],
+      note: "write file",
+      createdAt: new Date().toISOString(),
+    });
+    const confirmRes = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(confirmRes.ok).toBe(false);
+    expect(confirmRes.error).toContain("已不存在或已失效");
+    expect(adapterRuns).toBe(0);
+    expect(fs.existsSync(path.join(repo, "leaked-to-main.txt"))).toBe(false);
+    // Pending relay should still be intact rather than silently dropped on rejected execution
+    expect(store.getThread(thread.id)?.pendingRelay).toBeTruthy();
+
+    // 3. mergeWorktreeThread MUST also fail closed for a removed worktree
+    const mergeRes = await orchestrator.mergeWorktreeThread(thread.id);
+    expect(mergeRes.ok).toBe(false);
+    expect(mergeRes.error).toContain("已不存在或已失效");
+
+    // 4. Cleaning up an already-removed worktree succeeds cleanly so the user can explicitly unbind it
+    const cleanupRes = await gitService.removeWorktree(
+      repo,
+      createdWt.worktreePath!,
+      createdWt.branch!,
+    );
+    expect(cleanupRes.ok).toBe(true);
+  });
+
+  it("blocks parallel worktree write mode when the workspace has uncommitted/untracked files and unblocks after committing them", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-dirtypar-wt-");
+    const storeDir = makeTempDir("orch-e2e-dirtypar-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    const observedDraftPresence: Array<{ agentId: AgentId; cwd: string; hasDraft: boolean }> = [];
+    const makeSpyAdapter = (agentId: AgentId): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        const hasDraft = fs.existsSync(path.join(input.cwd, "src", "draft-untracked.mjs"));
+        observedDraftPresence.push({ agentId, cwd: input.cwd, hasDraft });
+        input.emit({ type: "text_replace", text: `${agentId}: hasDraft=${hasDraft}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+    internals.adapters.codex = makeSpyAdapter("codex");
+    internals.adapters["deepseek-harness"] = makeSpyAdapter("deepseek-harness");
+
+    // Add a new UNTRACKED file in the main workspace
+    fs.writeFileSync(
+      path.join(repo, "src", "draft-untracked.mjs"),
+      "export const draft = 1;\n",
+      "utf8",
+    );
+
+    // 1. Parallel worktree write mode MUST refuse to start on a dirty working tree!
+    const dirtyRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行重构 src/draft-untracked.mjs",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(dirtyRes.ok).toBe(false);
+    expect(dirtyRes.error).toContain("未提交");
+    expect(dirtyRes.error).toContain("src/draft-untracked.mjs");
+    expect(dirtyRes.error).toContain("只读对比");
+    expect(observedDraftPresence).toHaveLength(0);
+    expect(store.getThread(thread.id)?.turns).toHaveLength(0);
+    expect(fs.readdirSync(worktreeRoot)).toHaveLength(0);
+
+    // 2. Default read-only parallel compare STILL works on a dirty working tree and sees the untracked file directly
+    const roDone = waitForTurnFinished(orchestrator, thread.id);
+    const roRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 只读评审 src/draft-untracked.mjs",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+    });
+    expect(roRes.ok).toBe(true);
+    await roDone;
+    expect(observedDraftPresence).toHaveLength(2);
+    expect(observedDraftPresence.every((item) => item.cwd === repo && item.hasDraft)).toBe(true);
+
+    // 3. After committing the new file, parallel worktree write mode starts cleanly and BOTH candidates see the file!
+    observedDraftPresence.length = 0;
+    execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add draft file"], { cwd: repo, stdio: "ignore" });
+
+    const wtDone = waitForTurnFinished(orchestrator, thread.id);
+    const wtRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行修改 src/draft-untracked.mjs",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(wtRes.ok).toBe(true);
+    await wtDone;
+    expect(observedDraftPresence).toHaveLength(2);
+    expect(observedDraftPresence.every((item) => item.cwd !== repo && item.hasDraft)).toBe(true);
+  });
 });

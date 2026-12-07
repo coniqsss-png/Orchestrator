@@ -1977,9 +1977,11 @@ export const Composer = memo(function Composer({
                         disabled={!gitBranch}
                         onClick={() => setParallelWriteMode("worktree")}
                         title={
-                          gitBranch
-                            ? "为每个并行模型创建独立 Git Worktree 分支并分别记录 Diff，完成后一键采纳并合入胜出分支"
-                            : "当前目录不是 Git 仓库，无法创建隔离 Worktree（仅支持只读对比）"
+                          !gitBranch
+                            ? "当前目录不是 Git 仓库，无法创建隔离 Worktree（仅支持只读对比）"
+                            : gitChangeCount > 0
+                              ? `当前工作区有 ${gitChangeCount} 处未提交改动或未跟踪文件；Git Worktree 仅基于已提交的 HEAD 创建，需先提交或清理后再开启并行写入`
+                              : "为每个并行模型创建独立 Git Worktree 分支并分别记录 Diff（基于已提交的 HEAD），完成后一键采纳并合入胜出分支"
                         }
                         className={cn(
                           "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45",
@@ -1990,9 +1992,26 @@ export const Composer = memo(function Composer({
                       >
                         <GitBranch className="h-3 w-3" />
                         <span>分 Worktree 改代码</span>
+                        {gitBranch && gitChangeCount > 0 && (
+                          <span className="rounded bg-amber-100 px-1 py-0 text-[9.5px] font-medium text-amber-700">
+                            需先提交({gitChangeCount})
+                          </span>
+                        )}
                       </button>
                     </div>
                   )}
+                  {!isGroupChat &&
+                    dispatchMode === "parallel" &&
+                    parallelWriteMode === "worktree" &&
+                    gitBranch &&
+                    gitChangeCount > 0 && (
+                      <span
+                        title="Git Worktree 仅检出已提交的 HEAD，并行候选看不到未提交/未跟踪文件；请先在右侧 Git 面板提交或清理后再发送"
+                        className="inline-flex items-center rounded-md bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
+                      >
+                        有 {gitChangeCount} 处未提交改动，候选不可见（请先提交）
+                      </span>
+                    )}
                 </div>
               )}
             </div>
