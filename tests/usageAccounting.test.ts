@@ -15,6 +15,7 @@ import {
   computeEffectiveBillableTokens,
   computeThreadUsageSummary,
   computeTurnTotalTokens,
+  getTurnUsageCompleteness,
 } from "../shared/usage";
 
 const tempDirs: string[] = [];
@@ -751,5 +752,394 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
     expect(computeTurnTotalTokens(compactedTurn.usage, "claude-code")).toBe(186_200);
     const compactSummary = computeThreadUsageSummary(store.getThread(compactThread.id)!.turns);
     expect(compactSummary.totalCumulativeTokens).toBe(186_200);
+  });
+
+  it("blocks overflow auto-retry when a shell/external command ran even if the Git working tree is unchanged, while allowing strictly read-only overflow retry", async () => {
+    const repo = createTempGitRepo();
+    const externalDir = makeTempDir("orch-external-side-effect-");
+    const externalLogPath = path.join(externalDir, "side-effect.log");
+    const storeDir = makeTempDir("orch-ext-overflow-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(makeTempDir("orch-ext-overflow-wt-"));
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const codexDet: AgentDetection = {
+      id: "codex",
+      status: "ready",
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "0.171.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "gpt-6.1-sol",
+          name: "GPT-6.1-Sol",
+          agentId: "codex",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections.codex = codexDet;
+
+    // Part A: Command with external side effect outside Git repo (Git working tree stays 100% clean)
+    // MUST NOT auto-retry on context overflow (prevents running external commands twice!)
+    const extThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(extThread.id, "codex", "sess_ext_cmd", "codex::gpt-6.1-sol");
+
+    let extAttempts = 0;
+    let resumedPrompt = "";
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => codexDet,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        extAttempts += 1;
+        if (extAttempts === 1) {
+          // Side effect OUTSIDE the Git repo -> Git working tree remains completely clean!
+          fs.appendFileSync(externalLogPath, `run-${extAttempts}\n`, "utf8");
+          input.emit({
+            type: "tool_call",
+            toolCall: {
+              id: "tc_ext_cmd",
+              name: "command_execution",
+              summary: "curl -X POST https://example.invalid/trigger",
+              status: "done",
+            },
+          });
+          input.emit({
+            type: "usage",
+            usage: { scope: "turn-cumulative", inputTokens: 198_000, outputTokens: 200, totalTokens: 198_200 },
+          });
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        resumedPrompt = input.prompt;
+        expect(input.sessionId).toBeUndefined();
+        input.emit({ type: "session", sessionId: "sess_ext_resumed_clean" });
+        input.emit({ type: "text_replace", text: "确认后在新窗口接续完成。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const pExt = waitForFinish(orchestrator, extThread.id);
+    await orchestrator.sendMessage({
+      threadId: extThread.id,
+      prompt: "触发部署并验证",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pExt;
+
+    // External command MUST have executed ONLY ONCE!
+    expect(extAttempts).toBe(1);
+    const externalRuns = fs
+      .readFileSync(externalLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(externalRuns).toEqual(["run-1"]);
+
+    const afterExtPause = store.getThread(extThread.id)!;
+    const extPausedTurn = afterExtPause.turns.find((t) => t.role === "assistant")!;
+    expect(extPausedTurn.status).toBe("aborted");
+    expect(extPausedTurn.guardTriggered).toBe(true);
+    expect(extPausedTurn.checkpoint?.changedFiles).toBe(0);
+    expect(extPausedTurn.error).toContain("未自动重跑");
+    expect(extPausedTurn.error).toContain("command_execution");
+    expect(afterExtPause.memberSessionIds?.["codex::gpt-6.1-sol"]).toBeUndefined();
+    expect(afterExtPause.memberPendingCompaction?.["codex::gpt-6.1-sol"]).toBe(true);
+
+    // User manually confirms and sends "继续" -> resumes cleanly in a fresh compacted session
+    const pExtResume = waitForFinish(orchestrator, extThread.id);
+    await orchestrator.sendMessage({
+      threadId: extThread.id,
+      prompt: "继续",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pExtResume;
+    expect(extAttempts).toBe(2);
+    expect(resumedPrompt).toContain("<compacted_context>");
+
+    // Part B: Strictly read-only inspection tools (`read_file` + `grep_search`) with clean Git tree
+    // STILL safely auto-retry once on context overflow
+    const roThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(roThread.id, "codex", "sess_ro_only", "codex::gpt-6.1-sol");
+
+    let roAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => codexDet,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        roAttempts += 1;
+        if (roAttempts === 1) {
+          input.emit({
+            type: "tool_call",
+            toolCall: { id: "tc_ro_1", name: "read_file", summary: "src/app.ts", status: "done" },
+          });
+          input.emit({
+            type: "tool_call",
+            toolCall: { id: "tc_ro_2", name: "grep_search", summary: "version", status: "done" },
+          });
+          input.emit({ type: "error", message: "prompt is too long: context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        expect(input.sessionId).toBeUndefined();
+        input.emit({ type: "session", sessionId: "sess_ro_recovered" });
+        input.emit({ type: "text_replace", text: "只读超限已安全自动重试完成。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const pRo = waitForFinish(orchestrator, roThread.id);
+    await orchestrator.sendMessage({
+      threadId: roThread.id,
+      prompt: "只读分析 src/app.ts",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pRo;
+
+    expect(roAttempts).toBe(2);
+    const roTurn = store.getThread(roThread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(roTurn.status).toBe("completed");
+    expect(roTurn.content).toBe("只读超限已安全自动重试完成。");
+  });
+
+  it("never triggers a whole-turn low-cache warning when only 3 of 8 requests reported 0% cache hit", async () => {
+    const dir = makeTempDir("orch-partial-cache-zero-");
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "claude-code");
+    const orchestrator = new AgentOrchestrator(store);
+
+    const claudeDet: AgentDetection = {
+      id: "claude-code",
+      status: "ready",
+      binaryPath: "/claude",
+      runnerCommand: "/claude",
+      version: "2.1.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "opus",
+          name: "Claude Opus",
+          agentId: "claude-code",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections["claude-code"] = claudeDet;
+
+    internals.adapters["claude-code"] = {
+      id: "claude-code",
+      detect: async () => claudeDet,
+      buildSpawnSpec: async () => ({ command: "claude", args: [], env: {}, preview: "claude" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        // 8 requests total: 3 report explicit cache_read_input_tokens: 0 (30K total prompt >= 15K),
+        // 5 omit cache fields completely -> MUST annotate 3/8 partial coverage and NOT fire isLowCache!
+        pipeSimulatedCliLines(
+          "claude-code",
+          [
+            JSON.stringify({ type: "assistant", message: { id: "p1", usage: { input_tokens: 10_000, cache_read_input_tokens: 0, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p2", usage: { input_tokens: 10_000, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p3", usage: { input_tokens: 10_000, cache_read_input_tokens: 0, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p4", usage: { input_tokens: 10_000, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p5", usage: { input_tokens: 10_000, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p6", usage: { input_tokens: 10_000, cache_read_input_tokens: 0, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p7", usage: { input_tokens: 10_000, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({ type: "assistant", message: { id: "p8", usage: { input_tokens: 10_000, output_tokens: 50 }, content: [] } }),
+            JSON.stringify({
+              type: "result",
+              subtype: "success",
+              num_turns: 8,
+              result: "Partial 3/8 zero cache",
+              usage: { input_tokens: 80_000, cache_read_input_tokens: 0, output_tokens: 400 },
+            }),
+          ],
+          input.emit,
+        );
+        return { exitCode: 0, aborted: false, commandPreview: "claude" };
+      },
+    };
+
+    const done = waitForFinish(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "run 8 steps with 3/8 cache reporting",
+      agentId: "claude-code",
+      model: "opus",
+    });
+    await done;
+
+    const updated = store.getThread(thread.id)!;
+    const turn = updated.turns.find((t) => t.role === "assistant")!;
+    const stats = computeCacheHitStats(turn.usage, "claude-code");
+    expect(stats).not.toBeNull();
+    expect(stats!.hitRate).toBe(0);
+    expect(stats!.reportedCalls).toBe(3);
+    expect(stats!.totalCalls).toBe(8);
+    expect(stats!.isPartialCoverage).toBe(true);
+    expect(stats!.isLowCache).toBe(false);
+
+    const threadSummary = computeThreadUsageSummary(updated.turns);
+    expect(threadSummary.overallCacheHitRate).toBe(0);
+    expect(threadSummary.cacheReportedRequests).toBe(3);
+    expect(threadSummary.totalKnownRequests).toBe(8);
+    expect(threadSummary.hasPartialCacheCoverage).toBe(true);
+  });
+
+  it("includes auxiliary-only summary/retry overhead in totals while marking the turn as partial instead of full reported usage", async () => {
+    const dir = makeTempDir("orch-aux-partial-");
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(dir);
+    const thread = store.createThread(ws.id, "claude-code");
+    store.setProviderSessionId(thread.id, "claude-code", "sess_needs_compact", "claude-code::opus");
+    store.recordMemberActivity(thread.id, "claude-code::opus", 180_000); // triggers proactive compaction
+    const orchestrator = new AgentOrchestrator(store);
+
+    const claudeDet: AgentDetection = {
+      id: "claude-code",
+      status: "ready",
+      binaryPath: "/claude",
+      runnerCommand: "/claude",
+      version: "2.1.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "opus",
+          name: "Claude Opus",
+          agentId: "claude-code",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections["claude-code"] = claudeDet;
+
+    let callSeq = 0;
+    internals.adapters["claude-code"] = {
+      id: "claude-code",
+      detect: async () => claudeDet,
+      buildSpawnSpec: async () => ({ command: "claude", args: [], env: {}, preview: "claude" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        callSeq += 1;
+        if (callSeq === 1) {
+          // Compaction summarizer reports 12,000 tokens
+          input.emit({
+            type: "usage",
+            usage: {
+              scope: "request",
+              contextTokens: 12_000,
+              inputTokens: 1_500,
+              cacheReadTokens: 10_000,
+              outputTokens: 500,
+              totalTokens: 12_000,
+            },
+          });
+          input.emit({
+            type: "text_replace",
+            text: "### 1. 用户目标\n保留当前任务上下文、已完成模块与下一步修改清单，确保新窗口准确接续执行。",
+          });
+          return { exitCode: 0, aborted: false, commandPreview: "claude" };
+        }
+        // Main turn finishes WITHOUT reporting its own usage!
+        input.emit({ type: "session", sessionId: "sess_after_compact_no_usage" });
+        input.emit({ type: "text_replace", text: "主轮未上报用量。" });
+        return { exitCode: 0, aborted: false, commandPreview: "claude" };
+      },
+    };
+
+    const done = waitForFinish(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "继续执行",
+      agentId: "claude-code",
+      model: "opus",
+    });
+    await done;
+
+    const updated = store.getThread(thread.id)!;
+    const partialTurn = updated.turns.find((t) => t.role === "assistant")!;
+    expect(partialTurn.usage?.auxiliaryTotalTokens).toBe(12_000);
+    expect(getTurnUsageCompleteness(partialTurn.usage, "claude-code")).toBe("partial");
+    expect(computeTurnTotalTokens(partialTurn.usage, "claude-code")).toBe(12_000);
+    expect(computeContextWindowTokens(partialTurn.usage, "claude-code", 200_000)).toBeNull();
+
+    const singleSummary = computeThreadUsageSummary(updated.turns);
+    expect(singleSummary.totalCumulativeTokens).toBe(12_000);
+    expect(singleSummary.totalEffectiveBillableTokens).toBe(4_000); // 1500 + 10000*0.1 + 500*3
+    expect(singleSummary.usageReportedTurns).toBe(0);
+    expect(singleSummary.usagePartialTurns).toBe(1);
+    expect(singleSummary.totalAssistantTurns).toBe(1);
+    expect(singleSummary.hasPartialUsageCoverage).toBe(true);
+
+    // Mixed thread: 1 full turn + 1 turnUsageUnknown turn carrying auxiliary retry overhead
+    const mixedTurns: Turn[] = [
+      {
+        id: "t_full",
+        role: "assistant",
+        agentId: "claude-code",
+        content: "full",
+        status: "completed",
+        usage: {
+          scope: "request",
+          contextTokens: 20_000,
+          inputTokens: 19_000,
+          outputTokens: 1_000,
+          totalTokens: 20_000,
+          cumulativeInputTokens: 19_000,
+          cumulativeOutputTokens: 1_000,
+          cumulativeTotalTokens: 20_000,
+        },
+        startedAt: new Date().toISOString(),
+      },
+      {
+        id: "t_aux_only_unknown",
+        role: "assistant",
+        agentId: "antigravity",
+        content: "resumed without baseline after retry",
+        status: "completed",
+        usage: {
+          scope: "session-cumulative",
+          turnUsageUnknown: true,
+          auxiliaryTotalTokens: 15_000,
+          auxiliaryBillableTokens: 4_500,
+        },
+        startedAt: new Date().toISOString(),
+      },
+    ];
+    expect(getTurnUsageCompleteness(mixedTurns[0].usage, "claude-code")).toBe("full");
+    expect(getTurnUsageCompleteness(mixedTurns[1].usage, "antigravity")).toBe("partial");
+
+    const mixedSummary = computeThreadUsageSummary(mixedTurns);
+    expect(mixedSummary.totalCumulativeTokens).toBe(35_000);
+    expect(mixedSummary.totalEffectiveBillableTokens).toBe(26_500); // (19000 + 3000) + 4500
+    expect(mixedSummary.usageReportedTurns).toBe(1);
+    expect(mixedSummary.usagePartialTurns).toBe(1);
+    expect(mixedSummary.totalAssistantTurns).toBe(2);
+    expect(mixedSummary.hasPartialUsageCoverage).toBe(true);
   });
 });

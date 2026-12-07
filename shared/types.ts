@@ -229,6 +229,10 @@ export interface ParallelWorktreeState {
   path: string;
   branch: string;
   baseCwd: string;
+  /** Branch that `baseCwd` was on when this candidate worktree was created (undefined on detached HEAD). */
+  baseBranch?: string;
+  /** Commit SHA of `HEAD` in `baseCwd` when this candidate worktree was created (fallback guard for detached HEAD). */
+  baseHead?: string;
   status: "active" | "adopted" | "discarded";
   adoptedAt?: string;
   discardedAt?: string;

@@ -526,6 +526,26 @@ export class GitService {
     return walkWorkspaceFallback(cwd);
   }
 
+  async getHeadRef(cwd: string): Promise<{ branch: string | null; headSha: string | null }> {
+    let branch: string | null = null;
+    let headSha: string | null = null;
+    try {
+      const { stdout } = await runGit(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
+      const trimmed = stdout.trim();
+      if (trimmed) branch = trimmed;
+    } catch {
+      branch = null;
+    }
+    try {
+      const { stdout } = await runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
+      const trimmed = stdout.trim();
+      if (trimmed) headSha = trimmed;
+    } catch {
+      headSha = null;
+    }
+    return { branch, headSha };
+  }
+
   async canCreateWorktree(repoCwd: string): Promise<{ ok: boolean; error?: string }> {
     if (!(await this.isGitRepo(repoCwd))) {
       return { ok: false, error: "当前目录不是 Git 仓库，无法创建 Worktree 隔离分支。" };
@@ -579,9 +599,32 @@ export class GitService {
     repoCwd: string,
     branch: string,
     worktreePath?: string,
+    options?: { expectedBaseBranch?: string; expectedBaseHead?: string },
   ): Promise<{ ok: boolean; summary?: string; error?: string }> {
     if (!(await this.isValidBranchName(repoCwd, branch))) {
       return { ok: false, error: `无效的 Worktree 分支名称：${branch}` };
+    }
+
+    // Step 0: Guard against merging into an unintended branch after the user switched branches
+    if (options?.expectedBaseBranch || options?.expectedBaseHead) {
+      const current = await this.getHeadRef(repoCwd);
+      if (options.expectedBaseBranch) {
+        if (current.branch !== options.expectedBaseBranch) {
+          return {
+            ok: false,
+            error: `目标工作区当前分支已切换为「${current.branch ?? "分离 HEAD"}」，与生成方案时的原目标分支「${options.expectedBaseBranch}」不一致，已拦截合入。请先切回「${options.expectedBaseBranch}」后再采纳。`,
+          };
+        }
+      } else if (
+        options.expectedBaseHead &&
+        (current.branch !== null || current.headSha !== options.expectedBaseHead)
+      ) {
+        const currentDesc = current.branch ?? current.headSha?.slice(0, 8) ?? "未知";
+        return {
+          ok: false,
+          error: `目标工作区当前 HEAD（${currentDesc}）与生成方案时的原提交（${options.expectedBaseHead.slice(0, 8)}）不一致，已拦截合入。`,
+        };
+      }
     }
 
     // Step 1: Auto-commit any uncommitted edits inside the isolated worktree so one-click merge works seamlessly

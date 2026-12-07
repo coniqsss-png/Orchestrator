@@ -310,18 +310,20 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                 <span
                   className={cn(
                     "font-medium tabular-nums",
-                    latestCacheStats.hitRate >= 0.7
-                      ? "text-emerald-600"
-                      : latestCacheStats.hitRate < 0.5
-                        ? "text-amber-600"
-                        : "text-zinc-700",
+                    latestCacheStats.isPartialCoverage
+                      ? "text-zinc-500"
+                      : latestCacheStats.hitRate >= 0.7
+                        ? "text-emerald-600"
+                        : latestCacheStats.hitRate < 0.5
+                          ? "text-amber-600"
+                          : "text-zinc-700",
                   )}
                 >
                   {Math.round(latestCacheStats.hitRate * 100)}%
                   {latestCacheStats.isPartialCoverage &&
                   latestCacheStats.reportedCalls !== undefined &&
                   latestCacheStats.totalCalls !== undefined
-                    ? ` (${latestCacheStats.reportedCalls}/${latestCacheStats.totalCalls}步)`
+                    ? ` (仅覆盖 ${latestCacheStats.reportedCalls}/${latestCacheStats.totalCalls})`
                     : ""}
                 </span>
               </div>
@@ -359,10 +361,13 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
               <div className="mt-2 space-y-1.5 border-t border-zinc-100 pt-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-zinc-400">
-                    本会话原始累计
-                    {threadSummary.hasPartialUsageCoverage
-                      ? ` (${threadSummary.usageReportedTurns}/${threadSummary.totalAssistantTurns}轮)`
-                      : ""}
+                    {threadSummary.usagePartialTurns > 0 && threadSummary.usageReportedTurns === 0
+                      ? "本会话已知开销 (部分已知)"
+                      : threadSummary.hasPartialUsageCoverage
+                        ? `本会话原始累计 (完整 ${threadSummary.usageReportedTurns}/${threadSummary.totalAssistantTurns}轮${
+                            threadSummary.usagePartialTurns > 0 ? "·含部分已知" : ""
+                          })`
+                        : "本会话原始累计"}
                   </span>
                   <span className="text-zinc-600 tabular-nums">
                     {formatCompactTokens(threadSummary.totalCumulativeTokens)} tok
@@ -377,7 +382,8 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                     <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 tabular-nums">
                       <span>~{formatCompactTokens(threadSummary.totalEffectiveBillableTokens)} tok</span>
                       {threadSummary.cacheSavingsPercent !== null &&
-                        threadSummary.cacheSavingsPercent >= 15 && (
+                        threadSummary.cacheSavingsPercent >= 15 &&
+                        !threadSummary.hasPartialCacheCoverage && (
                           <span className="rounded bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-700">
                             缓存约减 {threadSummary.cacheSavingsPercent}%
                           </span>
@@ -394,7 +400,12 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                     {threadSummary.overallCacheHitRate !== null
                       ? `${Math.round(threadSummary.overallCacheHitRate * 100)}%${
                           threadSummary.hasPartialCacheCoverage
-                            ? ` (${threadSummary.cacheReportedTurns}/${threadSummary.totalAssistantTurns}轮)`
+                            ? threadSummary.cacheReportedTurns < threadSummary.totalAssistantTurns
+                              ? ` (仅覆盖 ${threadSummary.cacheReportedTurns}/${threadSummary.totalAssistantTurns}轮)`
+                              : threadSummary.totalKnownRequests > 0 &&
+                                  threadSummary.cacheReportedRequests < threadSummary.totalKnownRequests
+                                ? ` (仅覆盖 ${threadSummary.cacheReportedRequests}/${threadSummary.totalKnownRequests}次)`
+                                : " (部分覆盖)"
                             : ""
                         }`
                       : "缓存未知"}

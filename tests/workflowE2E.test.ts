@@ -648,4 +648,128 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(claudeTurn.checkpoint?.changedFiles).toBe(1);
     expect(claudeTurn.checkpoint?.changedPaths?.[0]).toContain("b.txt");
   });
+
+  it("blocks parallel worktree adoption after switching to a different branch without mutating the new branch or losing candidates", async () => {
+    const repo = createSampleBuggyRepo();
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    const worktreeRoot = makeTempDir("orch-e2e-branch-guard-wt-");
+    const storeDir = makeTempDir("orch-e2e-branch-guard-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    const makeCandidateAdapter = (agentId: AgentId, label: string): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          [
+            `// ${label}`,
+            "export function clamp(value, min, max) {",
+            "  return Math.min(Math.max(value, min), max);",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        input.emit({ type: "text_replace", text: `完成 ${label}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+
+    internals.adapters.codex = makeCandidateAdapter("codex", "Codex candidate");
+    internals.adapters["deepseek-harness"] = makeCandidateAdapter(
+      "deepseek-harness",
+      "DeepSeek winner",
+    );
+
+    const wtDone = waitForTurnFinished(orchestrator, thread.id);
+    const wtRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 分别在独立分支修复 src/clamp.mjs",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(wtRes.ok).toBe(true);
+    await wtDone;
+
+    const afterGen = store.getThread(thread.id)!;
+    const wtTurns = afterGen.turns.filter((t) => Boolean(t.parallelWorktree));
+    expect(wtTurns).toHaveLength(2);
+    const codexWtTurn = wtTurns.find((t) => t.agentId === "codex")!;
+    const dsWtTurn = wtTurns.find((t) => t.agentId === "deepseek-harness")!;
+
+    // Both candidate worktrees MUST bind the original base branch ("main") and base HEAD
+    expect(codexWtTurn.parallelWorktree?.baseBranch).toBe("main");
+    expect(dsWtTurn.parallelWorktree?.baseBranch).toBe("main");
+    expect(dsWtTurn.parallelWorktree?.baseHead).toBe(initialHead);
+
+    // User switches the main workspace to another branch before clicking Adopt
+    execFileSync("git", ["checkout", "-b", "feature/other-branch"], {
+      cwd: repo,
+      stdio: "ignore",
+    });
+
+    const blockedRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    expect(blockedRes.ok).toBe(false);
+    expect(blockedRes.error).toContain("feature/other-branch");
+    expect(blockedRes.error).toContain("main");
+    expect(blockedRes.error).toContain("拦截");
+
+    // The newly checked-out branch MUST remain untouched, and both candidate worktrees MUST stay active
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(true);
+    expect(fs.existsSync(dsWtTurn.parallelWorktree!.path)).toBe(true);
+    const afterBlocked = store.getThread(thread.id)!;
+    expect(
+      afterBlocked.turns.find((t) => t.id === dsWtTurn.id)?.parallelWorktree?.status,
+    ).toBe("active");
+    expect(
+      afterBlocked.turns.find((t) => t.id === codexWtTurn.id)?.parallelWorktree?.status,
+    ).toBe("active");
+
+    // Switching back to the original base branch ("main") allows clean adoption
+    execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "ignore" });
+    const adoptedRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    expect(adoptedRes.ok).toBe(true);
+
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "DeepSeek winner",
+    );
+    const mainTestOut = execFileSync(process.execPath, ["test.mjs"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    expect(mainTestOut).toBe("ALL_TESTS_PASSED");
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(false);
+    expect(fs.existsSync(dsWtTurn.parallelWorktree!.path)).toBe(false);
+
+    // Verify feature/other-branch was never polluted by the adoption
+    execFileSync("git", ["checkout", "feature/other-branch"], { cwd: repo, stdio: "ignore" });
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+  });
 });

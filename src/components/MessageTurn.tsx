@@ -34,6 +34,7 @@ import {
   computeContextWindowTokens,
   computeEffectiveBillableTokens,
   computeTurnTotalTokens,
+  getTurnUsageCompleteness,
 } from "../../shared/usage";
 import type { VisualArtifact } from "../../shared/visualBlocks";
 import { useAnimatedPresence } from "../lib/motion";
@@ -635,11 +636,17 @@ export const MessageTurn = memo(function MessageTurn({
 
   const contextTokens = computeContextWindowTokens(turn.usage, turn.agentId);
   const turnTotalTokens = computeTurnTotalTokens(turn.usage, turn.agentId);
+  const usageCompleteness = getTurnUsageCompleteness(turn.usage, turn.agentId);
   const apiCalls = turn.usage?.apiCalls;
   const completedToolCalls = turn.usage?.completedToolCalls;
-  const isTurnUsageUnknown = Boolean(turn.usage?.turnUsageUnknown);
+  const isTurnUsageUnknown = usageCompleteness === "unknown" && Boolean(turn.usage?.turnUsageUnknown);
+  const isTurnUsagePartial = usageCompleteness === "partial";
   const hasMultiStepUsage = Boolean(
-    apiCalls && apiCalls > 1 && turnTotalTokens !== null && turnTotalTokens > 0,
+    usageCompleteness === "full" &&
+      apiCalls &&
+      apiCalls > 1 &&
+      turnTotalTokens !== null &&
+      turnTotalTokens > 0,
   );
   const cacheStats = computeCacheHitStats(turn.usage, turn.agentId);
   const cachePct = cacheStats ? Math.round(cacheStats.hitRate * 100) : null;
@@ -653,10 +660,12 @@ export const MessageTurn = memo(function MessageTurn({
         completedToolCalls ? `工具完成: ${completedToolCalls} 次` : "",
         isTurnUsageUnknown
           ? "本轮消耗: 未知（缺少同会话上次快照基线，未重复计入历史）"
-          : turnTotalTokens !== null && turnTotalTokens > 0
-            ? `本轮累计: ${formatCompactTokens(turnTotalTokens)} tok`
-            : "",
-        turn.usage.auxiliaryTotalTokens
+          : isTurnUsagePartial && turnTotalTokens !== null
+            ? `本轮消耗: 部分已知（主请求用量未知，仅含摘要/重试开销 ${formatCompactTokens(turnTotalTokens)} tok，实际消耗可能更高）`
+            : turnTotalTokens !== null && turnTotalTokens > 0
+              ? `本轮累计: ${formatCompactTokens(turnTotalTokens)} tok`
+              : "",
+        !isTurnUsagePartial && turn.usage.auxiliaryTotalTokens
           ? `含摘要/重试消耗: ${formatCompactTokens(turn.usage.auxiliaryTotalTokens)} tok（不计入上下文占用）`
           : "",
         effectiveBillable > 0
@@ -667,7 +676,7 @@ export const MessageTurn = memo(function MessageTurn({
               cacheStats.isPartialCoverage &&
               cacheStats.reportedCalls !== undefined &&
               cacheStats.totalCalls !== undefined
-                ? `（已上报 ${cacheStats.reportedCalls}/${cacheStats.totalCalls} 次请求）`
+                ? `（仅覆盖 ${cacheStats.reportedCalls}/${cacheStats.totalCalls} 次请求，不对整轮下结论）`
                 : ""
             } (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入估算减负约 ${Math.round(cacheStats.hitRate * 90)}%)`
           : "缓存命中率: 未知（未上报）",
@@ -807,6 +816,12 @@ export const MessageTurn = memo(function MessageTurn({
             {durationText && <span>{durationText}</span>}
             {isTurnUsageUnknown ? (
               <span>用量未知</span>
+            ) : isTurnUsagePartial && turnTotalTokens !== null ? (
+              <span>
+                {compactParallel
+                  ? `部分 ${formatCompactTokens(turnTotalTokens)}`
+                  : `部分已知 · ${formatCompactTokens(turnTotalTokens)} tok`}
+              </span>
             ) : hasMultiStepUsage ? (
               <span>
                 {compactParallel
@@ -828,22 +843,22 @@ export const MessageTurn = memo(function MessageTurn({
             {cacheStats && cachePct !== null && cacheStats.totalPromptTokens >= 5_000 && (
               <span
                 className={cn(
-                  cacheStats.isLowCache
+                  cacheStats.isLowCache && !cacheStats.isPartialCoverage
                     ? "rounded-full bg-amber-50 px-1.5 py-0 font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
                     : "text-zinc-400",
                 )}
               >
-                {cacheStats.isLowCache
-                  ? `低缓存 ${cachePct}%`
-                  : compactParallel
-                    ? `${cachePct}%`
-                    : `缓存 ${cachePct}%${
-                        cacheStats.isPartialCoverage &&
-                        cacheStats.reportedCalls !== undefined &&
-                        cacheStats.totalCalls !== undefined
-                          ? ` (${cacheStats.reportedCalls}/${cacheStats.totalCalls})`
-                          : ""
-                      }`}
+                {cacheStats.isPartialCoverage &&
+                cacheStats.reportedCalls !== undefined &&
+                cacheStats.totalCalls !== undefined
+                  ? compactParallel
+                    ? `${cachePct}% (${cacheStats.reportedCalls}/${cacheStats.totalCalls})`
+                    : `缓存 ${cachePct}%（仅覆盖 ${cacheStats.reportedCalls}/${cacheStats.totalCalls}）`
+                  : cacheStats.isLowCache
+                    ? `低缓存 ${cachePct}%`
+                    : compactParallel
+                      ? `${cachePct}%`
+                      : `缓存 ${cachePct}%`}
               </span>
             )}
           </div>
@@ -1393,6 +1408,8 @@ export const MessageTurn = memo(function MessageTurn({
                   {durationText && <span>{durationText}</span>}
                   {isTurnUsageUnknown ? (
                     <span>用量未知</span>
+                  ) : isTurnUsagePartial && turnTotalTokens !== null ? (
+                    <span>部分 {formatCompactTokens(turnTotalTokens)}</span>
                   ) : hasMultiStepUsage ? (
                     <span>
                       {apiCalls}步 · {formatCompactTokens(turnTotalTokens!)}
@@ -1404,12 +1421,18 @@ export const MessageTurn = memo(function MessageTurn({
                   {cacheStats && cachePct !== null && cacheStats.totalPromptTokens >= 5_000 && (
                     <span
                       className={cn(
-                        cacheStats.isLowCache
+                        cacheStats.isLowCache && !cacheStats.isPartialCoverage
                           ? "rounded-full bg-amber-50 px-1.5 py-0 font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
                           : "text-zinc-400",
                       )}
                     >
-                      {cacheStats.isLowCache ? `低缓存 ${cachePct}%` : `${cachePct}%`}
+                      {cacheStats.isPartialCoverage &&
+                      cacheStats.reportedCalls !== undefined &&
+                      cacheStats.totalCalls !== undefined
+                        ? `${cachePct}% (${cacheStats.reportedCalls}/${cacheStats.totalCalls})`
+                        : cacheStats.isLowCache
+                          ? `低缓存 ${cachePct}%`
+                          : `${cachePct}%`}
                     </span>
                   )}
                   {timeStamp && <span className="font-mono text-[10.5px] text-zinc-300">{timeStamp}</span>}

@@ -216,8 +216,26 @@ function formatTokensCompact(value: number): string {
 const STALE_CACHE_MIN_CONTEXT_TOKENS = 40_000;
 const DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT = 5;
 const DOOM_LOOP_REPEATED_CALL_LIMIT = 6;
-const MUTATING_TOOL_NAME_RE =
-  /(?:edit|write|patch|create|delete|remove|rename|file_change|apply_patch|bash|shell|exec|command_execution|run_command|terminal)/i;
+/**
+ * Strict allowlist of pure read-only inspection tools.
+ * Any tool outside this allowlist (shell/bash/command_execution/write/edit/mcp/unknown)
+ * may cause side effects outside Git (or on disk) and MUST block automatic full-turn retries.
+ */
+const STRICT_READ_ONLY_TOOL_NAME_RE =
+  /^(?:read|read_file|view|view_file|view_file_outline|view_code_item|cat|ls|list|list_dir|list_files|list_resources|read_resource|find|find_files|find_by_name|glob|grep|grep_search|search|search_files|ripgrep|rg|web_search|get_file|get_diagnostics|diagnostics|todo_read|todoread)$/i;
+
+function isStrictlyReadOnlyToolCall(toolCall: ToolCallItem): boolean {
+  const normalized = toolCall.name.trim().toLowerCase();
+  if (!normalized) return false;
+  return STRICT_READ_ONLY_TOOL_NAME_RE.test(normalized);
+}
+
+interface AllocatedParallelWorktree {
+  worktreePath: string;
+  branch: string;
+  baseBranch?: string;
+  baseHead?: string;
+}
 
 interface AuxiliaryUsageOverhead {
   totalTokens: number;
@@ -1376,11 +1394,12 @@ export class AgentOrchestrator {
           });
 
       // Reactive overflow auto-compaction & safe recovery:
-      // - If the turn has NOT modified workspace files yet, synthesize a structured digest and
-      //   retry once on a clean session (rolling failed-attempt tokens into auxiliary consumption).
-      // - If the turn HAS ALREADY modified workspace files, DO NOT automatically re-run the whole
-      //   turn (to avoid duplicate edits/side effects): preserve edits, archive the overflowed
-      //   session with a prepared digest, and ask the user to confirm and continue cleanly.
+      // - Auto-retry ONLY when we can positively confirm ZERO side effects:
+      //   1) Git working tree is unchanged (`beforeTree === midTree`), AND
+      //   2) No non-read-only tool (shell/command/write/MCP/unknown) ran during this turn.
+      // - Otherwise (files changed OR any potentially side-effecting tool/command ran):
+      //   DO NOT auto-rerun the whole turn; preserve state, archive the overflowed session
+      //   with a prepared digest, and ask the user to confirm before sending "继续".
       if (existingSessionId && !result.aborted && !turnAbortController.signal.aborted) {
         const snapshotThread = this.store.getThread(threadId);
         const snapshotTurn = snapshotThread?.turns.find((t) => t.id === assistantTurnId);
@@ -1392,20 +1411,28 @@ export class AgentOrchestrator {
 
           let hasModifiedFiles = false;
           let modifiedFileCount = 0;
+          let treeCheckUncertain = false;
           if (beforeTree && this.gitService) {
             const midTree = await this.gitService.captureCheckpointTree(cwd);
-            if (midTree && midTree !== beforeTree) {
+            if (!midTree) {
+              treeCheckUncertain = true;
+            } else if (midTree !== beforeTree) {
+              hasModifiedFiles = true;
               const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
-              if (midStats.changedFiles > 0) {
-                hasModifiedFiles = true;
-                modifiedFileCount = midStats.changedFiles;
-              }
+              modifiedFileCount = midStats.changedFiles;
             }
-          } else if (snapshotTurn?.toolCalls?.some((tc) => MUTATING_TOOL_NAME_RE.test(tc.name))) {
-            hasModifiedFiles = true;
           }
 
-          if (hasModifiedFiles) {
+          // Independently check ALL executed tools against the strict read-only allowlist
+          // (even when the Git working tree is unchanged, a shell/MCP/unknown command may have
+          // caused external side effects outside the repo).
+          const nonReadOnlyTools = (snapshotTurn?.toolCalls ?? []).filter(
+            (tc) => !isStrictlyReadOnlyToolCall(tc),
+          );
+          const mayHaveSideEffects =
+            hasModifiedFiles || treeCheckUncertain || nonReadOnlyTools.length > 0;
+
+          if (mayHaveSideEffects) {
             const digest = buildCompactContextDigest(snapshotThread?.turns ?? [], 10_000);
             if (!ephemeralSession) {
               this.store.compactThreadSession(
@@ -1417,10 +1444,17 @@ export class AgentOrchestrator {
             }
             overflowPausedAfterEdits = true;
             overflowPauseDigest = digest || undefined;
+            const toolSummary = Array.from(new Set(nonReadOnlyTools.map((tc) => tc.name)))
+              .slice(0, 3)
+              .join(" / ");
             overflowPauseMessage =
               modifiedFileCount > 0
                 ? `原会话已触达模型上下文上限；本轮已修改 ${modifiedFileCount} 个工作区文件（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。`
-                : "原会话已触达模型上下文上限；本轮已执行写操作或命令（已完成改动均保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。";
+                : hasModifiedFiles
+                  ? "原会话已触达模型上下文上限；检测到工作区状态已发生变化（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。"
+                  : treeCheckUncertain
+                    ? "原会话已触达模型上下文上限；未能确认工作区是否无改动，为避免重复执行副作用操作未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
+                    : `原会话已触达模型上下文上限；本轮已执行可能产生副作用的命令或工具（${toolSummary || "非只读工具"}），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。`;
           } else {
             // Preserve failed attempt's consumption in auxiliary overhead WITHOUT mixing it into active contextTokens
             if (snapshotTurn?.usage) {
@@ -1555,7 +1589,7 @@ export class AgentOrchestrator {
             turn.guardTriggered = true;
             turn.error = overflowPauseMessage;
             turn.compactedNotice =
-              "原会话已触达上下文上限；已保留当前改动并归档会话，回复「继续」即可在新窗口续接。";
+              "原会话已触达上下文上限；为避免重复执行未自动重跑并已归档会话，回复「继续」即可在新窗口续接。";
             if (overflowPauseDigest) {
               turn.compactedSummary = overflowPauseDigest;
             }
@@ -1700,7 +1734,7 @@ export class AgentOrchestrator {
     baseCwd: string,
     targets: MentionableModel[],
   ): Promise<
-    | { ok: true; worktrees: Map<string, { worktreePath: string; branch: string }> }
+    | { ok: true; worktrees: Map<string, AllocatedParallelWorktree> }
     | { ok: false; error: string }
   > {
     if (!this.gitService) {
@@ -1714,7 +1748,8 @@ export class AgentOrchestrator {
       };
     }
 
-    const worktrees = new Map<string, { worktreePath: string; branch: string }>();
+    const headRef = await this.gitService.getHeadRef(baseCwd);
+    const worktrees = new Map<string, AllocatedParallelWorktree>();
     for (let idx = 0; idx < targets.length; idx += 1) {
       const target = targets[idx];
       const hintSlug =
@@ -1739,6 +1774,8 @@ export class AgentOrchestrator {
       worktrees.set(target.participantKey, {
         worktreePath: created.worktreePath,
         branch: created.branch,
+        ...(headRef.branch ? { baseBranch: headRef.branch } : {}),
+        ...(headRef.headSha ? { baseHead: headRef.headSha } : {}),
       });
     }
 
@@ -1794,7 +1831,15 @@ export class AgentOrchestrator {
 
     this.pendingMutatingThreads.add(threadId);
     try {
-      const mergeRes = await this.gitService.mergeWorktree(baseCwd, winnerWt.branch, winnerWt.path);
+      const mergeRes = await this.gitService.mergeWorktree(
+        baseCwd,
+        winnerWt.branch,
+        winnerWt.path,
+        {
+          expectedBaseBranch: winnerWt.baseBranch,
+          expectedBaseHead: winnerWt.baseBranch ? undefined : winnerWt.baseHead,
+        },
+      );
       if (!mergeRes.ok) {
         return { ok: false, error: mergeRes.error ?? "合入胜出方案分支失败。" };
       }
@@ -1904,7 +1949,7 @@ export class AgentOrchestrator {
     peers: MentionableModel[];
     permissionMode: PermissionMode;
     parallelWriteMode?: ParallelWriteMode;
-    preallocatedWorktrees?: Map<string, { worktreePath: string; branch: string }>;
+    preallocatedWorktrees?: Map<string, AllocatedParallelWorktree>;
     attachments: ImageAttachment[];
     workspaceRules?: string;
     triggeredByHandle?: string;
@@ -1933,7 +1978,7 @@ export class AgentOrchestrator {
     // Enforce parallel safety invariant:
     // - "read-only" (default): every parallel candidate runs in `plan` mode so concurrent models never clobber the same working tree.
     // - "worktree": each parallel candidate gets its own isolated Git worktree & independent per-turn Checkpoint Diff.
-    let worktreeMap: Map<string, { worktreePath: string; branch: string }> | undefined =
+    let worktreeMap: Map<string, AllocatedParallelWorktree> | undefined =
       preallocatedWorktrees;
     if (parallelWriteMode === "worktree" && !worktreeMap) {
       const allocated = await this.allocateParallelWorktrees(cwd, targets);
@@ -2027,6 +2072,8 @@ export class AgentOrchestrator {
                 path: allocatedWt.worktreePath,
                 branch: allocatedWt.branch,
                 baseCwd: cwd,
+                ...(allocatedWt.baseBranch ? { baseBranch: allocatedWt.baseBranch } : {}),
+                ...(allocatedWt.baseHead ? { baseHead: allocatedWt.baseHead } : {}),
                 status: "active",
               }
             : undefined;
@@ -2703,7 +2750,7 @@ export class AgentOrchestrator {
       // Validate and pre-allocate per-model Git worktrees BEFORE appending the user turn
       // so non-Git directories or unborn HEAD repos fail cleanly without polluting chat history.
       let preallocatedWorktrees:
-        | Map<string, { worktreePath: string; branch: string }>
+        | Map<string, AllocatedParallelWorktree>
         | undefined;
       if (parallelWriteMode === "worktree") {
         const allocated = await this.allocateParallelWorktrees(effectiveCwd, parallelTargets);

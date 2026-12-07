@@ -131,21 +131,14 @@ export function computeContextWindowTokens(
   return rawStepTotal > 0 ? clampToWindow(rawStepTotal, maxContextWindow) : null;
 }
 
-/**
- * Computes total tokens consumed during this turn (including auxiliary overhead from
- * auto-compaction summary or overflow retry attempts), or `null` when turn usage is unknown.
- */
-export function computeTurnTotalTokens(usage?: UsageStats, agentId?: AgentId): number | null {
+export type TurnUsageCompleteness = "full" | "partial" | "unknown";
+
+function computeTurnMainTokens(usage?: UsageStats, agentId?: AgentId): number | null {
   if (!usage) return null;
-  const aux = usage.auxiliaryTotalTokens ?? 0;
-
-  if (usage.turnUsageUnknown) {
-    return aux > 0 ? aux : null;
-  }
+  if (usage.turnUsageUnknown) return null;
   if (usage.scope === "session-cumulative" && usage.cumulativeTotalTokens === undefined) {
-    return aux > 0 ? aux : null;
+    return null;
   }
-
   const base =
     usage.cumulativeTotalTokens ??
     (usage.cumulativeInputTokens !== undefined || usage.cumulativeOutputTokens !== undefined
@@ -155,11 +148,38 @@ export function computeTurnTotalTokens(usage?: UsageStats, agentId?: AgentId): n
           ? (usage.cumulativeCacheReadTokens ?? 0) + (usage.cumulativeCacheWriteTokens ?? 0)
           : 0)
       : computeStepTotalTokens(usage, agentId));
+  return base > 0 ? base : null;
+}
 
-  if (base <= 0) {
+/**
+ * Classifies how completely a turn's token usage was observed:
+ * - "full": the main turn reported known token usage (plus any optional auxiliary overhead).
+ * - "partial": only auxiliary overhead (compaction summary / failed retry attempt) is known,
+ *   while the main turn's own usage is unknown/unreported.
+ * - "unknown": neither main turn usage nor auxiliary overhead is known.
+ */
+export function getTurnUsageCompleteness(
+  usage?: UsageStats,
+  agentId?: AgentId,
+): TurnUsageCompleteness {
+  if (!usage) return "unknown";
+  if (computeTurnMainTokens(usage, agentId) !== null) return "full";
+  if ((usage.auxiliaryTotalTokens ?? 0) > 0) return "partial";
+  return "unknown";
+}
+
+/**
+ * Computes total tokens consumed during this turn (including auxiliary overhead from
+ * auto-compaction summary or overflow retry attempts), or `null` when turn usage is unknown.
+ */
+export function computeTurnTotalTokens(usage?: UsageStats, agentId?: AgentId): number | null {
+  if (!usage) return null;
+  const aux = usage.auxiliaryTotalTokens ?? 0;
+  const main = computeTurnMainTokens(usage, agentId);
+  if (main === null) {
     return aux > 0 ? aux : null;
   }
-  return base + aux;
+  return main + aux;
 }
 
 export interface CacheHitStats {
@@ -249,7 +269,9 @@ export function computeCacheHitStats(
     const reportedCalls = usage.cacheReportedCalls;
     const totalCalls = Math.max(reportedCalls, usage.apiCalls ?? reportedCalls);
     const isPartialCoverage = totalCalls > reportedCalls;
-    const isLowCache = reportedCalls >= 3 && totalPrompt >= 15_000 && hitRate < 0.5;
+    // Never trigger a whole-turn "low cache" conclusion when only a subset of requests reported cache telemetry
+    const isLowCache =
+      !isPartialCoverage && reportedCalls >= 3 && totalPrompt >= 15_000 && hitRate < 0.5;
     return {
       hitRate,
       cacheReadTokens: cacheRead,
@@ -314,8 +336,10 @@ export interface ThreadUsageSummary {
   cacheSavingsPercent: number | null;
   totalApiCalls: number;
   totalCompletedToolCalls: number;
-  /** Number of assistant turns that reported usable turn token totals. */
+  /** Number of assistant turns that reported full main-turn token totals. */
   usageReportedTurns: number;
+  /** Number of assistant turns where only auxiliary overhead (summary/retry) is known while main turn usage is unknown. */
+  usagePartialTurns: number;
   /** Total assistant turns in the thread. */
   totalAssistantTurns: number;
   /** Number of assistant turns that explicitly reported cache telemetry. */
@@ -344,6 +368,7 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
   let totalApiCalls = 0;
   let totalCompletedToolCalls = 0;
   let usageReportedTurns = 0;
+  let usagePartialTurns = 0;
   let totalAssistantTurns = 0;
   let cacheReportedTurns = 0;
   let cacheReportedRequests = 0;
@@ -358,12 +383,17 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
 
     totalCompletedToolCalls += u.completedToolCalls ?? 0;
 
+    const completeness = getTurnUsageCompleteness(u, turn.agentId);
     const turnTotal = computeTurnTotalTokens(u, turn.agentId);
     if (turnTotal !== null && turnTotal > 0) {
-      usageReportedTurns += 1;
+      if (completeness === "full") {
+        usageReportedTurns += 1;
+        totalOutputTokens += u.cumulativeOutputTokens ?? u.outputTokens ?? 0;
+      } else if (completeness === "partial") {
+        usagePartialTurns += 1;
+      }
       totalCumulativeTokens += turnTotal;
       totalEffectiveBillableTokens += computeEffectiveBillableTokens(u, turn.agentId);
-      totalOutputTokens += u.cumulativeOutputTokens ?? u.outputTokens ?? 0;
     }
 
     if (typeof u.apiCalls === "number" && u.apiCalls > 0) {
@@ -409,7 +439,8 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
       : null;
 
   const hasPartialUsageCoverage =
-    totalAssistantTurns > 0 && usageReportedTurns > 0 && usageReportedTurns < totalAssistantTurns;
+    totalAssistantTurns > 0 &&
+    (usagePartialTurns > 0 || (usageReportedTurns > 0 && usageReportedTurns < totalAssistantTurns));
   const hasPartialCacheCoverage =
     cacheReportedTurns > 0 &&
     (anyTurnPartialCache ||
@@ -427,6 +458,7 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
     totalApiCalls,
     totalCompletedToolCalls,
     usageReportedTurns,
+    usagePartialTurns,
     totalAssistantTurns,
     cacheReportedTurns,
     cacheReportedRequests,
