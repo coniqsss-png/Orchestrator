@@ -37,6 +37,7 @@ import {
   type GitStatusSnapshot,
   type GroupChatMode,
   type ImageAttachment,
+  type ParallelWriteMode,
   type PermissionMode,
   type PreviewWorkspaceState,
   type ReasoningEffort,
@@ -760,6 +761,50 @@ export function App() {
     [dispatchDraftReplace],
   );
 
+  const handleAdoptParallelWorktree = useCallback(
+    async (turnId: string) => {
+      if (!api || !activeThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.adoptParallelWorktree(activeThreadId, turnId);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "合入胜出方案分支失败。");
+          return;
+        }
+        setGitRefreshTick((tick) => tick + 1);
+        setBannerMessage(res.summary ?? "已采纳并合入胜出方案的代码改动，其余对比分支已清理。");
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "合入胜出方案分支失败。"));
+      }
+    },
+    [api, activeThreadId],
+  );
+
+  const handleDiscardParallelWorktrees = useCallback(
+    async (parallelGroupId: string) => {
+      if (!api || !activeThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.discardParallelWorktrees(activeThreadId, parallelGroupId);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "清理对比分支失败。");
+          return;
+        }
+        setGitRefreshTick((tick) => tick + 1);
+        setBannerMessage("已丢弃并清理该批并行对比的所有临时 Worktree 分支。");
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "清理对比分支失败。"));
+      }
+    },
+    [api, activeThreadId],
+  );
+
   const dispatchFileQuoteInsert = useCallback((filePath: string) => {
     const clean = filePath.trim().replace(/^#/, "");
     if (!clean) return;
@@ -1236,7 +1281,7 @@ export function App() {
     prompt: string,
     attachments: ImageAttachment[],
     dispatchMode: DispatchMode,
-    options?: { interrupt?: boolean },
+    options?: { interrupt?: boolean; parallelWriteMode?: ParallelWriteMode },
   ): Promise<boolean> => {
     if (!activeThread) return false;
     setBannerMessage(null);
@@ -1251,6 +1296,7 @@ export function App() {
         model: activeThread.model,
         reasoningEffort: activeThread.reasoningEffort,
         dispatchMode,
+        parallelWriteMode: options?.parallelWriteMode,
         interrupt: options?.interrupt,
       });
       if (!result.ok) {
@@ -1400,6 +1446,7 @@ export function App() {
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
+    overridePermissionMode?: PermissionMode;
   }) => {
     if (!activeThread) return;
     setBannerMessage(null);
@@ -2166,12 +2213,23 @@ export function App() {
                             const delegator = block.turns.find(
                               (item) => item.triggeredByHandle,
                             )?.triggeredByHandle;
+                            const hasWorktreeIsolation = block.turns.some((item) =>
+                              Boolean(item.parallelWorktree),
+                            );
+                            const hasActiveParallelWorktrees = block.turns.some(
+                              (item) => item.parallelWorktree?.status === "active",
+                            );
+                            const isReadOnlyCompare =
+                              !hasWorktreeIsolation &&
+                              block.turns.every((item) => item.permissionMode === "plan");
                             return (
                               <>
-                                <div className="flex items-center gap-2 text-[11px] font-medium text-zinc-500">
+                                <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-zinc-500">
                                   <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-2.5 py-0.5 font-medium text-brand-700 ring-1 ring-brand-100 ring-inset">
                                     {runningCount > 0 ? (
                                       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+                                    ) : hasWorktreeIsolation ? (
+                                      <GitBranch className="h-3 w-3 text-brand-500" />
                                     ) : (
                                       <Columns2 className="h-3 w-3 text-brand-500" />
                                     )}
@@ -2182,10 +2240,36 @@ export function App() {
                                           : `并行分工完成 · @${delegator} 派发`
                                         : runningCount > 0
                                           ? `并行执行中 · ${runningCount}/${block.turns.length} 个模型运行中`
-                                          : `并行方案对比 · ${block.turns.length} 个模型同时完成`}
+                                          : hasWorktreeIsolation
+                                            ? `并行代码对比 · ${block.turns.length} 个独立 Worktree`
+                                            : `并行方案对比 · ${block.turns.length} 个模型同时完成`}
                                     </span>
                                   </span>
+                                  {isReadOnlyCompare && (
+                                    <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-500">
+                                      只读对比（不改文件）
+                                    </span>
+                                  )}
+                                  {hasWorktreeIsolation && (
+                                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                                      独立分支隔离 · 互不覆盖
+                                    </span>
+                                  )}
                                   <span className="h-px flex-1 bg-gradient-to-r from-zinc-200/80 to-transparent" />
+                                  {runningCount === 0 && hasActiveParallelWorktrees && (
+                                    <button
+                                      type="button"
+                                      disabled={isRunning}
+                                      onClick={() =>
+                                        void handleDiscardParallelWorktrees(block.groupId)
+                                      }
+                                      title="不采纳任何实现，清理本批所有临时对比 Worktree 分支"
+                                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-zinc-500 transition hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50"
+                                    >
+                                      <X className="h-3 w-3" />
+                                      <span>丢弃全部分支</span>
+                                    </button>
+                                  )}
                                 </div>
                                 <div
                                   className={cn(
@@ -2215,6 +2299,9 @@ export function App() {
                                       onForkThread={handleForkThread}
                                       onAdoptParallel={
                                         block.allowAdopt ? handleAdoptParallel : undefined
+                                      }
+                                      onAdoptParallelWorktree={
+                                        block.allowAdopt ? handleAdoptParallelWorktree : undefined
                                       }
                                     />
                                   ))}
@@ -2262,6 +2349,7 @@ export function App() {
                       <div className="mx-auto w-full max-w-[740px]">
                         <PendingRelayCard
                           pending={activeThread.pendingRelay}
+                          currentPermissionMode={activeThread.permissionMode}
                           detections={state.agentDetections}
                           onConfirm={handleConfirmPendingRelay}
                           onCancel={handleCancelPendingRelay}

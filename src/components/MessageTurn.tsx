@@ -9,6 +9,7 @@ import {
   FileCode2,
   FileDiff,
   FileText,
+  GitBranch,
   GitFork,
   Loader2,
   Pencil,
@@ -173,6 +174,7 @@ interface MessageTurnProps {
   onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
+  onAdoptParallelWorktree?: (turnId: string) => Promise<void>;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
@@ -202,6 +204,7 @@ function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps
     prev.onRollbackCheckpoint === next.onRollbackCheckpoint &&
     prev.onQuoteText === next.onQuoteText &&
     prev.onAdoptParallel === next.onAdoptParallel &&
+    prev.onAdoptParallelWorktree === next.onAdoptParallelWorktree &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onOpenVisualArtifact === next.onOpenVisualArtifact &&
     prev.onVisualPromptAction === next.onVisualPromptAction &&
@@ -226,6 +229,7 @@ export const MessageTurn = memo(function MessageTurn({
   onRollbackCheckpoint,
   onQuoteText,
   onAdoptParallel,
+  onAdoptParallelWorktree,
   onOpenFile,
   onOpenVisualArtifact,
   onVisualPromptAction,
@@ -265,6 +269,7 @@ export const MessageTurn = memo(function MessageTurn({
   const [confirmingRetry, setConfirmingRetry] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [forking, setForking] = useState(false);
+  const [adoptingWorktree, setAdoptingWorktree] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
@@ -570,6 +575,8 @@ export const MessageTurn = memo(function MessageTurn({
   const useRelayCard =
     isGroupChat || compactParallel || (!finalReportBadge && (isRelayTurn || isConsecutiveAssistant));
 
+  const checkpointCwd = turn.parallelWorktree?.baseCwd || effectiveCwd;
+
   const handleToggleCheckpointDiff = async () => {
     if (showCheckpointDiff) {
       setShowCheckpointDiff(false);
@@ -579,7 +586,7 @@ export const MessageTurn = memo(function MessageTurn({
     if (
       checkpointDiffText === null &&
       !loadingDiff &&
-      effectiveCwd &&
+      checkpointCwd &&
       turn.checkpoint &&
       window.orchestrator
     ) {
@@ -587,7 +594,7 @@ export const MessageTurn = memo(function MessageTurn({
       setCheckpointDiffError(null);
       try {
         const diff = await window.orchestrator.getCheckpointDiff(
-          effectiveCwd,
+          checkpointCwd,
           turn.checkpoint.beforeTree,
           turn.checkpoint.afterTree,
         );
@@ -638,10 +645,10 @@ export const MessageTurn = memo(function MessageTurn({
         apiCalls ? `API 步数: ${apiCalls} 次` : "",
         cumulativeTokens ? `原始累计: ${formatCompactTokens(cumulativeTokens)} tok` : "",
         effectiveBillable > 0
-          ? `折算有效计费: ${formatCompactTokens(effectiveBillable)} tok`
+          ? `估算加权用量: ~${formatCompactTokens(effectiveBillable)} tok（本地权重参考，非订阅额度）`
           : "",
         cacheStats && cachePct !== null
-          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入约省费 ${Math.round(cacheStats.hitRate * 90)}%)`
+          ? `缓存命中率: ${cachePct}% (${formatCompactTokens(cacheStats.cacheReadTokens)} / ${formatCompactTokens(cacheStats.totalPromptTokens)}，输入估算减负约 ${Math.round(cacheStats.hitRate * 90)}%)`
           : "",
         turn.usage.cumulativeOutputTokens ?? turn.usage.outputTokens
           ? `输出: ${formatCompactTokens(
@@ -995,7 +1002,28 @@ export const MessageTurn = memo(function MessageTurn({
             </button>
 
             <div className="flex items-center gap-1.5">
-              {turn.checkpoint.rolledBackAt ? (
+              {turn.parallelWorktree ? (
+                <span
+                  title={turn.parallelWorktree.branch}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-medium",
+                    turn.parallelWorktree.status === "adopted"
+                      ? "bg-emerald-50 text-emerald-700"
+                      : turn.parallelWorktree.status === "discarded"
+                        ? "bg-zinc-100 text-zinc-400"
+                        : "bg-brand-50 text-brand-700",
+                  )}
+                >
+                  <GitBranch className="h-3 w-3" />
+                  <span>
+                    {turn.parallelWorktree.status === "adopted"
+                      ? "已合入主工作区"
+                      : turn.parallelWorktree.status === "discarded"
+                        ? "已丢弃分支"
+                        : "独立 Worktree"}
+                  </span>
+                </span>
+              ) : turn.checkpoint.rolledBackAt ? (
                 <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-400">
                   已回滚
                 </span>
@@ -1181,15 +1209,59 @@ export const MessageTurn = memo(function MessageTurn({
               </button>
             )}
 
-            {compactParallel && onAdoptParallel && mentionHandle && (
-              <button
-                type="button"
-                onClick={() => onAdoptParallel(mentionHandle)}
-                className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700"
-              >
-                <Check className="h-3 w-3" />
-                <span>采纳此方案</span>
-              </button>
+            {compactParallel && turn.parallelWorktree ? (
+              turn.parallelWorktree.status === "adopted" ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 ring-1 ring-emerald-200/70 ring-inset">
+                  <Check className="h-3 w-3" />
+                  <span>已采纳并合入</span>
+                </span>
+              ) : turn.parallelWorktree.status === "discarded" ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2.5 py-1 text-[11.5px] text-zinc-400">
+                  <span>已丢弃分支</span>
+                </span>
+              ) : (
+                onAdoptParallelWorktree && (
+                  <button
+                    type="button"
+                    disabled={disabledActions || adoptingWorktree}
+                    onClick={() => {
+                      if (adoptingWorktree) return;
+                      setAdoptingWorktree(true);
+                      void onAdoptParallelWorktree(turn.id).finally(() => {
+                        if (mountedRef.current) setAdoptingWorktree(false);
+                      });
+                    }}
+                    title="将此模型独立 Worktree 分支的改动合入当前工作区，并自动清理其余候选分支"
+                    className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-50"
+                  >
+                    {adoptingWorktree ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <GitBranch className="h-3 w-3" />
+                    )}
+                    <span>
+                      {adoptingWorktree
+                        ? "正在合入…"
+                        : (turn.checkpoint?.changedFiles ?? 0) > 0
+                          ? "采纳并合入代码"
+                          : "采纳此方案"}
+                    </span>
+                  </button>
+                )
+              )
+            ) : (
+              compactParallel &&
+              onAdoptParallel &&
+              mentionHandle && (
+                <button
+                  type="button"
+                  onClick={() => onAdoptParallel(mentionHandle)}
+                  className="inline-flex items-center gap-1 rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700"
+                >
+                  <Check className="h-3 w-3" />
+                  <span>采纳此方案</span>
+                </button>
+              )
             )}
           </div>
 

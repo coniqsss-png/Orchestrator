@@ -14,6 +14,7 @@ import {
   type LocalFileOpenRequest,
   type LocalFileRequest,
   type LocalFileWriteRequest,
+  type PermissionMode,
   type ReasoningEffort,
   type SendMessageInput,
   type SlashCommand,
@@ -146,6 +147,11 @@ function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
   }
   for (const thread of persisted.threads) {
     if (thread.worktreePath) allowedRoots.push(thread.worktreePath);
+    for (const turn of thread.turns) {
+      if (turn.parallelWorktree?.status === "active" && turn.parallelWorktree.path) {
+        allowedRoots.push(turn.parallelWorktree.path);
+      }
+    }
   }
   for (const root of allowedRoots) {
     try {
@@ -391,6 +397,10 @@ function registerIpcHandlers(): void {
     const threads = store.getData().threads.filter((item) => item.workspaceId === workspaceId);
     for (const thread of threads) {
       orchestrator.abortThread(thread.id);
+      await orchestrator.cleanupParallelWorktreesForTurns(
+        thread.turns,
+        thread.worktreePath ?? workspace?.path,
+      );
       if (thread.worktreePath && workspace) {
         terminalService.dispose(thread.worktreePath);
         await previewService.stopWorkspace(thread.worktreePath);
@@ -548,6 +558,12 @@ function registerIpcHandlers(): void {
     const thread = store.getThread(threadId);
     const workspace = thread ? store.getWorkspace(thread.workspaceId) : undefined;
     orchestrator.abortThread(threadId);
+    if (thread) {
+      await orchestrator.cleanupParallelWorktreesForTurns(
+        thread.turns,
+        thread.worktreePath ?? workspace?.path,
+      );
+    }
     if (thread?.worktreePath && workspace) {
       terminalService.dispose(thread.worktreePath);
       await previewService.stopWorkspace(thread.worktreePath);
@@ -676,6 +692,7 @@ function registerIpcHandlers(): void {
         extraNote?: string;
         overrideParticipantKey?: string;
         overrideEffort?: ReasoningEffort;
+        overridePermissionMode?: PermissionMode;
       },
     ) => orchestrator.confirmPendingRelay(input),
   );
@@ -684,6 +701,28 @@ function registerIpcHandlers(): void {
     orchestrator.cancelPendingRelay(threadId);
     return buildStateSnapshot();
   });
+
+  ipcMain.handle(
+    "orchestrator:adopt-parallel-worktree",
+    async (_event, threadId: string, turnId: string) => {
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
+        return { ok: false, error: "采纳方案参数无效。" };
+      }
+      const result = await orchestrator.adoptParallelWorktree(threadId, turnId);
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:discard-parallel-worktrees",
+    async (_event, threadId: string, parallelGroupId: string) => {
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(parallelGroupId)) {
+        return { ok: false, error: "清理对比分支参数无效。" };
+      }
+      const result = await orchestrator.discardParallelWorktrees(threadId, parallelGroupId);
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
 
   ipcMain.handle("orchestrator:git-status", async (_event, cwd: string) => {
     if (!isNonEmptyString(cwd)) {

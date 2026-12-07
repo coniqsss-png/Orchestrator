@@ -2,27 +2,34 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Check, ShieldAlert, X } from "lucide-react";
 import { buildMentionCatalog } from "../../shared/catalog";
 import {
+  PERMISSION_MODE_LABELS,
   REASONING_EFFORT_LABELS,
   type AgentDetection,
   type AgentId,
   type PendingRelay,
+  type PermissionMode,
   type ReasoningEffort,
 } from "../../shared/types";
 import { ModelLogoIcon } from "./ModelLogo";
 
+const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
+
 interface PendingRelayCardProps {
   pending: PendingRelay;
+  currentPermissionMode: PermissionMode;
   detections: Record<AgentId, AgentDetection>;
   onConfirm: (options: {
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
+    overridePermissionMode?: PermissionMode;
   }) => Promise<void>;
   onCancel: () => Promise<void>;
 }
 
 export function PendingRelayCard({
   pending,
+  currentPermissionMode,
   detections,
   onConfirm,
   onCancel,
@@ -33,14 +40,24 @@ export function PendingRelayCard({
   );
   const [targetKey, setTargetKey] = useState(pending.toParticipantKey);
   const [effort, setEffort] = useState<ReasoningEffort | undefined>(pending.toEffort);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
+    pending.suggestedPermissionMode ?? currentPermissionMode,
+  );
   const [extraNote, setExtraNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     setTargetKey(pending.toParticipantKey);
     setEffort(pending.toEffort);
+    setPermissionMode(pending.suggestedPermissionMode ?? currentPermissionMode);
     setExtraNote("");
-  }, [pending.createdAt, pending.toParticipantKey, pending.toEffort]);
+  }, [
+    pending.createdAt,
+    pending.toParticipantKey,
+    pending.toEffort,
+    pending.suggestedPermissionMode,
+    currentPermissionMode,
+  ]);
 
   const selectedModel = useMemo(
     () => catalog.find((item) => item.participantKey === targetKey) ?? null,
@@ -57,6 +74,7 @@ export function PendingRelayCard({
         extraNote: extraNote.trim() || undefined,
         overrideParticipantKey: targetKey,
         overrideEffort: effort,
+        overridePermissionMode: permissionMode,
       });
     } catch {
       // Error surfaced by parent banner
@@ -147,6 +165,25 @@ export function PendingRelayCard({
                 ))}
               </select>
             </>
+          )}
+
+          <label className="ml-1 text-[11px] font-medium text-zinc-500">接棒权限</label>
+          <select
+            value={permissionMode}
+            onChange={(event) => setPermissionMode(event.target.value as PermissionMode)}
+            title={PERMISSION_MODE_LABELS[permissionMode].description}
+            className="field px-2 py-1 text-[11.5px] font-medium text-zinc-800"
+          >
+            {PERMISSION_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {PERMISSION_MODE_LABELS[mode].label}
+              </option>
+            ))}
+          </select>
+          {pending.fromPermissionMode === "plan" && permissionMode !== "plan" && (
+            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+              规划 → 实施
+            </span>
           )}
         </div>
 

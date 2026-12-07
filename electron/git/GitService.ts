@@ -526,20 +526,27 @@ export class GitService {
     return walkWorkspaceFallback(cwd);
   }
 
-  async createWorktree(
-    repoCwd: string,
-    branchHint?: string,
-  ): Promise<{ ok: boolean; worktreePath?: string; branch?: string; error?: string }> {
+  async canCreateWorktree(repoCwd: string): Promise<{ ok: boolean; error?: string }> {
     if (!(await this.isGitRepo(repoCwd))) {
       return { ok: false, error: "当前目录不是 Git 仓库，无法创建 Worktree 隔离分支。" };
     }
     try {
-      // Ensure repo has at least one commit so worktree add succeeds
-      try {
-        await runGit(repoCwd, ["rev-parse", "--verify", "HEAD"]);
-      } catch {
-        return { ok: false, error: "当前仓库尚无任何提交记录，请先完成首次提交后再创建 Worktree。" };
-      }
+      await runGit(repoCwd, ["rev-parse", "--verify", "HEAD"]);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "当前仓库尚无任何提交记录，请先完成首次提交后再创建 Worktree。" };
+    }
+  }
+
+  async createWorktree(
+    repoCwd: string,
+    branchHint?: string,
+  ): Promise<{ ok: boolean; worktreePath?: string; branch?: string; error?: string }> {
+    const check = await this.canCreateWorktree(repoCwd);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    try {
 
       const rawSlug =
         (branchHint ?? "task")

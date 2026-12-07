@@ -48,6 +48,10 @@ const api: OrchestratorApi = {
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
   confirmPendingRelay: (input) => ipcRenderer.invoke("orchestrator:confirm-pending-relay", input),
   cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
+  adoptParallelWorktree: (threadId, turnId) =>
+    ipcRenderer.invoke("orchestrator:adopt-parallel-worktree", threadId, turnId),
+  discardParallelWorktrees: (threadId, parallelGroupId) =>
+    ipcRenderer.invoke("orchestrator:discard-parallel-worktrees", threadId, parallelGroupId),
 
   getGitStatus: (cwd) => ipcRenderer.invoke("orchestrator:git-status", cwd),
   getGitDiff: (cwd, filePath, staged) =>

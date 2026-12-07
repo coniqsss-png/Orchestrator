@@ -1,0 +1,651 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { AgentOrchestrator } from "../electron/agents/registry";
+import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
+import { GitService } from "../electron/git/GitService";
+import { LocalStore } from "../electron/store/LocalStore";
+import type { AgentDetection, AgentId, PermissionMode } from "../shared/types";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createSampleBuggyRepo(): string {
+  const repo = makeTempDir("orch-e2e-repo-");
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "e2e@orchestrator.local"], {
+    cwd: repo,
+    stdio: "ignore",
+  });
+  execFileSync("git", ["config", "user.name", "Orchestrator E2E"], {
+    cwd: repo,
+    stdio: "ignore",
+  });
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  // Intentional bug: upper bound uses Math.max instead of Math.min
+  fs.writeFileSync(
+    path.join(repo, "src", "clamp.mjs"),
+    [
+      "export function clamp(value, min, max) {",
+      "  if (value < min) return min;",
+      "  return Math.max(value, max);",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(repo, "test.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import { clamp } from "./src/clamp.mjs";',
+      "assert.equal(clamp(5, 0, 10), 5);",
+      "assert.equal(clamp(-3, 0, 10), 0);",
+      "assert.equal(clamp(42, 0, 10), 10);",
+      'console.log("ALL_TESTS_PASSED");',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial buggy clamp"], { cwd: repo, stdio: "ignore" });
+  return repo;
+}
+
+function makeReadyDetections(): Record<AgentId, AgentDetection> {
+  const missing = (id: AgentId): AgentDetection => ({
+    id,
+    status: "missing",
+    binaryPath: null,
+    runnerCommand: null,
+    version: null,
+    detail: "missing",
+    checkedAt: "",
+    models: [],
+  });
+  return {
+    codex: {
+      id: "codex",
+      status: "ready",
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "0.171.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "gpt-6.1-sol",
+          name: "GPT-6.1-Sol",
+          agentId: "codex",
+          supportedEfforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+          contextWindow: 272_000,
+        },
+      ],
+    },
+    "deepseek-harness": {
+      id: "deepseek-harness",
+      status: "ready",
+      binaryPath: "/dsh",
+      runnerCommand: "/dsh",
+      version: "0.2.3",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "deepseek-v4.1-flash",
+          name: "DeepSeek-V4.1-Flash",
+          agentId: "deepseek-harness",
+          supportedEfforts: ["off", "low", "high", "max"],
+          defaultEffort: "high",
+          contextWindow: 128_000,
+        },
+      ],
+    },
+    "claude-code": {
+      id: "claude-code",
+      status: "ready",
+      binaryPath: "/claude",
+      runnerCommand: "/claude",
+      version: "2.1.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "claude-opus",
+          name: "Claude Opus",
+          agentId: "claude-code",
+          supportedEfforts: ["low", "medium", "high", "max"],
+          defaultEffort: "high",
+          contextWindow: 200_000,
+        },
+      ],
+    },
+    zcode: missing("zcode"),
+    opencode: missing("opencode"),
+    qoder: missing("qoder"),
+    devin: missing("devin"),
+    antigravity: missing("antigravity"),
+  };
+}
+
+function waitForTurnFinished(orchestrator: AgentOrchestrator, threadId: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const unsub = orchestrator.subscribe((ev) => {
+      if (ev.type === "turn-finished" && ev.threadId === threadId) {
+        unsub();
+        resolve();
+      }
+    });
+  });
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("End-to-end Orchestrator workflows", () => {
+  it("runs flagship flow: Codex plans (read-only) -> confirm handoff -> DeepSeek fixes & tests in isolated worktree -> inspect diff -> accept & merge to main", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-wt-");
+    const storeDir = makeTempDir("orch-e2e-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    // 0. Create workspace + isolated worktree thread with human-in-the-loop confirm mode & initial read-only `plan` mode
+    const ws = store.addWorkspace(repo);
+    const createdWt = await gitService.createWorktree(repo, "fix-clamp");
+    expect(createdWt.ok).toBe(true);
+    expect(createdWt.worktreePath).toBeTruthy();
+    expect(createdWt.branch).toBeTruthy();
+
+    const thread = store.createThread(ws.id, "codex", {
+      path: createdWt.worktreePath!,
+      branch: createdWt.branch!,
+    });
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "plan",
+      relayMode: "confirm",
+    });
+
+    const codexCalls: Array<{ cwd: string; permissionMode: PermissionMode; prompt: string }> = [];
+    const deepseekCalls: Array<{ cwd: string; permissionMode: PermissionMode; prompt: string }> = [];
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        codexCalls.push({
+          cwd: input.cwd,
+          permissionMode: input.permissionMode,
+          prompt: input.prompt,
+        });
+        input.emit({ type: "session", sessionId: "codex_plan_sess_1" });
+        // Read-only planner inspects code without editing any file and hands off to DeepSeek
+        const source = fs.readFileSync(path.join(input.cwd, "src", "clamp.mjs"), "utf8");
+        expect(source).toContain("Math.max(value, max)");
+        input.emit({
+          type: "text_replace",
+          text: [
+            "已定位根因：`src/clamp.mjs` 第 3 行误用 `Math.max(value, max)`，应改为 `Math.min(value, max)`。",
+            "修复计划：1. 修正 `src/clamp.mjs`；2. 运行 `node test.mjs` 验证边界。",
+            "@DeepSeek-V4.1-Flash 按上述计划修复 src/clamp.mjs 并运行 node test.mjs 验证",
+          ].join("\n"),
+        });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      detect: async () => detections["deepseek-harness"],
+      buildSpawnSpec: async () => ({ command: "dsh", args: [], env: {}, preview: "dsh" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        deepseekCalls.push({
+          cwd: input.cwd,
+          permissionMode: input.permissionMode,
+          prompt: input.prompt,
+        });
+        input.emit({ type: "session", sessionId: "dsh_impl_sess_1" });
+        // Implement fix strictly inside the isolated worktree cwd
+        fs.writeFileSync(
+          path.join(input.cwd, "src", "clamp.mjs"),
+          [
+            "export function clamp(value, min, max) {",
+            "  if (value < min) return min;",
+            "  return Math.min(value, max);",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const testOut = execFileSync(process.execPath, ["test.mjs"], {
+          cwd: input.cwd,
+          encoding: "utf8",
+        }).trim();
+        input.emit({
+          type: "tool_call",
+          toolCall: {
+            id: "tc_test_1",
+            name: "bash",
+            summary: "node test.mjs",
+            output: testOut,
+            status: "done",
+          },
+        });
+        input.emit({
+          type: "text_replace",
+          text: `已完成修复并跑通测试（${testOut}），请审阅 Diff 后决定是否合并。`,
+        });
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+
+    // 1. User triggers Codex in read-only `plan` mode; relayMode = "confirm" pauses before DeepSeek runs
+    const planDone = waitForTurnFinished(orchestrator, thread.id);
+    const sendRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol 先分析 src/clamp.mjs 的 bug 出修复计划，再交由 @DeepSeek-V4.1-Flash 实现并测试",
+      permissionMode: "plan",
+      dispatchMode: "relay",
+    });
+    expect(sendRes.ok).toBe(true);
+    await planDone;
+
+    expect(codexCalls).toHaveLength(1);
+    expect(codexCalls[0].cwd).toBe(createdWt.worktreePath);
+    expect(codexCalls[0].permissionMode).toBe("plan");
+    expect(deepseekCalls).toHaveLength(0);
+
+    const afterPlan = store.getThread(thread.id)!;
+    expect(afterPlan.pendingRelay).toBeTruthy();
+    expect(afterPlan.pendingRelay?.fromHandle).toBe("GPT-6.1-Sol");
+    expect(afterPlan.pendingRelay?.toAgentId).toBe("deepseek-harness");
+    expect(afterPlan.pendingRelay?.fromPermissionMode).toBe("plan");
+    expect(afterPlan.pendingRelay?.suggestedPermissionMode).toBe("edit");
+
+    const codexTurn = afterPlan.turns.find((t) => t.agentId === "codex")!;
+    expect(codexTurn.checkpoint?.changedFiles).toBe(0);
+
+    // 2. Human confirms handoff and switches permission from `plan` -> `edit` with an extra note
+    const implDone = waitForTurnFinished(orchestrator, thread.id);
+    const confirmRes = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+      extraNote: "保持函数签名不变",
+    });
+    expect(confirmRes.ok).toBe(true);
+    await implDone;
+
+    expect(deepseekCalls).toHaveLength(1);
+    expect(deepseekCalls[0].cwd).toBe(createdWt.worktreePath);
+    expect(deepseekCalls[0].permissionMode).toBe("edit");
+    expect(deepseekCalls[0].prompt).toContain("Math.min(value, max)");
+    expect(deepseekCalls[0].prompt).toContain("保持函数签名不变");
+
+    // 3. Verify main repo is STILL untouched (isolated branch safety) while worktree checkpoint diff is exact
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+
+    const afterImpl = store.getThread(thread.id)!;
+    expect(afterImpl.pendingRelay).toBeNull();
+    expect(afterImpl.permissionMode).toBe("edit");
+    expect(afterImpl.memberSessionIds?.["codex::gpt-6.1-sol"]).toBe("codex_plan_sess_1");
+    expect(afterImpl.memberSessionIds?.["deepseek-harness::deepseek-v4.1-flash"]).toBe(
+      "dsh_impl_sess_1",
+    );
+
+    const deepseekTurn = afterImpl.turns.find((t) => t.agentId === "deepseek-harness")!;
+    expect(deepseekTurn.status).toBe("completed");
+    expect(deepseekTurn.content).toContain("ALL_TESTS_PASSED");
+    expect(deepseekTurn.checkpoint?.changedFiles).toBe(1);
+    expect(deepseekTurn.checkpoint?.beforeTree).toBeTruthy();
+    expect(deepseekTurn.checkpoint?.afterTree).toBeTruthy();
+
+    const diffText = await gitService.getCheckpointDiff(
+      createdWt.worktreePath!,
+      deepseekTurn.checkpoint!.beforeTree,
+      deepseekTurn.checkpoint!.afterTree,
+    );
+    expect(diffText).toContain("-  return Math.max(value, max);");
+    expect(diffText).toContain("+  return Math.min(value, max);");
+
+    // 4. Human reviews diff and accepts/merges the isolated branch into main, then cleans up worktree
+    const merged = await gitService.mergeWorktree(repo, createdWt.branch!, createdWt.worktreePath!);
+    expect(merged.ok).toBe(true);
+    const removed = await gitService.removeWorktree(repo, createdWt.worktreePath!, createdWt.branch!);
+    expect(removed.ok).toBe(true);
+    expect(fs.existsSync(createdWt.worktreePath!)).toBe(false);
+
+    // Main repo now has the accepted fix and passes real tests!
+    const mainTestOut = execFileSync(process.execPath, ["test.mjs"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    expect(mainTestOut).toBe("ALL_TESTS_PASSED");
+  });
+
+  it("enforces read-only default on parallel compare and isolates per-model worktrees with clean winner adoption & discard", async () => {
+    const repo = createSampleBuggyRepo();
+    const worktreeRoot = makeTempDir("orch-e2e-par-wt-");
+    const storeDir = makeTempDir("orch-e2e-par-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(worktreeRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+    });
+
+    const recordedRuns: Array<{
+      agentId: AgentId;
+      cwd: string;
+      permissionMode: PermissionMode;
+      prompt: string;
+    }> = [];
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    let mockSessionSeq = 0;
+    const makeMockAdapter = (agentId: AgentId, patchComment: string, fixCorrectly: boolean): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        mockSessionSeq += 1;
+        const sessId = `${agentId}_sess_${mockSessionSeq}`;
+        recordedRuns.push({
+          agentId,
+          cwd: input.cwd,
+          permissionMode: input.permissionMode,
+          prompt: input.prompt,
+        });
+        input.emit({ type: "session", sessionId: sessId });
+        if (input.permissionMode !== "plan") {
+          fs.writeFileSync(
+            path.join(input.cwd, "src", "clamp.mjs"),
+            [
+              `// ${patchComment}`,
+              "export function clamp(value, min, max) {",
+              fixCorrectly
+                ? "  return Math.min(Math.max(value, min), max);"
+                : "  return value < min ? min : value > max ? max : value; // alt",
+              "}",
+              "",
+            ].join("\n"),
+            "utf8",
+          );
+        }
+        input.emit({ type: "text_replace", text: `${agentId}: ${patchComment}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+
+    internals.adapters.codex = makeMockAdapter("codex", "Codex candidate", false);
+    internals.adapters["deepseek-harness"] = makeMockAdapter(
+      "deepseek-harness",
+      "DeepSeek winner",
+      true,
+    );
+
+    // 2a. Default parallel compare (even when thread permissionMode is "edit") MUST force read-only `plan`
+    const roDone = waitForTurnFinished(orchestrator, thread.id);
+    const roRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 对比给出修复 src/clamp.mjs 的方案",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+    });
+    expect(roRes.ok).toBe(true);
+    await roDone;
+
+    expect(recordedRuns).toHaveLength(2);
+    expect(recordedRuns.every((r) => r.permissionMode === "plan")).toBe(true);
+    expect(recordedRuns.every((r) => r.cwd === repo)).toBe(true);
+    expect(recordedRuns.every((r) => r.prompt.includes("只读对比约束"))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+    const savedMainCodexSession =
+      store.getThread(thread.id)!.memberSessionIds?.["codex::gpt-6.1-sol"];
+    expect(savedMainCodexSession).toBeTruthy();
+
+    // 2b. Opt-in parallel worktree write mode gives each model its own worktree, independent diff, and clean winner merge
+    recordedRuns.length = 0;
+    const wtDone = waitForTurnFinished(orchestrator, thread.id);
+    const wtRes = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 分别直接改代码实现 clamp 修复",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(wtRes.ok).toBe(true);
+    await wtDone;
+
+    expect(recordedRuns).toHaveLength(2);
+    const codexRun = recordedRuns.find((r) => r.agentId === "codex")!;
+    const dsRun = recordedRuns.find((r) => r.agentId === "deepseek-harness")!;
+    expect(codexRun.permissionMode).toBe("edit");
+    expect(dsRun.permissionMode).toBe("edit");
+    expect(codexRun.cwd).not.toBe(repo);
+    expect(dsRun.cwd).not.toBe(repo);
+    expect(codexRun.cwd).not.toBe(dsRun.cwd);
+    expect(codexRun.prompt).toContain("专属的 Git Worktree 隔离分支");
+
+    // Main working tree is completely untouched before adoption
+    expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
+      "Math.max(value, max)",
+    );
+
+    const afterWt = store.getThread(thread.id)!;
+    const wtTurns = afterWt.turns.filter((t) => Boolean(t.parallelWorktree));
+    expect(wtTurns).toHaveLength(2);
+    const codexWtTurn = wtTurns.find((t) => t.agentId === "codex")!;
+    const dsWtTurn = wtTurns.find((t) => t.agentId === "deepseek-harness")!;
+    expect(codexWtTurn.parallelWorktree?.status).toBe("active");
+    expect(dsWtTurn.parallelWorktree?.status).toBe("active");
+    expect(codexWtTurn.checkpoint?.changedFiles).toBe(1);
+    expect(dsWtTurn.checkpoint?.changedFiles).toBe(1);
+
+    // Ephemeral worktree sessions must NOT overwrite main thread session bindings
+    expect(codexWtTurn.providerSessionId).toBeTruthy();
+    expect(codexWtTurn.providerSessionId).not.toBe(savedMainCodexSession);
+    expect(afterWt.memberSessionIds?.["codex::gpt-6.1-sol"]).toBe(savedMainCodexSession);
+
+    // Independent diffs do NOT mix edits between models
+    const codexDiff = await gitService.getCheckpointDiff(
+      repo,
+      codexWtTurn.checkpoint!.beforeTree,
+      codexWtTurn.checkpoint!.afterTree,
+    );
+    const dsDiff = await gitService.getCheckpointDiff(
+      repo,
+      dsWtTurn.checkpoint!.beforeTree,
+      dsWtTurn.checkpoint!.afterTree,
+    );
+    expect(codexDiff).toContain("Codex candidate");
+    expect(codexDiff).not.toContain("DeepSeek winner");
+    expect(dsDiff).toContain("DeepSeek winner");
+    expect(dsDiff).not.toContain("Codex candidate");
+
+    // Adopt DeepSeek's winning worktree -> merges ONLY DeepSeek's edit & cleans up BOTH worktrees
+    const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    expect(adoptRes.ok).toBe(true);
+
+    const mainContent = fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8");
+    expect(mainContent).toContain("DeepSeek winner");
+    expect(mainContent).not.toContain("Codex candidate");
+    expect(fs.existsSync(codexWtTurn.parallelWorktree!.path)).toBe(false);
+    expect(fs.existsSync(dsWtTurn.parallelWorktree!.path)).toBe(false);
+
+    const afterAdopt = store.getThread(thread.id)!;
+    expect(
+      afterAdopt.turns.find((t) => t.id === dsWtTurn.id)?.parallelWorktree?.status,
+    ).toBe("adopted");
+    expect(
+      afterAdopt.turns.find((t) => t.id === codexWtTurn.id)?.parallelWorktree?.status,
+    ).toBe("discarded");
+
+    // Passing tests on main repo after adopting winner
+    const mainTestOut = execFileSync(process.execPath, ["test.mjs"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    expect(mainTestOut).toBe("ALL_TESTS_PASSED");
+
+    // 2c. Discard all active worktrees without touching main repo
+    const wtDone2 = waitForTurnFinished(orchestrator, thread.id);
+    const wtRes2 = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 再试一版对比",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(wtRes2.ok).toBe(true);
+    await wtDone2;
+
+    const beforeDiscard = store.getThread(thread.id)!;
+    const activeBatchTurns = beforeDiscard.turns.filter(
+      (t) => t.parallelWorktree?.status === "active",
+    );
+    expect(activeBatchTurns).toHaveLength(2);
+    const groupId = activeBatchTurns[0].parallelGroupId!;
+    const discardRes = await orchestrator.discardParallelWorktrees(thread.id, groupId);
+    expect(discardRes.ok).toBe(true);
+    for (const t of activeBatchTurns) {
+      expect(fs.existsSync(t.parallelWorktree!.path)).toBe(false);
+    }
+
+    // 2d. Non-Git directory rejects `parallelWriteMode: "worktree"` cleanly without mutating history
+    const nonGitDir = makeTempDir("orch-e2e-nongit-");
+    const nonGitWs = store.addWorkspace(nonGitDir);
+    const nonGitThread = store.createThread(nonGitWs.id, "codex");
+    const nonGitRes = await orchestrator.sendMessage({
+      threadId: nonGitThread.id,
+      prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash 并行改代码",
+      permissionMode: "edit",
+      dispatchMode: "parallel",
+      parallelWriteMode: "worktree",
+    });
+    expect(nonGitRes.ok).toBe(false);
+    expect(nonGitRes.error).toContain("只读对比");
+    expect(store.getThread(nonGitThread.id)?.turns).toHaveLength(0);
+  });
+
+  it("serializes write-mode coordinator multi-target delegation so workers never collide and each gets its own checkpoint", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-e2e-fanout-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(makeTempDir("orch-e2e-fanout-wt-"));
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "edit",
+      relayMode: "auto",
+    });
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+
+    let activeWorkers = 0;
+    let maxConcurrentWorkers = 0;
+    let codexTurns = 0;
+
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        codexTurns += 1;
+        if (codexTurns === 1) {
+          input.emit({
+            type: "text_replace",
+            text: "拆分任务：\n@DeepSeek-V4.1-Flash 新增 a.txt\n@Claude Opus 新增 b.txt",
+          });
+        } else {
+          input.emit({ type: "text_replace", text: "汇总完成：a.txt 与 b.txt 均已就绪。" });
+        }
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const makeWorkerAdapter = (agentId: AgentId, fileName: string): AgentAdapter => ({
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        activeWorkers += 1;
+        maxConcurrentWorkers = Math.max(maxConcurrentWorkers, activeWorkers);
+        await new Promise((r) => setTimeout(r, 25));
+        fs.writeFileSync(path.join(input.cwd, fileName), `written by ${agentId}\n`, "utf8");
+        activeWorkers -= 1;
+        input.emit({ type: "text_replace", text: `已创建 ${fileName}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+
+    internals.adapters["deepseek-harness"] = makeWorkerAdapter("deepseek-harness", "a.txt");
+    internals.adapters["claude-code"] = makeWorkerAdapter("claude-code", "b.txt");
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const res = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol 统筹拆分子任务给 @DeepSeek-V4.1-Flash 和 @Claude Opus，最后由你汇总汇报",
+      permissionMode: "edit",
+      dispatchMode: "relay",
+    });
+    expect(res.ok).toBe(true);
+    await done;
+
+    expect(maxConcurrentWorkers).toBe(1);
+    expect(codexTurns).toBe(2);
+
+    const updated = store.getThread(thread.id)!;
+    const dsTurn = updated.turns.find((t) => t.agentId === "deepseek-harness")!;
+    const claudeTurn = updated.turns.find((t) => t.agentId === "claude-code")!;
+    expect(dsTurn.checkpoint?.changedFiles).toBe(1);
+    expect(dsTurn.checkpoint?.changedPaths?.[0]).toContain("a.txt");
+    expect(claudeTurn.checkpoint?.changedFiles).toBe(1);
+    expect(claudeTurn.checkpoint?.changedPaths?.[0]).toContain("b.txt");
+  });
+});

@@ -15,6 +15,8 @@ import {
   type DispatchMode,
   type GroupChatMode,
   type ImageAttachment,
+  type ParallelWorktreeState,
+  type ParallelWriteMode,
   type PendingRelay,
   type PermissionMode,
   type ReasoningEffort,
@@ -629,6 +631,8 @@ export class AgentOrchestrator {
     triggeredByHandle?: string;
     autoRelayStep?: number;
     parallelGroupId?: string;
+    parallelWorktree?: ParallelWorktreeState;
+    ephemeralSession?: boolean;
     skipCheckpoint?: boolean;
     signal: AbortSignal;
   }): Promise<Turn | undefined> {
@@ -646,6 +650,8 @@ export class AgentOrchestrator {
       triggeredByHandle,
       autoRelayStep,
       parallelGroupId,
+      parallelWorktree,
+      ephemeralSession,
       skipCheckpoint,
       signal,
     } = params;
@@ -675,6 +681,7 @@ export class AgentOrchestrator {
       triggeredByHandle,
       autoRelayStep,
       parallelGroupId,
+      ...(parallelWorktree ? { parallelWorktree } : {}),
       model: participant.model || undefined,
       reasoningEffort: participant.reasoningEffort,
       permissionMode,
@@ -813,12 +820,14 @@ export class AgentOrchestrator {
           switch (event.type) {
             case "session":
               turn.providerSessionId = event.sessionId;
-              this.store.setProviderSessionId(
-                threadId,
-                participant.agentId,
-                event.sessionId,
-                participant.participantKey,
-              );
+              if (!ephemeralSession) {
+                this.store.setProviderSessionId(
+                  threadId,
+                  participant.agentId,
+                  event.sessionId,
+                  participant.participantKey,
+                );
+              }
               break;
             case "text_delta":
               turn.content += event.text;
@@ -964,15 +973,15 @@ export class AgentOrchestrator {
 
         if (consecutiveToolErrors >= DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT) {
           triggerCostGuard(
-            `检测到工具连续失败 ${consecutiveToolErrors} 次，已触发防重试死循环熔断并暂停以节省积分。请检查权限模式或错误信息后再继续。`,
+            `检测到工具连续失败 ${consecutiveToolErrors} 次，已触发防重试死循环熔断并暂停以防空转消耗。请检查权限模式或错误信息后再继续。`,
           );
         } else if (repeatedToolCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
           triggerCostGuard(
-            `检测到模型连续 ${repeatedToolCount} 次重复调用相同工具操作，已触发防死循环熔断并暂停以节省积分。`,
+            `检测到模型连续 ${repeatedToolCount} 次重复调用相同工具操作，已触发防死循环熔断并暂停以防空转消耗。`,
           );
         } else if (repeatedTextLineCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
           triggerCostGuard(
-            `检测到模型连续 ${repeatedTextLineCount} 次输出完全相同的重复状态，已触发防死循环熔断并暂停以节省积分。`,
+            `检测到模型连续 ${repeatedTextLineCount} 次输出完全相同的重复状态，已触发防死循环熔断并暂停以防空转消耗。`,
           );
         } else if (
           !isFreeModel &&
@@ -980,7 +989,7 @@ export class AgentOrchestrator {
           billableTokens >= prefs.maxCumulativeTokensPerTurn
         ) {
           triggerCostGuard(
-            `单轮有效计费消耗已达 ${formatTokensCompact(billableTokens)} tokens（缓存已按 0.1x 折算，安全网上限 ${formatTokensCompact(prefs.maxCumulativeTokensPerTurn)}），已暂停以防异常扣费。工作区修改已保留，可在「设置 → 防护与常规」调高或关闭上限。`,
+            `单轮估算加权用量已达 ~${formatTokensCompact(billableTokens)} tokens（按缓存读 0.1x 本地固定权重折算，预警上限 ${formatTokensCompact(prefs.maxCumulativeTokensPerTurn)}，非官方订阅剩余额度），已暂停长任务。工作区修改已保留，可在「设置 → 防护与常规」调高或关闭上限。`,
           );
         } else if (prefs.maxStepsPerTurn > 0 && observedSteps >= prefs.maxStepsPerTurn) {
           triggerCostGuard(
@@ -1168,7 +1177,7 @@ export class AgentOrchestrator {
         true,
       );
 
-      if (finalTurn && (finalTurn.status === "completed" || finalTurn.guardTriggered)) {
+      if (!ephemeralSession && finalTurn && (finalTurn.status === "completed" || finalTurn.guardTriggered)) {
         const ctxTokens = computeContextWindowTokens(
           finalTurn.usage,
           participant.agentId,
@@ -1269,12 +1278,215 @@ export class AgentOrchestrator {
     return Array.from(peerMap.values());
   }
 
+  private async allocateParallelWorktrees(
+    baseCwd: string,
+    targets: MentionableModel[],
+  ): Promise<
+    | { ok: true; worktrees: Map<string, { worktreePath: string; branch: string }> }
+    | { ok: false; error: string }
+  > {
+    if (!this.gitService) {
+      return { ok: false, error: "当前环境未启用 Git 服务，无法为并行模型创建独立 Worktree。" };
+    }
+    const check = await this.gitService.canCreateWorktree(baseCwd);
+    if (!check.ok) {
+      return {
+        ok: false,
+        error: `${check.error ?? "当前目录无法创建 Worktree。"} 并行改代码需要为每个模型创建独立 Worktree；请切换为「只读对比」或先初始化 Git 提交。`,
+      };
+    }
+
+    const worktrees = new Map<string, { worktreePath: string; branch: string }>();
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      const target = targets[idx];
+      const hintSlug =
+        target.handle
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 18) || `m${idx + 1}`;
+      const created = await this.gitService.createWorktree(baseCwd, `cmp-${hintSlug}`);
+      if (!created.ok || !created.worktreePath || !created.branch) {
+        // Clean up any already-created worktrees in this batch so nothing leaks
+        for (const allocated of worktrees.values()) {
+          await this.gitService
+            .removeWorktree(baseCwd, allocated.worktreePath, allocated.branch)
+            .catch(() => undefined);
+        }
+        return {
+          ok: false,
+          error: created.error ?? `无法为 @${target.handle} 创建独立 Worktree。`,
+        };
+      }
+      worktrees.set(target.participantKey, {
+        worktreePath: created.worktreePath,
+        branch: created.branch,
+      });
+    }
+
+    return { ok: true, worktrees };
+  }
+
+  async cleanupParallelWorktreesForTurns(turns: Turn[], fallbackBaseCwd?: string): Promise<void> {
+    if (!this.gitService) return;
+    for (const turn of turns) {
+      const wt = turn.parallelWorktree;
+      if (!wt || wt.status !== "active") continue;
+      const baseCwd = wt.baseCwd || fallbackBaseCwd;
+      if (!baseCwd) continue;
+      await this.gitService.removeWorktree(baseCwd, wt.path, wt.branch).catch(() => undefined);
+    }
+  }
+
+  async adoptParallelWorktree(
+    threadId: string,
+    turnId: string,
+  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
+      return { ok: false, error: "当前会话正在执行或整理状态，请稍候再采纳。" };
+    }
+    if (!this.gitService) {
+      return { ok: false, error: "当前环境未启用 Git 服务，无法合入 Worktree 分支。" };
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      return { ok: false, error: "会话不存在。" };
+    }
+    const winnerTurn = thread.turns.find((t) => t.id === turnId);
+    const winnerWt = winnerTurn?.parallelWorktree;
+    if (!winnerTurn || !winnerWt) {
+      return { ok: false, error: "该回复未绑定独立对比 Worktree。" };
+    }
+    if (winnerWt.status !== "active") {
+      return {
+        ok: false,
+        error: winnerWt.status === "adopted" ? "该方案已采纳并合入。" : "该对比分支已被丢弃。",
+      };
+    }
+
+    const workspace = this.store.getWorkspace(thread.workspaceId);
+    const baseCwd =
+      winnerWt.baseCwd ||
+      (thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspace?.path);
+    if (!baseCwd) {
+      return { ok: false, error: "无法定位目标工作区目录。" };
+    }
+
+    this.pendingMutatingThreads.add(threadId);
+    try {
+      const mergeRes = await this.gitService.mergeWorktree(baseCwd, winnerWt.branch, winnerWt.path);
+      if (!mergeRes.ok) {
+        return { ok: false, error: mergeRes.error ?? "合入胜出方案分支失败。" };
+      }
+
+      const now = new Date().toISOString();
+      const siblings = thread.turns.filter(
+        (t) =>
+          t.parallelGroupId &&
+          t.parallelGroupId === winnerTurn.parallelGroupId &&
+          t.parallelWorktree?.status === "active",
+      );
+      for (const sibling of siblings) {
+        const swt = sibling.parallelWorktree;
+        if (!swt) continue;
+        await this.gitService
+          .removeWorktree(swt.baseCwd || baseCwd, swt.path, swt.branch)
+          .catch(() => undefined);
+        this.store.updateTurn(
+          threadId,
+          sibling.id,
+          (turn) => {
+            if (!turn.parallelWorktree) return;
+            if (sibling.id === winnerTurn.id) {
+              turn.parallelWorktree.status = "adopted";
+              turn.parallelWorktree.adoptedAt = now;
+            } else {
+              turn.parallelWorktree.status = "discarded";
+              turn.parallelWorktree.discardedAt = now;
+            }
+          },
+          true,
+        );
+      }
+
+      const updatedThread = this.store.getThread(threadId);
+      if (updatedThread) {
+        this.broadcast({ type: "thread-updated", thread: updatedThread });
+      }
+      return {
+        ok: true,
+        summary: mergeRes.summary ?? `已采纳并合入 @${winnerTurn.memberHandle ?? "模型"} 的独立分支改动`,
+      };
+    } finally {
+      this.pendingMutatingThreads.delete(threadId);
+    }
+  }
+
+  async discardParallelWorktrees(
+    threadId: string,
+    parallelGroupId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
+      return { ok: false, error: "当前会话正在执行或整理状态，请稍候再操作。" };
+    }
+    if (!this.gitService) {
+      return { ok: false, error: "当前环境未启用 Git 服务。" };
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      return { ok: false, error: "会话不存在。" };
+    }
+    const workspace = this.store.getWorkspace(thread.workspaceId);
+    const fallbackCwd =
+      thread.worktreePath && fs.existsSync(thread.worktreePath)
+        ? thread.worktreePath
+        : workspace?.path;
+
+    this.pendingMutatingThreads.add(threadId);
+    try {
+      const now = new Date().toISOString();
+      const targets = thread.turns.filter(
+        (t) =>
+          t.parallelGroupId === parallelGroupId && t.parallelWorktree?.status === "active",
+      );
+      for (const turn of targets) {
+        const wt = turn.parallelWorktree;
+        if (!wt) continue;
+        const baseCwd = wt.baseCwd || fallbackCwd;
+        if (baseCwd) {
+          await this.gitService.removeWorktree(baseCwd, wt.path, wt.branch).catch(() => undefined);
+        }
+        this.store.updateTurn(
+          threadId,
+          turn.id,
+          (item) => {
+            if (!item.parallelWorktree) return;
+            item.parallelWorktree.status = "discarded";
+            item.parallelWorktree.discardedAt = now;
+          },
+          true,
+        );
+      }
+      const updatedThread = this.store.getThread(threadId);
+      if (updatedThread) {
+        this.broadcast({ type: "thread-updated", thread: updatedThread });
+      }
+      return { ok: true };
+    } finally {
+      this.pendingMutatingThreads.delete(threadId);
+    }
+  }
+
   private async runParallelBatch(params: {
     threadId: string;
     cwd: string;
     targets: MentionableModel[];
     peers: MentionableModel[];
     permissionMode: PermissionMode;
+    parallelWriteMode?: ParallelWriteMode;
+    preallocatedWorktrees?: Map<string, { worktreePath: string; branch: string }>;
     attachments: ImageAttachment[];
     workspaceRules?: string;
     triggeredByHandle?: string;
@@ -1287,6 +1499,8 @@ export class AgentOrchestrator {
       targets,
       peers,
       permissionMode,
+      parallelWriteMode = "read-only",
+      preallocatedWorktrees,
       attachments,
       workspaceRules,
       triggeredByHandle,
@@ -1297,69 +1511,149 @@ export class AgentOrchestrator {
     if (!latestThread || targets.length === 0) return undefined;
 
     const parallelGroupId = `pg_${randomUUID().slice(0, 8)}`;
-    const beforeTree = this.gitService ? await this.gitService.captureCheckpointTree(cwd) : null;
 
-    const results = await Promise.all(
-      targets.map(async (target) => {
-        const cursor = latestThread.memberCursors?.[target.participantKey] ?? 0;
-        const safeCursor = Math.min(cursor, latestThread.turns.length);
-        const deltaTurns = latestThread.turns.slice(safeCursor);
-        const effectiveTurns = deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
+    // Enforce parallel safety invariant:
+    // - "read-only" (default): every parallel candidate runs in `plan` mode so concurrent models never clobber the same working tree.
+    // - "worktree": each parallel candidate gets its own isolated Git worktree & independent per-turn Checkpoint Diff.
+    let worktreeMap: Map<string, { worktreePath: string; branch: string }> | undefined =
+      preallocatedWorktrees;
+    if (parallelWriteMode === "worktree" && !worktreeMap) {
+      const allocated = await this.allocateParallelWorktrees(cwd, targets);
+      if (allocated.ok) {
+        worktreeMap = allocated.worktrees;
+      }
+    }
+    const isIsolatedWorktreeMode =
+      parallelWriteMode === "worktree" &&
+      Boolean(worktreeMap && worktreeMap.size === targets.length);
+    const effectivePermissionMode: PermissionMode = isIsolatedWorktreeMode
+      ? permissionMode === "plan"
+        ? "edit"
+        : permissionMode
+      : "plan";
 
-        const { existingSessionId, compactedSummary, compactedNotice } =
-          await this.prepareParticipantSession(
-            latestThread,
-            target,
-            effectiveTurns,
-            cwd,
-            permissionMode,
-            signal,
+    const beforeTree =
+      !isIsolatedWorktreeMode && this.gitService
+        ? await this.gitService.captureCheckpointTree(cwd)
+        : null;
+
+    let results: Array<Turn | undefined>;
+    try {
+      results = await Promise.all(
+        targets.map(async (target) => {
+          const cursor = latestThread.memberCursors?.[target.participantKey] ?? 0;
+          const safeCursor = Math.min(cursor, latestThread.turns.length);
+          const deltaTurns = latestThread.turns.slice(safeCursor);
+          const effectiveTurns = deltaTurns.length > 0 ? deltaTurns : latestThread.turns.slice(-1);
+
+          const allocatedWt = isIsolatedWorktreeMode
+            ? worktreeMap?.get(target.participantKey)
+            : undefined;
+          const targetCwd = allocatedWt?.worktreePath ?? cwd;
+
+          let existingSessionId: string | undefined;
+          let compactedSummary: string | undefined;
+          let compactedNotice: string | undefined;
+          let promptTurns: Turn[];
+
+          if (allocatedWt) {
+            // Run isolated worktree candidates with a fresh ephemeral session scoped strictly to their
+            // dedicated worktree directory so they never reuse main-cwd paths or overwrite thread sessions.
+            const recentTurns = latestThread.turns.slice(-10);
+            const olderTurns = latestThread.turns.slice(0, Math.max(0, latestThread.turns.length - 10));
+            compactedSummary =
+              olderTurns.length > 0 ? buildCompactContextDigest(olderTurns, 8_000) || undefined : undefined;
+            promptTurns = recentTurns.length > 0 ? recentTurns : effectiveTurns;
+          } else {
+            const prepared = await this.prepareParticipantSession(
+              latestThread,
+              target,
+              effectiveTurns,
+              targetCwd,
+              effectivePermissionMode,
+              signal,
+            );
+            existingSessionId = prepared.existingSessionId;
+            compactedSummary = prepared.compactedSummary;
+            compactedNotice = prepared.compactedNotice;
+            const resumedTurns = existingSessionId
+              ? effectiveTurns.filter((t) => t.memberId !== target.participantKey)
+              : effectiveTurns;
+            promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+          }
+
+          const projectRules = resolveEffectiveProjectRules(targetCwd, workspaceRules, target.agentId);
+          const includeVisualHint = shouldAutoPromptVisualHint(
+            getLatestUserPrompt(latestThread.turns),
+            effectivePermissionMode,
           );
-        const resumedTurns = existingSessionId
-          ? effectiveTurns.filter((t) => t.memberId !== target.participantKey)
-          : effectiveTurns;
-        const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-        const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, target.agentId);
-        const includeVisualHint = shouldAutoPromptVisualHint(
-          getLatestUserPrompt(latestThread.turns),
-          permissionMode,
+
+          const effectivePrompt = buildCollabPrompt({
+            target,
+            peers,
+            isFirstSessionTurn: !existingSessionId,
+            deltaTurns: promptTurns,
+            triggeredByHandle,
+            projectRules,
+            parallelPeers: targets,
+            parallelIsolatedWorktree: Boolean(allocatedWt),
+            compactedSummary,
+            permissionMode: effectivePermissionMode,
+            includeVisualHint,
+          });
+
+          const parallelWorktree: ParallelWorktreeState | undefined = allocatedWt
+            ? {
+                path: allocatedWt.worktreePath,
+                branch: allocatedWt.branch,
+                baseCwd: cwd,
+                status: "active",
+              }
+            : undefined;
+
+          return this.runSingleTurn({
+            threadId,
+            cwd: targetCwd,
+            participant: target,
+            permissionMode: effectivePermissionMode,
+            effectivePrompt,
+            attachments,
+            existingSessionId,
+            compactedNotice,
+            compactedSummary,
+            triggeredByHandle,
+            autoRelayStep,
+            parallelGroupId,
+            parallelWorktree,
+            ephemeralSession: Boolean(allocatedWt),
+            skipCheckpoint: !allocatedWt,
+            signal,
+          });
+        }),
+      );
+    } finally {
+      // Remove any preallocated worktree that was never attached to a persisted turn (e.g. immediate abort)
+      if (isIsolatedWorktreeMode && worktreeMap && this.gitService) {
+        const afterThread = this.store.getThread(threadId);
+        const persistedPaths = new Set(
+          (afterThread?.turns ?? [])
+            .map((t) => t.parallelWorktree?.path)
+            .filter((p): p is string => Boolean(p)),
         );
-
-        const effectivePrompt = buildCollabPrompt({
-          target,
-          peers,
-          isFirstSessionTurn: !existingSessionId,
-          deltaTurns: promptTurns,
-          triggeredByHandle,
-          projectRules,
-          parallelPeers: targets,
-          compactedSummary,
-          includeVisualHint,
-        });
-
-        return this.runSingleTurn({
-          threadId,
-          cwd,
-          participant: target,
-          permissionMode,
-          effectivePrompt,
-          attachments,
-          existingSessionId,
-          compactedNotice,
-          compactedSummary,
-          triggeredByHandle,
-          autoRelayStep,
-          parallelGroupId,
-          skipCheckpoint: true,
-          signal,
-        });
-      }),
-    );
+        for (const wt of worktreeMap.values()) {
+          if (!persistedPaths.has(wt.worktreePath)) {
+            await this.gitService
+              .removeWorktree(cwd, wt.worktreePath, wt.branch)
+              .catch(() => undefined);
+          }
+        }
+      }
+    }
 
     let lastTurn = results.filter((t): t is Turn => Boolean(t)).pop();
 
-    // Capture combined workspace checkpoint across the parallel batch so diff/rollback still works
-    if (beforeTree && this.gitService && lastTurn) {
+    // Safety net for read-only parallel batches: if any CLI wrote despite `plan` mode, capture a rollback checkpoint.
+    if (!isIsolatedWorktreeMode && beforeTree && this.gitService && lastTurn) {
       const afterTree = await this.gitService.captureCheckpointTree(cwd);
       if (afterTree && afterTree !== beforeTree) {
         const stats = await this.gitService.computeCheckpointStats(cwd, beforeTree, afterTree);
@@ -1658,28 +1952,94 @@ export class AgentOrchestrator {
             this.resolveEffectiveParticipant(target, latestForRelay, defaultParticipant),
           );
 
-          // Multi-target parallel fan-out: when a coordinator delegates to 2+ models at once,
-          // execute all delegated workers concurrently, then automatically fan back in to the
-          // coordinator so it can review, verify builds, fix gaps, and deliver the final report!
+          // Multi-target fan-out when a coordinator delegates to 2+ models at once:
+          // - Read-only (`plan`) subtasks run concurrently via `runParallelBatch` (safe, zero write conflicts).
+          // - Write-enabled subtasks run sequentially so each worker gets its own clean Checkpoint Diff
+          //   without clobbering sibling edits in the shared working directory.
+          // Both fan back in to the coordinator for final verification and unified reporting.
           if (resolvedTargets.length >= 2 && relayMode === "auto") {
             const coordinator: MentionableModel = current;
             for (const target of resolvedTargets) {
               spokeHandles.push(`@${target.handle}`);
             }
-            const batchLastTurn = await this.runParallelBatch({
-              threadId,
-              cwd,
-              targets: resolvedTargets,
-              peers,
-              permissionMode,
-              attachments: [],
-              workspaceRules,
-              triggeredByHandle: coordinator.handle,
-              autoRelayStep: hop + 1,
-              signal: controller.signal,
-            });
-            if (batchLastTurn) {
-              lastFinishedTurn = batchLastTurn;
+            if (permissionMode === "plan") {
+              const batchLastTurn = await this.runParallelBatch({
+                threadId,
+                cwd,
+                targets: resolvedTargets,
+                peers,
+                permissionMode: "plan",
+                parallelWriteMode: "read-only",
+                attachments: [],
+                workspaceRules,
+                triggeredByHandle: coordinator.handle,
+                autoRelayStep: hop + 1,
+                signal: controller.signal,
+              });
+              if (batchLastTurn) {
+                lastFinishedTurn = batchLastTurn;
+              }
+            } else {
+              for (const worker of resolvedTargets) {
+                if (controller.signal.aborted) break;
+                const workerThread = this.store.getThread(threadId);
+                if (!workerThread) break;
+                const cursor = workerThread.memberCursors?.[worker.participantKey] ?? 0;
+                const safeCursor = Math.min(cursor, workerThread.turns.length);
+                const deltaTurns = workerThread.turns.slice(safeCursor);
+                const effectiveTurns =
+                  deltaTurns.length > 0 ? deltaTurns : workerThread.turns.slice(-1);
+                const { existingSessionId, compactedSummary, compactedNotice } =
+                  await this.prepareParticipantSession(
+                    workerThread,
+                    worker,
+                    effectiveTurns,
+                    cwd,
+                    permissionMode,
+                    controller.signal,
+                  );
+                const resumedTurns = existingSessionId
+                  ? effectiveTurns.filter((t) => t.memberId !== worker.participantKey)
+                  : effectiveTurns;
+                const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
+                const workerProjectRules = resolveEffectiveProjectRules(
+                  cwd,
+                  workspaceRules,
+                  worker.agentId,
+                );
+                const workerPrompt = buildCollabPrompt({
+                  target: worker,
+                  peers,
+                  isFirstSessionTurn: !existingSessionId,
+                  deltaTurns: promptTurns,
+                  triggeredByHandle: coordinator.handle,
+                  projectRules: workerProjectRules,
+                  compactedSummary,
+                  extraRelayNote: `你正在执行 @${coordinator.handle} 拆分的多项子任务之一。请只专注完成分配给 @${worker.handle} 的那部分代码改动与验证，完成后直接汇报结果，不要再 @ 其他模型。`,
+                  permissionMode,
+                  includeVisualHint: shouldAutoPromptVisualHint(
+                    getLatestUserPrompt(workerThread.turns),
+                    permissionMode,
+                  ),
+                });
+                const workerTurn = await this.runSingleTurn({
+                  threadId,
+                  cwd,
+                  participant: worker,
+                  permissionMode,
+                  effectivePrompt: workerPrompt,
+                  attachments: [],
+                  existingSessionId,
+                  compactedNotice,
+                  compactedSummary,
+                  triggeredByHandle: coordinator.handle,
+                  autoRelayStep: hop + 1,
+                  signal: controller.signal,
+                });
+                if (workerTurn) {
+                  lastFinishedTurn = workerTurn;
+                }
+              }
             }
             if (controller.signal.aborted) {
               break;
@@ -1687,7 +2047,7 @@ export class AgentOrchestrator {
             // Fan-in back to the coordinator for final review / integration / build verification
             const completedHandles = resolvedTargets.map((t) => `@${t.handle}`).join("、");
             triggeredByHandle = resolvedTargets.map((t) => t.handle).join(" / ");
-            extraRelayNote = `你分派的并行子任务（${completedHandles}）已全部执行完成。请结合上方各模型的完成汇报与工作区当前代码，进行整体走查、补跑必要的构建/验证、修复不一致处，完成后直接向用户汇总最终结果（除非确需返工，否则不要再 @ 其他模型）。`;
+            extraRelayNote = `你分派的子任务（${completedHandles}）已全部执行完成。请结合上方各模型的完成汇报与工作区当前代码，进行整体走查、补跑必要的构建/验证、修复不一致处，完成后直接向用户汇总最终结果（除非确需返工，否则不要再 @ 其他模型）。`;
             if (
               designatedReporter &&
               coordinator.participantKey === designatedReporter.participantKey
@@ -1705,11 +2065,13 @@ export class AgentOrchestrator {
           if (relayMode === "confirm") {
             const pending: PendingRelay = {
               fromHandle: current.handle,
+              fromPermissionMode: permissionMode,
               toParticipantKey: resolvedNext.participantKey,
               toHandle: resolvedNext.handle,
               toAgentId: resolvedNext.agentId,
               toModel: resolvedNext.model,
               toEffort: resolvedNext.reasoningEffort,
+              suggestedPermissionMode: permissionMode === "plan" ? "edit" : permissionMode,
               supportedEfforts: resolvedNext.supportedEfforts,
               note: extractHandoffNote(finished.content),
               createdAt: new Date().toISOString(),
@@ -1907,24 +2269,40 @@ export class AgentOrchestrator {
     const refreshedThread = this.store.getThread(thread.id) ?? thread;
     const peers = this.buildPeers(catalog, refreshedThread, mentionedInPrompt);
 
-    const now = new Date().toISOString();
-    const userTurn: Turn = {
-      id: `turn_${randomUUID().slice(0, 10)}`,
-      role: "user",
-      content: promptText,
-      ...(attachments.length > 0 ? { attachments } : {}),
-      status: "completed",
-      startedAt: now,
-      finishedAt: now,
-    };
-    this.store.appendTurn(thread.id, userTurn);
-    this.broadcast({ type: "turn-started", threadId: thread.id, turn: userTurn });
-
     // Feature #5: Parallel multi-model execution / comparison dispatch
     if (input.dispatchMode === "parallel" && mentionedInPrompt.length >= 2) {
       const parallelTargets = mentionedInPrompt.map((item) =>
         this.resolveEffectiveParticipant(item, refreshedThread, defaultParticipant),
       );
+      const parallelWriteMode: ParallelWriteMode =
+        input.parallelWriteMode === "worktree" ? "worktree" : "read-only";
+
+      // Validate and pre-allocate per-model Git worktrees BEFORE appending the user turn
+      // so non-Git directories or unborn HEAD repos fail cleanly without polluting chat history.
+      let preallocatedWorktrees:
+        | Map<string, { worktreePath: string; branch: string }>
+        | undefined;
+      if (parallelWriteMode === "worktree") {
+        const allocated = await this.allocateParallelWorktrees(effectiveCwd, parallelTargets);
+        if (!allocated.ok) {
+          return { ok: false, error: allocated.error };
+        }
+        preallocatedWorktrees = allocated.worktrees;
+      }
+
+      const now = new Date().toISOString();
+      const userTurn: Turn = {
+        id: `turn_${randomUUID().slice(0, 10)}`,
+        role: "user",
+        content: promptText,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        status: "completed",
+        startedAt: now,
+        finishedAt: now,
+      };
+      this.store.appendTurn(thread.id, userTurn);
+      this.broadcast({ type: "turn-started", threadId: thread.id, turn: userTurn });
+
       const designatedReporter =
         resolveRelayMode(refreshedThread) === "auto"
           ? detectDesignatedReporter(promptText, parallelTargets)
@@ -1941,6 +2319,8 @@ export class AgentOrchestrator {
             targets: parallelTargets,
             peers,
             permissionMode,
+            parallelWriteMode,
+            preallocatedWorktrees,
             attachments,
             workspaceRules: workspace.rules,
             signal: controller.signal,
@@ -2057,6 +2437,19 @@ export class AgentOrchestrator {
       return { ok: true };
     }
 
+    const now = new Date().toISOString();
+    const userTurn: Turn = {
+      id: `turn_${randomUUID().slice(0, 10)}`,
+      role: "user",
+      content: promptText,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      status: "completed",
+      startedAt: now,
+      finishedAt: now,
+    };
+    this.store.appendTurn(thread.id, userTurn);
+    this.broadcast({ type: "turn-started", threadId: thread.id, turn: userTurn });
+
     const initialParticipant = this.resolveEffectiveParticipant(
       mentionedInPrompt[0] ?? defaultParticipant,
       refreshedThread,
@@ -2098,6 +2491,7 @@ export class AgentOrchestrator {
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
+    overridePermissionMode?: PermissionMode;
   }): Promise<{ ok: boolean; error?: string }> {
     if (this.activeControllers.has(input.threadId) || this.pendingMutatingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在执行中，请稍候。" };
@@ -2168,6 +2562,16 @@ export class AgentOrchestrator {
     );
     const peers = this.buildPeers(catalog, thread, [effectiveParticipant]);
 
+    const nextPermissionMode: PermissionMode =
+      input.overridePermissionMode ?? pending.suggestedPermissionMode ?? thread.permissionMode;
+    if (nextPermissionMode !== thread.permissionMode) {
+      this.store.updateThreadSettings(thread.id, { permissionMode: nextPermissionMode });
+      const refreshedForMode = this.store.getThread(thread.id);
+      if (refreshedForMode) {
+        this.broadcast({ type: "thread-updated", thread: refreshedForMode });
+      }
+    }
+
     this.executeRelayLoop({
       threadId: thread.id,
       cwd: effectiveCwd,
@@ -2181,7 +2585,7 @@ export class AgentOrchestrator {
       initialExtraRelayNote: input.extraNote?.trim() || undefined,
       initialHop: 1,
       attachments: [],
-      permissionMode: thread.permissionMode,
+      permissionMode: nextPermissionMode,
       isCollaborative: true,
     });
 
@@ -2351,7 +2755,6 @@ export class AgentOrchestrator {
       groupTitle,
       groupMode,
       groupTopic,
-      permissionMode,
       attachments,
       workspaceRules,
       triggeredByHandle,
@@ -2363,6 +2766,8 @@ export class AgentOrchestrator {
     if (!latestThread || targets.length === 0) return [];
 
     const parallelGroupId = `pg_${randomUUID().slice(0, 8)}`;
+    // Concurrent group-chat waves always run read-only (`plan`) so multiple AIs cannot clobber the same cwd
+    const effectivePermissionMode: PermissionMode = "plan";
     const beforeTree = this.gitService ? await this.gitService.captureCheckpointTree(cwd) : null;
     const parallelParticipants = targets.map((t) => t.participant);
     const latestUserPrompt = getLatestUserPrompt(latestThread.turns);
@@ -2371,7 +2776,7 @@ export class AgentOrchestrator {
       (!isCasualGroupMessage(latestUserPrompt) &&
         shouldAutoPromptVisualHint(
           [latestUserPrompt, groupTopic ?? ""].filter(Boolean).join("\n"),
-          permissionMode,
+          effectivePermissionMode,
         ));
 
     const results = await Promise.all(
@@ -2387,7 +2792,7 @@ export class AgentOrchestrator {
             participant,
             effectiveTurns,
             cwd,
-            permissionMode,
+            effectivePermissionMode,
             signal,
           );
         const resumedTurns = existingSessionId
@@ -2410,6 +2815,7 @@ export class AgentOrchestrator {
           compactedSummary,
           floorNote,
           parallelPeers: parallelParticipants,
+          permissionMode: effectivePermissionMode,
           includeVisualHint: effectiveVisualHint,
         });
 
@@ -2418,7 +2824,7 @@ export class AgentOrchestrator {
           cwd,
           participant,
           memberRole: role,
-          permissionMode,
+          permissionMode: effectivePermissionMode,
           effectivePrompt,
           attachments,
           existingSessionId,
@@ -3244,10 +3650,14 @@ export class AgentOrchestrator {
     this.pendingMutatingThreads.add(thread.id);
     let truncatedThread: Thread | undefined;
     let wasParallelCompare = false;
+    let wasParallelWorktree = false;
     try {
+      await this.cleanupParallelWorktreesForTurns(discardedTurns, effectiveCwd);
+
       if (options?.rollbackCode && this.gitService) {
         const earliestCheckpointTurn = discardedTurns.find(
           (turn) =>
+            !turn.parallelWorktree &&
             turn.checkpoint?.beforeTree &&
             !turn.checkpoint.rolledBackAt &&
             (turn.checkpoint.changedFiles > 0 || Boolean(turn.checkpoint.afterTree)),
@@ -3270,6 +3680,7 @@ export class AgentOrchestrator {
       const firstDiscardedAssistant = discardedTurns.find((turn) => turn.role === "assistant");
       wasParallelCompare =
         thread.mode !== "group" && Boolean(firstDiscardedAssistant?.parallelGroupId);
+      wasParallelWorktree = Boolean(firstDiscardedAssistant?.parallelWorktree);
 
       const truncated = this.store.truncateThreadFromIndex(thread.id, userIdx);
       if (!truncated) {
@@ -3287,6 +3698,7 @@ export class AgentOrchestrator {
       attachments: sourceUserTurn.attachments,
       permissionMode: truncatedThread.permissionMode,
       ...(wasParallelCompare ? { dispatchMode: "parallel" as DispatchMode } : {}),
+      ...(wasParallelWorktree ? { parallelWriteMode: "worktree" as ParallelWriteMode } : {}),
     });
   }
 

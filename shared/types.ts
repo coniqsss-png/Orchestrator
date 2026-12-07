@@ -223,6 +223,17 @@ export type RelayMode = "auto" | "confirm" | "manual";
 
 export type DispatchMode = "relay" | "parallel";
 
+export type ParallelWriteMode = "read-only" | "worktree";
+
+export interface ParallelWorktreeState {
+  path: string;
+  branch: string;
+  baseCwd: string;
+  status: "active" | "adopted" | "discarded";
+  adoptedAt?: string;
+  discardedAt?: string;
+}
+
 export type ThreadMode = "chat" | "group";
 
 export type GroupChatMode = "free" | "round-robin" | "broadcast";
@@ -250,11 +261,13 @@ export const GROUP_CHAT_MODE_LABELS: Record<
 
 export interface PendingRelay {
   fromHandle: string;
+  fromPermissionMode?: PermissionMode;
   toParticipantKey: string;
   toHandle: string;
   toAgentId: AgentId;
   toModel: string;
   toEffort?: ReasoningEffort;
+  suggestedPermissionMode?: PermissionMode;
   supportedEfforts: ReasoningEffort[];
   note: string;
   createdAt: string;
@@ -339,6 +352,7 @@ export interface Turn {
   triggeredByHandle?: string;
   autoRelayStep?: number;
   parallelGroupId?: string;
+  parallelWorktree?: ParallelWorktreeState;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   permissionMode?: PermissionMode;
@@ -488,6 +502,8 @@ export interface SendMessageInput {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   dispatchMode?: DispatchMode;
+  /** Parallel execution safety mode: default "read-only" (plan), or "worktree" (per-model isolated branch). */
+  parallelWriteMode?: ParallelWriteMode;
   /** In a running group chat, immediately abort the current speaker and execute this user command next. */
   interrupt?: boolean;
 }
@@ -668,8 +684,17 @@ export interface OrchestratorApi {
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
+    overridePermissionMode?: PermissionMode;
   }): Promise<{ ok: boolean; error?: string }>;
   cancelPendingRelay(threadId: string): Promise<AppStateSnapshot>;
+  adoptParallelWorktree(
+    threadId: string,
+    turnId: string,
+  ): Promise<{ ok: boolean; summary?: string; error?: string; state?: AppStateSnapshot }>;
+  discardParallelWorktrees(
+    threadId: string,
+    parallelGroupId: string,
+  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
 
   getGitStatus(cwd: string): Promise<GitStatusSnapshot>;
   getGitDiff(cwd: string, filePath?: string, staged?: boolean): Promise<string>;

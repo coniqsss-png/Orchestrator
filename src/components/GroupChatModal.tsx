@@ -739,7 +739,7 @@ export function GroupChatModal({
             </span>
           ) : (
             <span className="text-[11.5px] text-zinc-500">
-              每位成员均独立保留原生上下文与 KV 缓存，增量同步群内新消息以节省费用。
+              每位成员均独立保留原生上下文与 KV 缓存，增量同步群内新消息以减少重复上下文消耗。
             </span>
           )}
           <div className="flex shrink-0 items-center gap-2">

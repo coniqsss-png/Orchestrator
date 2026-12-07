@@ -1023,6 +1023,7 @@ export class LocalStore {
         ...turn,
         id: `turn_${randomUUID().slice(0, 10)}`,
         providerSessionId: undefined,
+        parallelWorktree: undefined,
       };
     });
 

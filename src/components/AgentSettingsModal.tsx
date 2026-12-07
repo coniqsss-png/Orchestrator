@@ -922,9 +922,9 @@ export function AgentSettingsModal({
             ) : (
               <div className="space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-900">费用防护与常规偏好</h3>
+                  <h3 className="text-sm font-semibold text-zinc-900">估算用量防护与常规偏好</h3>
                   <p className="mt-0.5 text-xs text-zinc-500">
-                    内置成熟 Harness 的熔断与上下文自动压缩机制，防止死循环与过期缓存导致异常扣费。
+                    内置死循环熔断、长任务预警与上下文自动压缩机制；所有 Token 折算数值均为本地估算用量，不代表官方订阅剩余额度或实际账单。
                   </p>
                 </div>
 
@@ -934,10 +934,10 @@ export function AgentSettingsModal({
                     <div>
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
                         <ShieldCheck className="h-3.5 w-3.5 text-brand-600" />
-                        <span>防异常消耗保护（Cost Guard）</span>
+                        <span>估算用量预警与熔断（Cost Guard）</span>
                       </div>
                       <div className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
-                        平时 100% 保留完整原生会话与官方 KV 缓存；仅当上下文接近当前模型窗口上限（默认 85%）或超限时，由模型自动提炼结构化工程摘要无缝切换新窗口。
+                        平时 100% 保留完整原生会话与官方 KV 缓存；高水位自动提炼结构化摘要切换新窗口，并在检测到死循环或超长任务时暂停保护。
                       </div>
                     </div>
                     <button
@@ -966,8 +966,8 @@ export function AgentSettingsModal({
                   <CollapsibleSection open={preferences.costGuardEnabled}>
                     <div className="space-y-3 border-t border-zinc-200/70 pt-3">
                       <div className="rounded-lg border border-zinc-200/70 bg-white px-3 py-2 text-[11px] leading-relaxed text-zinc-500">
-                        <span className="font-medium text-zinc-700">Harness 智能上下文管理已开启：</span>
-                        低水位全程复用原生会话与官方 KV 缓存；高水位自动让模型在热缓存中提炼架构/改动/待办摘要无缝续接（也可随时输入 `/compact` 手动触发），超限报错自动压缩重试。
+                        <span className="font-medium text-zinc-700">估算说明（非官方订阅剩余额度）：</span>
+                        本地按固定权重折算估算用量（未缓存输入 1x、缓存读 0.1x、缓存写 1.25x、输出 3x），适合做长任务预警与死循环停机；部分 CLI（如 Codex / ZCode / Devin）仅在一轮结束后才上报完整用量，因此不能保证将官方订阅窗口（如 5 小时额度）精确卡在指定值。
                       </div>
 
                       <div>
@@ -1012,14 +1012,14 @@ export function AgentSettingsModal({
 
                       <div>
                         <div className="mb-1 flex items-center justify-between text-[11.5px]">
-                          <span className="font-medium text-zinc-700">单轮有效计费 Token 安全网</span>
-                          <span className="text-[10.5px] text-zinc-400">缓存读按 0.1x 折算 · Free 模型免限</span>
+                          <span className="font-medium text-zinc-700">单轮估算用量上限（加权 Token）</span>
+                          <span className="text-[10.5px] text-zinc-400">缓存读 0.1x · 仅作预警参考，非订阅额度</span>
                         </div>
                         <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-zinc-200/60 p-0.5">
                           {[
-                            { label: "1.5M 有效", value: 1_500_000 },
-                            { label: "3M 有效 · 推荐", value: 3_000_000 },
-                            { label: "6M 有效", value: 6_000_000 },
+                            { label: "1.5M 估算", value: 1_500_000 },
+                            { label: "3M 估算 · 推荐", value: 3_000_000 },
+                            { label: "6M 估算", value: 6_000_000 },
                             { label: "不限制", value: 0 },
                           ].map((opt) => (
                             <button

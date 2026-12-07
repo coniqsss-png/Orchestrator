@@ -479,6 +479,7 @@ export function buildCollabPrompt(input: {
   triggeredByHandle?: string;
   projectRules?: string;
   parallelPeers?: MentionableModel[];
+  parallelIsolatedWorktree?: boolean;
   extraRelayNote?: string;
   compactedSummary?: string;
   permissionMode?: PermissionMode;
@@ -492,6 +493,7 @@ export function buildCollabPrompt(input: {
     triggeredByHandle,
     projectRules,
     parallelPeers,
+    parallelIsolatedWorktree,
     extraRelayNote,
     compactedSummary,
     permissionMode,
@@ -530,16 +532,24 @@ export function buildCollabPrompt(input: {
       .filter((p) => p.participantKey !== target.participantKey)
       .map((p) => `@${p.handle}`)
       .join("、");
+    const isolationRule = parallelIsolatedWorktree
+      ? "0. 工作区隔离：你当前运行在专属的 Git Worktree 隔离分支中（与其他并行模型完全隔离，不会互相覆盖文件）。请直接在本目录修改代码并做必要验证，完成后用户将分别审阅各模型的独立 Diff 并选择「采纳并合入」胜出方案。"
+      : permissionMode === "plan"
+        ? "0. 只读对比约束：当前并行对比以只读（仅规划）模式运行，严禁修改磁盘文件或执行写入类命令。请专注分析问题并给出清晰方案、关键改动点或补丁思路，待用户「采纳此方案」后再进入实施。"
+        : "";
     const parallelHeader = [
       "<orchestrator_parallel>",
       `你当前处于「多模型并行执行」模式，你的代号是 @${target.handle}，正在与你同时并行执行的还有：${others}。`,
       "规则：",
+      isolationRule,
       `1. 如果对话中已为不同模型拆分了各自职责或子任务，请【只专注完成分配给 @${target.handle} 的那部分工作】，不要重复执行其他模型负责的任务，并尽量避免改动对方正在负责的文件。`,
       "2. 如果是同题方案对比或开放分析，请独立给出你认为最清晰、最扎实的方案或结论。",
       "3. 同批并行模型已经在同时运行，【不要】等待或再次 @ 正在并行的模型；完成后直接清晰汇报你的结果即可。",
       "4. 成本与效率纪律：精准按需读取代码片段，避免反复全量读取同一文件、循环截图或重复重试被拒/失败的命令（若连续失败请直接记录受阻项）；改动后仅做一次必要验证即可收尾。",
       "</orchestrator_parallel>",
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
     return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n${visualHintBlock}以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 

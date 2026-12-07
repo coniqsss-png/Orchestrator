@@ -16,6 +16,7 @@ import {
   Check,
   ChevronDown,
   Columns2,
+  Eye,
   FileCode2,
   FileText,
   Folder,
@@ -46,6 +47,7 @@ import {
   type DispatchMode,
   type GroupChatMode,
   type ImageAttachment,
+  type ParallelWriteMode,
   type PermissionMode,
   type ReasoningEffort,
   type RelayMode,
@@ -92,7 +94,7 @@ interface ComposerProps {
     prompt: string,
     attachments: ImageAttachment[],
     dispatchMode: DispatchMode,
-    options?: { interrupt?: boolean },
+    options?: { interrupt?: boolean; parallelWriteMode?: ParallelWriteMode },
   ) => Promise<boolean | void>;
   onAbort: () => Promise<void>;
   onSelectModel: (selection: {
@@ -373,6 +375,7 @@ export const Composer = memo(function Composer({
   const [sending, setSending] = useState(false);
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>("parallel");
   const [dispatchModeManual, setDispatchModeManual] = useState(false);
+  const [parallelWriteMode, setParallelWriteMode] = useState<ParallelWriteMode>("read-only");
 
   const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -442,6 +445,7 @@ export const Composer = memo(function Composer({
       setMentionQuery(null);
       setFileQuery(null);
       setSlashQuery(null);
+      setParallelWriteMode("read-only");
       setOpenPipelineEffortKey(null);
       setWorkspaceMenuOpen(false);
       setDispatchModeManual(false);
@@ -891,6 +895,7 @@ export const Composer = memo(function Composer({
     if (cmd.trigger === "compare") {
       setDispatchMode("parallel");
       setDispatchModeManual(true);
+      setParallelWriteMode("read-only");
     }
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -1126,12 +1131,25 @@ export const Composer = memo(function Composer({
     setSlashQuery(null);
     const effectiveDispatchMode: DispatchMode =
       draftMentions.length >= 2 ? dispatchMode : "relay";
+    const effectiveParallelWriteMode: ParallelWriteMode | undefined =
+      !isGroupChat && effectiveDispatchMode === "parallel" && draftMentions.length >= 2
+        ? gitBranch
+          ? parallelWriteMode
+          : "read-only"
+        : undefined;
     try {
       const sendResult = await onSend(
         trimmed,
         attachments,
         effectiveDispatchMode,
-        interrupt ? { interrupt: true } : undefined,
+        interrupt || effectiveParallelWriteMode
+          ? {
+              ...(interrupt ? { interrupt: true } : {}),
+              ...(effectiveParallelWriteMode
+                ? { parallelWriteMode: effectiveParallelWriteMode }
+                : {}),
+            }
+          : undefined,
       );
       if (sendResult !== false) {
         draftsByThreadRef.current.delete(submittedThreadId);
@@ -1140,6 +1158,7 @@ export const Composer = memo(function Composer({
           setAttachments([]);
           setDispatchMode("parallel");
           setDispatchModeManual(false);
+          setParallelWriteMode("read-only");
         }
       }
     } catch {
@@ -1899,41 +1918,81 @@ export const Composer = memo(function Composer({
               </div>
 
               {draftMentions.length >= 2 && (
-                <div className="inline-flex shrink-0 items-center rounded-lg bg-zinc-200/60 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDispatchMode("parallel");
-                      setDispatchModeManual(true);
-                    }}
-                    title="多个模型同时并行启动执行各自任务或同题对比，无需互相等待"
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
-                      dispatchMode === "parallel"
-                        ? "bg-white text-zinc-900 shadow-card"
-                        : "text-zinc-500 hover:text-zinc-900",
-                    )}
-                  >
-                    <Columns2 className="h-3 w-3" />
-                    <span>并行执行</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDispatchMode("relay");
-                      setDispatchModeManual(true);
-                    }}
-                    title="按顺序依次接力执行（适合前一步完成后交由下一步审查）"
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
-                      dispatchMode === "relay"
-                        ? "bg-white text-zinc-900 shadow-card"
-                        : "text-zinc-500 hover:text-zinc-900",
-                    )}
-                  >
-                    <Repeat2 className="h-3 w-3" />
-                    <span>顺序接力</span>
-                  </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex shrink-0 items-center rounded-lg bg-zinc-200/60 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDispatchMode("parallel");
+                        setDispatchModeManual(true);
+                      }}
+                      title="多个模型同时并行对比方案或分析（默认只读，可选每模型独立 Worktree 改代码）"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
+                        dispatchMode === "parallel"
+                          ? "bg-white text-zinc-900 shadow-card"
+                          : "text-zinc-500 hover:text-zinc-900",
+                      )}
+                    >
+                      <Columns2 className="h-3 w-3" />
+                      <span>并行对比</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDispatchMode("relay");
+                        setDispatchModeManual(true);
+                      }}
+                      title="按顺序依次接力执行（适合一个模型规划，另一个执行或审查）"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
+                        dispatchMode === "relay"
+                          ? "bg-white text-zinc-900 shadow-card"
+                          : "text-zinc-500 hover:text-zinc-900",
+                      )}
+                    >
+                      <Repeat2 className="h-3 w-3" />
+                      <span>顺序接力</span>
+                    </button>
+                  </div>
+
+                  {!isGroupChat && dispatchMode === "parallel" && (
+                    <div className="inline-flex shrink-0 items-center rounded-lg bg-zinc-200/60 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setParallelWriteMode("read-only")}
+                        title="并行对比默认以只读（仅规划）模式运行，避免多个模型同时改写同一目录"
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition",
+                          parallelWriteMode === "read-only" || !gitBranch
+                            ? "bg-white text-zinc-900 shadow-card"
+                            : "text-zinc-500 hover:text-zinc-900",
+                        )}
+                      >
+                        <Eye className="h-3 w-3" />
+                        <span>只读对比</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!gitBranch}
+                        onClick={() => setParallelWriteMode("worktree")}
+                        title={
+                          gitBranch
+                            ? "为每个并行模型创建独立 Git Worktree 分支并分别记录 Diff，完成后一键采纳并合入胜出分支"
+                            : "当前目录不是 Git 仓库，无法创建隔离 Worktree（仅支持只读对比）"
+                        }
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45",
+                          parallelWriteMode === "worktree" && gitBranch
+                            ? "bg-white text-brand-700 shadow-card"
+                            : "text-zinc-500 hover:text-zinc-900",
+                        )}
+                      >
+                        <GitBranch className="h-3 w-3" />
+                        <span>分 Worktree 改代码</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

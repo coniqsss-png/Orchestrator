@@ -321,14 +321,17 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                   </span>
                 </div>
                 {threadSummary.totalEffectiveBillableTokens > 0 && (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-zinc-400">折算有效计费</span>
+                  <div
+                    className="flex items-center justify-between gap-2"
+                    title="按本地固定权重折算的估算用量（未缓存输入 1x / 缓存读 0.1x / 缓存写 1.25x / 输出 3x），仅作参考，不代表官方订阅剩余额度或实际账单"
+                  >
+                    <span className="text-zinc-400">估算加权用量</span>
                     <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 tabular-nums">
-                      <span>{formatCompactTokens(threadSummary.totalEffectiveBillableTokens)} tok</span>
+                      <span>~{formatCompactTokens(threadSummary.totalEffectiveBillableTokens)} tok</span>
                       {threadSummary.cacheSavingsPercent !== null &&
                         threadSummary.cacheSavingsPercent >= 15 && (
                           <span className="rounded bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-700">
-                            省费 {threadSummary.cacheSavingsPercent}%
+                            缓存约减 {threadSummary.cacheSavingsPercent}%
                           </span>
                         )}
                     </span>
@@ -342,6 +345,9 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                       ? ` · ${Math.round(threadSummary.overallCacheHitRate * 100)}%`
                       : ""}
                   </span>
+                </div>
+                <div className="pt-0.5 text-[10px] leading-snug text-zinc-400">
+                  以上为本地权重估算用量（参考值），非官方订阅剩余额度
                 </div>
               </div>
             )}
