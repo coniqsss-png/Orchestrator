@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -6,7 +6,6 @@ import {
   Check,
   FileCode2,
   FileText,
-  FolderOpen,
   GitBranch,
   Globe,
   Layers,
@@ -152,6 +151,13 @@ export function WorkbenchPanel({
   const [contextError, setContextError] = useState<string | null>(null);
 
   const asideRef = useRef<HTMLElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const tabButtonRefs = useRef<Partial<Record<WorkbenchTab, HTMLButtonElement | null>>>({});
+  const [tabIndicator, setTabIndicator] = useState<{
+    left: number;
+    width: number;
+    animated: boolean;
+  } | null>(null);
   const liveWidthRef = useRef(width);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const rulesDirtyRef = useRef(false);
@@ -430,11 +436,44 @@ export function WorkbenchPanel({
   );
   const handleVisualPromptAction = onSendVisualPrompt ?? onSendErrorToComposer;
 
+  const measureActiveTab = useCallback(() => {
+    const activeBtn = tabButtonRefs.current[activeTab];
+    if (!activeBtn) return;
+    const nextLeft = activeBtn.offsetLeft;
+    const nextWidth = activeBtn.offsetWidth;
+    if (nextWidth <= 0) return;
+    setTabIndicator((prev) => {
+      if (prev && prev.left === nextLeft && prev.width === nextWidth) return prev;
+      return { left: nextLeft, width: nextWidth, animated: Boolean(prev) };
+    });
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    measureActiveTab();
+  }, [
+    measureActiveTab,
+    dirtyFileCount,
+    visualArtifacts.length,
+    visualStreaming,
+    previewRunning,
+    gitChangeCount,
+    terminalRunning,
+    sessionRows.length,
+  ]);
+
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measureActiveTab());
+    ro.observe(strip);
+    return () => ro.disconnect();
+  }, [measureActiveTab]);
+
   return (
     <aside
       ref={asideRef}
       style={{ width: `${width}px` }}
-      className="contain-pane relative flex h-full shrink-0 flex-col overflow-hidden border-l border-zinc-200/80 bg-white"
+      className="contain-pane relative flex h-full shrink-0 flex-col overflow-hidden border-l border-zinc-200/70 bg-white"
     >
       {/* Smooth Left Edge Splitter */}
       <div
@@ -442,20 +481,41 @@ export function WorkbenchPanel({
         title="拖动调整工作区宽度"
         className={cn(
           "absolute top-0 bottom-0 left-0 z-30 w-1.5 cursor-col-resize transition-colors duration-150",
-          resizing ? "bg-brand-500/35" : "hover:bg-brand-500/25",
+          resizing ? "bg-brand-500/35" : "hover:bg-brand-500/20",
         )}
       />
 
-      {/* Unified h-12 Workbench Tab Bar */}
-      <div className="drag-region flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-100 bg-white px-2.5">
-        <div className="no-drag flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-lg bg-zinc-100 p-0.5">
+      {/* Unified h-12 Workbench Tab Bar with Sliding Active Pill */}
+      <div className="drag-region flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-100/90 bg-white px-2.5">
+        <div
+          ref={tabStripRef}
+          className="no-drag relative flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-lg bg-zinc-100/85 p-0.5"
+        >
+          {tabIndicator && (
+            <div
+              aria-hidden="true"
+              style={{
+                width: `${tabIndicator.width}px`,
+                transform: `translate3d(${tabIndicator.left}px, 0, 0)`,
+              }}
+              className={cn(
+                "workbench-tab-pill pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-[6px] bg-white shadow-card",
+                tabIndicator.animated &&
+                  "transition-[transform,width] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
+              )}
+            />
+          )}
+
           <button
+            ref={(el) => {
+              tabButtonRefs.current.files = el;
+            }}
             type="button"
             onClick={() => onChangeTab("files")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "files"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
@@ -470,18 +530,21 @@ export function WorkbenchPanel({
           </button>
 
           <button
+            ref={(el) => {
+              tabButtonRefs.current.canvas = el;
+            }}
             type="button"
             onClick={() => onChangeTab("canvas")}
             title="可视化图谱与思维导图 (⌘⇧M)"
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "canvas"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
             {visualStreaming && (
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+              <span className="animate-breathe h-1.5 w-1.5 rounded-full bg-brand-500" />
             )}
             <Network className="h-3.5 w-3.5" />
             <span>图谱</span>
@@ -498,29 +561,35 @@ export function WorkbenchPanel({
           </button>
 
           <button
+            ref={(el) => {
+              tabButtonRefs.current.preview = el;
+            }}
             type="button"
             onClick={() => onChangeTab("preview")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "preview"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
             {previewRunning && (
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+              <span className="animate-breathe h-1.5 w-1.5 rounded-full bg-emerald-500" />
             )}
             <Globe className="h-3.5 w-3.5" />
             <span>预览</span>
           </button>
 
           <button
+            ref={(el) => {
+              tabButtonRefs.current.changes = el;
+            }}
             type="button"
             onClick={() => onChangeTab("changes")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "changes"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
@@ -539,27 +608,33 @@ export function WorkbenchPanel({
           </button>
 
           <button
+            ref={(el) => {
+              tabButtonRefs.current.terminal = el;
+            }}
             type="button"
             onClick={() => onChangeTab("terminal")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "terminal"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
-            {terminalRunning && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />}
+            {terminalRunning && <span className="animate-breathe h-1.5 w-1.5 rounded-full bg-emerald-500" />}
             <Terminal className="h-3.5 w-3.5" />
             <span>终端</span>
           </button>
 
           <button
+            ref={(el) => {
+              tabButtonRefs.current.context = el;
+            }}
             type="button"
             onClick={() => onChangeTab("context")}
             className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-[background-color,color,box-shadow] duration-150",
+              "relative z-10 inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors duration-150",
               activeTab === "context"
-                ? "bg-white text-zinc-900 shadow-card"
+                ? "text-zinc-900"
                 : "text-zinc-500 hover:text-zinc-900",
             )}
           >
@@ -573,32 +648,14 @@ export function WorkbenchPanel({
           </button>
         </div>
 
-        <div className="no-drag flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => void api?.openInFinder(effectiveCwd)}
-            title="在访达中打开当前工作目录"
-            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void api?.openInTerminal(effectiveCwd)}
-            title="在系统终端中打开"
-            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-          >
-            <Terminal className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleRequestClose}
-            title="收起右侧工作台 (⌘\)"
-            className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleRequestClose}
+          title="收起右侧工作台 (⌘\)"
+          className="no-drag shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
       </div>
 
       {/* Unsaved-File Guard Banner When Closing Workbench */}

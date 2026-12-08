@@ -261,7 +261,7 @@ export const ModelPicker = memo(function ModelPicker({
             return next;
           });
         }}
-        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] whitespace-nowrap transition hover:bg-zinc-100 disabled:opacity-50 disabled:hover:bg-transparent"
+        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] whitespace-nowrap transition-colors hover:bg-zinc-100 disabled:opacity-50 disabled:hover:bg-transparent"
       >
         <ModelLogoIcon
           agentId={activeOption.agentId}
@@ -273,8 +273,8 @@ export const ModelPicker = memo(function ModelPicker({
         />
         <span
           className={cn(
-            "max-w-[180px] truncate font-normal",
-            activeAgentDisabled ? "text-zinc-400" : "text-zinc-800",
+            "max-w-[148px] truncate font-normal",
+            activeAgentDisabled ? "text-zinc-400" : "text-zinc-700",
           )}
           title={`${activeAgentDescriptor.name} / ${activeOption.name}`}
         >

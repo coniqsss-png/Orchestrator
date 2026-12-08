@@ -22,13 +22,12 @@ import {
   Folder,
   FolderPlus,
   GitBranch,
-  Globe,
   Hash,
+  Image as ImageIcon,
   Plus,
   Repeat2,
   Slash,
   Square,
-  Terminal,
   Users,
   X,
   Zap,
@@ -81,8 +80,6 @@ interface ComposerProps {
   effectiveCwd: string;
   gitBranch?: string;
   gitChangeCount?: number;
-  previewRunning?: boolean;
-  terminalRunning?: boolean;
   relayMode: RelayMode;
   slashCommands: SlashCommand[];
   detections: Record<AgentId, AgentDetection>;
@@ -112,8 +109,6 @@ interface ComposerProps {
   onCycleGroupMaxRounds?: () => Promise<void>;
   onOpenFiles?: () => void;
   onOpenChanges: () => void;
-  onOpenPreview: () => void;
-  onOpenTerminal: () => void;
   autoCompactWindowPercent?: number;
   autoCompactThresholdTokens?: number;
   compacting?: boolean;
@@ -237,6 +232,8 @@ function readFileAsDataUrl(file: File): Promise<string> {
 const PermissionModePicker = memo(function PermissionModePicker({
   modes,
   value,
+  relayMode,
+  onCycleRelayMode,
   disabled,
   align = "right",
   direction = "up",
@@ -244,6 +241,8 @@ const PermissionModePicker = memo(function PermissionModePicker({
 }: {
   modes: PermissionMode[];
   value: PermissionMode;
+  relayMode?: RelayMode;
+  onCycleRelayMode?: () => void;
   disabled?: boolean;
   align?: "left" | "right";
   direction?: "up" | "down";
@@ -271,21 +270,38 @@ const PermissionModePicker = memo(function PermissionModePicker({
     };
   }, [open]);
 
+  const relayLabel =
+    relayMode === "auto"
+      ? "自动接力"
+      : relayMode === "confirm"
+        ? "交接确认"
+        : relayMode === "manual"
+          ? "仅手动"
+          : null;
+
   return (
     <div ref={ref} className="relative">
       <button
         type="button"
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+        title={
+          relayLabel
+            ? `权限：${PERMISSION_MODE_LABELS[value].label} · 交接：${relayLabel}`
+            : `权限：${PERMISSION_MODE_LABELS[value].label}`
+        }
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-normal whitespace-nowrap text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
       >
         <span>{PERMISSION_MODE_LABELS[value].label}</span>
+        {relayMode === "confirm" && (
+          <span className="h-1.5 w-1.5 rounded-full bg-brand-500" title="已开启交接前人工确认" />
+        )}
       </button>
 
       {presence.mounted && (
         <div
           className={cn(
-            "gpu-layer absolute z-40 max-h-[min(16rem,42vh)] w-60 overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+            "gpu-layer absolute z-40 max-h-[min(20rem,50vh)] w-64 overflow-y-auto rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
             direction === "down"
               ? align === "right"
                 ? "top-full mt-2 origin-top-right"
@@ -311,12 +327,12 @@ const PermissionModePicker = memo(function PermissionModePicker({
                     void onChange(mode).catch(() => {});
                   }}
                   className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                    "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors",
                     selected ? "bg-zinc-100/90" : "hover:bg-zinc-100/70",
                   )}
                 >
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-zinc-900">{meta.label}</div>
+                    <div className="text-[12.5px] font-medium text-zinc-900">{meta.label}</div>
                     <div className="text-[11px] text-zinc-400">{meta.description}</div>
                   </div>
                   {selected && <Check className="h-3.5 w-3.5 shrink-0 text-zinc-700" />}
@@ -324,6 +340,31 @@ const PermissionModePicker = memo(function PermissionModePicker({
               );
             })}
           </div>
+
+          {relayMode && onCycleRelayMode && (
+            <>
+              <div className="my-1.5 border-t border-zinc-100" />
+              <button
+                type="button"
+                onClick={() => onCycleRelayMode()}
+                className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-zinc-100/70"
+              >
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-zinc-900">多模型交接策略</div>
+                  <div className="text-[11px] text-zinc-400">
+                    {relayMode === "auto"
+                      ? "末尾 @ 其他模型时自动接力"
+                      : relayMode === "confirm"
+                        ? "交接前暂停等你确认放行"
+                        : "不自动接力，由你手动触发"}
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-700">
+                  {relayLabel}
+                </span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -337,8 +378,6 @@ export const Composer = memo(function Composer({
   effectiveCwd,
   gitBranch,
   gitChangeCount = 0,
-  previewRunning = false,
-  terminalRunning = false,
   relayMode,
   slashCommands,
   detections,
@@ -359,8 +398,6 @@ export const Composer = memo(function Composer({
   onCycleGroupMaxRounds,
   onOpenFiles,
   onOpenChanges,
-  onOpenPreview,
-  onOpenTerminal,
   autoCompactWindowPercent,
   autoCompactThresholdTokens,
   compacting = false,
@@ -391,6 +428,8 @@ export const Composer = memo(function Composer({
   const [slashIndex, setSlashIndex] = useState(0);
 
   const [openPipelineEffortKey, setOpenPipelineEffortKey] = useState<string | null>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const plusMenuPresence = useAnimatedPresence(plusMenuOpen, 130);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuPresence = useAnimatedPresence(workspaceMenuOpen, 130);
   const [popoverMaxHeight, setPopoverMaxHeight] = useState(320);
@@ -400,6 +439,7 @@ export const Composer = memo(function Composer({
   const fileMenuRef = useRef<HTMLDivElement>(null);
   const slashMenuRef = useRef<HTMLDivElement>(null);
   const pipelineBarRef = useRef<HTMLDivElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -447,12 +487,31 @@ export const Composer = memo(function Composer({
       setSlashQuery(null);
       setParallelWriteMode("read-only");
       setOpenPipelineEffortKey(null);
+      setPlusMenuOpen(false);
       setWorkspaceMenuOpen(false);
       setDispatchModeManual(false);
     } else {
       activeThreadIdRef.current = thread.id;
     }
   }, [thread.id]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (!plusMenuRef.current?.contains(event.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    const handleKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setPlusMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [plusMenuOpen]);
 
   useEffect(() => {
     if (!workspaceMenuOpen) return;
@@ -1395,14 +1454,14 @@ export const Composer = memo(function Composer({
         centered
           ? "w-full"
           : isGroupChat
-            ? "border-t border-zinc-200/75 bg-white px-6 pt-3 pb-4"
-            : "bg-gradient-to-t from-white via-white to-white/0 px-6 pt-3 pb-4",
+            ? "border-t border-zinc-200/70 bg-white px-6 pt-3 pb-4"
+            : "bg-gradient-to-t from-white via-white/95 to-transparent px-6 pt-3 pb-4",
       )}
     >
       <div
         className={cn(
           "relative mx-auto",
-          centered ? "max-w-[660px]" : isGroupChat ? "max-w-[780px]" : "max-w-[740px]",
+          centered ? "max-w-[640px]" : isGroupChat ? "max-w-[740px]" : "max-w-[700px]",
         )}
       >
         {!isGroupChat && !hasExplicitMention && detection?.status !== "ready" && (
@@ -1756,24 +1815,24 @@ export const Composer = memo(function Composer({
             </div>
           )}
 
-        {/* Claude Desktop Quiet Composer Box */}
+        {/* Quiet Editorial Composer Box */}
         <div
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           className={cn(
-            "rounded-[20px] border bg-white transition-[border-color,box-shadow,background-color] duration-200",
+            "rounded-[22px] border bg-white transition-[border-color,box-shadow,background-color] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
             dragging
-              ? "border-brand-400 bg-brand-50/40 shadow-composer ring-4 ring-brand-500/10"
-              : "border-zinc-200/95 shadow-composer focus-within:border-zinc-300 focus-within:shadow-[0_1px_2px_rgb(20_18_16/0.04),0_8px_24px_-8px_rgb(20_18_16/0.11)]",
+              ? "border-brand-400 bg-brand-50/35 shadow-composer-focus ring-4 ring-brand-500/10"
+              : "border-zinc-200/85 shadow-composer focus-within:border-zinc-300/90 focus-within:shadow-composer-focus",
           )}
         >
           {/* Live Running Strip (placed cleanly above textarea so bottom toolbar never overlaps) */}
           {isRunning && runningAssistantTurns.length > 0 && (
-            <div className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-brand-50/45 px-4 py-2 text-[11px]">
+            <div className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[22px] border-b border-zinc-100 bg-brand-50/40 px-4 py-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1.5 font-medium text-brand-700">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-500" />
+                  <span className="animate-breathe h-1.5 w-1.5 rounded-full bg-brand-500" />
                   <span>
                     {runningAssistantTurns.length > 1
                       ? `并行执行中 (${runningAssistantTurns.length})`
@@ -1797,9 +1856,11 @@ export const Composer = memo(function Composer({
                   </span>
                 ))}
               </div>
-              <span className="text-[10.5px] text-zinc-400">
-                {isGroupChat ? "可直接输入指令插话 · ⌘Enter 立即打断" : "点击右下角停止"}
-              </span>
+              {isGroupChat && (
+                <span className="text-[10.5px] text-zinc-400">
+                  可直接输入插话 · ⌘Enter 立即打断
+                </span>
+              )}
             </div>
           )}
 
@@ -1807,7 +1868,7 @@ export const Composer = memo(function Composer({
           {!isRunning && draftMentions.length > 0 && (
             <div
               ref={pipelineBarRef}
-              className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[20px] border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[11px]"
+              className="animate-fade-in flex flex-wrap items-center justify-between gap-2 rounded-t-[22px] border-b border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[11px]"
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium text-zinc-400">
@@ -2084,73 +2145,343 @@ export const Composer = memo(function Composer({
             placeholder={
               isGroupChat
                 ? isRunning
-                  ? "AI 们正在群聊中… 可直接输入指令插话（Enter 下轮生效 · ⌘Enter 立即打断）"
+                  ? "输入插话（Enter 下轮生效 · ⌘Enter 立即打断）"
                   : centered
-                    ? "抛出议题或任务，让群里的 AI 们开始直接对话（支持 @指定成员 或 @all）…"
-                    : "在群聊内下达指令、@指定成员、@all 全员响应，或 # 引用文件…"
+                    ? "抛出议题或任务，让群里的 AI 开始讨论…"
+                    : "在群聊中发言、@成员 或 #引用文件…"
                 : centered
-                  ? "今天我能为您做些什么？"
-                  : "输入任务，@ 呼唤模型，# 引用文件，/ 快捷配方…"
+                  ? "今天想一起构建什么？"
+                  : "输入消息，键入 @ / # 呼唤模型、指令或文件…"
             }
             disabled={inputLocked}
-            className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus-visible:outline-none disabled:opacity-60"
+            className="max-h-52 w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14.5px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus-visible:outline-none disabled:opacity-60"
           />
 
-          <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+          {/* Single Unified Integrated Composer Footer */}
+          <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-2.5">
             <div className="flex min-w-0 items-center gap-0.5">
-              <button
-                type="button"
-                disabled={inputLocked}
-                onClick={() => void handlePickImages()}
-                title="添加图片（也支持 Cmd+V 粘贴或拖拽）"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
-              >
-                <Plus className="h-[18px] w-[18px]" />
-              </button>
+              {/* Unified + Menu (Image / @Model / #File / /Slash) */}
+              <div ref={plusMenuRef} className="relative">
+                <button
+                  type="button"
+                  disabled={inputLocked}
+                  onClick={() => setPlusMenuOpen((prev) => !prev)}
+                  title="插入图片、@模型、#文件或 /指令"
+                  className={cn(
+                    "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors duration-150 disabled:opacity-50",
+                    plusMenuOpen
+                      ? "bg-zinc-100 text-zinc-900"
+                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  <Plus
+                    className={cn(
+                      "h-4 w-4 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                      plusMenuOpen && "rotate-45",
+                    )}
+                  />
+                </button>
 
-              <button
-                type="button"
-                disabled={inputLocked}
-                onClick={triggerAtButton}
-                title={isGroupChat ? "@ 点名群成员或 @all 全体" : "随时 @ 呼唤其他智能体/模型协作"}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50"
-              >
-                <AtSign className="h-3.5 w-3.5" />
-              </button>
+                {plusMenuPresence.mounted && (
+                  <div
+                    className={cn(
+                      "gpu-layer absolute left-0 z-50 w-52 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+                      centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
+                      plusMenuPresence.stage === "enter"
+                        ? "animate-pop-in"
+                        : "pointer-events-none animate-pop-out",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        void handlePickImages();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                    >
+                      <ImageIcon className="h-3.5 w-3.5 text-zinc-400" />
+                      <span>添加图片</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        triggerAtButton();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <AtSign className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>{isGroupChat ? "点名群成员" : "呼唤其他模型"}</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-zinc-400">@</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        triggerHashButton();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Hash className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>引用项目文件</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-zinc-400">#</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        setText("/");
+                        setSlashQuery("");
+                        setMentionQuery(null);
+                        setFileQuery(null);
+                        requestAnimationFrame(() => {
+                          const el = textareaRef.current;
+                          if (!el) return;
+                          el.focus();
+                          el.setSelectionRange(1, 1);
+                        });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Slash className="h-3.5 w-3.5 text-zinc-400" />
+                        <span>快捷指令配方</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-zinc-400">/</span>
+                    </button>
+                  </div>
+                )}
+              </div>
 
-              <button
-                type="button"
-                disabled={inputLocked}
-                onClick={triggerHashButton}
-                title="输入 # 快速搜索并引用项目文件"
-                className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50 @[520px]:inline-flex"
-              >
-                <Hash className="h-3.5 w-3.5" />
-              </button>
+              {/* Integrated Quiet Workspace Switcher */}
+              <div ref={workspaceMenuRef} className="relative min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMenuOpen((prev) => !prev)}
+                  title={`当前工作区：${effectiveCwd || workspaceName}${gitBranch ? ` (${gitBranch})` : ""}`}
+                  className={cn(
+                    "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] font-normal transition-colors duration-150",
+                    workspaceMenuOpen
+                      ? "bg-zinc-100 text-zinc-950"
+                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900",
+                  )}
+                >
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <span className="max-w-28 truncate">{workspaceName}</span>
+                  {gitBranch && (
+                    <span className="hidden max-w-20 truncate text-[11.5px] text-zinc-400 @[560px]:inline">
+                      · {gitBranch}
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={cn(
+                      "h-3 w-3 shrink-0 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                      workspaceMenuOpen && "rotate-180",
+                    )}
+                  />
+                </button>
 
-              <button
-                type="button"
-                disabled={inputLocked}
-                onClick={() => {
-                  setText("/");
-                  setSlashQuery("");
-                  setMentionQuery(null);
-                  setFileQuery(null);
-                  requestAnimationFrame(() => {
-                    const el = textareaRef.current;
-                    if (!el) return;
-                    el.focus();
-                    el.setSelectionRange(1, 1);
-                  });
-                }}
-                title="输入 / 展开快捷协作指令配方"
-                className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50 @[520px]:inline-flex"
-              >
-                <Slash className="h-3.5 w-3.5" />
-              </button>
+                {workspaceMenuPresence.mounted && (
+                  <div
+                    className={cn(
+                      "gpu-layer absolute left-0 z-50 w-72 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
+                      centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
+                      workspaceMenuPresence.stage === "enter"
+                        ? "animate-pop-in"
+                        : "pointer-events-none animate-pop-out",
+                    )}
+                  >
+                    <div className="flex items-center justify-between px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">
+                      <span>{isRunning ? "当前工作区（运行中不可切换）" : "切换工作区目录"}</span>
+                      <span className="tabular-nums">{workspaces.length} 个项目</span>
+                    </div>
+
+                    <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                      {workspaces.map((ws) => {
+                        const active = ws.id === thread.workspaceId;
+                        return (
+                          <button
+                            key={ws.id}
+                            type="button"
+                            disabled={isRunning && !active}
+                            onClick={() => {
+                              setWorkspaceMenuOpen(false);
+                              if (!active && onChangeWorkspace) {
+                                void onChangeWorkspace(ws.id).catch(() => {});
+                              }
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors",
+                              active
+                                ? "bg-brand-50/75 text-zinc-900"
+                                : "text-zinc-700 hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45",
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <Folder
+                                className={cn(
+                                  "h-3.5 w-3.5 shrink-0",
+                                  active ? "text-brand-600" : "text-zinc-400",
+                                )}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[12.5px] font-medium">{ws.name}</div>
+                                <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                                  {ws.path}
+                                </div>
+                              </div>
+                            </div>
+                            {active && <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="my-1.5 border-t border-zinc-100" />
+
+                    <div className="space-y-0.5">
+                      {onAddWorkspace && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() => {
+                            setWorkspaceMenuOpen(false);
+                            onAddWorkspace();
+                          }}
+                          className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5 text-brand-600" />
+                          <span>选择新的本地项目目录…</span>
+                        </button>
+                      )}
+
+                      {onOpenFiles && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceMenuOpen(false);
+                            onOpenFiles();
+                          }}
+                          className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition-colors hover:bg-zinc-100/80 hover:text-zinc-950"
+                        >
+                          <FileCode2 className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>查看工作区文件</span>
+                        </button>
+                      )}
+
+                      {(gitBranch || gitChangeCount > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceMenuOpen(false);
+                            onOpenChanges();
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition-colors hover:bg-zinc-100/80 hover:text-zinc-950"
+                        >
+                          <span className="flex items-center gap-2">
+                            <GitBranch className="h-3.5 w-3.5 text-zinc-400" />
+                            <span>查看 Git 变更</span>
+                          </span>
+                          {gitChangeCount > 0 && (
+                            <span className="rounded-full bg-brand-50 px-1.5 py-0 font-mono text-[10.5px] font-semibold text-brand-700 tabular-nums">
+                              {gitChangeCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
+              {isGroupChat ? (
+                <>
+                  {onCycleGroupMode && (
+                    <button
+                      type="button"
+                      onClick={() => void onCycleGroupMode().catch(() => {})}
+                      title={`${GROUP_CHAT_MODE_LABELS[groupMode].label}：${GROUP_CHAT_MODE_LABELS[groupMode].description}（点击切换）`}
+                      className="inline-flex items-center rounded-lg px-2 py-1 text-[12.5px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                    >
+                      <span>{GROUP_CHAT_MODE_LABELS[groupMode].shortLabel}</span>
+                    </button>
+                  )}
+                  {onCycleGroupMaxRounds && groupMode !== "broadcast" && (
+                    <button
+                      type="button"
+                      onClick={() => void onCycleGroupMaxRounds().catch(() => {})}
+                      title="点击切换单次自动对话上限（4 / 6 / 8 / 12 轮 / 不限）"
+                      className="hidden items-center rounded-lg px-2 py-1 text-[12px] text-zinc-400 tabular-nums transition-colors hover:bg-zinc-100 hover:text-zinc-900 @[540px]:inline-flex"
+                    >
+                      <span>{groupMaxRounds <= 0 ? "不限轮数" : `${groupMaxRounds} 轮`}</span>
+                    </button>
+                  )}
+                  {centered && onOpenManageGroup && (
+                    <button
+                      type="button"
+                      onClick={onOpenManageGroup}
+                      title="管理群聊成员与角色"
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                    >
+                      <div className="flex items-center -space-x-1">
+                        {groupMembers.slice(0, 3).map((m) => (
+                          <ModelLogoAvatar
+                            key={m.id}
+                            agentId={m.agentId}
+                            model={m.model}
+                            handle={m.handle}
+                            size="xs"
+                            shape="circle"
+                            className="ring-1 ring-white"
+                          />
+                        ))}
+                      </div>
+                      <span>{groupMembers.length}</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <ModelPicker
+                  thread={thread}
+                  detections={detections}
+                  disabled={isRunning}
+                  align="right"
+                  direction={centered ? "down" : "up"}
+                  onSelect={onSelectModel}
+                  onOpenSettings={onOpenSettings}
+                />
+              )}
+
+              <div className="hidden items-center gap-1 @[480px]:flex">
+                {!isGroupChat &&
+                  thread.permissionMode === "plan" &&
+                  descriptor.readOnlyEnforcement === "none" && (
+                    <span
+                      title={descriptor.readOnlyDetail}
+                      className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                    >
+                      无只读
+                    </span>
+                  )}
+                <PermissionModePicker
+                  modes={descriptor.supportedModes}
+                  value={thread.permissionMode}
+                  relayMode={!isGroupChat ? relayMode : undefined}
+                  onCycleRelayMode={!isGroupChat ? onCycleRelayMode : undefined}
+                  disabled={isRunning && !isGroupChat}
+                  align="right"
+                  direction={centered ? "down" : "up"}
+                  onChange={onChangePermissionMode}
+                />
+              </div>
+
               {!centered && !isGroupChat && (
                 <ContextWindowIndicator
                   thread={thread}
@@ -2166,7 +2497,7 @@ export const Composer = memo(function Composer({
               )}
 
               {isRunning ? (
-                <div className="flex items-center gap-1.5">
+                <div className="ml-0.5 flex items-center gap-1.5">
                   {isGroupChat && (text.trim().length > 0 || attachments.length > 0) && (
                     <>
                       <button
@@ -2174,7 +2505,7 @@ export const Composer = memo(function Composer({
                         disabled={sending}
                         onClick={() => void submit(true)}
                         title="立即打断当前发言 AI 并执行你的指令 (⌘Enter)"
-                        className="inline-flex h-8 items-center gap-1 rounded-full bg-amber-500 px-2.5 text-[11.5px] font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
+                        className="inline-flex h-7 items-center gap-1 rounded-full bg-amber-500 px-2.5 text-[11.5px] font-medium text-white transition-colors hover:bg-amber-600 disabled:opacity-50"
                       >
                         <Zap className="h-3 w-3 fill-current" />
                         <span>立即插话</span>
@@ -2184,9 +2515,9 @@ export const Composer = memo(function Composer({
                         disabled={sending}
                         onClick={() => void submit(false)}
                         title="发送插话（当前 AI 说完后立即执行，Enter）"
-                        className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition hover:bg-brand-700 disabled:opacity-50"
+                        className="flex h-7 w-7 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-700 disabled:opacity-50"
                       >
-                        <ArrowUp className="h-4 w-4" />
+                        <ArrowUp className="h-3.5 w-3.5" />
                       </button>
                     </>
                   )}
@@ -2194,9 +2525,9 @@ export const Composer = memo(function Composer({
                     type="button"
                     onClick={() => void onAbort().catch(() => {})}
                     title={isGroupChat ? "暂停群聊讨论" : "停止当前执行与后续接力"}
-                    className="animate-badge-pop flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-white transition-colors hover:bg-zinc-700"
+                    className="animate-badge-pop flex h-7 w-7 items-center justify-center rounded-full bg-zinc-900 text-white transition-colors hover:bg-zinc-700"
                   >
-                    <Square className="h-3 w-3 fill-current" />
+                    <Square className="h-2.5 w-2.5 fill-current" />
                   </button>
                 </div>
               ) : (
@@ -2210,298 +2541,14 @@ export const Composer = memo(function Composer({
                     !targetReadyToSend
                   }
                   title="发送（Enter）"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-600 text-white transition-[background-color,color,opacity] duration-150 hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
+                  className="ml-0.5 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-900 text-white transition-[background-color,color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
                 >
-                  <ArrowUp className="h-4 w-4" />
+                  <ArrowUp className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
           </div>
         </div>
-        </div>
-
-        {/* Claude Desktop Understated Control Strip (Project left, Model + Effort + Mode right) */}
-        <div
-          className={cn(
-            "mt-2.5 flex items-center justify-between gap-3 px-1 text-[13px] text-zinc-500 transition-opacity duration-150",
-            centered && anyInputPopoverOpen && "pointer-events-none opacity-0",
-          )}
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            <div ref={workspaceMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setWorkspaceMenuOpen((prev) => !prev)}
-                title={`当前工作区：${effectiveCwd || workspaceName}（点击切换工作区）`}
-                className={cn(
-                  "inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-normal transition",
-                  workspaceMenuOpen
-                    ? "bg-zinc-100 text-zinc-950"
-                    : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950",
-                )}
-              >
-                <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                <span className="max-w-36 truncate">{workspaceName}</span>
-                {gitBranch && (
-                  <span className="hidden max-w-24 truncate text-[12px] text-zinc-400 @[560px]:inline">
-                    {gitBranch}
-                  </span>
-                )}
-                {gitChangeCount > 0 && (
-                  <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-0 font-mono text-[10.5px] whitespace-nowrap text-zinc-600 tabular-nums">
-                    {gitChangeCount}
-                  </span>
-                )}
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                    workspaceMenuOpen && "rotate-180",
-                  )}
-                />
-              </button>
-
-              {workspaceMenuPresence.mounted && (
-                <div
-                  className={cn(
-                    "gpu-layer absolute left-0 z-50 w-72 overflow-hidden rounded-2xl border border-zinc-200/80 bg-white p-1.5 shadow-pop",
-                    centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
-                    workspaceMenuPresence.stage === "enter"
-                      ? "animate-pop-in"
-                      : "pointer-events-none animate-pop-out",
-                  )}
-                >
-                  <div className="flex items-center justify-between px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-zinc-400">
-                    <span>{isRunning ? "当前工作区（运行中不可切换）" : "切换工作区目录"}</span>
-                    <span className="tabular-nums">{workspaces.length} 个项目</span>
-                  </div>
-
-                  <div className="max-h-52 space-y-0.5 overflow-y-auto">
-                    {workspaces.map((ws) => {
-                      const active = ws.id === thread.workspaceId;
-                      return (
-                        <button
-                          key={ws.id}
-                          type="button"
-                          disabled={isRunning && !active}
-                          onClick={() => {
-                            setWorkspaceMenuOpen(false);
-                            if (!active && onChangeWorkspace) {
-                              void onChangeWorkspace(ws.id).catch(() => {});
-                            }
-                          }}
-                          className={cn(
-                            "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
-                            active
-                              ? "bg-brand-50/75 text-zinc-900"
-                              : "text-zinc-700 hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45",
-                          )}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <Folder
-                              className={cn(
-                                "h-3.5 w-3.5 shrink-0",
-                                active ? "text-brand-600" : "text-zinc-400",
-                              )}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-[12.5px] font-medium">{ws.name}</div>
-                              <div className="truncate font-mono text-[10.5px] text-zinc-400">
-                                {ws.path}
-                              </div>
-                            </div>
-                          </div>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0 text-brand-600" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="my-1.5 border-t border-zinc-100" />
-
-                  <div className="space-y-0.5">
-                    {onAddWorkspace && (
-                      <button
-                        type="button"
-                        disabled={isRunning}
-                        onClick={() => {
-                          setWorkspaceMenuOpen(false);
-                          onAddWorkspace();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-100/80 hover:text-zinc-950 disabled:opacity-45"
-                      >
-                        <FolderPlus className="h-3.5 w-3.5 text-brand-600" />
-                        <span>选择新的本地项目目录…</span>
-                      </button>
-                    )}
-
-                    {onOpenFiles && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWorkspaceMenuOpen(false);
-                          onOpenFiles();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition hover:bg-zinc-100/80 hover:text-zinc-950"
-                      >
-                        <FileCode2 className="h-3.5 w-3.5 text-zinc-400" />
-                        <span>查看工作区文件</span>
-                      </button>
-                    )}
-
-                    {(gitBranch || gitChangeCount > 0) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWorkspaceMenuOpen(false);
-                          onOpenChanges();
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12px] text-zinc-600 transition hover:bg-zinc-100/80 hover:text-zinc-950"
-                      >
-                        <span className="flex items-center gap-2">
-                          <GitBranch className="h-3.5 w-3.5 text-zinc-400" />
-                          <span>查看 Git 变更</span>
-                        </span>
-                        {gitChangeCount > 0 && (
-                          <span className="rounded-full bg-brand-50 px-1.5 py-0 font-mono text-[10.5px] font-semibold text-brand-700 tabular-nums">
-                            {gitChangeCount}
-                          </span>
-                        )}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {!centered && (
-              <div className="hidden items-center gap-0.5 @[680px]:flex">
-                <button
-                  type="button"
-                  onClick={onOpenTerminal}
-                  title="打开内置终端 (⌘⇧T)"
-                  className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[12px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800"
-                >
-                  {terminalRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />}
-                  <Terminal className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenPreview}
-                  title="打开内置预览浏览器 (⌘⇧P)"
-                  className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[12px] text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-800"
-                >
-                  {previewRunning && (
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-                  )}
-                  <Globe className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-0.5">
-            {isGroupChat ? (
-              <>
-                <button
-                  type="button"
-                  onClick={onOpenManageGroup}
-                  title="管理群聊成员与角色"
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] text-zinc-700 transition hover:bg-zinc-100 hover:text-zinc-950"
-                >
-                  <div className="flex items-center -space-x-1">
-                    {groupMembers.slice(0, 3).map((m) => (
-                      <ModelLogoAvatar
-                        key={m.id}
-                        agentId={m.agentId}
-                        model={m.model}
-                        handle={m.handle}
-                        size="xs"
-                        shape="circle"
-                        className="ring-1 ring-white"
-                      />
-                    ))}
-                  </div>
-                  <span>{groupMembers.length} 位 AI</span>
-                </button>
-
-                {onCycleGroupMode && (
-                  <button
-                    type="button"
-                    onClick={() => void onCycleGroupMode().catch(() => {})}
-                    title={`${GROUP_CHAT_MODE_LABELS[groupMode].label}：${GROUP_CHAT_MODE_LABELS[groupMode].description}（点击切换）`}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-950"
-                  >
-                    <span>{GROUP_CHAT_MODE_LABELS[groupMode].shortLabel}</span>
-                  </button>
-                )}
-
-                {onCycleGroupMaxRounds && groupMode !== "broadcast" && (
-                  <button
-                    type="button"
-                    onClick={() => void onCycleGroupMaxRounds().catch(() => {})}
-                    title="点击切换单次自动对话上限（4 / 6 / 8 / 12 轮 / 不限）；用于防止 AI 无限互聊消耗 token"
-                    className="hidden items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-normal whitespace-nowrap text-zinc-400 tabular-nums transition hover:bg-zinc-100 hover:text-zinc-900 @[560px]:inline-flex"
-                  >
-                    <span>{groupMaxRounds <= 0 ? "不限轮数" : `上限 ${groupMaxRounds} 轮`}</span>
-                  </button>
-                )}
-              </>
-            ) : (
-              <ModelPicker
-                thread={thread}
-                detections={detections}
-                disabled={isRunning}
-                align="right"
-                direction={centered ? "down" : "up"}
-                onSelect={onSelectModel}
-                onOpenSettings={onOpenSettings}
-              />
-            )}
-
-            <div className="hidden items-center gap-1 @[500px]:flex">
-              {!isGroupChat &&
-                thread.permissionMode === "plan" &&
-                descriptor.readOnlyEnforcement === "none" && (
-                  <span
-                    title={descriptor.readOnlyDetail}
-                    className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset"
-                  >
-                    无 CLI 只读限制
-                  </span>
-                )}
-              <PermissionModePicker
-                modes={descriptor.supportedModes}
-                value={thread.permissionMode}
-                disabled={isRunning && !isGroupChat}
-                align="right"
-                direction={centered ? "down" : "up"}
-                onChange={onChangePermissionMode}
-              />
-            </div>
-
-            {!isGroupChat && (
-              <button
-                type="button"
-                onClick={onCycleRelayMode}
-                title={
-                  relayMode === "auto"
-                    ? "自动接力：模型末尾 @ 其他模型时自动唤醒下一棒（点击切换为「交接确认」）"
-                    : relayMode === "confirm"
-                      ? "交接确认：模型请求交接前先暂停等你确认或补充说明（点击切换为「手动」）"
-                      : "手动模式：不自动接力（点击切换为「自动接力」）"
-                }
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-normal whitespace-nowrap text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
-              >
-                <span>
-                  {relayMode === "auto"
-                    ? "自动"
-                    : relayMode === "confirm"
-                      ? "确认"
-                      : "手动"}
-                </span>
-              </button>
-            )}
-          </div>
         </div>
       </div>
     </div>

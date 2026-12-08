@@ -1,12 +1,11 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { ChevronRight, FileDiff, GitMerge, Loader2 } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
 import type { VisualArtifact } from "../../shared/visualBlocks";
 import { cn, formatDuration } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
 import type { FileLinkClickPayload } from "./MarkdownBlock";
 import { MessageTurn } from "./MessageTurn";
-import { ModelLogoIcon } from "./ModelLogo";
 
 interface CollaborationProcessDrawerProps {
   turns: Turn[];
@@ -131,85 +130,49 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
   if (turns.length === 0) return null;
 
   return (
-    <div className="mx-auto w-full max-w-[760px]">
+    <div className="mx-auto w-full max-w-[700px]">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className={cn(
-          "flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-left transition",
-          isRunning
-            ? "border-brand-200/80 bg-brand-50/50 hover:bg-brand-50/80"
-            : expanded
-              ? "border-zinc-200 bg-zinc-100/70 text-zinc-900"
-              : "border-zinc-200/70 bg-zinc-50/70 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
-        )}
+        className="group flex w-full items-center justify-between gap-3 py-1 text-left text-[12px] text-zinc-400 transition-colors duration-150 hover:text-zinc-700"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-          {isRunning ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand-500" />
-          ) : (
-            <GitMerge className="h-3.5 w-3.5 shrink-0 text-brand-500" />
-          )}
-
-          <span className="shrink-0 text-xs font-medium text-zinc-800">
-            {isRunning
-              ? `多模型协作执行中（${runningTurns.length} 运行中）`
-              : `中间协作过程（${turns.length} 项汇报）`}
-          </span>
-
-          <div className="hidden min-w-0 items-center gap-1 overflow-hidden @[560px]:flex">
-            {participants.slice(0, 3).map((item) => (
-              <span
-                key={item.handle}
-                className="inline-flex max-w-36 items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 ring-1 ring-zinc-200/80 ring-inset"
-              >
-                <ModelLogoIcon
-                  agentId={item.agentId}
-                  model={item.model}
-                  handle={item.handle}
-                  className="h-3 w-3"
-                />
-                <span className="truncate">@{item.handle}</span>
-                {item.running && (
-                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-brand-500" />
-                )}
-              </span>
-            ))}
-            {participants.length > 3 && (
-              <span className="text-[10.5px] text-zinc-400">+{participants.length - 3}</span>
-            )}
-          </div>
-
-          {changeTotals.files > 0 && (
-            <span className="hidden shrink-0 items-center gap-1 rounded-full bg-white px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 ring-1 ring-zinc-200/80 ring-inset @[680px]:inline-flex">
-              <FileDiff className="h-3 w-3 text-brand-500" />
-              <span>{changeTotals.files} 文件</span>
-              <span className="text-emerald-600">+{changeTotals.insertions}</span>
-              <span className="text-rose-500">-{changeTotals.deletions}</span>
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2 text-[11.5px] text-zinc-500">
-          {!isRunning && spanDurationMs > 0 && (
-            <span className="hidden font-mono text-[10.5px] text-zinc-400 tabular-nums sm:inline">
-              {formatDuration(spanDurationMs)}
-            </span>
-          )}
-          <span className="font-medium text-zinc-600">
-            {expanded ? "收起过程" : "查看中间汇报"}
-          </span>
           <ChevronRight
             className={cn(
-              "h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              "h-3.5 w-3.5 shrink-0 text-zinc-400/80 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:text-zinc-600",
               expanded && "rotate-90",
             )}
           />
+          {isRunning && (
+            <span className="animate-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
+          )}
+          <span className="truncate font-medium text-zinc-500 group-hover:text-zinc-800">
+            {isRunning
+              ? `协作执行中（${runningTurns.length} 运行中）`
+              : `中间协作过程 · ${turns.length} 步`}
+          </span>
+          {participants.length > 0 && (
+            <span className="hidden truncate text-[11.5px] text-zinc-400 @[560px]:inline">
+              · {participants.slice(0, 3).map((p) => `@${p.handle}`).join("、")}
+              {participants.length > 3 ? ` +${participants.length - 3}` : ""}
+            </span>
+          )}
+          {changeTotals.files > 0 && (
+            <span className="hidden shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums @[660px]:inline">
+              · {changeTotals.files} 文件
+            </span>
+          )}
         </div>
+
+        {!isRunning && spanDurationMs > 0 && (
+          <span className="shrink-0 font-mono text-[11px] text-zinc-400/80 tabular-nums">
+            {formatDuration(spanDurationMs)}
+          </span>
+        )}
       </button>
 
       <CollapsibleSection open={expanded} unmountOnExit>
-        <div className="mt-2.5 space-y-4 rounded-2xl border border-zinc-200/70 bg-zinc-50/60 p-4">
+        <div className="mt-2.5 space-y-5 border-l border-zinc-200/75 pl-4">
           {chunks.map((chunk) =>
             chunk.kind === "parallel" ? (
               <div

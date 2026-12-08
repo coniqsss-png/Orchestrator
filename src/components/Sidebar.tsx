@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
-  Folder,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -235,57 +234,76 @@ export const Sidebar = memo(function Sidebar({
   };
 
   return (
-    <aside className="flex h-full w-[252px] shrink-0 flex-col border-r border-zinc-200/80 bg-sidebar select-none">
+    <aside className="flex h-full w-[252px] shrink-0 flex-col border-r border-zinc-200/70 bg-sidebar select-none">
       {/* macOS Traffic-Light Bar (Claude Desktop quiet alignment) */}
       <div className="drag-region flex h-12 shrink-0 items-center justify-between pr-2.5 pl-[74px]">
         <button
           type="button"
           onClick={onCollapse}
           title="收起侧边栏 (⌘B)"
-          className="no-drag rounded-lg p-1.5 text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900"
+          className="no-drag rounded-lg p-1.5 text-zinc-500 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900"
         >
           <PanelLeft className="h-[15px] w-[15px]" />
         </button>
-        <div className="no-drag flex items-center gap-0.5">
+      </div>
+
+      {/* Compact 1-Row Primary Action Strip (frees vertical space for threads) */}
+      <div className="space-y-1.5 px-2.5 pb-3">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => (quickWorkspaceId ? onCreateThread(quickWorkspaceId) : onAddWorkspace())}
+            title={quickWorkspaceId ? "在当前项目新建会话 (⌘N)" : "选择本地项目目录"}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-[9px] bg-black/[0.055] px-2.5 py-[6.5px] text-left text-[13px] font-medium text-zinc-900 transition-colors duration-150 hover:bg-black/[0.09]"
+          >
+            <Plus className="h-3.5 w-3.5 shrink-0 text-zinc-700" />
+            <span className="truncate">新建会话</span>
+          </button>
+
           {quickWorkspaceId && (
             <button
               type="button"
-              onClick={() => onCreateThread(quickWorkspaceId)}
-              title="新建会话 (⌘N)"
-              className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900"
+              onClick={() => onOpenCreateGroup(quickWorkspaceId)}
+              title="新建多 AI 群聊"
+              className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[9px] text-zinc-500 transition-colors duration-150 hover:bg-black/[0.055] hover:text-zinc-900"
             >
-              <Plus className="h-[15px] w-[15px]" />
+              <Users className="h-3.5 w-3.5" />
             </button>
           )}
-        </div>
-      </div>
 
-      {/* Primary Action + Quiet Nav (Claude Desktop style) */}
-      <div className="space-y-0.5 px-2.5 pb-4">
-        <button
-          type="button"
-          onClick={() => (quickWorkspaceId ? onCreateThread(quickWorkspaceId) : onAddWorkspace())}
-          title={quickWorkspaceId ? "在当前项目新建会话 (⌘N)" : "选择本地项目目录"}
-          className="mb-1 flex w-full items-center gap-2.5 rounded-[10px] bg-black/[0.065] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-900 transition hover:bg-black/[0.1]"
-        >
-          <Plus className="h-4 w-4 shrink-0 text-zinc-700" />
-          <span className="flex-1">新建</span>
-        </button>
-
-        {quickWorkspaceId && (
           <button
             type="button"
-            onClick={() => onOpenCreateGroup(quickWorkspaceId)}
-            title="在当前项目新建多 AI 群聊"
-            className="mb-1 flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-800 transition hover:bg-black/[0.05]"
+            onClick={() => {
+              if (searchOpen) {
+                setQuery("");
+                setSearchOpen(false);
+              } else {
+                setSearchOpen(true);
+              }
+            }}
+            title="搜索会话或聊天记录"
+            className={cn(
+              "flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[9px] transition-colors duration-150",
+              searchOpen
+                ? "bg-black/[0.075] text-zinc-900"
+                : "text-zinc-500 hover:bg-black/[0.055] hover:text-zinc-900",
+            )}
           >
-            <Users className="h-4 w-4 shrink-0 text-brand-600" />
-            <span className="flex-1">新建群聊</span>
+            <Search className="h-3.5 w-3.5" />
           </button>
-        )}
 
-        {searchOpen ? (
-          <div className="animate-pop-in relative my-0.5 origin-top">
+          <button
+            type="button"
+            onClick={onAddWorkspace}
+            title="添加本地项目目录"
+            className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[9px] text-zinc-500 transition-colors duration-150 hover:bg-black/[0.055] hover:text-zinc-900"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {searchOpen && (
+          <div className="animate-pop-in relative origin-top">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               ref={searchInputRef}
@@ -298,8 +316,8 @@ export const Sidebar = memo(function Sidebar({
                   setSearchOpen(false);
                 }
               }}
-              placeholder="搜索标题或聊天记录…"
-              className="w-full rounded-[10px] border border-zinc-300/80 bg-white py-1.5 pr-7 pl-8 text-[13px] text-zinc-900 transition-[border-color,box-shadow] duration-150 placeholder:text-zinc-400 focus:border-brand-400 focus:shadow-glow focus:outline-none"
+              placeholder="搜索标题或记录…"
+              className="w-full rounded-[9px] border border-zinc-200/90 bg-white py-1.5 pr-7 pl-8 text-[12.5px] text-zinc-900 transition-[border-color,box-shadow] duration-150 placeholder:text-zinc-400 focus:border-brand-400 focus:shadow-glow focus:outline-none"
             />
             <button
               type="button"
@@ -313,34 +331,7 @@ export const Sidebar = memo(function Sidebar({
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setSearchOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-800 transition hover:bg-black/[0.05]"
-          >
-            <Search className="h-4 w-4 shrink-0 text-zinc-600" />
-            <span>搜索</span>
-          </button>
         )}
-
-        <button
-          type="button"
-          onClick={onAddWorkspace}
-          className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-800 transition hover:bg-black/[0.05]"
-        >
-          <FolderPlus className="h-4 w-4 shrink-0 text-zinc-600" />
-          <span>项目</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] font-normal text-zinc-800 transition hover:bg-black/[0.05]"
-        >
-          <Settings className="h-4 w-4 shrink-0 text-zinc-600" />
-          <span>设置</span>
-        </button>
       </div>
 
       {/* Dedicated AI Group Chats Section + Workspace Single-Chat List */}
@@ -359,26 +350,25 @@ export const Sidebar = memo(function Sidebar({
           </div>
         ) : (
           <>
-            {/* Section 1: Dedicated AI Group Chats */}
+            {/* Section 1: Flat AI Group Chats */}
             {matchedGroupThreads.length > 0 && (
               <div className="space-y-0.5">
                 <div className="group flex items-center justify-between gap-1 px-2 py-1">
                   <button
                     type="button"
                     onClick={() => setGroupsCollapsed((prev) => !prev)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-semibold tracking-wide text-brand-700 transition hover:text-brand-800"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-zinc-400 transition-colors hover:text-zinc-700"
                   >
-                    <Users className="h-3.5 w-3.5 shrink-0 text-brand-500" />
-                    <span className="truncate">AI 群聊</span>
-                    <span className="rounded-full bg-brand-50 px-1.5 py-0 font-mono text-[10px] font-medium text-brand-700 tabular-nums">
-                      {matchedGroupThreads.length}
-                    </span>
                     <ChevronRight
                       className={cn(
-                        "h-3 w-3 shrink-0 opacity-70 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        "h-3 w-3 shrink-0 text-zinc-400 transition-transform duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
                         !lowerQuery && groupsCollapsed ? "rotate-0" : "rotate-90",
                       )}
                     />
+                    <span className="truncate">群聊</span>
+                    <span className="text-[10.5px] font-normal text-zinc-400/80 tabular-nums">
+                      {matchedGroupThreads.length}
+                    </span>
                   </button>
                   {quickWorkspaceId && (
                     <button
@@ -389,7 +379,7 @@ export const Sidebar = memo(function Sidebar({
                         onOpenCreateGroup(quickWorkspaceId);
                       }}
                       title="新建 AI 群聊"
-                      className="translate-x-1 rounded-md p-1 text-zinc-400 opacity-0 transition-[transform,opacity,background-color,color] duration-200 ease-out group-hover:translate-x-0 group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
+                      className="rounded-md p-1 text-zinc-400 opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -400,7 +390,7 @@ export const Sidebar = memo(function Sidebar({
                   aria-hidden={!lowerQuery && groupsCollapsed}
                   inert={(!lowerQuery && groupsCollapsed) || undefined}
                   className={cn(
-                    "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
                     !lowerQuery && groupsCollapsed
                       ? "pointer-events-none grid-rows-[0fr] opacity-0"
                       : "grid-rows-[1fr] opacity-100",
@@ -409,7 +399,7 @@ export const Sidebar = memo(function Sidebar({
                   <div className="overflow-hidden">
                     <div
                       className={cn(
-                        "sidebar-accordion-inner space-y-0.5 transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        "sidebar-accordion-inner space-y-0.5 pl-2 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
                         !lowerQuery && groupsCollapsed && "-translate-y-1",
                       )}
                     >
@@ -423,138 +413,109 @@ export const Sidebar = memo(function Sidebar({
                             key={thread.id}
                             onClick={() => onSelectThread(thread.id)}
                             onDoubleClick={() => startRename(thread)}
+                            title={ws ? `${thread.title} · ${ws.name}` : thread.title}
                             className={cn(
-                              "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-[7px] transition-[transform,background-color,color,box-shadow] duration-150 ease-out active:scale-[0.99]",
+                              "group relative flex cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 py-[6px] transition-colors duration-150",
                               active
-                                ? "bg-white text-zinc-950 shadow-card ring-1 ring-zinc-200/80 ring-inset"
-                                : "text-zinc-800 hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-950",
+                                ? "bg-black/[0.065] text-zinc-950"
+                                : "text-zinc-700 hover:bg-black/[0.04] hover:text-zinc-950",
                             )}
                           >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              {running ? (
-                                <span className="relative flex h-1.5 w-1.5 shrink-0">
-                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-60" />
-                                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
-                                </span>
-                              ) : (
-                                <Users className="h-3.5 w-3.5 shrink-0 text-brand-500/85" />
-                              )}
-                              {editingThreadId === thread.id ? (
-                                <input
-                                  autoFocus
-                                  value={editingTitle}
-                                  onClick={(event) => event.stopPropagation()}
-                                  onDoubleClick={(event) => event.stopPropagation()}
-                                  onChange={(event) => setEditingTitle(event.target.value)}
-                                  onBlur={() => commitRename(thread.id, thread.title)}
-                                  onKeyDown={(event) => {
-                                    if (event.nativeEvent.isComposing) return;
-                                    if (event.key === "Enter") {
-                                      event.preventDefault();
-                                      commitRename(thread.id, thread.title);
-                                    } else if (event.key === "Escape") {
-                                      event.preventDefault();
-                                      cancelRename();
-                                    }
-                                  }}
-                                  className="field w-full px-1.5 py-0.5 text-xs text-zinc-900"
-                                />
-                              ) : (
-                                <span
-                                  className={cn(
-                                    "truncate text-[13px]",
-                                    active ? "font-semibold" : "font-medium",
-                                  )}
-                                >
-                                  {thread.title}
-                                </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                {running ? (
+                                  <span className="animate-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
+                                ) : (
+                                  <Users className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                )}
+                                {editingThreadId === thread.id ? (
+                                  <input
+                                    autoFocus
+                                    value={editingTitle}
+                                    onClick={(event) => event.stopPropagation()}
+                                    onDoubleClick={(event) => event.stopPropagation()}
+                                    onChange={(event) => setEditingTitle(event.target.value)}
+                                    onBlur={() => commitRename(thread.id, thread.title)}
+                                    onKeyDown={(event) => {
+                                      if (event.nativeEvent.isComposing) return;
+                                      if (event.key === "Enter") {
+                                        event.preventDefault();
+                                        commitRename(thread.id, thread.title);
+                                      } else if (event.key === "Escape") {
+                                        event.preventDefault();
+                                        cancelRename();
+                                      }
+                                    }}
+                                    className="field w-full px-1.5 py-0.5 text-xs text-zinc-900"
+                                  />
+                                ) : (
+                                  <span
+                                    className={cn(
+                                      "truncate text-[13px]",
+                                      active ? "font-medium" : "font-normal",
+                                    )}
+                                  >
+                                    {thread.title}
+                                  </span>
+                                )}
+                              </div>
+
+                              {editingThreadId !== thread.id && lowerQuery && threadSnippetMap.get(thread.id) && (
+                                <div className="mt-0.5 truncate pl-5 text-[11px] text-zinc-500">
+                                  {threadSnippetMap.get(thread.id)}
+                                </div>
                               )}
                             </div>
 
                             {editingThreadId !== thread.id && (
-                              <div className="mt-0.5 flex items-center gap-1.5 pl-5 text-[10.5px] text-zinc-400">
-                                {ws && (
-                                  <span
-                                    title={ws.path}
-                                    className="inline-flex min-w-0 items-center gap-1 truncate"
-                                  >
-                                    <Folder className="h-2.5 w-2.5 shrink-0" />
-                                    <span className="truncate">{ws.name}</span>
-                                  </span>
-                                )}
+                              <div className="relative flex h-5 shrink-0 items-center justify-end">
                                 {thread.members && thread.members.length > 0 && (
-                                  <span className="shrink-0 tabular-nums">
-                                    · {thread.members.length} 位 AI
-                                  </span>
+                                  <div className="flex items-center -space-x-1 transition-opacity duration-150 group-hover:pointer-events-none group-hover:opacity-0">
+                                    {thread.members.slice(0, 3).map((m) => (
+                                      <ModelLogoAvatar
+                                        key={m.id}
+                                        agentId={m.agentId}
+                                        model={m.model}
+                                        handle={m.handle}
+                                        size="xs"
+                                        shape="circle"
+                                        className="ring-1 ring-sidebar"
+                                      />
+                                    ))}
+                                  </div>
                                 )}
-                              </div>
-                            )}
-
-                            {editingThreadId !== thread.id && lowerQuery && threadSnippetMap.get(thread.id) && (
-                              <div className="mt-0.5 truncate pl-5 text-[11px] text-zinc-500">
-                                {threadSnippetMap.get(thread.id)}
+                                <div className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
+                                  <button
+                                    type="button"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      startRename(thread);
+                                    }}
+                                    title="重命名群聊"
+                                    className="rounded p-1 text-zinc-400 transition-colors hover:bg-black/[0.07] hover:text-zinc-900"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      onDeleteThread(thread.id);
+                                    }}
+                                    title="删除群聊"
+                                    className="rounded p-1 text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
                               </div>
                             )}
                           </div>
-
-                          {editingThreadId !== thread.id && (
-                            <div className="flex shrink-0 items-center gap-0.5">
-                              {thread.members && thread.members.length > 0 && (
-                                <div className="flex items-center -space-x-1 group-hover:hidden">
-                                  {thread.members.slice(0, 3).map((m) => (
-                                    <ModelLogoAvatar
-                                      key={m.id}
-                                      agentId={m.agentId}
-                                      model={m.model}
-                                      handle={m.handle}
-                                      size="xs"
-                                      shape="circle"
-                                      className={active ? "ring-1 ring-white" : "ring-1 ring-sidebar"}
-                                    />
-                                  ))}
-                                </div>
-                              )}
-                              <div className="hidden items-center gap-0.5 group-hover:flex">
-                                <button
-                                  type="button"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    startRename(thread);
-                                  }}
-                                  title="重命名群聊"
-                                  className="rounded p-0.5 text-zinc-400 transition hover:bg-black/[0.07] hover:text-zinc-900"
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    onDeleteThread(thread.id);
-                                  }}
-                                  title="删除群聊"
-                                  className="rounded p-0.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
-
-                {visibleWorkspaceGroups.length > 0 && (
-                  <div className="pt-2">
-                    <div className="border-t border-zinc-200/80 px-2 pt-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
-                      工作区单聊
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 
@@ -571,8 +532,8 @@ export const Sidebar = memo(function Sidebar({
               </div>
             )}
 
-            {/* Section 2: Workspace Single-Chat Threads (Claude Desktop warm-neutral style) */}
-            <div className="space-y-2.5">
+            {/* Section 2: Flat, Unboxed Workspace Thread Groups */}
+            <div className="space-y-3">
               {visibleWorkspaceGroups.map(({ workspace, sortedThreads }) => {
                 const isCollapsed = !lowerQuery && Boolean(collapsedWorkspaces[workspace.id]);
                 const menuOpen = menuWorkspaceId === workspace.id;
@@ -584,71 +545,37 @@ export const Sidebar = memo(function Sidebar({
                 return (
                   <div
                     key={workspace.id}
-                    className={cn("group/ws animate-sidebar-item relative", menuMountedHere && "z-20")}
+                    className={cn("group/ws relative", menuMountedHere && "z-20")}
                   >
-                    <div
-                      className={cn(
-                        "group relative flex items-center justify-between gap-1 rounded-[9px] px-2 py-[6px] transition-[transform,background-color] duration-200 ease-out active:scale-[0.985]",
-                        hasActiveThread
-                          ? "bg-black/[0.055] hover:bg-black/[0.075]"
-                          : "bg-black/[0.035] hover:bg-black/[0.06]",
-                      )}
-                    >
+                    <div className="group relative flex items-center justify-between gap-1 rounded-[8px] px-2 py-1 transition-colors duration-150 hover:bg-black/[0.035]">
                       <button
                         type="button"
                         onClick={() => toggleCollapsed(workspace.id)}
                         title={workspace.path}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                       >
-                        <span className="relative flex h-[15px] w-[15px] shrink-0 items-center justify-center transition-transform duration-200 ease-out group-hover:scale-[1.06]">
-                          <Folder
-                            strokeWidth={1.75}
-                            className={cn(
-                              "absolute h-[15px] w-[15px] transition-[transform,opacity,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                              hasActiveThread
-                                ? "text-brand-600"
-                                : "text-zinc-600 group-hover:text-zinc-900",
-                              isCollapsed ? "scale-100 opacity-100" : "scale-75 opacity-0",
-                            )}
-                          />
-                          <FolderOpen
-                            strokeWidth={1.75}
-                            className={cn(
-                              "absolute h-[15px] w-[15px] transition-[transform,opacity,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                              hasActiveThread
-                                ? "text-brand-600"
-                                : "text-zinc-600 group-hover:text-zinc-900",
-                              isCollapsed ? "scale-75 opacity-0" : "scale-100 opacity-100",
-                            )}
-                          />
-                          {hasRunningThread && (
-                            <span className="absolute -top-0.5 -right-0.5 flex h-1.5 w-1.5">
-                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-75" />
-                              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
-                            </span>
-                          )}
-                        </span>
-                        <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-zinc-900">
-                          {workspace.name}
-                        </span>
-                        {sortedThreads.length > 0 && (
-                          <span
-                            className={cn(
-                              "shrink-0 text-[11px] font-normal text-zinc-400 tabular-nums transition-[transform,opacity] duration-200 ease-out",
-                              isCollapsed
-                                ? "max-w-8 scale-100 opacity-100"
-                                : "pointer-events-none max-w-0 scale-75 overflow-hidden opacity-0",
-                            )}
-                          >
-                            {sortedThreads.length}
-                          </span>
-                        )}
                         <ChevronRight
                           className={cn(
-                            "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-[transform,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:text-zinc-600",
+                            "h-3 w-3 shrink-0 text-zinc-400 transition-transform duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
                             isCollapsed ? "rotate-0" : "rotate-90",
                           )}
                         />
+                        <span
+                          className={cn(
+                            "truncate text-[12px] font-medium tracking-[-0.005em] transition-colors",
+                            hasActiveThread ? "text-zinc-800" : "text-zinc-500 group-hover:text-zinc-800",
+                          )}
+                        >
+                          {workspace.name}
+                        </span>
+                        {hasRunningThread && (
+                          <span className="animate-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
+                        )}
+                        {sortedThreads.length > 0 && isCollapsed && (
+                          <span className="shrink-0 text-[10.5px] font-normal text-zinc-400 tabular-nums">
+                            {sortedThreads.length}
+                          </span>
+                        )}
                       </button>
 
                       <div
@@ -765,7 +692,7 @@ export const Sidebar = memo(function Sidebar({
                       aria-hidden={isCollapsed}
                       inert={isCollapsed || undefined}
                       className={cn(
-                        "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
                         isCollapsed
                           ? "pointer-events-none grid-rows-[0fr] opacity-0"
                           : "grid-rows-[1fr] opacity-100",
@@ -774,18 +701,15 @@ export const Sidebar = memo(function Sidebar({
                       <div className="overflow-hidden">
                         <div
                           className={cn(
-                            "sidebar-accordion-inner mt-1 ml-[15px] space-y-0.5 border-l pl-2 transition-[transform,border-color] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                            isCollapsed && "-translate-y-1.5",
-                            hasActiveThread
-                              ? "border-brand-500/25 group-hover/ws:border-brand-500/40"
-                              : "border-black/[0.075] group-hover/ws:border-black/[0.15]",
+                            "sidebar-accordion-inner mt-0.5 space-y-0.5 pl-2 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                            isCollapsed && "-translate-y-1",
                           )}
                         >
                           {sortedThreads.length === 0 ? (
                             <button
                               type="button"
                               onClick={() => onCreateThread(workspace.id)}
-                              className="w-full rounded-[8px] px-2 py-[5.5px] text-left text-[12.5px] text-zinc-400 transition-[transform,background-color,color] duration-150 ease-out hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-700"
+                              className="w-full rounded-[8px] px-2 py-[5.5px] text-left text-[12.5px] text-zinc-400 transition-colors duration-150 hover:bg-black/[0.045] hover:text-zinc-700"
                             >
                               + 新建会话
                             </button>
@@ -800,18 +724,15 @@ export const Sidebar = memo(function Sidebar({
                                   onClick={() => onSelectThread(thread.id)}
                                   onDoubleClick={() => startRename(thread)}
                                   className={cn(
-                                    "group animate-sidebar-item flex cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 py-[5.5px] text-[13px] transition-[transform,background-color,color] duration-150 ease-out active:scale-[0.99]",
+                                    "group relative flex cursor-pointer items-center justify-between gap-2 rounded-[8px] px-2 py-[5.5px] text-[13px] transition-colors duration-150",
                                     active
                                       ? "bg-black/[0.07] font-medium text-zinc-950"
-                                      : "font-normal text-zinc-700 hover:translate-x-[1.5px] hover:bg-black/[0.045] hover:text-zinc-950",
+                                      : "font-normal text-zinc-700 hover:bg-black/[0.045] hover:text-zinc-950",
                                   )}
                                 >
                                   <div className="flex min-w-0 flex-1 items-center gap-2">
                                     {running ? (
-                                      <span className="relative flex h-1.5 w-1.5 shrink-0">
-                                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-400 opacity-60" />
-                                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-brand-500" />
-                                      </span>
+                                      <span className="animate-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-brand-500" />
                                     ) : thread.mode === "group" ? (
                                       <Users className="h-3.5 w-3.5 shrink-0 text-brand-500/90" />
                                     ) : null}
@@ -848,31 +769,33 @@ export const Sidebar = memo(function Sidebar({
                                   </div>
 
                                   {editingThreadId !== thread.id && (
-                                    <div className="flex shrink-0 items-center gap-0.5">
-                                      {thread.mode === "group" && thread.members && thread.members.length > 0 && (
-                                        <div className="flex items-center -space-x-1 group-hover:hidden">
-                                          {thread.members.slice(0, 3).map((m) => (
-                                            <ModelLogoAvatar
-                                              key={m.id}
-                                              agentId={m.agentId}
-                                              model={m.model}
-                                              handle={m.handle}
-                                              size="xs"
-                                              shape="circle"
-                                              className="ring-1 ring-sidebar"
-                                            />
-                                          ))}
-                                        </div>
-                                      )}
-                                      {thread.worktreeBranch && (
-                                        <span
-                                          title={`Worktree: ${thread.worktreeBranch}`}
-                                          className="rounded bg-black/[0.06] px-1 py-0 font-mono text-[9px] text-zinc-600 group-hover:hidden"
-                                        >
-                                          WT
-                                        </span>
-                                      )}
-                                      <div className="hidden items-center gap-0.5 group-hover:flex">
+                                    <div className="relative flex h-5 shrink-0 items-center justify-end">
+                                      <div className="flex items-center gap-1 transition-opacity duration-150 group-hover:pointer-events-none group-hover:opacity-0">
+                                        {thread.mode === "group" && thread.members && thread.members.length > 0 && (
+                                          <div className="flex items-center -space-x-1">
+                                            {thread.members.slice(0, 3).map((m) => (
+                                              <ModelLogoAvatar
+                                                key={m.id}
+                                                agentId={m.agentId}
+                                                model={m.model}
+                                                handle={m.handle}
+                                                size="xs"
+                                                shape="circle"
+                                                className="ring-1 ring-sidebar"
+                                              />
+                                            ))}
+                                          </div>
+                                        )}
+                                        {thread.worktreeBranch && (
+                                          <span
+                                            title={`Worktree: ${thread.worktreeBranch}`}
+                                            className="rounded bg-black/[0.06] px-1 py-0 font-mono text-[9px] text-zinc-600"
+                                          >
+                                            WT
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
                                         <button
                                           type="button"
                                           onClick={(event) => {
@@ -880,7 +803,7 @@ export const Sidebar = memo(function Sidebar({
                                             startRename(thread);
                                           }}
                                           title="重命名"
-                                          className="rounded p-0.5 text-zinc-400 transition hover:bg-black/[0.07] hover:text-zinc-900 active:scale-90"
+                                          className="rounded p-1 text-zinc-400 transition-colors hover:bg-black/[0.07] hover:text-zinc-900"
                                         >
                                           <Pencil className="h-3 w-3" />
                                         </button>
@@ -891,7 +814,7 @@ export const Sidebar = memo(function Sidebar({
                                             onDeleteThread(thread.id);
                                           }}
                                           title="删除会话"
-                                          className="rounded p-0.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600 active:scale-90"
+                                          className="rounded p-1 text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
                                         >
                                           <Trash2 className="h-3 w-3" />
                                         </button>
@@ -913,39 +836,42 @@ export const Sidebar = memo(function Sidebar({
         )}
       </div>
 
-      {/* Bottom Quiet Status Footer (Claude Desktop style) */}
-      <div className="flex items-center justify-between border-t border-zinc-200/70 px-2.5 py-2">
+      {/* Bottom Quiet Status & Settings Footer (single unified Settings entry in Sidebar) */}
+      <div className="flex items-center justify-between gap-1 border-t border-zinc-200/60 px-2.5 py-2">
         <button
           type="button"
           onClick={onOpenSettings}
-          title="管理本机智能体 (⌘,)"
-          className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-zinc-700 transition hover:bg-black/[0.05] hover:text-zinc-950"
+          title="工作台设置与本机智能体管理 (⌘,)"
+          className="group flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-zinc-700 transition-colors duration-150 hover:bg-black/[0.05] hover:text-zinc-950"
         >
-          <div className="flex items-center -space-x-1">
-            {enabledAgents
-              .filter((id) => detections[id].status === "ready")
-              .slice(0, 4)
-              .map((id) => (
-                <ModelLogoAvatar
-                  key={id}
-                  agentId={id}
-                  size="sm"
-                  shape="circle"
-                  title={`${AGENT_DESCRIPTORS[id].name}：已就绪`}
-                  className="ring-1 ring-sidebar"
-                />
-              ))}
-          </div>
-          <span className="truncate font-normal text-zinc-700 tabular-nums">
-            {readyCount}/{enabledAgents.length} 就绪
+          <span className="flex min-w-0 items-center gap-2">
+            <div className="flex items-center -space-x-1">
+              {enabledAgents
+                .filter((id) => detections[id].status === "ready")
+                .slice(0, 4)
+                .map((id) => (
+                  <ModelLogoAvatar
+                    key={id}
+                    agentId={id}
+                    size="sm"
+                    shape="circle"
+                    title={`${AGENT_DESCRIPTORS[id].name}：已就绪`}
+                    className="ring-1 ring-sidebar"
+                  />
+                ))}
+            </div>
+            <span className="truncate font-normal text-zinc-600 tabular-nums transition-colors group-hover:text-zinc-900">
+              {readyCount}/{enabledAgents.length} 就绪
+            </span>
           </span>
+          <Settings className="h-3.5 w-3.5 shrink-0 text-zinc-400 transition-colors group-hover:text-zinc-700" />
         </button>
 
         <button
           type="button"
           onClick={onRescanAgents}
           title="重新检测本机智能体"
-          className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900"
+          className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
         </button>

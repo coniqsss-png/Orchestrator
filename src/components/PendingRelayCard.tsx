@@ -96,19 +96,19 @@ export function PendingRelayCard({
   };
 
   return (
-    <div className="animate-pop-in overflow-hidden rounded-2xl border border-brand-200/70 bg-white shadow-composer ring-4 ring-brand-500/5">
-      <div className="flex items-center justify-between gap-2 border-b border-brand-100/70 bg-brand-50/60 px-4 py-2.5 text-xs">
-        <div className="flex items-center gap-2 font-semibold text-zinc-900">
-          <ShieldAlert className="h-3.5 w-3.5 text-brand-600" />
-          <span>交接确认 · 等待你放行</span>
+    <div className="animate-pop-in overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-composer">
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-4 py-2.5 text-xs">
+        <div className="flex items-center gap-2 font-medium text-zinc-900">
+          <ShieldAlert className="h-3.5 w-3.5 text-brand-500" />
+          <span>确认交接</span>
         </div>
         <div className="flex items-center gap-1.5 text-[11.5px] text-zinc-500">
           <span className="inline-flex items-center gap-1">
             <ModelLogoIcon handle={pending.fromHandle} className="h-3.5 w-3.5" />
             <span>@{pending.fromHandle}</span>
           </span>
-          <ArrowRight className="h-3 w-3 text-brand-500" />
-          <span className="inline-flex items-center gap-1 font-semibold text-brand-700">
+          <ArrowRight className="h-3 w-3 text-zinc-400" />
+          <span className="inline-flex items-center gap-1 font-medium text-zinc-900">
             <ModelLogoIcon
               agentId={selectedModel?.agentId ?? pending.toAgentId}
               model={selectedModel?.model ?? pending.toModel}

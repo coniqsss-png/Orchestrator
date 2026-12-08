@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronRight,
   FolderPlus,
   Plus,
   Search,
-  Trash2,
-  Users,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { buildMentionCatalog, type MentionableModel } from "../../shared/catalog";
@@ -29,11 +29,13 @@ import {
 } from "../../shared/types";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
-import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
+import { CollapsibleSection } from "./CollapsibleSection";
+import { ModelLogoIcon } from "./ModelLogo";
 
 const ROLE_PRESETS = ["架构师", "前端开发", "后端开发", "代码审查", "测试验收", "产品视角"] as const;
 const MAX_ROUNDS_OPTIONS = [4, 6, 8, 12, 0] as const;
 const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
+const GROUP_MODES: GroupChatMode[] = ["free", "round-robin", "broadcast"];
 
 interface GroupChatModalProps {
   open: boolean;
@@ -72,7 +74,6 @@ function buildInitialSelectedMembers(
       reasoningEffort: editingThread.memberEfforts?.[m.id] ?? m.reasoningEffort,
     }));
   }
-  // Smart default: pick up to 2–3 ready models from distinct platforms so users can start in 1 click
   const ready = catalog.filter((item) => item.ready);
   const picked: MentionableModel[] = [];
   const seenAgents = new Set<AgentId>();
@@ -101,6 +102,10 @@ function buildInitialSelectedMembers(
   }));
 }
 
+function shortMemberName(handle: string): string {
+  return handle.includes("/") ? handle.split("/").slice(1).join("/") : handle;
+}
+
 export function GroupChatModal({
   open,
   workspaceId,
@@ -124,9 +129,19 @@ export function GroupChatModal({
   const [groupTopic, setGroupTopic] = useState("");
   const [members, setMembers] = useState<ThreadMember[]>([]);
   const [search, setSearch] = useState("");
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
+
+  const modeStripRef = useRef<HTMLDivElement>(null);
+  const modeButtonRefs = useRef<Partial<Record<GroupChatMode, HTMLButtonElement | null>>>({});
+  const [modePill, setModePill] = useState<{
+    left: number;
+    width: number;
+    animated: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -143,7 +158,10 @@ export function GroupChatModal({
       setGroupTopic(editingThread?.groupTopic ?? "");
       setMembers(buildInitialSelectedMembers(catalog, editingThread));
       setSearch("");
+      setEditingRoleId(null);
+      setShowAdvanced(false);
       setErrorMessage(null);
+      setModePill(null);
     }
   }, [open, editingThread, workspaceId, workspaces, catalog]);
 
@@ -157,6 +175,31 @@ export function GroupChatModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose, submitting]);
+
+  const measureModePill = useCallback(() => {
+    const activeBtn = modeButtonRefs.current[groupMode];
+    if (!activeBtn) return;
+    const nextLeft = activeBtn.offsetLeft;
+    const nextWidth = activeBtn.offsetWidth;
+    if (nextWidth <= 0) return;
+    setModePill((prev) => {
+      if (prev && prev.left === nextLeft && prev.width === nextWidth) return prev;
+      return { left: nextLeft, width: nextWidth, animated: Boolean(prev) };
+    });
+  }, [groupMode]);
+
+  useLayoutEffect(() => {
+    if (!presence.mounted) return;
+    measureModePill();
+  }, [presence.mounted, measureModePill]);
+
+  useEffect(() => {
+    const strip = modeStripRef.current;
+    if (!presence.mounted || !strip || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measureModePill());
+    ro.observe(strip);
+    return () => ro.disconnect();
+  }, [presence.mounted, measureModePill]);
 
   const groupedCatalog = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -189,6 +232,7 @@ export function GroupChatModal({
     setErrorMessage(null);
     setMembers((prev) => {
       if (prev.some((m) => m.id === item.participantKey)) {
+        if (editingRoleId === item.participantKey) setEditingRoleId(null);
         return prev.filter((m) => m.id !== item.participantKey);
       }
       if (prev.length >= 6) return prev;
@@ -226,8 +270,7 @@ export function GroupChatModal({
     : workspaces.some((ws) => ws.id === workspaceId)
       ? workspaceId
       : workspaces[0]?.id ?? "";
-  const selectedWorkspace =
-    workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? null;
+  const selectedWorkspace = workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? null;
 
   const handlePickNewWorkspace = async () => {
     if (!onAddWorkspace || submitting) return;
@@ -292,9 +335,16 @@ export function GroupChatModal({
     members.length > 0
       ? `${members
           .slice(0, 3)
-          .map((m) => m.handle.split("/").pop() || m.handle)
+          .map((m) => shortMemberName(m.handle))
           .join(" · ")} 群聊`
       : "例如：架构评审群 / 前后端联调群";
+
+  const advancedSummary = [
+    PERMISSION_MODE_LABELS[permissionMode].label,
+    groupMode !== "broadcast" ? (groupMaxRounds === 0 ? "不限轮数" : `上限 ${groupMaxRounds} 轮`) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div
@@ -302,7 +352,7 @@ export function GroupChatModal({
         if (!submitting) onClose();
       }}
       className={cn(
-        "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-6 backdrop-blur-[2px]",
+        "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/28 p-6 backdrop-blur-[3px]",
         presence.stage === "enter"
           ? "animate-backdrop-in"
           : "pointer-events-none animate-backdrop-out",
@@ -311,58 +361,50 @@ export function GroupChatModal({
       <div
         onClick={(event) => event.stopPropagation()}
         className={cn(
-          "gpu-layer flex h-[min(86vh,720px)] w-[min(94vw,880px)] flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-modal",
+          "gpu-layer flex h-[min(82vh,620px)] w-[min(92vw,790px)] flex-col overflow-hidden rounded-2xl border border-zinc-200/75 bg-white shadow-modal",
           presence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
         )}
       >
-        {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-zinc-200/70 bg-zinc-50/70 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-brand-200/70 bg-brand-50 text-brand-600 shadow-card">
-              <Users className="h-4 w-4" />
+        {/* Minimal Clean Header */}
+        <div className="flex shrink-0 items-center justify-between border-b border-zinc-100 px-5 py-3.5">
+          <div className="flex items-baseline gap-2.5">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-zinc-900">
+              {editingThread ? "管理群聊" : "新建群聊"}
+            </h2>
+            <span className="text-[12px] text-zinc-400 tabular-nums">
+              {members.length} / 6 位成员
             </span>
-            <div>
-              <h2 className="text-[15px] font-semibold text-zinc-950">
-                {editingThread ? "管理 AI 群聊" : "新建 AI 群聊"}
-              </h2>
-              <p className="text-[11.5px] text-zinc-500">
-                工作区：{selectedWorkspace?.name ?? "未选择"} · 让多个 AI 直接在群内自由讨论，你也可以随时插话下达指令
-              </p>
-            </div>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-200/60 hover:text-zinc-900 disabled:opacity-40"
+            title="关闭 (Esc)"
+            className="rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Body: Left Available Models Picker + Right Group Settings & Roster */}
+        {/* Two-Column Body: Calm Model Selector + Streamlined Group Setup */}
         <div className="grid min-h-0 flex-1 grid-cols-12 overflow-hidden">
-          {/* Left Pane: Model Picker */}
-          <div className="col-span-5 flex min-h-0 flex-col border-r border-zinc-200/70 bg-zinc-50/50">
-            <div className="shrink-0 space-y-2 border-b border-zinc-200/60 px-3.5 py-3">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-semibold text-zinc-700">选择进群 AI 成员</span>
-                <span className="text-zinc-400 tabular-nums">{members.length} / 6 已选</span>
-              </div>
+          {/* Left Pane: Flat Model Catalog */}
+          <div className="col-span-5 flex min-h-0 flex-col border-r border-zinc-100 bg-[#fafaf9]">
+            <div className="shrink-0 p-3">
               <div className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-400" />
                 <input
                   type="text"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder={`搜索 ${readyCatalog.length} 个已就绪模型…`}
-                  className="field h-8 w-full pr-7 pl-8 text-xs text-zinc-800 placeholder:text-zinc-400"
+                  placeholder={`搜索 ${readyCatalog.length} 个模型…`}
+                  className="h-8 w-full rounded-[9px] bg-black/[0.045] pr-7 pl-8 text-[12.5px] text-zinc-800 transition-[background-color,box-shadow] duration-150 placeholder:text-zinc-400 focus:bg-white focus:ring-1 focus:ring-zinc-300/90 focus:outline-none"
                 />
                 {search && (
                   <button
                     type="button"
                     onClick={() => setSearch("")}
-                    className="absolute right-2 text-zinc-400 hover:text-zinc-700"
+                    className="absolute right-2 text-zinc-400 transition-colors hover:text-zinc-700"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -370,24 +412,30 @@ export function GroupChatModal({
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2.5 pb-3">
               {groupedCatalog.length === 0 ? (
-                <div className="px-3 py-8 text-center text-xs text-zinc-400">
+                <div className="px-3 py-10 text-center text-xs text-zinc-400">
                   {readyCatalog.length === 0
-                    ? "当前暂无已就绪的本机智能体，请先在设置中配置。"
+                    ? "暂无已就绪的本地模型，请先在设置中配置"
                     : "未找到匹配的模型"}
                 </div>
               ) : (
                 groupedCatalog.map((group) => (
                   <div key={group.agentId}>
-                    <div className="mb-1 flex items-center gap-1.5 px-2 text-[11px] font-medium text-zinc-400">
-                      <ModelLogoIcon agentId={group.agentId} className="h-3.5 w-3.5" />
-                      <span>{AGENT_DESCRIPTORS[group.agentId].name}</span>
+                    <div className="mb-1 px-2 text-[11px] font-medium text-zinc-400">
+                      {AGENT_DESCRIPTORS[group.agentId].name}
                     </div>
                     <div className="space-y-0.5">
                       {group.items.map((item) => {
                         const selected = selectedIds.has(item.participantKey);
                         const disabled = !selected && members.length >= 6;
+                        const subMeta = [
+                          item.badge,
+                          item.contextWindow ? formatCompactTokens(item.contextWindow) : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+
                         return (
                           <button
                             key={item.participantKey}
@@ -395,11 +443,11 @@ export function GroupChatModal({
                             disabled={disabled}
                             onClick={() => toggleMember(item)}
                             className={cn(
-                              "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition",
+                              "group flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-[7px] text-left transition-colors duration-150",
                               selected
-                                ? "bg-brand-50/80 text-zinc-900 ring-1 ring-brand-200/80 ring-inset"
-                                : "text-zinc-700 hover:bg-white hover:shadow-card",
-                              disabled && "cursor-not-allowed opacity-45",
+                                ? "bg-white text-zinc-950 shadow-card ring-1 ring-zinc-200/75 ring-inset"
+                                : "text-zinc-700 hover:bg-black/[0.04] hover:text-zinc-950",
+                              disabled && "cursor-not-allowed opacity-40",
                             )}
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -408,36 +456,27 @@ export function GroupChatModal({
                                 model={item.model}
                                 handle={item.modelName}
                                 badge={item.badge}
-                                className="h-4 w-4"
+                                className="h-3.5 w-3.5 shrink-0"
                               />
                               <div className="min-w-0 flex-1">
                                 <div className="truncate text-[12.5px] font-medium text-zinc-900">
                                   {item.modelName}
                                 </div>
-                                <div className="truncate text-[10.5px] text-zinc-400">
-                                  {[
-                                    item.badge,
-                                    item.contextWindow ? formatCompactTokens(item.contextWindow) : null,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(" · ") || AGENT_DESCRIPTORS[item.agentId].shortName}
-                                </div>
+                                {subMeta && (
+                                  <div className="truncate text-[10.5px] text-zinc-400">
+                                    {subMeta}
+                                  </div>
+                                )}
                               </div>
                             </div>
-                            <span
-                              className={cn(
-                                "flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition",
-                                selected
-                                  ? "border-brand-600 bg-brand-600 text-white"
-                                  : "border-zinc-200 bg-white text-zinc-400",
-                              )}
-                            >
-                              {selected ? (
-                                <Check className="h-3 w-3 stroke-[2.75]" />
-                              ) : (
-                                <Plus className="h-3 w-3" />
-                              )}
-                            </span>
+
+                            {selected ? (
+                              <span className="animate-badge-pop flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-white">
+                                <Check className="h-2.5 w-2.5 stroke-[3]" />
+                              </span>
+                            ) : (
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-zinc-400 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+                            )}
                           </button>
                         );
                       })}
@@ -448,26 +487,28 @@ export function GroupChatModal({
             </div>
           </div>
 
-          {/* Right Pane: Group Config + Selected Member Roles */}
-          <div className="col-span-7 flex min-h-0 flex-col overflow-y-auto bg-white p-5">
+          {/* Right Pane: Focused Group Setup */}
+          <div className="col-span-7 flex min-h-0 flex-col overflow-y-auto bg-white px-5 py-4">
             <div className="space-y-4">
-              {/* Group Name + Target Workspace */}
-              <div className="grid grid-cols-12 gap-3">
+              {/* Row 1: Group Name + Workspace */}
+              <div className="grid grid-cols-12 gap-2.5">
                 <div className="col-span-7">
-                  <label className="mb-1.5 block text-xs font-semibold text-zinc-700">群聊名称</label>
+                  <label className="mb-1.5 block text-[11.5px] font-medium text-zinc-500">
+                    名称
+                  </label>
                   <input
                     type="text"
                     value={title}
                     onChange={(event) => setTitle(event.target.value)}
                     placeholder={autoPlaceholderTitle}
-                    className="field w-full px-3 py-2 text-[13px] text-zinc-900 placeholder:text-zinc-400"
+                    className="field h-9 w-full px-3 text-[13px] text-zinc-900 placeholder:text-zinc-400"
                   />
                 </div>
                 <div className="col-span-5">
-                  <label className="mb-1.5 block text-xs font-semibold text-zinc-700">
-                    所属工作区
+                  <label className="mb-1.5 block text-[11.5px] font-medium text-zinc-500">
+                    工作区
                   </label>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     <select
                       value={effectiveWorkspaceId}
                       onChange={(event) => {
@@ -475,10 +516,10 @@ export function GroupChatModal({
                         setSelectedWorkspaceId(event.target.value);
                       }}
                       title={selectedWorkspace?.path}
-                      className="field h-[38px] min-w-0 flex-1 px-2.5 text-[12.5px] font-medium text-zinc-800"
+                      className="field h-9 min-w-0 flex-1 px-2.5 text-[12.5px] text-zinc-800"
                     >
                       {workspaces.length === 0 ? (
-                        <option value="">请先添加本地项目目录</option>
+                        <option value="">添加项目目录</option>
                       ) : (
                         workspaces.map((ws) => (
                           <option key={ws.id} value={ws.id}>
@@ -492,31 +533,51 @@ export function GroupChatModal({
                         type="button"
                         onClick={() => void handlePickNewWorkspace()}
                         title="添加新的本地工作区目录"
-                        className="inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-[10px] border border-zinc-200 bg-white text-zinc-500 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-zinc-200 bg-white text-zinc-400 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
                       >
-                        <FolderPlus className="h-4 w-4" />
+                        <FolderPlus className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
                 </div>
               </div>
 
-              {/* Group Mode */}
+              {/* Row 2: Discussion Mode with Sliding Active Pill */}
               <div>
-                <label className="mb-1.5 block text-xs font-semibold text-zinc-700">群内对话模式</label>
-                <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-100 p-1">
-                  {(["free", "round-robin", "broadcast"] as GroupChatMode[]).map((mode) => {
+                <label className="mb-1.5 block text-[11.5px] font-medium text-zinc-500">
+                  讨论模式
+                </label>
+                <div
+                  ref={modeStripRef}
+                  className="relative grid grid-cols-3 rounded-[10px] bg-zinc-100/85 p-0.5"
+                >
+                  {modePill && (
+                    <div
+                      aria-hidden="true"
+                      style={{
+                        width: `${modePill.width}px`,
+                        transform: `translate3d(${modePill.left}px, 0, 0)`,
+                      }}
+                      className={cn(
+                        "workbench-tab-pill pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-[8px] bg-white shadow-card",
+                        modePill.animated &&
+                          "transition-[transform,width] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                      )}
+                    />
+                  )}
+                  {GROUP_MODES.map((mode) => {
                     const active = groupMode === mode;
                     return (
                       <button
                         key={mode}
+                        ref={(el) => {
+                          modeButtonRefs.current[mode] = el;
+                        }}
                         type="button"
                         onClick={() => setGroupMode(mode)}
                         className={cn(
-                          "rounded-lg px-2.5 py-1.5 text-xs font-medium transition",
-                          active
-                            ? "bg-white text-zinc-900 shadow-card"
-                            : "text-zinc-500 hover:text-zinc-900",
+                          "relative z-10 rounded-[8px] py-1.5 text-[12px] font-medium transition-colors duration-150",
+                          active ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-900",
                         )}
                       >
                         {GROUP_CHAT_MODE_LABELS[mode].label}
@@ -524,116 +585,77 @@ export function GroupChatModal({
                     );
                   })}
                 </div>
-                <p className="mt-1.5 text-[11.5px] text-zinc-500">
+                <p className="mt-1.5 text-[11px] text-zinc-400">
                   {GROUP_CHAT_MODE_LABELS[groupMode].description}
                 </p>
               </div>
 
-              {/* Max Rounds + Permission Mode */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-zinc-700">
-                    单次自动对话上限
-                  </label>
-                  <div className="flex items-center gap-1 rounded-xl bg-zinc-100 p-1">
-                    {MAX_ROUNDS_OPTIONS.map((count) => (
-                      <button
-                        key={count}
-                        type="button"
-                        onClick={() => setGroupMaxRounds(count)}
-                        className={cn(
-                          "flex-1 rounded-lg py-1 text-[11.5px] font-medium tabular-nums transition",
-                          groupMaxRounds === count
-                            ? "bg-white text-zinc-900 shadow-card"
-                            : "text-zinc-500 hover:text-zinc-900",
-                        )}
-                      >
-                        {count === 0 ? "不限" : `${count}轮`}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-zinc-700">
-                    群聊默认权限
-                  </label>
-                  <select
-                    value={permissionMode}
-                    onChange={(event) => setPermissionMode(event.target.value as PermissionMode)}
-                    className="field h-[34px] w-full px-2.5 text-xs font-medium text-zinc-800"
-                  >
-                    {PERMISSION_MODES.map((mode) => (
-                      <option key={mode} value={mode}>
-                        {PERMISSION_MODE_LABELS[mode].label} — {PERMISSION_MODE_LABELS[mode].description}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Group Topic / Rules */}
+              {/* Row 3: Compact Selected Members List (role chips expand on demand per member) */}
               <div>
-                <label className="mb-1.5 block text-xs font-semibold text-zinc-700">
-                  群聊主题 / 讨论约定（可选）
-                </label>
-                <textarea
-                  rows={2}
-                  value={groupTopic}
-                  onChange={(event) => setGroupTopic(event.target.value)}
-                  placeholder="例如：先围绕重构方案自由辩论并互相指出风险，达成一致后 @用户 确认再动手改代码"
-                  className="field w-full resize-none px-3 py-2 text-xs leading-relaxed text-zinc-900 placeholder:text-zinc-400"
-                />
-              </div>
-
-              {/* Selected Roster with Roles & Thinking Effort */}
-              <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <label className="text-xs font-semibold text-zinc-700">
-                    群成员与角色分工（{members.length}）
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-[11.5px] font-medium text-zinc-500">
+                    已选成员
                   </label>
                   {members.length < 2 && (
-                    <span className="text-[11px] text-amber-600">建议至少选 2 位成员开启群内互聊</span>
+                    <span className="text-[11px] text-amber-600">建议至少选 2 位成员</span>
                   )}
                 </div>
 
                 {members.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-zinc-200 bg-zinc-50/70 px-4 py-6 text-center text-xs text-zinc-400">
-                    请从左侧选择要加入群聊的 AI 模型
+                  <div className="rounded-xl border border-dashed border-zinc-200/90 px-4 py-6 text-center text-xs text-zinc-400">
+                    从左侧选择要加入群聊的 AI 模型
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/70 bg-white">
                     {members.map((member, index) => {
                       const meta = catalogByKey.get(member.id);
                       const supportedEfforts = meta?.supportedEfforts ?? [];
+                      const isEditingRole = editingRoleId === member.id;
+                      const displayName = shortMemberName(member.handle);
+
                       return (
-                        <div
-                          key={member.id}
-                          className="animate-pop-in rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-2.5"
-                        >
+                        <div key={member.id} className="group/row px-3 py-2">
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="w-4 text-center font-mono text-[10.5px] font-semibold text-zinc-400 tabular-nums">
-                                {index + 1}
-                              </span>
-                              <ModelLogoAvatar
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <ModelLogoIcon
                                 agentId={member.agentId}
                                 model={member.model}
                                 handle={member.handle}
                                 badge={meta?.badge}
-                                size="sm"
+                                className="h-4 w-4 shrink-0"
                               />
-                              <span className="truncate text-[12.5px] font-semibold text-zinc-900">
-                                @{member.handle}
+                              <span
+                                title={`@${member.handle}`}
+                                className="truncate text-[12.5px] font-medium text-zinc-900"
+                              >
+                                {displayName}
                               </span>
                               {(!meta || !meta.ready) && (
-                                <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200/80 ring-inset">
+                                <span className="shrink-0 text-[10.5px] font-medium text-amber-600">
                                   未就绪
                                 </span>
                               )}
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingRoleId((prev) => (prev === member.id ? null : member.id))
+                                }
+                                title="为该成员分配角色分工"
+                                className={cn(
+                                  "shrink-0 rounded-md px-1.5 py-0.5 text-[11px] transition-colors duration-150",
+                                  member.role.trim()
+                                    ? "bg-zinc-100 font-medium text-zinc-600 hover:bg-zinc-200/75 hover:text-zinc-900"
+                                    : isEditingRole
+                                      ? "bg-zinc-100 text-zinc-700"
+                                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700",
+                                )}
+                              >
+                                {member.role.trim() ? member.role.trim() : "+ 角色"}
+                              </button>
                             </div>
 
-                            <div className="flex shrink-0 items-center gap-1">
+                            <div className="flex shrink-0 items-center gap-0.5">
                               {supportedEfforts.length > 0 && (
                                 <select
                                   value={
@@ -648,7 +670,7 @@ export function GroupChatModal({
                                     })
                                   }
                                   title="思考强度"
-                                  className="field px-1.5 py-0.5 text-[11px] font-medium text-zinc-700"
+                                  className="cursor-pointer rounded-md bg-transparent px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none"
                                 >
                                   {supportedEfforts.map((eff) => (
                                     <option key={eff} value={eff}>
@@ -657,97 +679,197 @@ export function GroupChatModal({
                                   ))}
                                 </select>
                               )}
+
+                              <div className="flex items-center opacity-0 transition-opacity duration-150 group-hover/row:opacity-100">
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => moveMember(index, -1)}
+                                  title="上移顺序"
+                                  className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-25"
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={index === members.length - 1}
+                                  onClick={() => moveMember(index, 1)}
+                                  title="下移顺序"
+                                  className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-25"
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                              </div>
+
                               <button
                                 type="button"
-                                disabled={index === 0}
-                                onClick={() => moveMember(index, -1)}
-                                title="上移发言顺序"
-                                className="rounded p-1 text-zinc-400 transition hover:bg-white hover:text-zinc-900 disabled:opacity-30"
-                              >
-                                <ArrowUp className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={index === members.length - 1}
-                                onClick={() => moveMember(index, 1)}
-                                title="下移发言顺序"
-                                className="rounded p-1 text-zinc-400 transition hover:bg-white hover:text-zinc-900 disabled:opacity-30"
-                              >
-                                <ArrowDown className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setMembers((prev) => prev.filter((m) => m.id !== member.id))
-                                }
+                                onClick={() => {
+                                  if (editingRoleId === member.id) setEditingRoleId(null);
+                                  setMembers((prev) => prev.filter((m) => m.id !== member.id));
+                                }}
                                 title="移出群聊"
-                                className="rounded p-1 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
+                                className="rounded p-1 text-zinc-300 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <X className="h-3.5 w-3.5" />
                               </button>
                             </div>
                           </div>
 
-                          {/* Optional Role Input + Quick Role Chips */}
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-6">
-                            <input
-                              type="text"
-                              value={member.role}
-                              onChange={(event) =>
-                                updateMember(member.id, { role: event.target.value })
-                              }
-                              placeholder="角色/职责（可选，如 架构师、前端、审查官）"
-                              className="field h-7 min-w-[160px] flex-1 px-2 text-[11.5px] text-zinc-800 placeholder:text-zinc-400"
-                            />
-                            <div className="flex flex-wrap items-center gap-1">
-                              {ROLE_PRESETS.slice(0, 4).map((preset) => (
-                                <button
-                                  key={preset}
-                                  type="button"
-                                  onClick={() =>
-                                    updateMember(member.id, {
-                                      role: member.role === preset ? "" : preset,
-                                    })
+                          <CollapsibleSection open={isEditingRole}>
+                            <div className="mt-2 space-y-1.5 pl-6">
+                              <input
+                                type="text"
+                                value={member.role}
+                                onChange={(event) =>
+                                  updateMember(member.id, { role: event.target.value })
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    setEditingRoleId(null);
                                   }
-                                  className={cn(
-                                    "rounded-md px-1.5 py-0.5 text-[10.5px] transition",
-                                    member.role === preset
-                                      ? "bg-brand-600 font-medium text-white"
-                                      : "bg-white text-zinc-500 ring-1 ring-zinc-200/80 ring-inset hover:text-zinc-900",
-                                  )}
-                                >
-                                  {preset}
-                                </button>
-                              ))}
+                                }}
+                                placeholder="输入角色职责（如 架构师、审查官）"
+                                className="field h-7 w-full px-2.5 text-[11.5px] text-zinc-800 placeholder:text-zinc-400"
+                              />
+                              <div className="flex flex-wrap items-center gap-1">
+                                {ROLE_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() =>
+                                      updateMember(member.id, {
+                                        role: member.role === preset ? "" : preset,
+                                      })
+                                    }
+                                    className={cn(
+                                      "rounded-md px-2 py-0.5 text-[10.5px] transition-colors",
+                                      member.role === preset
+                                        ? "bg-zinc-900 font-medium text-white"
+                                        : "bg-zinc-100/80 text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900",
+                                    )}
+                                  >
+                                    {preset}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
-                          </div>
+                          </CollapsibleSection>
                         </div>
                       );
                     })}
                   </div>
                 )}
               </div>
+
+              {/* Row 4: Sleek Optional Topic Input */}
+              <div>
+                <label className="mb-1.5 block text-[11.5px] font-medium text-zinc-500">
+                  议题或约定 <span className="font-normal text-zinc-400">（可选）</span>
+                </label>
+                <input
+                  type="text"
+                  value={groupTopic}
+                  onChange={(event) => setGroupTopic(event.target.value)}
+                  placeholder="例如：先围绕方案辩论并指出风险，达成共识后再动手改代码"
+                  className="field h-9 w-full px-3 text-[12.5px] text-zinc-900 placeholder:text-zinc-400"
+                />
+              </div>
+
+              {/* Row 5: Collapsible Advanced Settings (Permission + Max Rounds) */}
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((prev) => !prev)}
+                  className="group flex w-full items-center justify-between rounded-lg py-1 text-left text-[12px] text-zinc-500 transition-colors hover:text-zinc-900"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>权限与轮数设置</span>
+                    <span className="text-[11.5px] text-zinc-400">· {advancedSummary}</span>
+                  </span>
+                  <ChevronRight
+                    className={cn(
+                      "h-3.5 w-3.5 text-zinc-400 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                      showAdvanced && "rotate-90",
+                    )}
+                  />
+                </button>
+
+                <CollapsibleSection open={showAdvanced}>
+                  <div className="mt-2.5 space-y-3 rounded-xl bg-zinc-50/75 p-3">
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-zinc-500">默认权限</span>
+                        <span className="text-[11px] text-zinc-400">
+                          {PERMISSION_MODE_LABELS[permissionMode].description}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1 rounded-lg bg-zinc-200/55 p-0.5">
+                        {PERMISSION_MODES.map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setPermissionMode(mode)}
+                            className={cn(
+                              "rounded-[6px] py-1 text-[11.5px] font-medium transition-colors",
+                              permissionMode === mode
+                                ? "bg-white text-zinc-900 shadow-card"
+                                : "text-zinc-500 hover:text-zinc-900",
+                            )}
+                          >
+                            {PERMISSION_MODE_LABELS[mode].label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {groupMode !== "broadcast" && (
+                      <div>
+                        <div className="mb-1.5 text-[11px] font-medium text-zinc-500">
+                          单次自动对话上限
+                        </div>
+                        <div className="grid grid-cols-5 gap-1 rounded-lg bg-zinc-200/55 p-0.5">
+                          {MAX_ROUNDS_OPTIONS.map((count) => (
+                            <button
+                              key={count}
+                              type="button"
+                              onClick={() => setGroupMaxRounds(count)}
+                              className={cn(
+                                "rounded-[6px] py-1 text-[11.5px] font-medium tabular-nums transition-colors",
+                                groupMaxRounds === count
+                                  ? "bg-white text-zinc-900 shadow-card"
+                                  : "text-zinc-500 hover:text-zinc-900",
+                              )}
+                            >
+                              {count === 0 ? "不限" : `${count} 轮`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </CollapsibleSection>
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-200/70 bg-zinc-50/70 px-5 py-3">
-          {errorMessage ? (
-            <span className="animate-fade-in min-w-0 truncate text-[11.5px] font-medium text-rose-600">
-              {errorMessage}
-            </span>
-          ) : (
-            <span className="text-[11.5px] text-zinc-500">
-              每位成员均独立保留原生上下文与 KV 缓存，增量同步群内新消息以减少重复上下文消耗。
-            </span>
-          )}
+        {/* Minimal White Footer */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-100 bg-white px-5 py-3">
+          <div className="min-w-0 flex-1">
+            {errorMessage && (
+              <span className="animate-fade-in block truncate text-[12px] font-medium text-rose-600">
+                {errorMessage}
+              </span>
+            )}
+          </div>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               disabled={submitting}
               onClick={onClose}
-              className="rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+              className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
             >
               取消
             </button>
@@ -755,15 +877,14 @@ export function GroupChatModal({
               type="button"
               disabled={members.length === 0 || !effectiveWorkspaceId || submitting}
               onClick={() => void handleSubmit()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-4 py-1.5 text-[12.5px] font-medium text-white shadow-card transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
             >
-              <Users className="h-3.5 w-3.5" />
               <span>
                 {submitting
                   ? "保存中…"
                   : editingThread
-                    ? "保存群聊配置"
-                    : `创建群聊（${members.length} 位 AI）`}
+                    ? "保存修改"
+                    : `创建群聊（${members.length}）`}
               </span>
             </button>
           </div>

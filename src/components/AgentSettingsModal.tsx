@@ -386,7 +386,7 @@ export function AgentSettingsModal({
       >
         <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-4">
           <div>
-            <h2 className="font-serif text-[19px] font-normal tracking-[-0.015em] text-zinc-900">
+            <h2 className="text-[17px] font-semibold tracking-[-0.018em] text-zinc-900">
               工作台设置
             </h2>
             <p className="mt-0.5 text-xs text-zinc-500">

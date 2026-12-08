@@ -172,6 +172,10 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - ratio);
 
+  if (!compacting && !boundSessionId && usedTokens === 0 && !isContextUnknown) {
+    return null;
+  }
+
   return (
     <div ref={containerRef} className="relative">
       <button
@@ -193,12 +197,12 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
                 }`
         }
         className={cn(
-          "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition hover:bg-zinc-100 hover:text-zinc-900",
+          "inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11.5px] transition-colors hover:bg-zinc-100 hover:text-zinc-900",
           compacting
             ? "font-medium text-brand-600"
             : isHighWater
               ? "font-medium text-amber-600"
-              : "text-zinc-500",
+              : "text-zinc-400",
         )}
       >
         {compacting ? (
@@ -228,7 +232,9 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             />
           </svg>
         )}
-        <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
+        {(compacting || isHighWater || percent >= 40) && (
+          <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
+        )}
       </button>
 
       {presence.mounted && (

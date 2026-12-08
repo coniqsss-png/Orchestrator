@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Check, Copy, CornerDownRight, ExternalLink, FileCode2, Folder } from "lucide-react";
+import { Check, Copy, CornerDownRight, ExternalLink } from "lucide-react";
 import {
   extractHintPathsFromMarkdown,
   formatFileLinkLabel,
@@ -150,7 +150,7 @@ function FileLinkChip({
       displayLabel.includes(`#L${line}`) ||
       (endLine !== undefined && displayLabel.includes(`L${line}-L${endLine}`)));
 
-  const tooltip = `${targetPath}${lineBadge ? ` (${lineBadge})` : ""}\n点击预览 · ⌘+点击在编辑器中打开`;
+  const tooltip = `${isDirectory ? "目录" : "文件"} · ${targetPath}${lineBadge ? ` (${lineBadge})` : ""}\n点击预览 · ⌘+点击在编辑器中打开`;
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
@@ -183,16 +183,11 @@ function FileLinkChip({
       type="button"
       onClick={handleClick}
       title={tooltip}
-      className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md bg-brand-50/80 px-1.5 py-[1px] align-baseline font-mono text-[12.5px] leading-[1.45] font-semibold text-brand-700 ring-1 ring-brand-200/75 transition ring-inset hover:bg-brand-100/85 hover:text-brand-800 hover:ring-brand-300 active:scale-[0.99]"
+      className="no-press inline max-w-full cursor-pointer rounded px-0.5 font-mono text-[12.5px] leading-snug font-normal text-zinc-700 underline decoration-zinc-300/90 decoration-1 underline-offset-[3px] transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-950 hover:decoration-zinc-500"
     >
-      {isDirectory ? (
-        <Folder className="h-3 w-3 shrink-0 text-brand-500" />
-      ) : (
-        <FileCode2 className="h-3 w-3 shrink-0 text-brand-500" />
-      )}
-      <span className="truncate">{displayLabel}</span>
+      <span>{displayLabel}</span>
       {lineBadge && !lineLabelAlreadyIncluded && (
-        <span className="shrink-0 font-normal text-brand-500/90 tabular-nums">{lineBadge}</span>
+        <span className="text-zinc-400 tabular-nums">{lineBadge}</span>
       )}
     </button>
   );
@@ -237,7 +232,7 @@ export function renderTextWithMentions(
       return (
         <span
           key={`${keyPrefix}-${idx}`}
-          className="mx-0.5 inline-flex items-center rounded-md bg-white px-1.5 py-0.5 font-mono text-[11.5px] font-semibold text-zinc-800 ring-1 ring-zinc-200/80 ring-inset"
+          className="font-mono text-[12.5px] text-zinc-700 underline decoration-zinc-300 underline-offset-[3px]"
         >
           {part}
         </span>
@@ -257,24 +252,18 @@ export function renderTextWithMentions(
       const handleText = effortMatch ? effortMatch[1] : part;
       const effort = effortMatch ? parseReasoningEffortToken(effortMatch[2]) : undefined;
 
-      const badgeClass =
+      const mentionClass =
         variant === "handoff"
-          ? "mr-1.5 inline-flex items-center gap-1 rounded-md bg-brand-600 px-2 py-0.5 font-mono text-[12px] font-semibold text-white shadow-card"
+          ? "mr-1 inline-flex items-baseline gap-1 font-medium text-brand-600"
           : variant === "user"
-            ? "mx-0.5 inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 font-mono text-[12px] font-semibold text-brand-700 shadow-card ring-1 ring-brand-100 ring-inset"
-            : "mx-0.5 inline-flex items-center gap-1 rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[12px] font-semibold text-brand-700 ring-1 ring-brand-100 ring-inset";
+            ? "inline-flex items-baseline gap-1 font-medium text-brand-700"
+            : "inline-flex items-baseline gap-1 font-medium text-brand-600";
       return (
-        <span key={`${keyPrefix}-${idx}`} className={badgeClass}>
+        <span key={`${keyPrefix}-${idx}`} className={mentionClass}>
           <span>{handleText}</span>
           {effort && (
-            <span
-              className={
-                variant === "handoff"
-                  ? "rounded bg-white/20 px-1 py-0 font-sans text-[10px] font-medium text-white/90"
-                  : "rounded bg-brand-100/70 px-1 py-0 font-sans text-[10px] font-medium text-brand-600"
-              }
-            >
-              {REASONING_EFFORT_LABELS[effort].shortLabel}
+            <span className="text-[11px] font-normal text-zinc-400">
+              · {REASONING_EFFORT_LABELS[effort].shortLabel}
             </span>
           )}
         </span>
@@ -325,10 +314,10 @@ function renderInline(
                   void window.orchestrator.openExternalUrl(parsed.url).catch(() => {});
                 }
               }}
-              className="inline-flex items-baseline gap-0.5 font-semibold text-brand-700 underline decoration-brand-300/80 underline-offset-3 transition hover:text-brand-800 hover:decoration-brand-600"
+              className="inline-flex items-baseline gap-0.5 font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-[3px] transition-colors hover:decoration-zinc-600"
             >
               <span>{cleanLabel}</span>
-              <ExternalLink className="inline h-3 w-3 shrink-0 self-center opacity-70" />
+              <ExternalLink className="inline h-3 w-3 shrink-0 self-center text-zinc-400" />
             </a>
           );
         }
@@ -368,7 +357,7 @@ function renderInline(
       return (
         <code
           key={idx}
-          className="mx-0.5 rounded-md bg-zinc-100/95 px-1.5 py-[1px] font-mono text-[12.5px] font-semibold text-zinc-900 ring-1 ring-zinc-200/80 ring-inset"
+          className="mx-0.5 rounded bg-zinc-100/85 px-1.5 py-[1px] font-mono text-[12.5px] font-normal text-zinc-800"
         >
           {rawCode}
         </code>
@@ -378,7 +367,7 @@ function renderInline(
     // 3. Bold key information (supports nested inline code & clickable file links)
     if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
       return (
-        <strong key={idx} className="font-bold text-zinc-950">
+        <strong key={idx} className="font-semibold text-zinc-950">
           {renderInline(token.slice(2, -2), mentionVariant, ctx, depth + 1)}
         </strong>
       );
@@ -486,18 +475,20 @@ const CodeFence = memo(function CodeFence({ lang, content }: { lang?: string; co
   };
 
   return (
-    <div className="group/code my-3 overflow-hidden rounded-xl border border-zinc-200/70 bg-zinc-50/80 font-sans">
-      <div className="flex items-center justify-between border-b border-zinc-200/60 bg-zinc-100/60 px-3.5 py-1.5 text-[11px] text-zinc-500">
+    <div className="group/code my-3 overflow-hidden rounded-xl border border-zinc-200/60 bg-[#fafaf9] font-sans">
+      <div className="flex items-center justify-between border-b border-zinc-200/45 px-3.5 py-1.5 text-[11px] text-zinc-400">
         <div className="flex items-center gap-2">
-          <span className="font-mono font-medium text-zinc-600">{lang || "code"}</span>
+          <span className="font-mono font-medium text-zinc-500">{lang || "code"}</span>
           {lineCount > 1 && (
-            <span className="text-[10.5px] text-zinc-400 tabular-nums">{lineCount} 行</span>
+            <span className="text-[10.5px] text-zinc-400/80 tabular-nums">{lineCount} 行</span>
           )}
         </div>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-500 transition hover:bg-white hover:text-zinc-900 hover:shadow-card"
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-400 transition-[opacity,color,background-color] duration-150 hover:bg-zinc-200/50 hover:text-zinc-900 ${
+            copied ? "opacity-100 text-brand-600" : "opacity-0 focus:opacity-100 group-hover/code:opacity-100"
+          }`}
         >
           {copied ? <Check className="h-3 w-3 text-brand-600" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? "已复制" : "复制"}</span>
@@ -565,24 +556,24 @@ function renderTextSection(
       elements.push(
         <div
           key={`${sectionKey}-tbl-${i}`}
-          className="my-3 overflow-x-auto rounded-xl border border-zinc-200/70 bg-white"
+          className="my-3 overflow-x-auto rounded-xl border border-zinc-200/60 bg-white"
         >
           <table className="w-full border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-zinc-200/70 bg-zinc-50/80">
+              <tr className="border-b border-zinc-200/60 bg-zinc-50/60">
                 {headers.map((header, cellIdx) => (
                   <th
                     key={cellIdx}
-                    className={`px-3.5 py-2 text-[12.5px] font-bold text-zinc-900 ${alignClass(cellIdx)}`}
+                    className={`px-3.5 py-2 text-[12px] font-semibold text-zinc-700 ${alignClass(cellIdx)}`}
                   >
                     {renderInline(header, "inline", ctx)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-100">
+            <tbody className="divide-y divide-zinc-100/90">
               {rows.map((row, rowIdx) => (
-                <tr key={rowIdx} className="transition hover:bg-zinc-50/70">
+                <tr key={rowIdx} className="transition-colors hover:bg-zinc-50/60">
                   {headers.map((_, cellIdx) => (
                     <td
                       key={cellIdx}
@@ -612,7 +603,7 @@ function renderTextSection(
       elements.push(
         <h6
           key={`${sectionKey}-h6-${i}`}
-          className="pt-1.5 text-[13.5px] font-bold tracking-[-0.01em] text-zinc-800"
+          className="pt-2 text-[13.5px] font-semibold tracking-[-0.01em] text-zinc-800"
         >
           {renderInline(trimmed.slice(7), "inline", ctx)}
         </h6>,
@@ -623,7 +614,7 @@ function renderTextSection(
       elements.push(
         <h6
           key={`${sectionKey}-h5-${i}`}
-          className="pt-1.5 text-[14px] font-bold tracking-[-0.01em] text-zinc-900"
+          className="pt-2 text-[14px] font-semibold tracking-[-0.01em] text-zinc-900"
         >
           {renderInline(trimmed.slice(6), "inline", ctx)}
         </h6>,
@@ -634,7 +625,7 @@ function renderTextSection(
       elements.push(
         <h5
           key={`${sectionKey}-h4-${i}`}
-          className="pt-2 text-[14.5px] font-bold tracking-[-0.012em] text-zinc-950"
+          className="pt-2.5 text-[14.5px] font-semibold tracking-[-0.012em] text-zinc-950"
         >
           {renderInline(trimmed.slice(5), "inline", ctx)}
         </h5>,
@@ -645,7 +636,7 @@ function renderTextSection(
       elements.push(
         <h4
           key={`${sectionKey}-h3-${i}`}
-          className="pt-2.5 text-[15.5px] font-bold tracking-[-0.015em] text-zinc-950"
+          className="pt-3 text-[15px] font-semibold tracking-[-0.015em] text-zinc-950"
         >
           {renderInline(trimmed.slice(4), "inline", ctx)}
         </h4>,
@@ -656,7 +647,7 @@ function renderTextSection(
       elements.push(
         <h3
           key={`${sectionKey}-h2-${i}`}
-          className="pt-3 text-[17px] font-bold tracking-[-0.018em] text-zinc-950"
+          className="pt-3.5 text-[16px] font-semibold tracking-[-0.018em] text-zinc-950"
         >
           {renderInline(trimmed.slice(3), "inline", ctx)}
         </h3>,
@@ -667,7 +658,7 @@ function renderTextSection(
       elements.push(
         <h2
           key={`${sectionKey}-h1-${i}`}
-          className="pt-3 text-[19px] font-bold tracking-[-0.02em] text-zinc-950"
+          className="pt-3.5 text-[18px] font-semibold tracking-[-0.02em] text-zinc-950"
         >
           {renderInline(trimmed.slice(2), "inline", ctx)}
         </h2>,
@@ -679,7 +670,7 @@ function renderTextSection(
       elements.push(
         <blockquote
           key={`${sectionKey}-bq-${i}`}
-          className="rounded-r-lg border-l-2 border-brand-200 bg-zinc-50/70 py-1.5 pr-3 pl-3.5 text-zinc-600"
+          className="border-l-2 border-zinc-200 py-0.5 pl-3.5 text-zinc-500"
         >
           {renderInline(trimmed.slice(2), "inline", ctx)}
         </blockquote>,
@@ -759,15 +750,12 @@ function renderTextSection(
       elements.push(
         <div
           key={`${sectionKey}-ho-${i}`}
-          className="mt-4 overflow-hidden rounded-xl border border-brand-200/70 bg-brand-50/30 font-sans shadow-card"
+          className="mt-3 flex items-start gap-2 border-l-2 border-zinc-200/90 py-0.5 pl-3 text-[13.5px] leading-relaxed text-zinc-600"
         >
-          <div className="flex items-center gap-1.5 border-b border-brand-100 bg-brand-50/70 px-3.5 py-1.5 text-[11px] font-semibold tracking-wide text-brand-700">
-            <CornerDownRight className="h-3.5 w-3.5 text-brand-500" />
-            <span>交接指令</span>
-          </div>
-          <div className="px-4 py-3 text-[14px] leading-[1.68] font-medium whitespace-pre-wrap break-words text-zinc-900">
+          <CornerDownRight className="mt-1 h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
             {renderInline(trimmed, "handoff", ctx)}
-          </div>
+          </span>
         </div>,
       );
       continue;
@@ -891,7 +879,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   }, [blocks, turnId, memberHandle]);
 
   return (
-    <div className="claude-prose space-y-2.5 text-[15px] leading-[1.78] text-zinc-800">
+    <div className="claude-prose space-y-2.5 text-[14.5px] leading-[1.75] text-zinc-800">
       {resolvedBlocks.map((block, index) => {
         if (block.type === "visual") {
           return (

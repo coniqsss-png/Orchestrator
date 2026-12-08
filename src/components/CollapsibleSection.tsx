@@ -31,7 +31,7 @@ export const CollapsibleSection = memo(function CollapsibleSection({
     if (!unmountOnExit) return;
     const timer = window.setTimeout(() => {
       setRenderContent(false);
-    }, 240);
+    }, 310);
     return () => window.clearTimeout(timer);
   }, [open, unmountOnExit]);
 
@@ -40,7 +40,7 @@ export const CollapsibleSection = memo(function CollapsibleSection({
       aria-hidden={!open}
       inert={!open ? true : undefined}
       className={cn(
-        "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-220 ease-[cubic-bezier(0.22,1,0.36,1)]",
+        "sidebar-accordion grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
         open ? "grid-rows-[1fr] opacity-100" : "pointer-events-none grid-rows-[0fr] opacity-0",
         className,
       )}
@@ -48,7 +48,7 @@ export const CollapsibleSection = memo(function CollapsibleSection({
       <div className="min-h-0 overflow-hidden">
         <div
           className={cn(
-            "sidebar-accordion-inner transition-transform duration-220 ease-[cubic-bezier(0.22,1,0.36,1)]",
+            "sidebar-accordion-inner transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
             !open && "-translate-y-1",
             innerClassName,
           )}
