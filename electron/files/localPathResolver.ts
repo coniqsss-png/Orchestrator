@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -496,6 +496,8 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
       sizeBytes,
       lineCount: allLines.length,
       content,
+      ...(!truncatedByBytes && !truncatedByLines &&
+      Buffer.from(rawText, "utf8").equals(rawSlice) ? { revision: contentRevision(rawSlice) } : {}),
       imageDataUrl: svgDataUrl,
       mimeType,
       language,
@@ -518,6 +520,37 @@ const MAX_WRITE_BYTES = 2 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_SEARCH_RESULTS = 160;
 const RG_CANDIDATES = ["rg", "/opt/homebrew/bin/rg", "/usr/local/bin/rg"];
+
+function contentRevision(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Reads a bounded, stable version immediately before replacing a regular file. */
+function readRevision(filePath: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > MAX_WRITE_BYTES) return null;
+    const bytes = Buffer.alloc(before.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const n = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const after = fs.statSync(filePath);
+    if (offset !== before.size || after.size !== before.size || after.dev !== before.dev ||
+        after.ino !== before.ino || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
+      return null;
+    }
+    return contentRevision(bytes.subarray(0, offset));
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
 
 export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResult {
   if (typeof input.content !== "string") {
@@ -628,7 +661,11 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
       };
     }
 
-    // Write atomically to `realTarget` (preserving symlinks inside workspace and file mode bits)
+    if (typeof input.expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(input.expectedRevision)) {
+      return { ok: false, resolvedPath: resolved, error: "缺少可验证的文件版本，请重开文件后保存。" };
+    }
+
+    // Check the revision immediately before atomic replacement, not just before writing the temp file.
     const tmpPath = `${realTarget}.${process.pid}.${randomUUID().slice(0, 8)}.orch.tmp`;
     const fileMode = stat.mode & 0o777;
     let writeFd: number | null = null;
@@ -645,6 +682,18 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
       }
       fs.closeSync(writeFd);
       writeFd = null;
+      if (
+        fs.realpathSync(resolved) !== realTarget ||
+        readRevision(realTarget) !== input.expectedRevision
+      ) {
+        fs.rmSync(tmpPath, { force: true });
+        return {
+          ok: false,
+          conflict: true,
+          resolvedPath: resolved,
+          error: "磁盘文件已变化，未覆盖。草稿已保留，请先核对磁盘版本。",
+        };
+      }
       fs.renameSync(tmpPath, realTarget);
     } catch (writeErr) {
       if (writeFd !== null) {
@@ -667,6 +716,7 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
       resolvedPath: resolved,
       sizeBytes: buf.byteLength,
       lineCount: input.content.split(/\r?\n/).length,
+      revision: contentRevision(buf),
     };
   } catch (error) {
     return {

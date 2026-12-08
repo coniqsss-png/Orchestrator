@@ -52,6 +52,7 @@ export interface AgentSpawnSpec {
 
 export interface AgentRunResult {
   exitCode: number | null;
+  exitSignal?: NodeJS.Signals;
   aborted: boolean;
   commandPreview: string;
 }
@@ -310,7 +311,7 @@ export async function spawnStreamingCli(
       }
     };
 
-    const finish = (exitCode: number | null) => {
+    const finish = (exitCode: number | null, exitSignal: NodeJS.Signals | null = null) => {
       if (settled) return;
       settled = true;
       if (killTimer) clearTimeout(killTimer);
@@ -335,15 +336,15 @@ export async function spawnStreamingCli(
 
       resolve({
         exitCode,
+        ...(exitSignal ? { exitSignal } : {}),
         aborted,
         commandPreview: spec.preview,
       });
     };
 
     const onAbort = () => {
-      if (aborted) return;
+      if (aborted || settled || child.exitCode !== null || child.signalCode !== null) return;
       aborted = true;
-      if (settled || child.exitCode !== null) return;
       killProcessTree("SIGINT");
       killTimer = setTimeout(() => {
         killProcessTree("SIGTERM");
@@ -354,7 +355,7 @@ export async function spawnStreamingCli(
         closeFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
-          finish(child.exitCode);
+          finish(child.exitCode, child.signalCode);
         }, 1000);
         closeFallbackTimer.unref?.();
       }, 4000);
@@ -389,8 +390,8 @@ export async function spawnStreamingCli(
       finish(1);
     });
 
-    child.on("close", (code) => {
-      finish(code);
+    child.on("close", (code, signal) => {
+      finish(code, signal);
     });
 
     if (spec.stdinText !== undefined && child.stdin) {

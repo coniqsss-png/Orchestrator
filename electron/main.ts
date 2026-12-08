@@ -984,30 +984,12 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     "orchestrator:rollback-checkpoint",
-    async (_event, cwd: string, threadId: string, turnId: string, targetTree: string) => {
-      if (
-        !isNonEmptyString(cwd) ||
-        !isNonEmptyString(threadId) ||
-        !isNonEmptyString(turnId) ||
-        !isNonEmptyString(targetTree)
-      ) {
+    async (_event, threadId: string, turnId: string) => {
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
         return { ok: false, error: "检查点回滚参数无效。" };
       }
-      const result = await gitService.rollbackToTree(cwd, targetTree);
-      if (!result.ok) {
-        return { ok: false, error: result.error };
-      }
-      store.updateTurn(
-        threadId,
-        turnId,
-        (turn) => {
-          if (turn.checkpoint) {
-            turn.checkpoint.rolledBackAt = new Date().toISOString();
-          }
-        },
-        true,
-      );
-      return { ok: true, state: buildStateSnapshot() };
+      const result = await orchestrator.rollbackToCheckpoint(threadId, turnId);
+      return result.ok ? { ...result, state: buildStateSnapshot() } : result;
     },
   );
 

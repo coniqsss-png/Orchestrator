@@ -65,8 +65,8 @@ const api: OrchestratorApi = {
   listWorkspaceFiles: (cwd) => ipcRenderer.invoke("orchestrator:list-workspace-files", cwd),
   getCheckpointDiff: (cwd, beforeTree, afterTree) =>
     ipcRenderer.invoke("orchestrator:get-checkpoint-diff", cwd, beforeTree, afterTree),
-  rollbackToCheckpoint: (cwd, threadId, turnId, targetTree) =>
-    ipcRenderer.invoke("orchestrator:rollback-checkpoint", cwd, threadId, turnId, targetTree),
+  rollbackToCheckpoint: (threadId, turnId) =>
+    ipcRenderer.invoke("orchestrator:rollback-checkpoint", threadId, turnId),
 
   terminalStart: (workspacePath) => ipcRenderer.invoke("orchestrator:terminal-start", workspacePath),
   terminalWrite: (workspacePath, data) =>

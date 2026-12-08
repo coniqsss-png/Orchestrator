@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  AlertTriangle,
   AtSign,
   Check,
   FileCode2,
@@ -31,6 +30,7 @@ import type { VisualArtifact } from "../../shared/visualBlocks";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { CanvasPanel } from "./CanvasPanel";
 import { FileViewerPanel, type FileViewerOpenCommand } from "./FileViewerPanel";
+import type { FileEditorSessions } from "../lib/fileEditorSessions";
 import { GitPanel } from "./GitPanel";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 import { PreviewPanel } from "./PreviewPanel";
@@ -50,6 +50,8 @@ export interface WorkbenchPanelProps {
   gitChangeCount: number;
   refreshSignal: number;
   fileOpenCommand?: FileViewerOpenCommand | null;
+  editorSessions: FileEditorSessions;
+  onFileOpenCommandConsumed: (id: number) => void;
   searchFocusSignal?: number;
   visualArtifacts?: VisualArtifact[];
   activeVisualId?: string | null;
@@ -107,6 +109,8 @@ export function WorkbenchPanel({
   gitChangeCount,
   refreshSignal,
   fileOpenCommand,
+  editorSessions,
+  onFileOpenCommandConsumed,
   searchFocusSignal,
   visualArtifacts = EMPTY_VISUAL_ARTIFACTS,
   activeVisualId = null,
@@ -141,7 +145,6 @@ export function WorkbenchPanel({
   const [localVisualId, setLocalVisualId] = useState<string | null>(null);
 
   const [dirtyFileCount, setDirtyFileCount] = useState(0);
-  const [confirmCloseDirty, setConfirmCloseDirty] = useState(false);
 
   const [rulesDraft, setRulesDraft] = useState(workspace.rules ?? "");
   const [rulesFileSource, setRulesFileSource] = useState<string | null>(null);
@@ -213,16 +216,7 @@ export function WorkbenchPanel({
     }
   }, [activeTab, hasMountedCanvas, hasMountedChanges, hasMountedTerminal]);
 
-  // Dismiss close-with-unsaved confirmation automatically once edits are saved or cleared
   useEffect(() => {
-    if (dirtyFileCount === 0 && confirmCloseDirty) {
-      setConfirmCloseDirty(false);
-    }
-  }, [dirtyFileCount, confirmCloseDirty]);
-
-  // Reset close confirmation on workspace switch & local visual selection on thread switch
-  useEffect(() => {
-    setConfirmCloseDirty(false);
     setContextError(null);
   }, [workspace.id, effectiveCwd]);
 
@@ -407,15 +401,6 @@ export function WorkbenchPanel({
     }
   };
 
-  const handleRequestClose = () => {
-    if (dirtyFileCount > 0) {
-      onChangeTab("files");
-      setConfirmCloseDirty(true);
-      return;
-    }
-    onClose();
-  };
-
   const previewWorkspace = useMemo(
     () => ({ ...workspace, path: effectiveCwd }),
     [workspace, effectiveCwd],
@@ -523,7 +508,7 @@ export function WorkbenchPanel({
             <span>文件</span>
             {dirtyFileCount > 0 && (
               <span
-                title={`${dirtyFileCount} 个文件有未保存改动`}
+                title={`${dirtyFileCount} 个文件有未保存改动，收起或切换工作区时会保留在本次应用会话中`}
                 className="animate-badge-pop h-1.5 w-1.5 rounded-full bg-brand-500"
               />
             )}
@@ -650,47 +635,13 @@ export function WorkbenchPanel({
 
         <button
           type="button"
-          onClick={handleRequestClose}
+          onClick={onClose}
           title="收起右侧工作台 (⌘\)"
           className="no-drag shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900"
         >
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
-
-      {/* Unsaved-File Guard Banner When Closing Workbench */}
-      {confirmCloseDirty && dirtyFileCount > 0 && (
-        <div className="animate-fade-in flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-3 py-2 text-[11.5px] text-amber-900">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-            <span className="truncate">
-              有 {dirtyFileCount} 个文件存在未保存改动，收起工作台将丢失未保存编辑。
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setConfirmCloseDirty(false);
-                onChangeTab("files");
-              }}
-              className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 shadow-card ring-1 ring-amber-300/80 ring-inset transition-colors hover:bg-amber-50"
-            >
-              返回保存
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setConfirmCloseDirty(false);
-                onClose();
-              }}
-              className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white shadow-card transition-colors hover:bg-rose-700"
-            >
-              仍要收起
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Tab 0: Built-in File Explorer & Previewer (kept mounted to preserve open tabs, tree & drafts) */}
       <div
@@ -700,9 +651,12 @@ export function WorkbenchPanel({
         )}
       >
         <FileViewerPanel
+          key={effectiveCwd}
           effectiveCwd={effectiveCwd}
           workspaceName={workspace.name}
+          editorSessions={editorSessions}
           openCommand={fileOpenCommand}
+          onOpenCommandConsumed={onFileOpenCommandConsumed}
           refreshSignal={refreshSignal}
           searchFocusSignal={searchFocusSignal}
           active={activeTab === "files"}

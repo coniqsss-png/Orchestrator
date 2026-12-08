@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type {
+  CheckpointOrigin,
   GitCommitResult,
   GitFileChange,
   GitStatusSnapshot,
@@ -12,7 +13,6 @@ import type {
 } from "../../shared/types";
 
 const execFileAsync = promisify(execFile);
-const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const GIT_SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
 
 function isValidGitSha(sha: string): boolean {
@@ -27,18 +27,11 @@ function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
   return normTarget.startsWith(prefix);
 }
 
-async function pruneEmptyParentDirs(filePath: string, stopRoot: string): Promise<void> {
-  const normRoot = path.resolve(stopRoot);
-  let cursor = path.dirname(path.resolve(filePath));
-  while (isPathStrictlyInside(cursor, normRoot)) {
-    if (path.basename(cursor) === ".git") break;
-    try {
-      await fs.rmdir(cursor);
-    } catch {
-      break;
-    }
-    cursor = path.dirname(cursor);
-  }
+export function sameCheckpointOrigin(a: CheckpointOrigin, b: CheckpointOrigin): boolean {
+  return a.worktreeRoot === b.worktreeRoot &&
+    a.gitDir === b.gitDir &&
+    a.branch === b.branch &&
+    a.headSha === b.headSha;
 }
 
 async function runGit(
@@ -442,77 +435,71 @@ export class GitService {
     }
   }
 
-  async rollbackToTree(cwd: string, targetTree: string): Promise<{ ok: boolean; error?: string }> {
+  private async gitLocation(
+    cwd: string,
+    kind: "--show-toplevel" | "--absolute-git-dir" | "--git-common-dir",
+  ): Promise<string> {
+    const { stdout } = await runGit(cwd, ["rev-parse", kind]);
+    return fs.realpath(path.resolve(cwd, stdout.replace(/\r?\n$/, "")));
+  }
+
+  async getCheckpointOrigin(cwd: string): Promise<CheckpointOrigin | undefined> {
+    try {
+      const [worktreeRoot, gitDir, head] = await Promise.all([
+        this.gitLocation(cwd, "--show-toplevel"),
+        this.gitLocation(cwd, "--absolute-git-dir"),
+        this.getHeadRef(cwd),
+      ]);
+      if (!head.headSha || !isValidGitSha(head.headSha)) return undefined;
+      return { worktreeRoot, gitDir, branch: head.branch, headSha: head.headSha };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async rollbackToTree(
+    cwd: string,
+    targetTree: string,
+    guard?: { origin: CheckpointOrigin; expectedCurrentTree: string },
+  ): Promise<{ ok: boolean; error?: string }> {
     if (!isValidGitSha(targetTree)) {
       return { ok: false, error: "无效的检查点 Tree SHA，已拒绝回滚。" };
     }
-    if (!(await this.isGitRepo(cwd))) {
-      return { ok: false, error: "当前目录不是 Git 仓库，无法回滚检查点。" };
-    }
+    const tempIndex = path.join(os.tmpdir(), `orchestrator-restore-${randomUUID()}`);
+    const env = { GIT_INDEX_FILE: tempIndex };
     try {
-      // Verify the target tree object still exists in Git object store before touching working tree
-      if (targetTree !== EMPTY_TREE_SHA) {
-        try {
-          const { stdout: objType } = await runGit(cwd, ["cat-file", "-t", targetTree]);
-          if (objType.trim() !== "tree") {
-            return { ok: false, error: "目标检查点对象类型无效，无法回滚。" };
-          }
-        } catch {
-          return { ok: false, error: "目标检查点快照不存在或已被 Git 回收，无法回滚。" };
-        }
+      const repoRoot = await this.gitLocation(cwd, "--show-toplevel");
+      const type = await runGit(repoRoot, ["cat-file", "-t", targetTree]).catch(() => null);
+      if (type?.stdout.trim() !== "tree") {
+        return { ok: false, error: "目标检查点快照无效或已被 Git 回收，无法回滚。" };
       }
-
-      const { stdout: topLevelOut } = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
-      const repoRoot = path.resolve(topLevelOut.trim() || cwd);
-      const realRepoRoot = await fs.realpath(repoRoot).catch(() => repoRoot);
-
       const currentTree = await this.captureCheckpointTree(repoRoot);
-      if (currentTree && currentTree !== targetTree) {
-        // Delete files that were added after targetTree
-        const { stdout } = await runGit(repoRoot, [
-          "diff",
-          "--name-only",
-          "--diff-filter=A",
-          "-z",
-          targetTree,
-          currentTree,
-          "--",
-        ]);
-        const addedPaths = stdout.split("\0").filter(Boolean);
-        for (const relPath of addedPaths) {
-          const abs = path.resolve(repoRoot, relPath);
-          if (!isPathStrictlyInside(abs, repoRoot)) continue;
-          const parentReal = await fs.realpath(path.dirname(abs)).catch(() => null);
-          if (
-            parentReal &&
-            parentReal !== realRepoRoot &&
-            !isPathStrictlyInside(parentReal, realRepoRoot)
-          ) {
-            continue;
-          }
-          await fs.rm(abs, { force: true, recursive: true }).catch(() => undefined);
-          await pruneEmptyParentDirs(abs, repoRoot);
+      if (!currentTree || (guard && currentTree !== guard.expectedCurrentTree)) {
+        return {
+          ok: false,
+          error: "当前文件与检查点记录不一致，可能还有新的或未纳入本轮的改动。未回滚，请先查看 Diff。",
+        };
+      }
+      if (guard) {
+        const origin = await this.getCheckpointOrigin(repoRoot);
+        if (!origin || !sameCheckpointOrigin(origin, guard.origin)) {
+          return { ok: false, error: "当前工作树、分支或 HEAD 与检查点来源不同，已拒绝回滚。" };
         }
       }
+      if (currentTree === targetTree) return { ok: true };
 
-      if (targetTree !== EMPTY_TREE_SHA) {
-        await runGit(repoRoot, ["checkout", targetTree, "--", "."]);
-      }
-
-      // Restore index back to HEAD without modifying the restored working tree files
-      try {
-        await runGit(repoRoot, ["reset", "--mixed", "HEAD"]);
-      } catch {
-        // Unborn HEAD: remove index entries only
-        await runGit(repoRoot, ["rm", "-r", "--cached", "--ignore-unmatch", "."]).catch(() => undefined);
-      }
-
+      // A scratch index tracks the current snapshot, including files added by the turn.
+      // Unlike reset, restore with this index does not clear the user's actual staging area.
+      await runGit(repoRoot, ["read-tree", currentTree], env);
+      await runGit(repoRoot, ["restore", `--source=${targetTree}`, "--worktree", "--", "."], env);
       return { ok: true };
     } catch (error) {
       return {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      await fs.rm(tempIndex, { force: true }).catch(() => undefined);
     }
   }
 
@@ -651,77 +638,106 @@ export class GitService {
     if (!(await this.isValidBranchName(repoCwd, branch))) {
       return { ok: false, error: `无效的 Worktree 分支名称：${branch}` };
     }
-
-    // Step 0: Guard against merging into an unintended branch after the user switched branches
-    if (options?.expectedBaseBranch || options?.expectedBaseHead) {
+    const readBaseError = async (): Promise<string | undefined> => {
+      if (!options?.expectedBaseBranch && !options?.expectedBaseHead) return;
       const current = await this.getHeadRef(repoCwd);
       if (options.expectedBaseBranch) {
         if (current.branch !== options.expectedBaseBranch) {
-          return {
-            ok: false,
-            error: `目标工作区当前分支已切换为「${current.branch ?? "分离 HEAD"}」，与生成方案时的原目标分支「${options.expectedBaseBranch}」不一致，已拦截合入。请先切回「${options.expectedBaseBranch}」后再采纳。`,
-          };
+          return `目标工作区当前分支已切换为「${current.branch ?? "分离 HEAD"}」，与生成方案时的原目标分支「${options.expectedBaseBranch}」不一致，已拦截合入。请先切回「${options.expectedBaseBranch}」后再采纳。`;
         }
-      } else if (
-        options.expectedBaseHead &&
-        (current.branch !== null || current.headSha !== options.expectedBaseHead)
-      ) {
+      } else if (current.branch !== null || current.headSha !== options.expectedBaseHead) {
         const currentDesc = current.branch ?? current.headSha?.slice(0, 8) ?? "未知";
-        return {
-          ok: false,
-          error: `目标工作区当前 HEAD（${currentDesc}）与生成方案时的原提交（${options.expectedBaseHead.slice(0, 8)}）不一致，已拦截合入。`,
-        };
+        return `目标工作区当前 HEAD（${currentDesc}）与生成方案时的原提交（${options.expectedBaseHead?.slice(0, 8)}）不一致，已拦截合入。`;
       }
+    };
+
+    const initialBaseError = await readBaseError();
+    if (initialBaseError) return { ok: false, error: initialBaseError };
+    const hasMergeInProgress = () =>
+      runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .then(() => true)
+        .catch(() => false);
+    if (await hasMergeInProgress()) {
+      return { ok: false, error: "主工作区已有未完成的 Git 合并，请先处理后再合并 Worktree 分支。" };
     }
 
-    // Step 1: Auto-commit any uncommitted edits inside the isolated worktree so one-click merge works seamlessly
-    if (worktreePath) {
-      try {
+    const readSourceCommit = async (): Promise<string> => {
+      const { stdout } = await runGit(repoCwd, [
+        "rev-parse", "--verify", `refs/heads/${branch}^{commit}`,
+      ]);
+      const headSha = stdout.trim();
+      if (!isValidGitSha(headSha)) throw new Error("无法锁定候选分支提交。");
+      if (!worktreePath) return headSha;
+
+      const [expectedRoot, sourceRoot, sourceCommon, targetCommon, sourceGitDir, targetGitDir, source] =
+        await Promise.all([
+          fs.realpath(worktreePath),
+          this.gitLocation(worktreePath, "--show-toplevel"),
+          this.gitLocation(worktreePath, "--git-common-dir"),
+          this.gitLocation(repoCwd, "--git-common-dir"),
+          this.gitLocation(worktreePath, "--absolute-git-dir"),
+          this.gitLocation(repoCwd, "--absolute-git-dir"),
+          this.getHeadRef(worktreePath),
+        ]);
+      if (
+        sourceRoot !== expectedRoot ||
+        sourceCommon !== targetCommon ||
+        sourceGitDir === targetGitDir ||
+        source.branch !== branch ||
+        source.headSha !== headSha
+      ) {
+        throw new Error(`候选工作树未检出原分支「${branch}」，或已不属于原仓库。已停止采纳，请先确认工作树与分支。`);
+      }
+      return headSha;
+    };
+
+    let sourceCommit: string;
+    try {
+      sourceCommit = await readSourceCommit();
+      if (worktreePath) {
         const status = await runGit(worktreePath, ["status", "--porcelain"]);
         if (status.stdout.trim().length > 0) {
+          if (await readSourceCommit() !== sourceCommit) {
+            return { ok: false, error: "候选分支提交在采纳前发生变化，请重新检查 Diff 后再试。" };
+          }
           await runGit(worktreePath, ["add", "-A"]);
           await runGit(worktreePath, [
             "commit",
             "-m",
             `chore(worktree): checkpoint changes on ${branch}`,
           ]);
+          sourceCommit = await readSourceCommit();
         }
-      } catch (error) {
-        return {
-          ok: false,
-          error: `Worktree 内自动提交变更失败：${error instanceof Error ? error.message : String(error)}`,
-        };
       }
-    }
-
-    // Step 2: Check whether an unrelated merge is already in progress on main repo
-    const hadMergeInProgress = await runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
-      .then(() => true)
-      .catch(() => false);
-    if (hadMergeInProgress) {
+    } catch (error) {
       return {
         ok: false,
-        error: "主工作区已有未完成的 Git 合并，请先处理后再合并 Worktree 分支。",
+        error: `无法准备候选分支：${error instanceof Error ? error.message : String(error)}`,
       };
     }
 
+    const finalBaseError = await readBaseError();
+    if (finalBaseError) return { ok: false, error: finalBaseError };
+    if (await hasMergeInProgress()) {
+      return { ok: false, error: "主工作区已有未完成的 Git 合并，未采纳候选方案。" };
+    }
+
     try {
+      // Merge a verified immutable commit rather than resolving a possibly moving branch again.
       const { stdout } = await runGit(repoCwd, [
         "merge",
         "--no-ff",
         "-m",
         `Merge worktree ${branch}`,
-        branch,
+        sourceCommit,
       ]);
+      await runGit(repoCwd, ["merge-base", "--is-ancestor", sourceCommit, "HEAD"]);
       return {
         ok: true,
         summary: stdout.trim().split(/\r?\n/)[0] || `已合并分支 ${branch}`,
       };
     } catch (error) {
-      const mergeStarted = await runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
-        .then(() => true)
-        .catch(() => false);
-      if (mergeStarted) {
+      if (await hasMergeInProgress()) {
         await runGit(repoCwd, ["merge", "--abort"]).catch(() => undefined);
         return {
           ok: false,

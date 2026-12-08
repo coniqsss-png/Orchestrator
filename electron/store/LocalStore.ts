@@ -32,6 +32,10 @@ export interface PersistedData {
   preferences: AppPreferences;
 }
 
+export type UserMessageSettings = Partial<Pick<
+  Thread, "agentId" | "model" | "reasoningEffort" | "permissionMode" | "memberEfforts"
+>>;
+
 export class LocalStoreConflictError extends Error {
   readonly filePath: string;
 
@@ -1108,6 +1112,64 @@ export class LocalStore {
     this.save();
   }
 
+  private resetThreadBindings(thread: Thread): void {
+    thread.providerSessionIds = {};
+    thread.providerSessionCwds = {};
+    thread.memberSessionIds = {};
+    thread.memberSessionCwds = {};
+    thread.memberCursors = {};
+    thread.memberLastActiveAt = {};
+    thread.memberContextTokens = {};
+    thread.memberSessionUsageSnapshots = {};
+    thread.memberPendingCompaction = {};
+    thread.memberCompactedSummaries = {};
+    thread.pendingRelay = undefined;
+  }
+
+  /** Saves the replacement user turn and removal of its old suffix in one state write. */
+  commitUserMessage(
+    threadId: string,
+    turn: Turn,
+    options: {
+      expectedUpdatedAt: string;
+      replaceFromUserTurnId?: string;
+      settings: UserMessageSettings;
+    },
+  ): Thread | null {
+    const index = this.data.threads.findIndex((item) => item.id === threadId);
+    const original = this.data.threads[index];
+    if (!original || original.updatedAt !== options.expectedUpdatedAt || turn.role !== "user") {
+      return null;
+    }
+    const from = options.replaceFromUserTurnId
+      ? original.turns.findIndex((item) => item.id === options.replaceFromUserTurnId && item.role === "user")
+      : original.turns.length;
+    if (from < 0) return null;
+
+    const userTurn = structuredClone(turn);
+    sanitizeTurnForStorage(userTurn);
+    const next: Thread = {
+      ...original,
+      ...options.settings,
+      pendingRelay: undefined,
+      turns: [...original.turns.slice(0, from), userTurn],
+      updatedAt: new Date().toISOString(),
+    };
+    if (options.replaceFromUserTurnId) this.resetThreadBindings(next);
+    if (next.title === "新会话") {
+      const compact = turn.content.replace(/\s+/g, " ").trim();
+      if (compact) next.title = compact.length > 36 ? `${compact.slice(0, 36)}…` : compact;
+    }
+    this.data.threads[index] = next;
+    try {
+      this.save();
+    } catch (error) {
+      this.data.threads[index] = original;
+      throw error;
+    }
+    return structuredClone(next);
+  }
+
   appendTurn(threadId: string, turn: Turn): Turn {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) {
@@ -1157,16 +1219,8 @@ export class LocalStore {
 
     const removedTurns = structuredClone(thread.turns.slice(fromIndex));
     thread.turns = thread.turns.slice(0, fromIndex);
-    // Reset all CLI sessions & cursors cleanly so subsequent turns re-seed accurately from remaining history
-    thread.providerSessionIds = {};
-    thread.memberSessionIds = {};
-    thread.memberCursors = {};
-    thread.memberLastActiveAt = {};
-    thread.memberContextTokens = {};
-    thread.memberSessionUsageSnapshots = {};
-    thread.memberPendingCompaction = {};
-    thread.memberCompactedSummaries = {};
-    thread.pendingRelay = undefined;
+    // Reset all CLI sessions & cursors so remaining history reseeds the next run.
+    this.resetThreadBindings(thread);
     thread.updatedAt = new Date().toISOString();
     this.save();
     return {
@@ -1203,6 +1257,8 @@ export class LocalStore {
         id: `turn_${randomUUID().slice(0, 10)}`,
         providerSessionId: undefined,
         parallelWorktree: undefined,
+        // Forks copy conversations, not the source worktree's restore rights.
+        checkpoint: undefined,
       };
     });
 

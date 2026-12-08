@@ -235,7 +235,16 @@ export interface Workspace {
   lastOpenedAt: string;
 }
 
+export interface CheckpointOrigin {
+  worktreeRoot: string;
+  gitDir: string;
+  branch: string | null;
+  headSha: string;
+}
+
 export interface TurnCheckpoint {
+  /** Older checkpoints lack ownership metadata. They can be inspected but not restored. */
+  origin?: CheckpointOrigin;
   beforeTree: string;
   afterTree?: string;
   changedFiles: number;
@@ -627,6 +636,8 @@ export interface LocalFilePreviewResult {
   displayPath: string;
   sizeBytes?: number;
   lineCount?: number;
+  /** Digest of complete editable UTF-8 bytes, not a truncated preview. */
+  revision?: string;
   content?: string;
   imageDataUrl?: string;
   mimeType?: string;
@@ -650,6 +661,7 @@ export interface LocalFileWriteRequest {
   targetPath: string;
   cwd?: string;
   content: string;
+  expectedRevision: string;
 }
 
 export interface LocalFileWriteResult {
@@ -657,6 +669,8 @@ export interface LocalFileWriteResult {
   resolvedPath?: string;
   sizeBytes?: number;
   lineCount?: number;
+  revision?: string;
+  conflict?: boolean;
   error?: string;
 }
 
@@ -771,13 +785,13 @@ export interface OrchestratorApi {
     threadId: string,
     turnId: string,
     options?: { rollbackCode?: boolean },
-  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+  ): Promise<{ ok: boolean; error?: string; warning?: string; state?: AppStateSnapshot }>;
   editAndResendTurn(
     threadId: string,
     userTurnId: string,
     newPrompt: string,
     options?: { rollbackCode?: boolean },
-  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+  ): Promise<{ ok: boolean; error?: string; warning?: string; state?: AppStateSnapshot }>;
   forkThread(
     threadId: string,
     upToTurnId: string,
@@ -827,10 +841,8 @@ export interface OrchestratorApi {
   listWorkspaceFiles(cwd: string): Promise<string[]>;
   getCheckpointDiff(cwd: string, beforeTree: string, afterTree?: string): Promise<string>;
   rollbackToCheckpoint(
-    cwd: string,
     threadId: string,
     turnId: string,
-    targetTree: string,
   ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
 
   terminalStart(workspacePath: string): Promise<{ running: boolean; buffer: string }>;

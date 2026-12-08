@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   AlertTriangle,
@@ -35,7 +36,6 @@ import {
 } from "lucide-react";
 import type {
   LocalFileEntry,
-  LocalFilePreviewResult,
   WorkspaceSearchMatch,
 } from "../../shared/types";
 import {
@@ -43,23 +43,14 @@ import {
   tokenizeCodeLine,
   type HighlightToken,
 } from "../lib/syntaxHighlight";
+import type { FileEditorSessions, ViewerTab } from "../lib/fileEditorSessions";
 import { cn, copyToClipboard } from "../lib/utils";
 import { MarkdownBlock, type FileLinkClickPayload } from "./MarkdownBlock";
 
 export interface FileViewerOpenCommand {
   id: number;
+  cwd: string;
   payload: FileLinkClickPayload;
-}
-
-interface ViewerTab {
-  id: string;
-  resolvedPath: string;
-  displayPath: string;
-  name: string;
-  kind: "file" | "directory";
-  data: LocalFilePreviewResult;
-  line?: number;
-  endLine?: number;
 }
 
 interface PendingUnsavedAction {
@@ -70,7 +61,9 @@ interface PendingUnsavedAction {
 interface FileViewerPanelProps {
   effectiveCwd: string;
   workspaceName: string;
+  editorSessions: FileEditorSessions;
   openCommand?: FileViewerOpenCommand | null;
+  onOpenCommandConsumed: (id: number) => void;
   refreshSignal: number;
   searchFocusSignal?: number;
   active?: boolean;
@@ -281,7 +274,9 @@ const CodeLineRow = memo(function CodeLineRow({
 export function FileViewerPanel({
   effectiveCwd,
   workspaceName,
+  editorSessions,
   openCommand,
+  onOpenCommandConsumed,
   refreshSignal,
   searchFocusSignal = 0,
   active = true,
@@ -303,23 +298,35 @@ export function FileViewerPanel({
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
 
-  const [tabs, setTabs] = useState<ViewerTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const subscribeEditor = useCallback(
+    (update: () => void) => editorSessions.subscribe(effectiveCwd, update),
+    [editorSessions, effectiveCwd],
+  );
+  const getEditorState = useCallback(
+    () => editorSessions.get(effectiveCwd),
+    [editorSessions, effectiveCwd],
+  );
+  const { tabs, activeTabId, viewModesByTabId, editingTabIds, draftsByTabId,
+    savingTabIds, saveErrorsByTabId } = useSyncExternalStore(subscribeEditor, getEditorState);
+  const { setTabs, setActiveTabId, setViewModesByTabId, setEditingTabIds,
+    setDraftsByTabId, setSavingTabIds, setSaveErrorsByTabId } = useMemo(() => ({
+    setTabs: editorSessions.setter(effectiveCwd, "tabs"),
+    setActiveTabId: editorSessions.setter(effectiveCwd, "activeTabId"),
+    setViewModesByTabId: editorSessions.setter(effectiveCwd, "viewModesByTabId"),
+    setEditingTabIds: editorSessions.setter(effectiveCwd, "editingTabIds"),
+    setDraftsByTabId: editorSessions.setter(effectiveCwd, "draftsByTabId"),
+    setSavingTabIds: editorSessions.setter(effectiveCwd, "savingTabIds"),
+    setSaveErrorsByTabId: editorSessions.setter(effectiveCwd, "saveErrorsByTabId"),
+  }), [editorSessions, effectiveCwd]);
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [viewModesByTabId, setViewModesByTabId] = useState<Record<string, "preview" | "source">>({});
   const [prettyJson, setPrettyJson] = useState(false);
   const [wordWrap, setWordWrap] = useState(false);
   const [imageZoom, setImageZoom] = useState<"fit" | "actual">("fit");
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [scrollRequestTick, setScrollRequestTick] = useState(0);
 
-  // Per-tab edit state so switching tabs preserves unsaved edits safely
-  const [editingTabIds, setEditingTabIds] = useState<Record<string, boolean>>({});
-  const [draftsByTabId, setDraftsByTabId] = useState<Record<string, string>>({});
-  const [savingTabIds, setSavingTabIds] = useState<Record<string, boolean>>({});
-  const [saveErrorsByTabId, setSaveErrorsByTabId] = useState<Record<string, string>>({});
   const [pendingUnsavedAction, setPendingUnsavedAction] = useState<PendingUnsavedAction | null>(null);
 
   const [findOpen, setFindOpen] = useState(false);
@@ -334,7 +341,6 @@ export function FileViewerPanel({
   const workspaceEpochRef = useRef(0);
   const openRequestSeqRef = useRef(0);
   const repoSearchSeqRef = useRef(0);
-  const savingTabsRef = useRef<Set<string>>(new Set());
   const tabsRef = useRef(tabs);
   const activeTabIdRef = useRef(activeTabId);
   const draftsByTabIdRef = useRef(draftsByTabId);
@@ -431,12 +437,11 @@ export function FileViewerPanel({
     [api, effectiveCwd],
   );
 
-  // Reset tree, tabs, drafts & search whenever workspace changes
+  // Reset transient views on workspace change; the editor session retains unsaved text.
   useEffect(() => {
     const epoch = ++workspaceEpochRef.current;
     openRequestSeqRef.current += 1;
     repoSearchSeqRef.current += 1;
-    savingTabsRef.current.clear();
 
     setTreeEntriesByDir({});
     setLoadingDirs({});
@@ -448,14 +453,7 @@ export function FileViewerPanel({
     setRepoTruncated(false);
     setRepoSearchError(null);
     setRepoSearching(false);
-    setTabs([]);
-    setActiveTabId(null);
     setLoadingTarget(null);
-    setViewModesByTabId({});
-    setEditingTabIds({});
-    setDraftsByTabId({});
-    setSavingTabIds({});
-    setSaveErrorsByTabId({});
     setPendingUnsavedAction(null);
     setErrorBanner(null);
     setSelectedRange(null);
@@ -562,10 +560,7 @@ export function FileViewerPanel({
           setTabs((prev) => {
             const existing = prev.find((t) => t.id === tabId);
             if (!existing) return prev;
-            const hasDraft =
-              Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, tabId) &&
-              draftsByTabIdRef.current[tabId] !== (existing.data.content ?? "");
-            if (hasDraft) return prev;
+            if (getEditorState().editingTabIds[tabId]) return prev;
             return prev.map((t) => (t.id === tabId ? nextTab : t));
           });
           if (kind === "directory" && res.entries) {
@@ -592,11 +587,8 @@ export function FileViewerPanel({
         setTabs((prev) => {
           const existing = prev.find((t) => t.id === tabId);
           if (existing) {
-            const hasDraft =
-              !options?.forceReplaceContent &&
-              Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, tabId) &&
-              draftsByTabIdRef.current[tabId] !== (existing.data.content ?? "");
-            const mergedTab = hasDraft
+            const preserveEditor = !options?.forceReplaceContent && getEditorState().editingTabIds[tabId];
+            const mergedTab = preserveEditor
               ? { ...existing, line: payload.line, endLine: payload.endLine }
               : nextTab;
             return prev.map((t) => (t.id === tabId ? mergedTab : t));
@@ -606,7 +598,7 @@ export function FileViewerPanel({
           }
           // Evict oldest clean tab so dirty tabs with unsaved edits are never silently lost
           const cleanIdx = prev.findIndex((t) => {
-            const draft = draftsByTabIdRef.current[t.id];
+            const draft = getEditorState().draftsByTabId[t.id];
             return draft === undefined || draft === (t.data.content ?? "");
           });
           if (cleanIdx === -1) {
@@ -667,15 +659,18 @@ export function FileViewerPanel({
         }
       }
     },
-    [api, effectiveCwd, revealPathInTree],
+    [api, effectiveCwd, getEditorState, revealPathInTree, setTabs, setDraftsByTabId,
+      setSaveErrorsByTabId, setActiveTabId, setViewModesByTabId],
   );
 
   // React to incoming openCommand from Chat links / App
   useEffect(() => {
-    if (!openCommand || openCommand.id === lastCommandIdRef.current) return;
+    if (!openCommand || openCommand.cwd !== effectiveCwd ||
+        openCommand.id === lastCommandIdRef.current) return;
     lastCommandIdRef.current = openCommand.id;
     void openTarget(openCommand.payload);
-  }, [openCommand, openTarget]);
+    onOpenCommandConsumed(openCommand.id);
+  }, [effectiveCwd, onOpenCommandConsumed, openCommand, openTarget]);
 
   // Focus full-repo search input when triggered via Cmd+Shift+F
   useEffect(() => {
@@ -816,7 +811,8 @@ export function FileViewerPanel({
     activeTab &&
       activeTab.kind === "file" &&
       !activeTab.data.binary &&
-      !activeTab.data.truncated,
+      !activeTab.data.truncated &&
+      activeTab.data.revision,
   );
   const canToggleMarkdownPreview = Boolean(
     activeTab &&
@@ -861,115 +857,96 @@ export function FileViewerPanel({
       const tabId = activeTabIdRef.current;
       setViewModesByTabId((prev) => ({ ...prev, [tabId]: mode }));
     },
-    [],
+    [setViewModesByTabId],
   );
 
-  // Save file with synchronous re-entrancy lock & edit-during-save preservation
+  // A pending save is scoped to the file's workspace, even if the panel is hidden mid-save.
   const handleSaveFile = useCallback(
     async (explicitTabId?: string): Promise<boolean> => {
-      const targetTabId = explicitTabId ?? activeTabIdRef.current;
-      if (!api || !targetTabId) return false;
-      if (savingTabsRef.current.has(targetTabId)) return false;
+      const current = getEditorState();
+      const tabId = explicitTabId ?? current.activeTabId;
+      if (!api || !tabId || current.savingTabIds[tabId]) return false;
+      const target = current.tabs.find((tab) => tab.id === tabId);
+      const expectedRevision = target?.data.revision;
+      if (!target || target.kind !== "file" || !expectedRevision) return false;
+      const content = current.draftsByTabId[tabId] ?? target.data.content ?? "";
+      if (content === (target.data.content ?? "")) return true;
 
-      const targetTab = tabsRef.current.find((t) => t.id === targetTabId);
-      if (!targetTab || targetTab.kind !== "file") return false;
-
-      const latestDraft = Object.prototype.hasOwnProperty.call(draftsByTabIdRef.current, targetTabId)
-        ? draftsByTabIdRef.current[targetTabId]
-        : (targetTab.data.content ?? "");
-
-      if (latestDraft === (targetTab.data.content ?? "")) {
-        // Already clean; ensure no stale draft entry remains
-        setDraftsByTabId((prev) => {
-          if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
-          const next = { ...prev };
-          delete next[targetTabId];
-          return next;
-        });
-        return true;
-      }
-
-      const epoch = workspaceEpochRef.current;
-      const cwdSnapshot = effectiveCwd;
-      const contentToSave = latestDraft;
-
-      savingTabsRef.current.add(targetTabId);
-      setSavingTabIds((prev) => ({ ...prev, [targetTabId]: true }));
+      setSavingTabIds((prev) => ({ ...prev, [tabId]: true }));
       setSaveErrorsByTabId((prev) => {
-        if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
         const next = { ...prev };
-        delete next[targetTabId];
+        delete next[tabId];
         return next;
       });
-
       try {
         const res = await api.writeLocalFile({
-          targetPath: targetTab.resolvedPath,
-          cwd: cwdSnapshot,
-          content: contentToSave,
+          targetPath: target.resolvedPath,
+          cwd: effectiveCwd,
+          content,
+          expectedRevision,
         });
-
-        if (!mountedRef.current || workspaceEpochRef.current !== epoch) {
+        if (!res.ok || !res.revision) {
+          const disk = res.conflict
+            ? await api.readLocalPath({ targetPath: target.resolvedPath, cwd: effectiveCwd })
+                .catch(() => undefined)
+            : undefined;
+          if (getEditorState().tabs.some((tab) => tab.id === tabId)) {
+            setSaveErrorsByTabId((prev) => ({
+              ...prev,
+              [tabId]: {
+                message: res.error ?? "保存文件失败",
+                conflict: res.conflict,
+                disk: disk?.ok ? disk : undefined,
+              },
+            }));
+          }
           return false;
         }
 
-        if (!res.ok) {
-          setSaveErrorsByTabId((prev) => ({
-            ...prev,
-            [targetTabId]: res.error ?? "保存文件失败",
-          }));
-          return false;
-        }
-
-        setTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === targetTabId
-              ? {
-                  ...tab,
-                  data: {
-                    ...tab.data,
-                    content: contentToSave,
-                    sizeBytes: res.sizeBytes ?? tab.data.sizeBytes,
-                    lineCount: res.lineCount ?? tab.data.lineCount,
-                  },
-                }
-              : tab,
-          ),
-        );
-
-        // Preserve any newer edits typed while writeLocalFile was in flight!
-        setDraftsByTabId((prev) => {
-          if (!Object.prototype.hasOwnProperty.call(prev, targetTabId)) return prev;
-          if (prev[targetTabId] !== contentToSave) return prev;
-          const next = { ...prev };
-          delete next[targetTabId];
-          return next;
+        editorSessions.update(effectiveCwd, (state) => {
+          if (!state.tabs.some((tab) => tab.id === tabId && tab.data.revision === expectedRevision)) {
+            return state;
+          }
+          const drafts = { ...state.draftsByTabId };
+          // New text typed while the save was in flight remains a draft over the new base.
+          if (drafts[tabId] === content) delete drafts[tabId];
+          return {
+            ...state,
+            draftsByTabId: drafts,
+            tabs: state.tabs.map((tab) => tab.id !== tabId ? tab : {
+              ...tab,
+              data: {
+                ...tab.data,
+                content,
+                revision: res.revision,
+                sizeBytes: res.sizeBytes ?? tab.data.sizeBytes,
+                lineCount: res.lineCount ?? tab.data.lineCount,
+              },
+            }),
+          };
         });
-
-        showTimedFeedback("已保存", 1800);
+        if (mountedRef.current) showTimedFeedback("已保存", 1800);
         onFileSaved?.();
         return true;
       } catch (error) {
-        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+        if (getEditorState().tabs.some((tab) => tab.id === tabId)) {
           setSaveErrorsByTabId((prev) => ({
             ...prev,
-            [targetTabId]: formatFileError(error, "保存文件失败"),
+            [tabId]: { message: formatFileError(error, "保存文件失败") },
           }));
         }
         return false;
       } finally {
-        savingTabsRef.current.delete(targetTabId);
-        if (mountedRef.current) {
-          setSavingTabIds((prev) => {
-            if (!prev[targetTabId]) return prev;
-            const next = { ...prev };
-            delete next[targetTabId];
-            return next;
-          });
-        }
+        setSavingTabIds((prev) => {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+        editorSessions.pruneIfUnused(effectiveCwd);
       }
     },
-    [api, effectiveCwd, onFileSaved, showTimedFeedback],
+    [api, editorSessions, effectiveCwd, getEditorState, onFileSaved, setSaveErrorsByTabId,
+      setSavingTabIds, showTimedFeedback],
   );
 
   // Panel keyboard shortcuts (Cmd+F for in-file search, Cmd+S for save anywhere in panel, Escape)
@@ -1160,7 +1137,7 @@ export function FileViewerPanel({
       return next;
     });
     setPendingUnsavedAction((prev) => (prev?.tabId === tabId ? null : prev));
-  }, []);
+  }, [setDraftsByTabId, setEditingTabIds, setSaveErrorsByTabId]);
 
   const handleRequestExitEditMode = () => {
     if (!activeTab) return;
@@ -1198,16 +1175,20 @@ export function FileViewerPanel({
     });
     setPendingUnsavedAction((prev) => (prev?.tabId === tabId ? null : prev));
 
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTabIdRef.current === tabId) {
-        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-        setActiveTabId(fallback ? fallback.id : null);
-      }
-      return next;
+    editorSessions.update(effectiveCwd, (state) => {
+      const idx = state.tabs.findIndex((tab) => tab.id === tabId);
+      if (idx < 0) return state;
+      const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+      return {
+        ...state,
+        tabs,
+        activeTabId: state.activeTabId === tabId
+          ? tabs[Math.min(idx, tabs.length - 1)]?.id ?? null
+          : state.activeTabId,
+      };
     });
-  }, []);
+  }, [editorSessions, effectiveCwd, setDraftsByTabId, setEditingTabIds,
+    setSaveErrorsByTabId, setViewModesByTabId]);
 
   const handleRequestCloseTab = (tabId: string) => {
     const target = tabs.find((t) => t.id === tabId);
@@ -1242,6 +1223,10 @@ export function FileViewerPanel({
     if (saveFirst) {
       const saved = await handleSaveFile(tabId);
       if (!saved) return; // keep banner & edit state open so user sees saveError
+      const state = getEditorState();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (tab && state.draftsByTabId[tabId] !== undefined &&
+          state.draftsByTabId[tabId] !== (tab.data.content ?? "")) return;
     }
 
     setPendingUnsavedAction(null);
@@ -2291,12 +2276,49 @@ export function FileViewerPanel({
                   </span>
                   <span className="text-zinc-400">⌘S 保存 · Tab 缩进 2 空格</span>
                 </div>
-                {activeSaveError && (
-                  <span className="truncate text-rose-600" title={activeSaveError}>
-                    {activeSaveError}
-                  </span>
-                )}
               </div>
+              {activeSaveError && (
+                <div role="alert" className="shrink-0 border-b border-rose-100 bg-rose-50 px-3.5 py-2 text-xs text-rose-800">
+                  <p>{activeSaveError.message}</p>
+                  {activeSaveError.conflict && (
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      <button type="button" className="underline" onClick={() => {
+                        void copyToClipboard(activeDraft).then((copied) => {
+                          if (copied && mountedRef.current) showTimedFeedback("已复制草稿");
+                        });
+                      }}>复制草稿</button>
+                      {activeSaveError.disk?.content !== undefined && (
+                        <details className="w-full">
+                          <summary className="cursor-pointer">查看当前磁盘版本</summary>
+                          <pre className="my-1 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-white p-2">
+                            {activeSaveError.disk.content}
+                          </pre>
+                          {activeSaveError.disk.truncated && <p>仅显示部分内容，请在外部编辑器中检查完整文件。</p>}
+                          {activeSaveError.disk.revision && (
+                            <button type="button" className="underline" title="不立即保存，保留草稿并改用上述版本检查下次保存"
+                              onClick={() => {
+                                const disk = activeSaveError.disk;
+                                if (!disk?.revision) return;
+                                editorSessions.update(effectiveCwd, (state) => {
+                                  if (state.saveErrorsByTabId[activeTab.id]?.disk !== disk) return state;
+                                  const errors = { ...state.saveErrorsByTabId };
+                                  delete errors[activeTab.id];
+                                  return {
+                                    ...state,
+                                    tabs: state.tabs.map((tab) => tab.id === activeTab.id ? { ...tab, data: disk } : tab),
+                                    saveErrorsByTabId: errors,
+                                  };
+                                });
+                              }}>
+                              我已核对，用此磁盘版本作为保存基准（保留草稿）
+                            </button>
+                          )}
+                        </details>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               <textarea
                 ref={editorTextareaRef}
                 value={activeDraft}

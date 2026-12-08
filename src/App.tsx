@@ -61,6 +61,7 @@ import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
+import { FileEditorSessions } from "./lib/fileEditorSessions";
 import { GroupChatModal } from "./components/GroupChatModal";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn, type ReplyToPreview } from "./components/MessageTurn";
@@ -148,6 +149,10 @@ export function App() {
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [compactingThreadId, setCompactingThreadId] = useState<string | null>(null);
   const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
+  const [fileEditorSessions] = useState(() => new FileEditorSessions());
+  const handleFileOpenCommandConsumed = useCallback((id: number) => {
+    setFileOpenCommand((current) => current?.id === id ? null : current);
+  }, []);
   const [activeVisualId, setActiveVisualId] = useState<string | null>(null);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [groupRosterOpen, setGroupRosterOpen] = useState(false);
@@ -509,7 +514,8 @@ export function App() {
       let exchangeHasChange = false;
       for (let i = exchangeStart; i <= exchangeEnd; i += 1) {
         const cp = turns[i].checkpoint;
-        if (cp && cp.changedFiles > 0 && !cp.rolledBackAt) {
+        if (!turns[i].parallelWorktree && cp?.origin && cp.afterTree &&
+            cp.changedFiles > 0 && !cp.rolledBackAt) {
           exchangeHasChange = true;
           break;
         }
@@ -907,6 +913,7 @@ export function App() {
       setWorkbenchOpen(true);
       setFileOpenCommand({
         id: fileCmdCounterRef.current++,
+        cwd: effectiveCwd,
         payload,
       });
     },
@@ -1102,11 +1109,11 @@ export function App() {
   const handleCollapseSidebar = useCallback(() => setSidebarOpen(false), []);
 
   const handleRollbackCheckpoint = useCallback(
-    async (turnId: string, targetTree: string) => {
-      if (!api || !activeThreadId || !effectiveCwd) return;
+    async (turnId: string) => {
+      if (!api || !activeThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.rollbackToCheckpoint(effectiveCwd, activeThreadId, turnId, targetTree);
+        const res = await api.rollbackToCheckpoint(activeThreadId, turnId);
         if (!res.ok) {
           setBannerMessage(res.error ?? "回滚检查点失败");
           return;
@@ -1120,7 +1127,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "回滚检查点失败。"));
       }
     },
-    [api, activeThreadId, effectiveCwd],
+    [api, activeThreadId],
   );
 
   const handleRetryTurn = useCallback(
@@ -1134,8 +1141,9 @@ export function App() {
         }
         if (!res.ok) {
           setBannerMessage(res.error ?? "重试失败。");
-        } else if (options?.rollbackCode) {
-          setGitRefreshTick((tick) => tick + 1);
+        } else {
+          if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
+          if (res.warning) setBannerMessage(`警告：${res.warning}`);
         }
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "重试失败。"));
@@ -1150,7 +1158,7 @@ export function App() {
       newPrompt: string,
       options?: { rollbackCode?: boolean },
     ) => {
-      if (!api || !activeThreadId) return;
+      if (!api || !activeThreadId) return false;
       setBannerMessage(null);
       try {
         const res = await api.editAndResendTurn(activeThreadId, userTurnId, newPrompt, options);
@@ -1159,11 +1167,14 @@ export function App() {
         }
         if (!res.ok) {
           setBannerMessage(res.error ?? "编辑重发失败。");
-        } else if (options?.rollbackCode) {
-          setGitRefreshTick((tick) => tick + 1);
+          return false;
         }
+        if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
+        if (res.warning) setBannerMessage(`警告：${res.warning}`);
+        return true;
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "编辑重发失败。"));
+        return false;
       }
     },
     [api, activeThreadId],
@@ -2798,6 +2809,8 @@ export function App() {
             gitChangeCount={gitChangeCount}
             refreshSignal={gitRefreshTick}
             fileOpenCommand={fileOpenCommand}
+            editorSessions={fileEditorSessions}
+            onFileOpenCommandConsumed={handleFileOpenCommandConsumed}
             searchFocusSignal={repoSearchFocusTick}
             visualArtifacts={threadVisualArtifacts}
             activeVisualId={activeVisualId}

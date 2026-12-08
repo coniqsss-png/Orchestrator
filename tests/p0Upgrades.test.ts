@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AttachmentStore } from "../electron/attachments/AttachmentStore";
-import { searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
+import { readLocalTarget, searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
 import {
   formatThreadAsMarkdown,
   LocalStore,
@@ -278,6 +278,7 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     const okRes = writeLocalFile({
       targetPath: "demo.ts",
       cwd: dir,
+      expectedRevision: readLocalTarget({ targetPath: "demo.ts", cwd: dir }).revision!,
       content: "export const count = 42;\nexport const label = '中文';\n",
     });
     expect(okRes.ok).toBe(true);
@@ -288,6 +289,7 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     const dirRes = writeLocalFile({
       targetPath: dir,
       cwd: dir,
+      expectedRevision: "0".repeat(64),
       content: "nope",
     });
     expect(dirRes.ok).toBe(false);
@@ -349,17 +351,17 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     fs.writeFileSync(outsideFile, "untouched\n", "utf8");
 
     // 1. Reject missing cwd
-    expect(writeLocalFile({ targetPath: outsideFile, content: "pwn" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: outsideFile, content: "pwn", expectedRevision: "0".repeat(64) }).ok).toBe(false);
 
     // 2. Reject absolute & relative traversal outside cwd
-    expect(writeLocalFile({ targetPath: outsideFile, cwd: ws, content: "pwn" }).ok).toBe(false);
-    expect(writeLocalFile({ targetPath: "../outside.txt", cwd: ws, content: "pwn" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: outsideFile, cwd: ws, content: "pwn", expectedRevision: "0".repeat(64) }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "../outside.txt", cwd: ws, content: "pwn", expectedRevision: "0".repeat(64) }).ok).toBe(false);
     expect(fs.readFileSync(outsideFile, "utf8")).toBe("untouched\n");
 
     // 3. Reject symlink inside workspace pointing outside workspace
     const escapeLink = path.join(ws, "escape.txt");
     fs.symlinkSync(outsideFile, escapeLink);
-    expect(writeLocalFile({ targetPath: "escape.txt", cwd: ws, content: "pwn" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "escape.txt", cwd: ws, content: "pwn", expectedRevision: "0".repeat(64) }).ok).toBe(false);
     expect(fs.readFileSync(outsideFile, "utf8")).toBe("untouched\n");
 
     // 4. Preserve symlink when target stays inside workspace
@@ -367,7 +369,10 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     const insideLink = path.join(ws, "alias.txt");
     fs.writeFileSync(realInside, "v1\n", "utf8");
     fs.symlinkSync(realInside, insideLink);
-    const linkWrite = writeLocalFile({ targetPath: "alias.txt", cwd: ws, content: "v2\n" });
+    const linkWrite = writeLocalFile({
+      targetPath: "alias.txt", cwd: ws, content: "v2\n",
+      expectedRevision: readLocalTarget({ targetPath: "alias.txt", cwd: ws }).revision!,
+    });
     expect(linkWrite.ok).toBe(true);
     expect(fs.lstatSync(insideLink).isSymbolicLink()).toBe(true);
     expect(fs.readFileSync(realInside, "utf8")).toBe("v2\n");
@@ -375,8 +380,8 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     // 5. Refuse to overwrite binary files or write NUL bytes
     const binFile = path.join(ws, "blob.dat");
     fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0x03]));
-    expect(writeLocalFile({ targetPath: "blob.dat", cwd: ws, content: "text" }).ok).toBe(false);
-    expect(writeLocalFile({ targetPath: "real.txt", cwd: ws, content: "bad\0nul" }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "blob.dat", cwd: ws, content: "text", expectedRevision: "0".repeat(64) }).ok).toBe(false);
+    expect(writeLocalFile({ targetPath: "real.txt", cwd: ws, content: "bad\0nul", expectedRevision: "0".repeat(64) }).ok).toBe(false);
 
     // 6. Preserve executable permission bits on atomic write
     const scriptFile = path.join(ws, "run.sh");
@@ -384,10 +389,39 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     const modeRes = writeLocalFile({
       targetPath: "run.sh",
       cwd: ws,
+      expectedRevision: readLocalTarget({ targetPath: "run.sh", cwd: ws }).revision!,
       content: "#!/bin/sh\necho 2\n",
     });
     expect(modeRes.ok).toBe(true);
     expect(fs.statSync(scriptFile).mode & 0o111).toBe(0o111);
+  });
+
+  it("rejects an outdated workbench draft and accepts a deliberate merge against the latest revision", () => {
+    const cwd = makeTempDir("orch-editor-revision-");
+    const file = path.join(cwd, "shared.txt");
+    fs.writeFileSync(file, "alpha\n");
+    const original = readLocalTarget({ cwd, targetPath: "shared.txt" });
+    expect(original.revision).toMatch(/^[a-f0-9]{64}$/);
+
+    // A second editor changed the same file, with the same byte length.
+    fs.writeFileSync(file, "bravo\n");
+    const conflicted = writeLocalFile({
+      cwd, targetPath: "shared.txt", content: "user edit\n", expectedRevision: original.revision!,
+    });
+    expect(conflicted).toMatchObject({ ok: false, conflict: true });
+    expect(fs.readFileSync(file, "utf8")).toBe("bravo\n");
+    expect(fs.readdirSync(cwd)).toEqual(["shared.txt"]);
+
+    const latest = readLocalTarget({ cwd, targetPath: "shared.txt" });
+    const merged = writeLocalFile({
+      cwd, targetPath: "shared.txt", content: "bravo\nuser edit\n", expectedRevision: latest.revision!,
+    });
+    expect(merged.ok).toBe(true);
+    expect(merged.revision).toBe(readLocalTarget({ cwd, targetPath: "shared.txt" }).revision);
+    const tooLarge = path.join(cwd, "large.txt");
+    fs.writeFileSync(tooLarge, "x".repeat(256 * 1024 + 1));
+    expect(readLocalTarget({ cwd, targetPath: "large.txt" })).toMatchObject({ truncated: true });
+    expect(readLocalTarget({ cwd, targetPath: "large.txt" }).revision).toBeUndefined();
   });
 
   it("handles CJK search columns, maxResults early truncation, and AttachmentStore validation", async () => {

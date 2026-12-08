@@ -156,7 +156,170 @@ afterEach(() => {
   }
 });
 
+function installStubAdapters(
+  orchestrator: AgentOrchestrator,
+  run: (agentId: AgentId, input: AgentRunInput) => void,
+): void {
+  const internals = orchestrator as unknown as {
+    adapters: Record<AgentId, AgentAdapter>;
+    detections: Record<AgentId, AgentDetection>;
+  };
+  const detections = makeReadyDetections();
+  internals.detections = detections;
+  for (const agentId of ["codex", "deepseek-harness"] as const) {
+    internals.adapters[agentId] = {
+      id: agentId,
+      detect: async () => detections[agentId],
+      buildSpawnSpec: async () => ({ command: "fixture", args: [], env: {}, preview: "fixture" }),
+      runTurn: async (input) => {
+        run(agentId, input);
+        input.emit({ type: "text_replace", text: "Fixture reply." });
+        return { exitCode: 0, aborted: false, commandPreview: "fixture" };
+      },
+    };
+  }
+}
+
 describe("End-to-end Orchestrator workflows", () => {
+  it("keeps the original conversation and native session if retry or edit cannot start", async () => {
+    const cwd = makeTempDir("orch-rerun");
+    const filePath = path.join(cwd, "state.json");
+    const store = new LocalStore(filePath);
+    const workspace = store.addWorkspace(cwd);
+    const thread = store.createThread(workspace.id, "codex");
+    store.updateThreadSettings(thread.id, { model: "gpt-6.1-sol" });
+    const orchestrator = new AgentOrchestrator(store);
+    let runCount = 0;
+    let lastSession: string | undefined;
+    installStubAdapters(orchestrator, (_id, input) => {
+      lastSession = input.sessionId;
+      input.emit({ type: "session", sessionId: `native-session-${++runCount}` });
+    });
+    for (const prompt of ["Keep this requirement", "Second original request"]) {
+      const done = waitForTurnFinished(orchestrator, thread.id);
+      expect((await orchestrator.sendMessage({ threadId: thread.id, prompt })).ok).toBe(true);
+      await done;
+    }
+
+    store.updateAgentConfig("codex", { enabled: false });
+    const before = store.getThread(thread.id)!;
+    expect(before.turns).toHaveLength(4);
+    expect((await orchestrator.retryTurn(thread.id, before.turns[3].id)).ok).toBe(false);
+    expect((await orchestrator.editAndResendTurn(thread.id, before.turns[2].id, "An edit")).ok).toBe(false);
+    expect(runCount).toBe(2);
+    expect(store.getThread(thread.id)).toEqual(before);
+    expect(new LocalStore(filePath).getThread(thread.id)).toEqual(before);
+
+    store.updateAgentConfig("codex", { enabled: true });
+    const detected = (orchestrator as unknown as {
+      detections: Record<AgentId, AgentDetection>;
+    }).detections;
+    const previousDetection = detected.codex;
+    detected.codex = { ...previousDetection, status: "missing", checkedAt: new Date().toISOString() };
+    const unavailable = await orchestrator.retryTurn(thread.id, before.turns[3].id);
+    expect(unavailable.ok).toBe(false);
+    expect(unavailable.error).toContain("未检测到");
+    expect(store.getThread(thread.id)).toEqual(before);
+    detected.codex = previousDetection;
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const replacement = await orchestrator.editAndResendTurn(thread.id, before.turns[2].id, "An edit");
+    expect(replacement.ok).toBe(true);
+    await done;
+    const after = store.getThread(thread.id)!;
+    expect(after.turns.slice(0, 2)).toEqual(before.turns.slice(0, 2));
+    expect(after.turns[2].content).toBe("An edit");
+    expect(after.turns[3].providerSessionId).toBe("native-session-3");
+    expect(lastSession).toBeUndefined();
+  });
+
+  it("keeps isolated worktree checkpoint actions in their original thread", async () => {
+    const repo = createSampleBuggyRepo();
+    const store = new LocalStore(path.join(makeTempDir("orch-checkpoint-owner-"), "state.json"));
+    const git = new GitService(makeTempDir("orch-checkpoint-wt-"));
+    const orchestrator = new AgentOrchestrator(store, git);
+    const workspace = store.addWorkspace(repo);
+    const candidate = await git.createWorktree(repo, "isolated-conversation");
+    expect(candidate.ok).toBe(true);
+    const thread = store.createThread(workspace.id, "codex", {
+      path: candidate.worktreePath!,
+      branch: candidate.branch!,
+    });
+    const note = "session-note.md";
+    installStubAdapters(orchestrator, (_agentId, input) => {
+      expect(input.cwd).toBe(candidate.worktreePath);
+      fs.writeFileSync(path.join(input.cwd, note), "new draft in working tree\n");
+    });
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "Write a short fixture note." })).ok).toBe(true);
+    await done;
+
+    const originalTurn = store.getThread(thread.id)!.turns.at(-1)!;
+    expect(originalTurn.checkpoint?.origin?.gitDir).toBeTruthy();
+    const fork = store.forkThread(thread.id, originalTurn.id)!;
+    expect(fork.worktreePath).toBeUndefined();
+    const forkedTurn = fork.turns.at(-1)!;
+    expect(forkedTurn.checkpoint).toBeUndefined();
+    expect((await orchestrator.rollbackToCheckpoint(fork.id, forkedTurn.id)).ok).toBe(false);
+    expect(fs.existsSync(path.join(repo, note))).toBe(false);
+    expect(fs.existsSync(path.join(candidate.worktreePath!, note))).toBe(true);
+
+    expect((await orchestrator.rollbackToCheckpoint(thread.id, originalTurn.id)).ok).toBe(true);
+    expect(store.getThread(thread.id)!.turns.at(-1)!.checkpoint?.rolledBackAt).toBeTruthy();
+    expect(fs.existsSync(path.join(candidate.worktreePath!, note))).toBe(false);
+  });
+
+  it("keeps temporary candidate sessions and cursors separate, and retains the old batch if a retry can't allocate", async () => {
+    const repo = createSampleBuggyRepo();
+    const store = new LocalStore(path.join(makeTempDir("orch-candidate-session-"), "state.json"));
+    const git = new GitService(makeTempDir("orch-candidate-worktrees-"));
+    const orchestrator = new AgentOrchestrator(store, git);
+    const workspace = store.addWorkspace(repo);
+    const thread = store.createThread(workspace.id, "codex");
+    store.updateThreadSettings(thread.id, { model: "gpt-6.1-sol", permissionMode: "edit" });
+    const received: Array<{ cwd: string; prompt: string; sessionId?: string }> = [];
+    installStubAdapters(orchestrator, (_agentId, input) => {
+      received.push(input);
+      if (input.cwd !== repo) input.emit({ type: "session", sessionId: "candidate-only-session" });
+    });
+    store.appendTurn(thread.id, {
+      id: "earlier-rule", role: "user", status: "completed",
+      content: "Always retain the ORIGINAL_CONSTRAINT requirement.",
+      startedAt: new Date().toISOString(),
+    });
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const comparison = await orchestrator.sendMessage({
+      threadId: thread.id, prompt: "@GPT-6.1-Sol @DeepSeek-V4.1-Flash Compare ideas.",
+      dispatchMode: "parallel", parallelWriteMode: "worktree", permissionMode: "edit",
+    });
+    expect(comparison.ok).toBe(true);
+    await done;
+
+    const after = store.getThread(thread.id)!;
+    expect(after.memberCursors?.["codex::gpt-6.1-sol"]).toBeUndefined();
+    expect(after.memberSessionIds?.["codex::gpt-6.1-sol"]).toBeUndefined();
+    const candidates = after.turns.filter((turn) => turn.parallelWorktree);
+    expect(candidates).toHaveLength(2);
+    expect(candidates.every((candidate) => candidate.providerSessionId === "candidate-only-session")).toBe(true);
+    const untracked = path.join(repo, "another-editor-note.txt");
+    fs.writeFileSync(untracked, "preserve this\n");
+    const retry = await orchestrator.retryTurn(thread.id, candidates[0].id);
+    expect(retry.ok).toBe(false);
+    expect(retry.error).toContain("未提交");
+    expect(store.getThread(thread.id)).toEqual(after);
+    expect(candidates.every((candidate) => fs.existsSync(candidate.parallelWorktree!.path))).toBe(true);
+    fs.rmSync(untracked);
+
+    // Simulate a cursor that an earlier installed version already persisted without a real binding.
+    store.setMemberCursor(thread.id, "codex::gpt-6.1-sol", 2);
+    const continued = waitForTurnFinished(orchestrator, thread.id);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "Continue on main." })).ok).toBe(true);
+    await continued;
+    expect(received.at(-1)?.cwd).toBe(repo);
+    expect(received.at(-1)?.sessionId).toBeUndefined();
+    expect(received.at(-1)?.prompt).toContain("ORIGINAL_CONSTRAINT");
+  });
+
   it("runs flagship flow: Codex plans (read-only) -> confirm handoff -> DeepSeek fixes & tests in isolated worktree -> inspect diff -> accept & merge to main", async () => {
     const repo = createSampleBuggyRepo();
     const worktreeRoot = makeTempDir("orch-e2e-wt-");
@@ -979,8 +1142,7 @@ describe("End-to-end Orchestrator workflows", () => {
           "// Failed edit\nexport function clamp() { throw new Error('broken'); }\n",
           "utf8",
         );
-        input.emit({ type: "error", message: "simulated CLI crash" });
-        return { exitCode: 1, aborted: false, commandPreview: "claude" };
+        return { exitCode: null, exitSignal: "SIGTERM", aborted: false, commandPreview: "claude" };
       },
     };
     internals.adapters["deepseek-harness"] = {
@@ -1016,6 +1178,7 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(abortedTurn.status).toBe("aborted");
     expect(abortedTurn.parallelWorktree?.status).toBe("active");
     expect(failedTurn.status).toBe("error");
+    expect(failedTurn.error).toContain("SIGTERM");
     expect(failedTurn.parallelWorktree?.status).toBe("active");
     expect(completedTurn.status).toBe("completed");
     expect(completedTurn.parallelWorktree?.status).toBe("active");

@@ -13,7 +13,7 @@ interface CollaborationProcessDrawerProps {
   effectiveCwd?: string;
   disabledActions?: boolean;
   onMentionHandle?: (handle: string) => void;
-  onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
+  onRollbackCheckpoint?: (turnId: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;

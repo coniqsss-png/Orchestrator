@@ -76,7 +76,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   const latestTurnInfo = useMemo<{ usage: UsageStats; agentId?: AgentId } | undefined>(() => {
     for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
       const turn = thread.turns[i];
-      if (turn.role !== "assistant") continue;
+      if (turn.role !== "assistant" || turn.parallelWorktree) continue;
       const matchesParticipant = activeParticipantKey
         ? turn.memberId === activeParticipantKey ||
           (!turn.memberId && turn.agentId === thread.agentId)
@@ -181,6 +181,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
+        aria-label={compacting ? "正在压缩上下文" : `上下文占用：${percentText}`}
         title={
           compacting
             ? "正在由模型提炼高密度工程状态摘要…"
@@ -232,7 +233,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             />
           </svg>
         )}
-        {(compacting || isHighWater || percent >= 40) && (
+        {(compacting || isContextUnknown || isHighWater || percent >= 40) && (
           <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
         )}
       </button>

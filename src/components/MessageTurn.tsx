@@ -177,7 +177,7 @@ interface MessageTurnProps {
   disabledActions?: boolean;
   hasSubsequentCodeChanges?: boolean;
   onMentionHandle?: (handle: string) => void;
-  onRollbackCheckpoint?: (turnId: string, targetTree: string) => Promise<void>;
+  onRollbackCheckpoint?: (turnId: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
   onAdoptParallelWorktree?: (turnId: string) => Promise<void>;
@@ -189,7 +189,7 @@ interface MessageTurnProps {
     userTurnId: string,
     newPrompt: string,
     options?: { rollbackCode?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onForkThread?: (turnId: string) => Promise<void>;
 }
 
@@ -347,12 +347,12 @@ export const MessageTurn = memo(function MessageTurn({
       void onEditAndResend(turn.id, editDraft, {
         rollbackCode: editRollbackCode,
       })
+        .then((sent) => {
+          if (sent && mountedRef.current) setEditingUser(false);
+        })
         .catch(() => {})
         .finally(() => {
-          if (mountedRef.current) {
-            setSubmittingEdit(false);
-            setEditingUser(false);
-          }
+          if (mountedRef.current) setSubmittingEdit(false);
         });
     };
 
@@ -622,10 +622,10 @@ export const MessageTurn = memo(function MessageTurn({
   };
 
   const handleConfirmRollback = async () => {
-    if (!onRollbackCheckpoint || !turn.checkpoint?.beforeTree || rollingBack) return;
+    if (!onRollbackCheckpoint || !turn.checkpoint?.origin || rollingBack || disabledActions) return;
     setRollingBack(true);
     try {
-      await onRollbackCheckpoint(turn.id, turn.checkpoint.beforeTree);
+      await onRollbackCheckpoint(turn.id);
       if (mountedRef.current) setConfirmingRollback(false);
     } catch {
       // Error surfaced by parent banner
@@ -683,6 +683,7 @@ export const MessageTurn = memo(function MessageTurn({
         .join(" · ")
     : undefined;
 
+  const usageStatus = isTurnUsageUnknown ? "用量未知" : isTurnUsagePartial ? "部分用量" : null;
   const durationText = isRunning ? "" : formatDuration(turn.durationMs);
 
   const hasThinking = Boolean(turn.thinking && turn.thinking.trim().length > 0);
@@ -798,6 +799,7 @@ export const MessageTurn = memo(function MessageTurn({
                   低缓存 {cachePct}%
                 </span>
               )}
+            {usageStatus && <span>{usageStatus}</span>}
             {durationText && <span>{durationText}</span>}
           </div>
         )}
@@ -852,7 +854,8 @@ export const MessageTurn = memo(function MessageTurn({
             </span>
           ) : turn.checkpoint.rolledBackAt ? (
             <span className="text-[11px] text-zinc-400">已回滚</span>
-          ) : onRollbackCheckpoint ? (
+          ) : onRollbackCheckpoint && turn.checkpoint.origin && turn.checkpoint.afterTree &&
+            !disabledActions ? (
             confirmingRollback ? (
               <div className="animate-pop-in flex items-center gap-1">
                 <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
@@ -883,6 +886,10 @@ export const MessageTurn = memo(function MessageTurn({
                 <span>回滚到此轮前</span>
               </button>
             )
+          ) : !turn.checkpoint.origin ? (
+            <span title="未记录检查点的工作树与分支，只能查看差异" className="text-[11px] text-zinc-400">
+              仅查看
+            </span>
           ) : null}
         </div>
       </div>
@@ -1452,6 +1459,7 @@ export const MessageTurn = memo(function MessageTurn({
                 )
               ) : (
                 <div className="flex items-center gap-1.5" title={usageTooltip}>
+                  {usageStatus && <span>{usageStatus}</span>}
                   {durationText && <span>{durationText}</span>}
                   {cacheStats &&
                     cachePct !== null &&

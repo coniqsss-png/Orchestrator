@@ -662,6 +662,73 @@ describe("AI group chat protocol & turn routing", () => {
     ).toEqual([]);
   });
 
+  it("skips unprotected adapters in a read-only group broadcast without blocking supported members", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "orch-group-readonly-"));
+    tempDirs.push(cwd);
+    const store = new LocalStore(path.join(cwd, "state.json"));
+    const workspace = store.addWorkspace(cwd);
+    const devin = { id: "devin::devin-swe", agentId: "devin" as const, model: "devin-swe",
+      handle: "Devin", role: "审阅者" };
+    const orchestrator = new AgentOrchestrator(store);
+    const internals = orchestrator as unknown as {
+      detections: Record<AgentId, AgentDetection>;
+      adapters: Record<AgentId, AgentAdapter>;
+    };
+    internals.detections = structuredClone(MOCK_DETECTIONS);
+    internals.detections.devin = {
+      ...internals.detections.devin,
+      status: "ready",
+      models: [{ id: devin.model, name: "Devin", agentId: "devin", supportedEfforts: [] }],
+    };
+    const spawned: Array<{ id: AgentId; mode: string }> = [];
+    for (const id of ["codex", "devin"] as const) {
+      internals.adapters[id] = {
+        id,
+        readOnlyEnforcement: id === "devin" ? "none" : "sandbox",
+        detect: async () => internals.detections[id],
+        buildSpawnSpec: async () => ({ command: "fixture", args: [], env: {}, preview: "fixture" }),
+        runTurn: async (input) => {
+          spawned.push({ id, mode: input.permissionMode });
+          input.emit({ type: "text_replace", text: "@Devin 你怎么看？" });
+          return { exitCode: 0, aborted: false, commandPreview: "fixture" };
+        },
+      };
+    }
+
+    const runGroup = async (single: boolean, groupMode: "broadcast" | "free" = "broadcast") => {
+      const thread = store.createGroupThread({
+        workspaceId: workspace.id, title: "只读讨论", groupMode, groupMaxRounds: 2,
+        members: single ? [devin] : [
+          { id: gpt.participantKey, agentId: gpt.agentId, model: gpt.model, role: "分析", handle: gpt.handle },
+          devin,
+        ],
+      });
+      const done = new Promise<void>((resolve) => {
+        const unsubscribe = orchestrator.subscribe((ev) => {
+          if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
+      expect((await orchestrator.sendMessage({
+        threadId: thread.id, prompt: "请大家分析协作方案。", permissionMode: "edit",
+      })).ok).toBe(true);
+      await done;
+      const turns = store.getThread(thread.id)!.turns;
+      expect(turns.find((turn) => turn.agentId === "devin")).toMatchObject({
+        permissionMode: "plan", status: "error", error: expect.stringContaining("没有可靠的只读模式"),
+      });
+      if (!single) expect(turns.find((turn) => turn.agentId === "codex")?.status).toBe("completed");
+    };
+    await runGroup(false);
+    await runGroup(true);
+    expect(spawned).toEqual([{ id: "codex", mode: "plan" }]);
+    // A model's follow-up mention must not reschedule a member skipped earlier in this wave.
+    await runGroup(false, "free");
+    expect(spawned).not.toContainEqual(expect.objectContaining({ id: "devin" }));
+  });
+
   it("keeps live group steer messages unread when an in-flight speaker finishes and skips errored members in cross-talk", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-group-orch-"));
     tempDirs.push(tmpDir);

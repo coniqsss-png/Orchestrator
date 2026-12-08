@@ -87,6 +87,55 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     );
     expect(fs.readFileSync(path.join(repo, "README.md"), "utf8")).toBe("# Demo\nInitial line\n");
     expect(fs.existsSync(path.join(repo, "src", "generated.ts"))).toBe(false);
+    expect(execFileSync("git", ["diff", "--cached", "--name-only"], {
+      cwd: repo, encoding: "utf8",
+    }).trim()).toBe("staged.txt");
+  });
+
+  it("matches the original worktree and refuses to overwrite later editor changes", async () => {
+    const repo = createTempGitRepo();
+    const source = await git.getCheckpointOrigin(repo);
+    const before = await git.captureCheckpointTree(repo);
+    const readme = path.join(repo, "README.md");
+    fs.writeFileSync(readme, "agent revision\n");
+    const after = await git.captureCheckpointTree(repo);
+
+    fs.writeFileSync(readme, "later editor revision\n");
+    const guard = { origin: source!, expectedCurrentTree: after! };
+    expect((await git.rollbackToTree(repo, before!, guard)).ok).toBe(false);
+    expect(fs.readFileSync(readme, "utf8")).toBe("later editor revision\n");
+
+    fs.writeFileSync(readme, "agent revision\n");
+    execFileSync("git", ["switch", "-qc", "another-branch"], { cwd: repo });
+    expect((await git.rollbackToTree(repo, before!, guard)).ok).toBe(false);
+    expect(fs.readFileSync(readme, "utf8")).toBe("agent revision\n");
+
+    execFileSync("git", ["switch", "-q", "main"], { cwd: repo });
+    expect((await git.rollbackToTree(repo, before!, guard)).ok).toBe(true);
+    expect(fs.readFileSync(readme, "utf8")).toBe("# Demo\nInitial line\n");
+  });
+
+  it("only adopts the recorded candidate branch and keeps edits when that worktree switches", async () => {
+    const repo = createTempGitRepo();
+    const scopedGit = new GitService(repo);
+    const candidate = await scopedGit.createWorktree(repo, "review-candidate");
+    expect(candidate.ok).toBe(true);
+    const cwd = candidate.worktreePath!;
+    const branch = candidate.branch!;
+
+    execFileSync("git", ["switch", "-qc", "candidate-notes"], { cwd });
+    fs.writeFileSync(path.join(cwd, "review-note.txt"), "new content to review\n");
+    const rejected = await scopedGit.mergeWorktree(repo, branch, cwd, { expectedBaseBranch: "main" });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toContain("候选工作树");
+    expect(fs.existsSync(path.join(repo, "review-note.txt"))).toBe(false);
+    expect(fs.readFileSync(path.join(cwd, "review-note.txt"), "utf8")).toBe("new content to review\n");
+    expect(execFileSync("git", ["status", "--short"], { cwd, encoding: "utf8" })).toContain("?? review-note.txt");
+
+    execFileSync("git", ["switch", "-q", branch], { cwd });
+    const adopted = await scopedGit.mergeWorktree(repo, branch, cwd, { expectedBaseBranch: "main" });
+    expect(adopted.ok).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "review-note.txt"), "utf8")).toBe("new content to review\n");
   });
 
   it("lists workspace files cleanly for #file mentions", async () => {
@@ -198,13 +247,15 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(refuseRemove.ok).toBe(false);
     expect(fs.existsSync(path.join(unmanagedDir, "keep.txt"))).toBe(true);
 
-    const wt = await scopedGit.createWorktree(repo, "sandbox-wt");
+    // The previous restore preserves the user's staged rename; merge on a separate, clean repo.
+    const lifecycleRepo = createTempGitRepo();
+    const wt = await scopedGit.createWorktree(lifecycleRepo, "sandbox-wt");
     expect(wt.ok).toBe(true);
     fs.writeFileSync(path.join(wt.worktreePath!, "wt-file.ts"), "export const wt = 1;\n", "utf8");
-    const merged = await scopedGit.mergeWorktree(repo, wt.branch!, wt.worktreePath!);
-    expect(merged.ok).toBe(true);
-    expect(fs.existsSync(path.join(repo, "wt-file.ts"))).toBe(true);
-    const cleaned = await scopedGit.removeWorktree(repo, wt.worktreePath!, wt.branch!);
+    const merged = await scopedGit.mergeWorktree(lifecycleRepo, wt.branch!, wt.worktreePath!);
+    expect(merged.ok, merged.error).toBe(true);
+    expect(fs.existsSync(path.join(lifecycleRepo, "wt-file.ts"))).toBe(true);
+    const cleaned = await scopedGit.removeWorktree(lifecycleRepo, wt.worktreePath!, wt.branch!);
     expect(cleaned.ok).toBe(true);
     expect(fs.existsSync(wt.worktreePath!)).toBe(false);
   });
