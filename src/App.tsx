@@ -62,7 +62,11 @@ import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
 import { ComposerDraftStore } from "./lib/composerDrafts";
-import { FileEditorSessions } from "./lib/fileEditorSessions";
+import {
+  collectActiveWorkspacePaths,
+  FileEditorSessions,
+  retainRecordKeys,
+} from "./lib/fileEditorSessions";
 import {
   resolveWorktreeConfirmAction,
   resolveWorktreeTargetThreadId,
@@ -164,6 +168,23 @@ export function App() {
   const handleFileOpenCommandConsumed = useCallback((id: number) => {
     setFileOpenCommand((current) => current?.id === id ? null : current);
   }, []);
+
+  const pruneOrphanedWorkspaceState = useCallback(
+    (snapshot: Pick<AppStateSnapshot, "workspaces" | "threads">) => {
+      const validPaths = collectActiveWorkspacePaths(snapshot.workspaces, snapshot.threads);
+      fileEditorSessions.retainOnly(validPaths);
+      for (const path of Array.from(pendingTerminalChunksRef.current.keys())) {
+        if (!validPaths.has(path)) {
+          pendingTerminalChunksRef.current.delete(path);
+        }
+      }
+      setTerminalBuffers((prev) => retainRecordKeys(prev, validPaths));
+      setTerminalRunningByPath((prev) => retainRecordKeys(prev, validPaths));
+      setPreviewStates((prev) => retainRecordKeys(prev, validPaths));
+      setFileOpenCommand((prev) => (prev && !validPaths.has(prev.cwd) ? null : prev));
+    },
+    [fileEditorSessions],
+  );
 
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -905,6 +926,9 @@ export function App() {
           setBannerMessage(res.error ?? "合入胜出方案分支失败。");
           return;
         }
+        if (res.state) {
+          pruneOrphanedWorkspaceState(res.state);
+        }
         setGitRefreshTick((tick) => tick + 1);
         const msgParts = [
           res.summary ?? "已采纳并合入胜出方案的代码改动。",
@@ -915,7 +939,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "合入胜出方案分支失败。"));
       }
     },
-    [api, activeThreadId],
+    [api, activeThreadId, pruneOrphanedWorkspaceState],
   );
 
   const handleDiscardParallelWorktrees = useCallback(
@@ -949,13 +973,16 @@ export function App() {
           setBannerMessage(res.error ?? "清理对比分支失败。");
           return;
         }
+        if (res.state) {
+          pruneOrphanedWorkspaceState(res.state);
+        }
         setGitRefreshTick((tick) => tick + 1);
         setBannerMessage("已清理该批并行对比的临时 Worktree 分支。");
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "清理对比分支失败。"));
       }
     },
-    [api, activeThreadId],
+    [api, activeThreadId, pruneOrphanedWorkspaceState],
   );
 
   const dispatchFileQuoteInsert = useCallback((filePath: string) => {
@@ -1071,6 +1098,7 @@ export function App() {
           return;
         }
         composerDrafts.delete(threadId);
+        pruneOrphanedWorkspaceState(res.state);
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
             ? prev
@@ -1080,7 +1108,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "删除会话失败。"));
       }
     },
-    [api, composerDrafts],
+    [api, composerDrafts, pruneOrphanedWorkspaceState],
   );
 
   const handleRenameThread = useCallback(
@@ -1119,6 +1147,7 @@ export function App() {
           return;
         }
         composerDrafts.retainOnly(res.state.threads.map((t) => t.id));
+        pruneOrphanedWorkspaceState(res.state);
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
             ? prev
@@ -1128,7 +1157,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "移除工作区失败。"));
       }
     },
-    [api, composerDrafts],
+    [api, composerDrafts, pruneOrphanedWorkspaceState],
   );
 
   const handleRescanAgents = useCallback(async () => {
@@ -1232,6 +1261,7 @@ export function App() {
         if (!res.ok) {
           setBannerMessage(res.error ?? "重试失败。");
         } else {
+          if (res.state) pruneOrphanedWorkspaceState(res.state);
           if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
           if (res.warning) setBannerMessage(`警告：${res.warning}`);
         }
@@ -1239,7 +1269,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "重试失败。"));
       }
     },
-    [api, activeThreadId],
+    [api, activeThreadId, pruneOrphanedWorkspaceState],
   );
 
   const handleEditAndResend = useCallback(
@@ -1259,6 +1289,7 @@ export function App() {
           setBannerMessage(res.error ?? "编辑重发失败。");
           return false;
         }
+        if (res.state) pruneOrphanedWorkspaceState(res.state);
         if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
         if (res.warning) setBannerMessage(`警告：${res.warning}`);
         return true;
@@ -1267,7 +1298,7 @@ export function App() {
         return false;
       }
     },
-    [api, activeThreadId],
+    [api, activeThreadId, pruneOrphanedWorkspaceState],
   );
 
   const handleForkThread = useCallback(
@@ -1692,12 +1723,13 @@ export function App() {
       if (!res.ok) {
         setBannerMessage(res.error ?? "合并 Worktree 失败");
       } else {
+        pruneOrphanedWorkspaceState(res.state);
         setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
       }
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
     }
-  }, [api]);
+  }, [api, pruneOrphanedWorkspaceState]);
 
   const handleRemoveWorktree = useCallback(
     async (options?: { force?: boolean; threadId?: string }) => {
@@ -1729,13 +1761,14 @@ export function App() {
           }
           setBannerMessage(res.error ?? "清理 Worktree 失败");
         } else {
+          pruneOrphanedWorkspaceState(res.state);
           setBannerMessage("已清理隔离 Worktree 并重置旧会话绑定，该会话已切回主工作区。");
         }
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "清理 Worktree 失败。"));
       }
     },
-    [api],
+    [api, pruneOrphanedWorkspaceState],
   );
 
   const handleTerminalStart = useCallback(async () => {

@@ -1,5 +1,5 @@
 import type { SetStateAction } from "react";
-import type { LocalFilePreviewResult } from "../../shared/types";
+import type { LocalFilePreviewResult, Thread, Workspace } from "../../shared/types";
 
 export interface ViewerTab {
   id: string;
@@ -72,6 +72,54 @@ function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string
   const copy = { ...record };
   delete copy[key];
   return copy;
+}
+
+/**
+ * Collects every workspace, thread worktree, and active parallel worktree path
+ * still reachable in the current application state snapshot.
+ */
+export function collectActiveWorkspacePaths(
+  workspaces: ReadonlyArray<Pick<Workspace, "path">>,
+  threads: ReadonlyArray<Pick<Thread, "worktreePath" | "turns">>,
+): Set<string> {
+  const paths = new Set<string>();
+  for (const workspace of workspaces) {
+    if (workspace.path) paths.add(workspace.path);
+  }
+  for (const thread of threads) {
+    if (thread.worktreePath) paths.add(thread.worktreePath);
+    for (const turn of thread.turns) {
+      if (turn.parallelWorktree?.status === "active" && turn.parallelWorktree.path) {
+        paths.add(turn.parallelWorktree.path);
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * Returns a copy of `record` retaining only keys in `validKeys`, or returns
+ * `record` itself untouched when no keys need to be removed.
+ */
+export function retainRecordKeys<T>(
+  record: Record<string, T>,
+  validKeys: ReadonlySet<string>,
+): Record<string, T> {
+  let hasOrphan = false;
+  for (const key of Object.keys(record)) {
+    if (!validKeys.has(key)) {
+      hasOrphan = true;
+      break;
+    }
+  }
+  if (!hasOrphan) return record;
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (validKeys.has(key)) {
+      next[key] = value;
+    }
+  }
+  return next;
 }
 
 const emptyState: FileEditorState = {
@@ -215,6 +263,33 @@ export class FileEditorSessions {
       }
     }
     return false;
+  }
+
+  /**
+   * Unconditionally removes a workspace/worktree session (including any dirty drafts
+   * or in-flight markers) and notifies any subscribed listener for that path.
+   */
+  delete(path: string): boolean {
+    if (!this.states.delete(path)) return false;
+    this.listeners.get(path)?.forEach((listener) => listener());
+    return true;
+  }
+
+  /**
+   * Removes every tracked session whose path is not present in `validPaths`
+   * (e.g. after deleting a thread, removing a workspace, or merging/removing a worktree).
+   */
+  retainOnly(validPaths: Iterable<string>): number {
+    const valid = validPaths instanceof Set ? validPaths : new Set(validPaths);
+    let removed = 0;
+    for (const path of Array.from(this.states.keys())) {
+      if (!valid.has(path)) {
+        this.states.delete(path);
+        this.listeners.get(path)?.forEach((listener) => listener());
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   pruneIfUnused(path: string): void {

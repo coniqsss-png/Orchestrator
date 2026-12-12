@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  collectActiveWorkspacePaths,
   FileEditorSessions,
+  retainRecordKeys,
   shouldSilentRefreshTab,
   type ViewerTab,
 } from "../src/lib/fileEditorSessions";
@@ -321,6 +323,170 @@ describe("workbench editor sessions", () => {
       expect(after.draftsByTabId[dirtyTab.id]).toBe("a-edited");
       expect(after.savingTabIds[savingTab.id]).toBe(true);
       unsub();
+    });
+  });
+
+  describe("delete, retainOnly, and active workspace path pruning", () => {
+    it("delete removes dirty and saving sessions unconditionally, notifies active listeners, and clears hasDirtyDrafts", () => {
+      const sessions = new FileEditorSessions();
+      const deletedWt = "/fixture/wt-deleted";
+      const survivingWs = "/fixture/ws-surviving";
+      const deletedFile = tab(deletedWt, "draft.ts", { content: "base" });
+      const survivingFile = tab(survivingWs, "keep.ts", { content: "keep" });
+
+      const deletedListener = vi.fn();
+      const survivingListener = vi.fn();
+      const unsubDeleted = sessions.subscribe(deletedWt, deletedListener);
+      const unsubSurviving = sessions.subscribe(survivingWs, survivingListener);
+
+      sessions.applyLoadedTab(deletedWt, deletedFile);
+      sessions.setter(deletedWt, "editingTabIds")({ [deletedFile.id]: true });
+      sessions.setter(deletedWt, "draftsByTabId")({ [deletedFile.id]: "unsaved" });
+      sessions.setter(deletedWt, "savingTabIds")({ [deletedFile.id]: true });
+      sessions.applyLoadedTab(survivingWs, survivingFile);
+      deletedListener.mockClear();
+      survivingListener.mockClear();
+
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+      expect(sessions.delete(deletedWt)).toBe(true);
+      expect(sessions.delete(deletedWt)).toBe(false);
+
+      expect(deletedListener).toHaveBeenCalledTimes(1);
+      expect(survivingListener).not.toHaveBeenCalled();
+      expect(sessions.get(deletedWt).tabs).toEqual([]);
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      expect(sessions.get(survivingWs).tabs).toEqual([survivingFile]);
+
+      unsubDeleted();
+      unsubSurviving();
+    });
+
+    it("retainOnly purges orphaned deleted worktree drafts while preserving shared active paths", () => {
+      const sessions = new FileEditorSessions();
+      const sharedMain = "/fixture/main";
+      const removedWt = "/fixture/wt-merged";
+      const removedWs = "/fixture/removed-ws";
+
+      const mainFile = tab(sharedMain, "app.ts", { content: "main" });
+      const wtFile = tab(removedWt, "feat.ts", { content: "feat" });
+      const wsFile = tab(removedWs, "gone.ts", { content: "gone" });
+
+      const mainListener = vi.fn();
+      const wtListener = vi.fn();
+      const unsubMain = sessions.subscribe(sharedMain, mainListener);
+      const unsubWt = sessions.subscribe(removedWt, wtListener);
+
+      sessions.applyLoadedTab(sharedMain, mainFile);
+      sessions.setter(sharedMain, "draftsByTabId")({ [mainFile.id]: "main dirty" });
+
+      sessions.applyLoadedTab(removedWt, wtFile);
+      sessions.setter(removedWt, "draftsByTabId")({ [wtFile.id]: "wt dirty" });
+
+      const unsubGone = sessions.subscribe(removedWs, () => {});
+      sessions.applyLoadedTab(removedWs, wsFile);
+      sessions.setter(removedWs, "draftsByTabId")({ [wsFile.id]: "gone dirty" });
+      unsubGone(); // unsubscribed dirty session remains tracked until retainOnly
+
+      mainListener.mockClear();
+      wtListener.mockClear();
+
+      // sharedMain is still referenced by another workspace/thread; removedWt & removedWs are gone
+      const pruned = sessions.retainOnly([sharedMain]);
+      expect(pruned).toBe(2);
+      expect(wtListener).toHaveBeenCalledTimes(1);
+      expect(mainListener).not.toHaveBeenCalled();
+      expect(sessions.get(removedWt).tabs).toEqual([]);
+      expect(sessions.get(removedWs).tabs).toEqual([]);
+      expect(sessions.get(sharedMain).draftsByTabId[mainFile.id]).toBe("main dirty");
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+
+      // Once sharedMain is clean (or removed), hasDirtyDrafts clears cleanly (no phantom beforeunload block)
+      sessions.setter(sharedMain, "draftsByTabId")({});
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+
+      unsubMain();
+      unsubWt();
+    });
+
+    it("collectActiveWorkspacePaths collects workspaces, thread worktrees, and only active parallel worktrees", () => {
+      const paths = collectActiveWorkspacePaths(
+        [{ path: "/repo/main" }, { path: "/repo/other" }, { path: "" }],
+        [
+          {
+            worktreePath: "/repo/.wt/thread-1",
+            turns: [
+              {
+                id: "t1",
+                role: "assistant",
+                content: "",
+                status: "completed",
+                startedAt: "2026-01-01T00:00:00Z",
+                parallelWorktree: {
+                  path: "/repo/.wt/parallel-active",
+                  branch: "p-active",
+                  baseCwd: "/repo/main",
+                  status: "active",
+                },
+              },
+              {
+                id: "t2",
+                role: "assistant",
+                content: "",
+                status: "completed",
+                startedAt: "2026-01-01T00:00:00Z",
+                parallelWorktree: {
+                  path: "/repo/.wt/parallel-adopted",
+                  branch: "p-adopted",
+                  baseCwd: "/repo/main",
+                  status: "adopted",
+                },
+              },
+              {
+                id: "t3",
+                role: "assistant",
+                content: "",
+                status: "completed",
+                startedAt: "2026-01-01T00:00:00Z",
+                parallelWorktree: {
+                  path: "/repo/.wt/parallel-discarded",
+                  branch: "p-discarded",
+                  baseCwd: "/repo/main",
+                  status: "discarded",
+                },
+              },
+            ],
+          },
+          { worktreePath: undefined, turns: [] },
+        ],
+      );
+
+      expect(Array.from(paths).sort()).toEqual([
+        "/repo/.wt/parallel-active",
+        "/repo/.wt/thread-1",
+        "/repo/main",
+        "/repo/other",
+      ]);
+
+      // End-to-end check: discarding/adopting parallel worktree allows retainOnly to clear its dirty draft
+      const sessions = new FileEditorSessions();
+      const adoptedPath = "/repo/.wt/parallel-adopted";
+      const f = tab(adoptedPath, "cand.ts", { content: "x" });
+      sessions.applyLoadedTab(adoptedPath, f);
+      sessions.setter(adoptedPath, "draftsByTabId")({ [f.id]: "edited" });
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+      expect(sessions.retainOnly(paths)).toBe(1);
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+    });
+
+    it("retainRecordKeys preserves record identity when unchanged and strips orphaned keys otherwise", () => {
+      const valid = new Set(["/a", "/b"]);
+      const cleanRecord = { "/a": "buf-a", "/b": "buf-b" };
+      expect(retainRecordKeys(cleanRecord, valid)).toBe(cleanRecord);
+
+      const dirtyRecord = { "/a": "buf-a", "/orphan": "buf-gone", "/b": "buf-b" };
+      const filtered = retainRecordKeys(dirtyRecord, valid);
+      expect(filtered).not.toBe(dirtyRecord);
+      expect(filtered).toEqual({ "/a": "buf-a", "/b": "buf-b" });
     });
   });
 });
