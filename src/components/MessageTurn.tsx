@@ -37,6 +37,7 @@ import {
   getTurnUsageCompleteness,
 } from "../../shared/usage";
 import type { VisualArtifact } from "../../shared/visualBlocks";
+import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
   cn,
@@ -408,7 +409,7 @@ export const MessageTurn = memo(function MessageTurn({
               value={editDraft}
               onChange={(event) => setEditDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return;
+                if (isImeComposing(event)) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
                   if (!submittingEdit) setEditingUser(false);

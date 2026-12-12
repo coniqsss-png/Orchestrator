@@ -20,6 +20,8 @@ import {
   X,
 } from "lucide-react";
 
+import { isImeComposing } from "../lib/keyboard";
+
 interface TerminalPaneProps {
   cwd: string;
   output: string;
@@ -339,7 +341,7 @@ export const TerminalPane = memo(function TerminalPane({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // Do not hijack Enter / navigation while composing CJK IME input
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (isImeComposing(event)) return;
 
     const lowerKey = event.key.toLowerCase();
 

@@ -10,6 +10,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { ModelLogoIcon } from "./ModelLogo";
 
 const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
@@ -192,7 +193,7 @@ export function PendingRelayCard({
           value={extraNote}
           onChange={(event) => setExtraNote(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            if (event.key === "Enter" && !isImeComposing(event)) {
               event.preventDefault();
               void handleConfirm();
             }

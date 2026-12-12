@@ -10,6 +10,7 @@ import {
   type ReasoningEffort,
   type Thread,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
@@ -128,7 +129,7 @@ export const ModelPicker = memo(function ModelPicker({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) {
+      if (event.key === "Escape" && !isImeComposing(event)) {
         setOpen(false);
       }
     };

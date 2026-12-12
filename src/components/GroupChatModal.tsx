@@ -27,6 +27,7 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
@@ -168,7 +169,7 @@ export function GroupChatModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !submitting) {
+      if (event.key === "Escape" && !isImeComposing(event) && !submitting) {
         onClose();
       }
     };
@@ -724,7 +725,7 @@ export function GroupChatModal({
                                   updateMember(member.id, { role: event.target.value })
                                 }
                                 onKeyDown={(event) => {
-                                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  if (event.key === "Enter" && !isImeComposing(event)) {
                                     event.preventDefault();
                                     setEditingRoleId(null);
                                   }

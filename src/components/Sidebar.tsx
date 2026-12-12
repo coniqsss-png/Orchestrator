@@ -24,6 +24,7 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn } from "../lib/utils";
 import { ModelLogoAvatar } from "./ModelLogo";
@@ -311,6 +312,7 @@ export const Sidebar = memo(function Sidebar({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
                 if (event.key === "Escape") {
                   setQuery("");
                   setSearchOpen(false);
@@ -437,7 +439,7 @@ export const Sidebar = memo(function Sidebar({
                                     onChange={(event) => setEditingTitle(event.target.value)}
                                     onBlur={() => commitRename(thread.id, thread.title)}
                                     onKeyDown={(event) => {
-                                      if (event.nativeEvent.isComposing) return;
+                                      if (isImeComposing(event)) return;
                                       if (event.key === "Enter") {
                                         event.preventDefault();
                                         commitRename(thread.id, thread.title);
@@ -745,7 +747,7 @@ export const Sidebar = memo(function Sidebar({
                                         onChange={(event) => setEditingTitle(event.target.value)}
                                         onBlur={() => commitRename(thread.id, thread.title)}
                                         onKeyDown={(event) => {
-                                          if (event.nativeEvent.isComposing) return;
+                                          if (isImeComposing(event)) return;
                                           if (event.key === "Enter") {
                                             event.preventDefault();
                                             commitRename(thread.id, thread.title);

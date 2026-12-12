@@ -25,6 +25,7 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { areGitPanelPropsEqual } from "../lib/renderMemo";
 import { cn } from "../lib/utils";
 
@@ -895,7 +896,7 @@ export const GitPanel = memo(function GitPanel({
                 if (commitFeedback?.kind === "error") setCommitFeedback(null);
               }}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (isImeComposing(event)) return;
                 if (event.key === "Enter" && hasStagedFiles && commitMessage.trim() && !committing) {
                   event.preventDefault();
                   void handleCommit();

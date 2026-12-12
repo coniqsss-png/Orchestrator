@@ -23,6 +23,7 @@ import {
   type PermissionMode,
   type SlashCommand,
 } from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
@@ -210,7 +211,7 @@ export function AgentSettingsModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !saving && !togglingAgent) {
+      if (event.key === "Escape" && !isImeComposing(event) && !saving && !togglingAgent) {
         onClose();
       }
     };

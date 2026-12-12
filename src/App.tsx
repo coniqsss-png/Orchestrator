@@ -80,6 +80,7 @@ import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
+import { isImeComposing } from "./lib/keyboard";
 import { useAnimatedPresence } from "./lib/motion";
 import { areVisualArtifactArraysEqual } from "./lib/renderMemo";
 import { cn } from "./lib/utils";
@@ -490,7 +491,7 @@ export function App() {
   useEffect(() => {
     if (!worktreeDialogOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !worktreeDialogBusy) {
+      if (event.key === "Escape" && !isImeComposing(event) && !worktreeDialogBusy) {
         event.preventDefault();
         setWorktreeConfirmDialog(null);
       }
@@ -2066,7 +2067,7 @@ export function App() {
                         onChange={(event) => setHeaderTitleDraft(event.target.value)}
                         onBlur={commitHeaderTitle}
                         onKeyDown={(event) => {
-                          if (event.nativeEvent.isComposing) return;
+                          if (isImeComposing(event)) return;
                           if (event.key === "Enter") {
                             event.preventDefault();
                             commitHeaderTitle();

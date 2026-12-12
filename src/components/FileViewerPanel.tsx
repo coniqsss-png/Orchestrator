@@ -50,6 +50,7 @@ import {
   type FileEditorSessions,
   type ViewerTab,
 } from "../lib/fileEditorSessions";
+import { isImeComposing } from "../lib/keyboard";
 import { cn, copyToClipboard } from "../lib/utils";
 import { MarkdownBlock, type FileLinkClickPayload } from "./MarkdownBlock";
 
@@ -2027,6 +2028,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                 value={findQuery}
                 onChange={(event) => setFindQuery(event.target.value)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === "Enter") {
                     event.preventDefault();
                     jumpToFindMatch(event.shiftKey ? findMatchIdx - 1 : findMatchIdx + 1);

@@ -59,6 +59,11 @@ import {
   type Workspace,
 } from "../../shared/types";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
+import {
+  insertTokenAtCursor,
+  isImeComposing,
+  resolveEmptyPopoverKeyAction,
+} from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { areComposerPropsEqual } from "../lib/renderMemo";
 import { cn, formatCompactTokens } from "../lib/utils";
@@ -266,7 +271,7 @@ const PermissionModePicker = memo(function PermissionModePicker({
       }
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) setOpen(false);
+      if (event.key === "Escape" && !isImeComposing(event)) setOpen(false);
     };
     document.addEventListener("mousedown", handleClickOutside);
     document.addEventListener("keydown", handleKeyDown);
@@ -464,16 +469,37 @@ export const Composer = memo(function Composer({
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const activeCwdRef = useRef(effectiveCwd);
   activeCwdRef.current = effectiveCwd;
   const activeThreadIdRef = useRef(thread.id);
   const prevThreadIdRef = useRef(thread.id);
 
+  const scheduleTextareaFocus = useCallback((cursor?: number) => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      if (!mountedRef.current) return;
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      if (cursor !== undefined) {
+        el.setSelectionRange(cursor, cursor);
+      }
+    });
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
     };
   }, []);
 
@@ -504,7 +530,7 @@ export const Composer = memo(function Composer({
       }
     };
     const handleKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setPlusMenuOpen(false);
+      if (event.key === "Escape" && !isImeComposing(event)) setPlusMenuOpen(false);
     };
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleKey);
@@ -522,7 +548,7 @@ export const Composer = memo(function Composer({
       }
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) {
+      if (event.key === "Escape" && !isImeComposing(event)) {
         setWorkspaceMenuOpen(false);
       }
     };
@@ -586,9 +612,7 @@ export const Composer = memo(function Composer({
     if (draftCommand.mode === "attachImage") {
       setAttachments((prev) => [...prev, draftCommand.attachment]);
       setAttachmentError(null);
-      requestAnimationFrame(() => {
-        textareaRef.current?.focus();
-      });
+      scheduleTextareaFocus();
       return;
     }
 
@@ -597,54 +621,39 @@ export const Composer = memo(function Composer({
       setMentionQuery(null);
       setFileQuery(null);
       setSlashQuery(null);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(draftCommand.value.length, draftCommand.value.length);
-      });
+      scheduleTextareaFocus(draftCommand.value.length);
       return;
     }
 
-    if (draftCommand.mode === "insertText") {
-      const raw = draftCommand.value.trim();
-      setText((prev) => {
-        const el = textareaRef.current;
-        const cursor = el?.selectionStart ?? prev.length;
-        const prefix = prev.slice(0, cursor);
-        const suffix = prev.slice(cursor);
-        const spacer = prefix.length > 0 && !/[\s，。！？、；：]$/.test(prefix) ? " " : "";
-        const insertion = `${spacer}${raw} `;
-        const nextPos = prefix.length + insertion.length;
-        requestAnimationFrame(() => {
-          if (!el) return;
-          el.focus();
-          el.setSelectionRange(nextPos, nextPos);
-        });
-        return `${prefix}${insertion}${suffix}`;
-      });
+    const token =
+      draftCommand.mode === "insertText"
+        ? draftCommand.value.trim()
+        : `@${draftCommand.value.trim().replace(/^@/, "")}`;
+    if (!token || token === "@") {
       setMentionQuery(null);
       return;
     }
 
-    const handle = draftCommand.value.replace(/^@/, "");
-    setText((prev) => {
-      const el = textareaRef.current;
-      const cursor = el?.selectionStart ?? prev.length;
-      const prefix = prev.slice(0, cursor);
-      const suffix = prev.slice(cursor);
-      const spacer = prefix.length > 0 && !/[\s，。！？、；：]$/.test(prefix) ? " " : "";
-      const insertion = `${spacer}@${handle} `;
-      const nextPos = prefix.length + insertion.length;
-      requestAnimationFrame(() => {
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(nextPos, nextPos);
-      });
-      return `${prefix}${insertion}${suffix}`;
-    });
+    const el = textareaRef.current;
+    const currentText = draftStore.get(thread.id).text;
+    const inserted = insertTokenAtCursor(
+      currentText,
+      token,
+      el?.selectionStart,
+      el?.selectionEnd,
+    );
+    setText(inserted.text);
     setMentionQuery(null);
-  }, [draftCommand, onDraftCommandConsumed, setAttachments, setText]);
+    scheduleTextareaFocus(inserted.cursor);
+  }, [
+    draftCommand,
+    draftStore,
+    onDraftCommandConsumed,
+    scheduleTextareaFocus,
+    setAttachments,
+    setText,
+    thread.id,
+  ]);
 
   const mentionCandidates = useMemo(() => {
     if (!mentionQuery) return [];
@@ -830,7 +839,7 @@ export const Composer = memo(function Composer({
       }
     };
     const handleEsc = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) setOpenPipelineEffortKey(null);
+      if (event.key === "Escape" && !isImeComposing(event)) setOpenPipelineEffortKey(null);
     };
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEsc);
@@ -904,10 +913,7 @@ export const Composer = memo(function Composer({
     setFileQuery({ start: nextCursor - 1, query: "" });
     setMentionQuery(null);
     setSlashQuery(null);
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(nextCursor, nextCursor);
-    });
+    scheduleTextareaFocus(nextCursor);
   };
 
   const insertFileMention = (filePath: string) => {
@@ -920,12 +926,7 @@ export const Composer = memo(function Composer({
       const nextText = `${prefix}#${filePath} ${suffix}`;
       setText(nextText);
       setFileQuery(null);
-      requestAnimationFrame(() => {
-        if (!el) return;
-        const pos = prefix.length + filePath.length + 2;
-        el.focus();
-        el.setSelectionRange(pos, pos);
-      });
+      scheduleTextareaFocus(prefix.length + filePath.length + 2);
     }
   };
 
@@ -933,12 +934,7 @@ export const Composer = memo(function Composer({
     if (cmd.id === "__builtin_compact__") {
       setText("/compact ");
       setSlashQuery(null);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(9, 9);
-      });
+      scheduleTextareaFocus(9);
       return;
     }
     const ready = catalog.filter((item) => item.ready);
@@ -957,12 +953,7 @@ export const Composer = memo(function Composer({
       setDispatchModeManual(true);
       setParallelWriteMode("read-only");
     }
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(expanded.length, expanded.length);
-    });
+    scheduleTextareaFocus(expanded.length);
   };
 
   const triggerAtButton = () => {
@@ -978,10 +969,7 @@ export const Composer = memo(function Composer({
     setMentionQuery({ start: nextCursor - 1, query: "" });
     setFileQuery(null);
     setSlashQuery(null);
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(nextCursor, nextCursor);
-    });
+    scheduleTextareaFocus(nextCursor);
   };
 
   const getEffectiveEffort = (item: MentionableModel): ReasoningEffort | undefined => {
@@ -1011,12 +999,7 @@ export const Composer = memo(function Composer({
       setText(nextText);
       setMentionQuery(null);
       setMentionFocusPane("model");
-      requestAnimationFrame(() => {
-        if (!el) return;
-        const pos = prefix.length + mentionTag.length + 1;
-        el.focus();
-        el.setSelectionRange(pos, pos);
-      });
+      scheduleTextareaFocus(prefix.length + mentionTag.length + 1);
       return;
     }
     const prefix = text.slice(0, cursor);
@@ -1024,12 +1007,7 @@ export const Composer = memo(function Composer({
     const spacer = prefix.length > 0 && !/\s$/.test(prefix) ? " " : "";
     const insertion = `${spacer}${mentionTag} `;
     setText(`${prefix}${insertion}${suffix}`);
-    requestAnimationFrame(() => {
-      if (!el) return;
-      const pos = prefix.length + insertion.length;
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    });
+    scheduleTextareaFocus(prefix.length + insertion.length);
   };
 
   const appendImageFiles = async (files: File[]) => {
@@ -1232,12 +1210,7 @@ export const Composer = memo(function Composer({
     setText(`${prefix}@all ${suffix}`);
     setMentionQuery(null);
     setMentionFocusPane("model");
-    requestAnimationFrame(() => {
-      if (!el) return;
-      const pos = prefix.length + 5;
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    });
+    scheduleTextareaFocus(prefix.length + 5);
   };
 
   useEffect(() => {
@@ -1282,7 +1255,28 @@ export const Composer = memo(function Composer({
   }, [anyInputPopoverOpen, centered]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeComposing(event)) return;
+
+    const emptyPopoverAction = resolveEmptyPopoverKeyAction(
+      {
+        slashOpen: slashQuery !== null && slashCandidates.length > 0,
+        slashCount: slashCandidates.length,
+        fileOpen: Boolean(fileQuery),
+        fileCount: fileCandidates.length,
+        mentionOpen: Boolean(mentionQuery && totalMentionItems > 0),
+        mentionCount: totalMentionItems,
+      },
+      { key: event.key, shiftKey: event.shiftKey },
+    );
+    if (emptyPopoverAction) {
+      event.preventDefault();
+      if (emptyPopoverAction.type === "dismiss") {
+        if (emptyPopoverAction.popover === "file") setFileQuery(null);
+        else if (emptyPopoverAction.popover === "slash") setSlashQuery(null);
+        else setMentionQuery(null);
+      }
+      return;
+    }
 
     if (slashQuery !== null && slashCandidates.length > 0) {
       if (event.key === "ArrowDown") {
@@ -1404,6 +1398,14 @@ export const Composer = memo(function Composer({
         setMentionQuery(null);
         return;
       }
+    }
+
+    if (event.key === "Escape" && (slashQuery !== null || mentionQuery !== null || fileQuery !== null)) {
+      event.preventDefault();
+      setSlashQuery(null);
+      setMentionQuery(null);
+      setFileQuery(null);
+      return;
     }
 
     if (event.key === "Enter" && !event.shiftKey) {
@@ -2216,12 +2218,7 @@ export const Composer = memo(function Composer({
                         setSlashQuery("");
                         setMentionQuery(null);
                         setFileQuery(null);
-                        requestAnimationFrame(() => {
-                          const el = textareaRef.current;
-                          if (!el) return;
-                          el.focus();
-                          el.setSelectionRange(1, 1);
-                        });
+                        scheduleTextareaFocus(1);
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                     >
