@@ -13,10 +13,17 @@ import "@fontsource/fira-code/400.css";
 import "@fontsource/fira-code/500.css";
 import "@fontsource/fira-code/600.css";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary
+      scope="app"
+      secondaryActionLabel="重新加载窗口"
+      onSecondaryAction={() => window.location.reload()}
+    >
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

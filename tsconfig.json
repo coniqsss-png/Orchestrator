@@ -20,5 +20,10 @@
       "@renderer/*": ["src/*"]
     }
   },
-  "include": ["src/**/*", "shared/**/*", "tests/contextIndicator.test.ts"]
+  "include": [
+    "src/**/*",
+    "shared/**/*",
+    "tests/contextIndicator.test.ts",
+    "tests/errorBoundary.test.ts"
+  ]
 }

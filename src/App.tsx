@@ -48,7 +48,6 @@ import {
   type Thread,
   type Turn,
   type Workspace,
-  type WorktreeSafetySummary,
 } from "../shared/types";
 import {
   extractVisualArtifactsFromTurns,
@@ -60,9 +59,16 @@ import {
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
 import { ComposerDraftStore } from "./lib/composerDrafts";
 import { FileEditorSessions } from "./lib/fileEditorSessions";
+import {
+  resolveWorktreeConfirmAction,
+  resolveWorktreeTargetThreadId,
+  type WorktreeConfirmDialogState,
+  type WorktreeConfirmMode,
+} from "./lib/worktreeDialog";
 import { GroupChatModal } from "./components/GroupChatModal";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn, type ReplyToPreview } from "./components/MessageTurn";
@@ -175,16 +181,8 @@ export function App() {
     workspaceId: string;
     editingThreadId: string | null;
   }>({ open: false, workspaceId: "", editingThreadId: null });
-  const [worktreeConfirmDialog, setWorktreeConfirmDialog] = useState<{
-    kind: "remove-worktree" | "discard-parallel" | "delete-thread" | "remove-workspace";
-    title: string;
-    message: string;
-    safetyItems: WorktreeSafetySummary[];
-    threadId?: string;
-    workspaceId?: string;
-    parallelGroupId?: string;
-    busy?: boolean;
-  } | null>(null);
+  const [worktreeConfirmDialog, setWorktreeConfirmDialog] =
+    useState<WorktreeConfirmDialogState | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -443,6 +441,20 @@ export function App() {
     lastWorktreeDialogRef.current = worktreeConfirmDialog;
   }
   const renderedWorktreeDialog = worktreeConfirmDialog ?? lastWorktreeDialogRef.current;
+
+  const worktreeDialogOpen = Boolean(worktreeConfirmDialog);
+  const worktreeDialogBusy = Boolean(worktreeConfirmDialog?.busy);
+  useEffect(() => {
+    if (!worktreeDialogOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !worktreeDialogBusy) {
+        event.preventDefault();
+        setWorktreeConfirmDialog(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [worktreeDialogOpen, worktreeDialogBusy]);
 
   useEffect(() => {
     if (!headerMenuOpen) return;
@@ -861,11 +873,16 @@ export function App() {
   );
 
   const handleDiscardParallelWorktrees = useCallback(
-    async (parallelGroupId: string, options?: { force?: boolean }) => {
-      if (!api || !activeThreadId) return;
+    async (parallelGroupId: string, options?: { force?: boolean; threadId?: string }) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(options?.threadId, activeThreadId);
+      if (!api || !targetThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.discardParallelWorktrees(activeThreadId, parallelGroupId, options);
+        const res = await api.discardParallelWorktrees(
+          targetThreadId,
+          parallelGroupId,
+          options?.force ? { force: true } : undefined,
+        );
         if (res.state) {
           setState(res.state);
         }
@@ -878,7 +895,7 @@ export function App() {
                 res.error ??
                 "候选 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
               safetyItems: res.safetyItems ?? [],
-              threadId: activeThreadId,
+              threadId: targetThreadId,
               parallelGroupId,
             });
             return;
@@ -1620,11 +1637,15 @@ export function App() {
     }
   };
 
-  const handleRemoveWorktree = async (options?: { force?: boolean }) => {
-    if (!activeThread) return;
+  const handleRemoveWorktree = async (options?: { force?: boolean; threadId?: string }) => {
+    const targetThreadId = resolveWorktreeTargetThreadId(options?.threadId, activeThread?.id);
+    if (!targetThreadId) return;
     setBannerMessage(null);
     try {
-      const res = await api.removeWorktreeThread(activeThread.id, options);
+      const res = await api.removeWorktreeThread(
+        targetThreadId,
+        options?.force ? { force: true } : undefined,
+      );
       setState(res.state);
       setGitRefreshTick((tick) => tick + 1);
       if (!res.ok) {
@@ -1636,7 +1657,7 @@ export function App() {
               res.error ??
               "该 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
             safetyItems: res.safety ? [res.safety] : [],
-            threadId: activeThread.id,
+            threadId: targetThreadId,
           });
           return;
         }
@@ -1649,25 +1670,27 @@ export function App() {
     }
   };
 
-  const handleConfirmWorktreeAction = async (mode: "force" | "keepWorktrees") => {
+  const handleConfirmWorktreeAction = async (mode: WorktreeConfirmMode) => {
     if (!worktreeConfirmDialog || worktreeConfirmDialog.busy) return;
     const dialog = worktreeConfirmDialog;
+    const action = resolveWorktreeConfirmAction(dialog, mode);
+    if (!action) {
+      setWorktreeConfirmDialog(null);
+      return;
+    }
     setWorktreeConfirmDialog((prev) => (prev ? { ...prev, busy: true } : null));
     try {
-      if (dialog.kind === "remove-worktree") {
-        await handleRemoveWorktree({ force: true });
-      } else if (dialog.kind === "discard-parallel" && dialog.parallelGroupId) {
-        await handleDiscardParallelWorktrees(dialog.parallelGroupId, { force: true });
-      } else if (dialog.kind === "delete-thread" && dialog.threadId) {
-        await handleDeleteThread(
-          dialog.threadId,
-          mode === "keepWorktrees" ? { keepWorktrees: true } : { force: true },
-        );
-      } else if (dialog.kind === "remove-workspace" && dialog.workspaceId) {
-        await handleRemoveWorkspace(
-          dialog.workspaceId,
-          mode === "keepWorktrees" ? { keepWorktrees: true } : { force: true },
-        );
+      if (action.kind === "remove-worktree") {
+        await handleRemoveWorktree({ force: action.force, threadId: action.threadId });
+      } else if (action.kind === "discard-parallel") {
+        await handleDiscardParallelWorktrees(action.parallelGroupId, {
+          force: action.force,
+          threadId: action.threadId,
+        });
+      } else if (action.kind === "delete-thread") {
+        await handleDeleteThread(action.threadId, action.options);
+      } else if (action.kind === "remove-workspace") {
+        await handleRemoveWorkspace(action.workspaceId, action.options);
       }
     } finally {
       setWorktreeConfirmDialog(null);
@@ -2813,49 +2836,63 @@ export function App() {
               : "gpu-layer pointer-events-none absolute top-0 right-0 bottom-0 z-30 animate-panel-right-out shadow-pop",
           )}
         >
-          <WorkbenchPanel
-            activeTab={workbenchTab}
-            workspace={renderedWorkbenchCtx.workspace}
-            effectiveCwd={renderedWorkbenchCtx.effectiveCwd}
-            thread={renderedWorkbenchCtx.thread}
-            detections={state.agentDetections}
-            previewState={activePreviewState}
-            terminalOutput={terminalOutput}
-            terminalRunning={terminalRunning}
-            gitChangeCount={gitChangeCount}
-            refreshSignal={gitRefreshTick}
-            fileOpenCommand={fileOpenCommand}
-            editorSessions={fileEditorSessions}
-            onFileOpenCommandConsumed={handleFileOpenCommandConsumed}
-            searchFocusSignal={repoSearchFocusTick}
-            visualArtifacts={threadVisualArtifacts}
-            activeVisualId={activeVisualId}
-            onSelectVisualId={setActiveVisualId}
-            onSendVisualPrompt={handleVisualPromptAction}
-            onFileSaved={() => setGitRefreshTick((tick) => tick + 1)}
-            onChangeTab={setWorkbenchTab}
-            onUpdatePreviewState={(nextState) =>
-              setPreviewStates((prev) => ({
-                ...prev,
-                [nextState.workspacePath]: nextState,
-              }))
-            }
-            onTerminalStart={handleTerminalStart}
-            onTerminalWrite={handleTerminalWrite}
-            onTerminalStop={handleTerminalStop}
-            onTerminalClear={handleTerminalClear}
-            onAttachScreenshot={dispatchAttachImage}
-            onSendErrorToComposer={dispatchDraftReplace}
-            onQuoteFileRef={dispatchFileQuoteInsert}
-            onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
-            onMentionHandle={dispatchMentionInsert}
-            onChangeMemberEffort={handleChangeMemberEffort}
-            onSaveWorkspaceRules={handleSaveWorkspaceRules}
-            onClearSession={handleClearSession}
-            onMergeWorktree={handleMergeWorktree}
-            onRemoveWorktree={handleRemoveWorktree}
-            onClose={() => setWorkbenchOpen(false)}
-          />
+          <ErrorBoundary
+            scope="pane"
+            title="工作台渲染遇到异常"
+            description="工作台视图渲染失败，左侧对话与未保存草稿不受影响。你可以尝试恢复，或切换到其他标签页。"
+            resetKeys={[
+              workbenchTab,
+              renderedWorkbenchCtx.thread.id,
+              renderedWorkbenchCtx.effectiveCwd,
+              activeVisualId,
+            ]}
+            secondaryActionLabel="关闭工作台"
+            onSecondaryAction={() => setWorkbenchOpen(false)}
+          >
+            <WorkbenchPanel
+              activeTab={workbenchTab}
+              workspace={renderedWorkbenchCtx.workspace}
+              effectiveCwd={renderedWorkbenchCtx.effectiveCwd}
+              thread={renderedWorkbenchCtx.thread}
+              detections={state.agentDetections}
+              previewState={activePreviewState}
+              terminalOutput={terminalOutput}
+              terminalRunning={terminalRunning}
+              gitChangeCount={gitChangeCount}
+              refreshSignal={gitRefreshTick}
+              fileOpenCommand={fileOpenCommand}
+              editorSessions={fileEditorSessions}
+              onFileOpenCommandConsumed={handleFileOpenCommandConsumed}
+              searchFocusSignal={repoSearchFocusTick}
+              visualArtifacts={threadVisualArtifacts}
+              activeVisualId={activeVisualId}
+              onSelectVisualId={setActiveVisualId}
+              onSendVisualPrompt={handleVisualPromptAction}
+              onFileSaved={() => setGitRefreshTick((tick) => tick + 1)}
+              onChangeTab={setWorkbenchTab}
+              onUpdatePreviewState={(nextState) =>
+                setPreviewStates((prev) => ({
+                  ...prev,
+                  [nextState.workspacePath]: nextState,
+                }))
+              }
+              onTerminalStart={handleTerminalStart}
+              onTerminalWrite={handleTerminalWrite}
+              onTerminalStop={handleTerminalStop}
+              onTerminalClear={handleTerminalClear}
+              onAttachScreenshot={dispatchAttachImage}
+              onSendErrorToComposer={dispatchDraftReplace}
+              onQuoteFileRef={dispatchFileQuoteInsert}
+              onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
+              onMentionHandle={dispatchMentionInsert}
+              onChangeMemberEffort={handleChangeMemberEffort}
+              onSaveWorkspaceRules={handleSaveWorkspaceRules}
+              onClearSession={handleClearSession}
+              onMergeWorktree={handleMergeWorktree}
+              onRemoveWorktree={handleRemoveWorktree}
+              onClose={() => setWorkbenchOpen(false)}
+            />
+          </ErrorBoundary>
         </div>
       )}
 
@@ -2898,6 +2935,10 @@ export function App() {
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="worktree-confirm-dialog-title"
+            aria-describedby="worktree-confirm-dialog-desc"
             className={cn(
               "gpu-layer w-full max-w-lg rounded-2xl border border-zinc-200/80 bg-white p-5 shadow-modal",
               worktreeDialogPresence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
@@ -2909,10 +2950,16 @@ export function App() {
                 <AlertTriangle className="h-4.5 w-4.5" />
               </div>
               <div className="min-w-0 flex-1">
-                <h3 className="text-[15px] font-semibold text-zinc-950">
+                <h3
+                  id="worktree-confirm-dialog-title"
+                  className="text-[15px] font-semibold text-zinc-950"
+                >
                   {renderedWorktreeDialog.title}
                 </h3>
-                <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-600">
+                <p
+                  id="worktree-confirm-dialog-desc"
+                  className="mt-1 text-[12.5px] leading-relaxed text-zinc-600"
+                >
                   {renderedWorktreeDialog.message}
                 </p>
               </div>
