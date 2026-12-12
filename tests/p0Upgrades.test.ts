@@ -383,9 +383,10 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     expect(writeLocalFile({ targetPath: "blob.dat", cwd: ws, content: "text", expectedRevision: "0".repeat(64) }).ok).toBe(false);
     expect(writeLocalFile({ targetPath: "real.txt", cwd: ws, content: "bad\0nul", expectedRevision: "0".repeat(64) }).ok).toBe(false);
 
-    // 6. Preserve executable permission bits on atomic write
+    // 6. Preserve full permission bits on atomic write (umask must not strip group bits)
     const scriptFile = path.join(ws, "run.sh");
-    fs.writeFileSync(scriptFile, "#!/bin/sh\necho 1\n", { mode: 0o755 });
+    fs.writeFileSync(scriptFile, "#!/bin/sh\necho 1\n");
+    fs.chmodSync(scriptFile, 0o755);
     const modeRes = writeLocalFile({
       targetPath: "run.sh",
       cwd: ws,
@@ -393,7 +394,20 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
       content: "#!/bin/sh\necho 2\n",
     });
     expect(modeRes.ok).toBe(true);
-    expect(fs.statSync(scriptFile).mode & 0o111).toBe(0o111);
+    expect(fs.statSync(scriptFile).mode & 0o777).toBe(0o755);
+
+    const groupWritable = path.join(ws, "shared.txt");
+    fs.writeFileSync(groupWritable, "v1\n");
+    fs.chmodSync(groupWritable, 0o664);
+    const gwRes = writeLocalFile({
+      targetPath: "shared.txt",
+      cwd: ws,
+      expectedRevision: readLocalTarget({ targetPath: "shared.txt", cwd: ws }).revision!,
+      content: "v2\n",
+    });
+    expect(gwRes.ok).toBe(true);
+    expect(fs.statSync(groupWritable).mode & 0o777).toBe(0o664);
+    expect(fs.readFileSync(groupWritable, "utf8")).toBe("v2\n");
   });
 
   it("rejects an outdated workbench draft and accepts a deliberate merge against the latest revision", () => {

@@ -191,6 +191,10 @@ function collectSubRootsFromHints(hintPaths: string[] | undefined, cwd?: string)
     let cursor = path.dirname(expanded);
     let depth = 0;
     while (cursor && cursor !== path.dirname(cursor) && depth < 8) {
+      // When a workspace cwd is known, never treat outside ancestors as resolve roots.
+      if (normalizedCwd && !isPathInsideOrEqual(cursor, normalizedCwd)) {
+        break;
+      }
       if (!seen.has(cursor)) {
         seen.add(cursor);
         roots.push(cursor);
@@ -694,6 +698,8 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
           error: "磁盘文件已变化，未覆盖。草稿已保留，请先核对磁盘版本。",
         };
       }
+      // open(mode) is still masked by umask; restore the original mode before replace.
+      fs.chmodSync(tmpPath, fileMode || 0o644);
       fs.renameSync(tmpPath, realTarget);
     } catch (writeErr) {
       if (writeFd !== null) {

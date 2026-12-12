@@ -4771,6 +4771,27 @@ export class AgentOrchestrator {
     });
   }
 
+  /** True when a merge/rollback/adopt/cleanup mutation lock is held for this thread. */
+  isThreadMutationPending(threadId: string): boolean {
+    return this.pendingMutatingThreads.has(threadId);
+  }
+
+  /**
+   * Acquire the per-thread mutation lock used by merge/rollback/adopt and cleanup paths.
+   * Returns false if the lock is already held (caller should refuse rather than proceed).
+   */
+  tryBeginThreadMutation(threadId: string): boolean {
+    if (this.pendingMutatingThreads.has(threadId)) {
+      return false;
+    }
+    this.pendingMutatingThreads.add(threadId);
+    return true;
+  }
+
+  endThreadMutation(threadId: string): void {
+    this.pendingMutatingThreads.delete(threadId);
+  }
+
   abortThread(threadId: string): void {
     this.pendingGroupSteers.delete(threadId);
     this.activeStepControllers.get(threadId)?.abort();

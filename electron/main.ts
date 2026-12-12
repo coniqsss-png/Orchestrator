@@ -33,6 +33,11 @@ import {
 } from "./files/LocalFileService";
 import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
+import {
+  isAuthorizedLocalTarget,
+  isUnderAuthorizedRoots,
+  UserAuthorizedPathSet,
+} from "./security/workspaceAccess";
 import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
 import { TerminalService } from "./terminal/TerminalService";
 
@@ -161,14 +166,10 @@ function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
   return normTarget.startsWith(prefix);
 }
 
-function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
-  if (!isNonEmptyString(targetDir)) return false;
-  let realTarget: string;
-  try {
-    realTarget = fs.realpathSync(path.resolve(targetDir));
-  } catch {
-    return false;
-  }
+/** Paths the user explicitly selected via system dialogs (may be outside workspaces). */
+const userAuthorizedExternalPaths = new UserAuthorizedPathSet();
+
+function collectAuthorizedWorkspaceRoots(): string[] {
   const persisted = store.getData();
   const allowedRoots: string[] = [];
   for (const ws of persisted.workspaces) {
@@ -182,17 +183,21 @@ function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
       }
     }
   }
-  for (const root of allowedRoots) {
-    try {
-      const realRoot = fs.realpathSync(path.resolve(root));
-      if (isPathInsideOrEqual(realTarget, realRoot)) {
-        return true;
-      }
-    } catch {
-      // ignore missing workspace dir
-    }
-  }
-  return false;
+  return allowedRoots;
+}
+
+function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
+  if (!isNonEmptyString(targetDir)) return false;
+  return isUnderAuthorizedRoots(targetDir, collectAuthorizedWorkspaceRoots());
+}
+
+function isAuthorizedFilesystemPath(targetPath: unknown): boolean {
+  if (!isNonEmptyString(targetPath)) return false;
+  return isAuthorizedLocalTarget(
+    targetPath,
+    collectAuthorizedWorkspaceRoots(),
+    userAuthorizedExternalPaths,
+  );
 }
 
 function writeWorkspaceAgentsMd(workspacePath: string, rules: string): void {
@@ -379,7 +384,11 @@ function registerIpcHandlers(): void {
     if (result.canceled || result.filePaths.length === 0) {
       return null;
     }
-    return result.filePaths[0] ?? null;
+    const picked = result.filePaths[0] ?? null;
+    if (picked) {
+      userAuthorizedExternalPaths.add(picked);
+    }
+    return picked;
   });
 
   ipcMain.handle("orchestrator:add-workspace", async (_event, folderPath: string) => {
@@ -402,6 +411,9 @@ function registerIpcHandlers(): void {
       : await dialog.showOpenDialog(options);
     if (result.canceled || result.filePaths.length === 0) {
       return [];
+    }
+    for (const filePath of result.filePaths) {
+      userAuthorizedExternalPaths.add(filePath);
     }
     return attachmentStore.importFiles(result.filePaths);
   });
@@ -429,6 +441,31 @@ function registerIpcHandlers(): void {
       const force = Boolean(options?.force);
       const keepWorktrees = Boolean(options?.keepWorktrees);
 
+      const mutatingThread = threads.find((item) => orchestrator.isThreadMutationPending(item.id));
+      if (mutatingThread) {
+        return {
+          ok: false,
+          error: "该工作区下有会话正在合并或整理状态，请稍候再移除工作区。",
+          state: buildStateSnapshot(),
+        };
+      }
+
+      const lockedThreadIds: string[] = [];
+      for (const thread of threads) {
+        if (!orchestrator.tryBeginThreadMutation(thread.id)) {
+          for (const lockedId of lockedThreadIds) {
+            orchestrator.endThreadMutation(lockedId);
+          }
+          return {
+            ok: false,
+            error: "该工作区下有会话正在合并或整理状态，请稍候再移除工作区。",
+            state: buildStateSnapshot(),
+          };
+        }
+        lockedThreadIds.push(thread.id);
+      }
+
+      try {
       if (!keepWorktrees) {
         if (!force) {
           const safetyItems: WorktreeSafetySummary[] = [];
@@ -516,6 +553,11 @@ function registerIpcHandlers(): void {
       }
       store.removeWorkspace(workspaceId);
       return { ok: true, state: buildStateSnapshot() };
+      } finally {
+        for (const lockedId of lockedThreadIds) {
+          orchestrator.endThreadMutation(lockedId);
+        }
+      }
     },
   );
 
@@ -631,23 +673,41 @@ function registerIpcHandlers(): void {
           };
         }
       }
-      orchestrator.abortThread(threadId);
-      terminalService.dispose(thread.worktreePath);
-      await previewService.stopWorkspace(thread.worktreePath);
-      const result = await gitService.removeWorktree(
-        workspace.path,
-        thread.worktreePath,
-        thread.worktreeBranch,
-        {
-          force,
-          baseBranch: thread.worktreeBaseBranch,
-          baseHead: thread.worktreeBaseHead,
-        },
-      );
-      if (result.ok) {
-        store.clearThreadWorktree(threadId);
+      if (orchestrator.isThreadMutationPending(threadId)) {
+        return {
+          ok: false,
+          error: "当前会话正在合并或整理状态，请稍候再清理 Worktree。",
+          state: buildStateSnapshot(),
+        };
       }
-      return { ...result, state: buildStateSnapshot() };
+      if (!orchestrator.tryBeginThreadMutation(threadId)) {
+        return {
+          ok: false,
+          error: "当前会话正在合并或整理状态，请稍候再清理 Worktree。",
+          state: buildStateSnapshot(),
+        };
+      }
+      try {
+        orchestrator.abortThread(threadId);
+        terminalService.dispose(thread.worktreePath);
+        await previewService.stopWorkspace(thread.worktreePath);
+        const result = await gitService.removeWorktree(
+          workspace.path,
+          thread.worktreePath,
+          thread.worktreeBranch,
+          {
+            force,
+            baseBranch: thread.worktreeBaseBranch,
+            baseHead: thread.worktreeBaseHead,
+          },
+        );
+        if (result.ok) {
+          store.clearThreadWorktree(threadId);
+        }
+        return { ...result, state: buildStateSnapshot() };
+      } finally {
+        orchestrator.endThreadMutation(threadId);
+      }
     },
   );
 
@@ -698,6 +758,21 @@ function registerIpcHandlers(): void {
       const force = Boolean(options?.force);
       const keepWorktrees = Boolean(options?.keepWorktrees);
 
+      if (orchestrator.isThreadMutationPending(threadId)) {
+        return {
+          ok: false,
+          error: "当前会话正在合并或整理状态，请稍候再删除。",
+          state: buildStateSnapshot(),
+        };
+      }
+      if (!orchestrator.tryBeginThreadMutation(threadId)) {
+        return {
+          ok: false,
+          error: "当前会话正在合并或整理状态，请稍候再删除。",
+          state: buildStateSnapshot(),
+        };
+      }
+      try {
       if (thread && !keepWorktrees) {
         if (!force) {
           const safetyItems: WorktreeSafetySummary[] = [];
@@ -779,6 +854,9 @@ function registerIpcHandlers(): void {
 
       store.deleteThread(threadId);
       return { ok: true, state: buildStateSnapshot() };
+      } finally {
+        orchestrator.endThreadMutation(threadId);
+      }
     },
   );
 
@@ -938,36 +1016,36 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:git-status", async (_event, cwd: string) => {
-    if (!isNonEmptyString(cwd)) {
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
     return gitService.getStatus(cwd);
   });
   ipcMain.handle("orchestrator:git-diff", async (_event, cwd: string, filePath?: string, staged?: boolean) => {
-    if (!isNonEmptyString(cwd)) return "";
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) return "";
     return gitService.getDiff(cwd, filePath, staged);
   });
   ipcMain.handle("orchestrator:git-stage-file", async (_event, cwd: string, filePath: string) => {
-    if (!isNonEmptyString(cwd)) {
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
     return gitService.stageFile(cwd, filePath);
   });
   ipcMain.handle("orchestrator:git-unstage-file", async (_event, cwd: string, filePath: string) => {
-    if (!isNonEmptyString(cwd)) {
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
     return gitService.unstageFile(cwd, filePath);
   });
   ipcMain.handle("orchestrator:git-stage-all", async (_event, cwd: string) => {
-    if (!isNonEmptyString(cwd)) {
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
     return gitService.stageAll(cwd);
   });
   ipcMain.handle("orchestrator:git-commit", async (_event, cwd: string, message: string) => {
-    if (!isNonEmptyString(cwd)) {
-      return { ok: false, error: "无效的工作区路径。" };
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
+      return { ok: false, error: "安全限制：仅允许在已添加的工作区目录内执行 Git 提交。" };
     }
     return gitService.commit(cwd, message);
   });
@@ -994,7 +1072,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:terminal-start", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) {
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
       return { running: false, buffer: "" };
     }
     return terminalService.start(workspacePath);
@@ -1043,7 +1121,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:read-workspace-rules-file", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) {
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
       return { content: "", source: null };
     }
     const resolvedRoot = path.resolve(workspacePath);
@@ -1107,12 +1185,47 @@ function registerIpcHandlers(): void {
         displayPath: "",
       };
     }
-    return readLocalTarget(input);
+    if (input.cwd && !isAuthorizedWorkspaceDir(input.cwd) && !userAuthorizedExternalPaths.has(input.cwd)) {
+      return {
+        ok: false,
+        error: "安全限制：仅允许读取已添加的工作区目录内的文件。",
+        resolvedPath: "",
+        displayPath: "",
+      };
+    }
+    const preview = readLocalTarget(input);
+    if (preview.ok && preview.resolvedPath && !isAuthorizedFilesystemPath(preview.resolvedPath)) {
+      return {
+        ok: false,
+        error: "安全限制：目标路径不在已添加的工作区内。工作区外文件请通过系统对话框选择后打开。",
+        resolvedPath: preview.resolvedPath,
+        displayPath: preview.displayPath || preview.resolvedPath,
+      };
+    }
+    return preview;
   });
 
   ipcMain.handle("orchestrator:open-local-path", async (_event, input: LocalFileOpenRequest) => {
     if (!input || !isNonEmptyString(input.targetPath)) {
       return { ok: false, error: "文件路径无效。" };
+    }
+    if (input.cwd && !isAuthorizedWorkspaceDir(input.cwd) && !userAuthorizedExternalPaths.has(input.cwd)) {
+      return { ok: false, error: "安全限制：仅允许打开已添加的工作区目录内的文件。" };
+    }
+    const preview = readLocalTarget({
+      targetPath: input.targetPath,
+      cwd: input.cwd,
+      hintPaths: input.hintPaths,
+    });
+    if (!preview.ok || !preview.resolvedPath) {
+      return { ok: false, error: preview.error ?? ("未在本地找到路径：" + input.targetPath) };
+    }
+    if (!isAuthorizedFilesystemPath(preview.resolvedPath)) {
+      return {
+        ok: false,
+        resolvedPath: preview.resolvedPath,
+        error: "安全限制：目标路径不在已添加的工作区内。工作区外文件请通过系统对话框选择后打开。",
+      };
     }
     return openLocalTarget(input);
   });
@@ -1133,8 +1246,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:search-workspace-content",
     async (_event, input: WorkspaceSearchRequest) => {
-      if (!input || !isNonEmptyString(input.cwd)) {
-        return { ok: false, matches: [], error: "工作区目录无效。" };
+      if (!input || !isNonEmptyString(input.cwd) || !isAuthorizedWorkspaceDir(input.cwd)) {
+        return { ok: false, matches: [], error: "工作区目录无效或不在已添加的工作区内。" };
       }
       return searchWorkspaceContent(input);
     },
@@ -1153,8 +1266,8 @@ function registerIpcHandlers(): void {
       _event,
       input: { workspacePath: string; targetId?: string; cwd?: string; command?: string },
     ) => {
-      if (!input || !isNonEmptyString(input.workspacePath)) {
-        throw new Error("无效的预览启动参数。");
+      if (!input || !isNonEmptyString(input.workspacePath) || !isAuthorizedWorkspaceDir(input.workspacePath)) {
+        throw new Error("无效的预览启动参数，或不在已添加的工作区内。");
       }
       return previewService.startDevServer(input);
     },
@@ -1173,8 +1286,8 @@ function registerIpcHandlers(): void {
       _event,
       input: { workspacePath: string; targetId?: string; cwd?: string; command?: string },
     ) => {
-      if (!input || !isNonEmptyString(input.workspacePath)) {
-        throw new Error("无效的编译参数。");
+      if (!input || !isNonEmptyString(input.workspacePath) || !isAuthorizedWorkspaceDir(input.workspacePath)) {
+        throw new Error("无效的编译参数，或不在已添加的工作区内。");
       }
       return previewService.runBuild(input);
     },

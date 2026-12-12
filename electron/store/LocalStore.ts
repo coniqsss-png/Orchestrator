@@ -468,15 +468,37 @@ export class LocalStore {
         if (code !== "EEXIST") {
           throw error;
         }
-        // Recover stale lock left behind by a crashed process
+        // Recover stale lock left behind by a crashed process.
+        // Never steal a lock whose owner pid is still alive, even if mtime is old
+        // (a slow save must not be overwritten by another LocalStore instance).
         try {
           const stat = fs.statSync(lockPath);
-          const rawLock = fs.readFileSync(lockPath, "utf8");
-          const parsedLock = JSON.parse(rawLock) as { pid?: number; acquiredAt?: number };
-          const ownerDead =
-            typeof parsedLock.pid === "number" && !isProcessAlive(parsedLock.pid);
           const tooOld = Date.now() - stat.mtimeMs > 10_000;
-          if (ownerDead || tooOld) {
+          let parsedLock: { pid?: number; acquiredAt?: number } | null = null;
+          try {
+            const rawLock = fs.readFileSync(lockPath, "utf8");
+            const parsed = JSON.parse(rawLock) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedLock = parsed as { pid?: number; acquiredAt?: number };
+            }
+          } catch (parseError) {
+            const parseCode = (parseError as NodeJS.ErrnoException)?.code;
+            if (parseCode === "ENOENT") {
+              throw parseError;
+            }
+            // Invalid JSON, including an empty file left by a crash between create and write.
+            parsedLock = null;
+          }
+          const ownerPid = parsedLock?.pid;
+          const hasValidPid =
+            typeof ownerPid === "number" && Number.isInteger(ownerPid) && ownerPid > 0;
+          if (hasValidPid) {
+            if (!isProcessAlive(ownerPid)) {
+              fs.rmSync(lockPath, { force: true });
+              continue;
+            }
+          } else if (tooOld) {
+            // Corrupt, empty, or pid-less lock: recover only after it has expired.
             fs.rmSync(lockPath, { force: true });
             continue;
           }
