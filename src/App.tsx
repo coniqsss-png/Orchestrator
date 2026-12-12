@@ -61,6 +61,7 @@ import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
+import { ComposerDraftStore } from "./lib/composerDrafts";
 import { FileEditorSessions } from "./lib/fileEditorSessions";
 import { GroupChatModal } from "./components/GroupChatModal";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
@@ -149,6 +150,7 @@ export function App() {
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [compactingThreadId, setCompactingThreadId] = useState<string | null>(null);
   const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
+  const [composerDrafts] = useState(() => new ComposerDraftStore());
   const [fileEditorSessions] = useState(() => new FileEditorSessions());
   const handleFileOpenCommandConsumed = useCallback((id: number) => {
     setFileOpenCommand((current) => current?.id === id ? null : current);
@@ -1005,6 +1007,7 @@ export function App() {
           setBannerMessage(res.error ?? "删除会话失败。");
           return;
         }
+        composerDrafts.delete(threadId);
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
             ? prev
@@ -1014,7 +1017,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "删除会话失败。"));
       }
     },
-    [api],
+    [api, composerDrafts],
   );
 
   const handleRenameThread = useCallback(
@@ -1052,6 +1055,7 @@ export function App() {
           setBannerMessage(res.error ?? "移除工作区失败。");
           return;
         }
+        composerDrafts.retainOnly(res.state.threads.map((t) => t.id));
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
             ? prev
@@ -1061,7 +1065,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "移除工作区失败。"));
       }
     },
-    [api],
+    [api, composerDrafts],
   );
 
   const handleRescanAgents = useCallback(async () => {
@@ -2320,6 +2324,7 @@ export function App() {
                   <Composer
                     centered
                     thread={activeThread}
+                    draftStore={composerDrafts}
                     workspaces={state.workspaces}
                     workspaceName={activeWorkspace.name}
                     effectiveCwd={effectiveCwd}
@@ -2644,6 +2649,7 @@ export function App() {
 
                 <Composer
                   thread={activeThread}
+                  draftStore={composerDrafts}
                   workspaces={state.workspaces}
                   workspaceName={activeWorkspace.name}
                   effectiveCwd={effectiveCwd}

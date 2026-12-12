@@ -1,13 +1,16 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type SetStateAction,
 } from "react";
 import {
   ArrowRight,
@@ -55,6 +58,7 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import type { ComposerDraftStore } from "../lib/composerDrafts";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
@@ -75,6 +79,7 @@ export type ComposerDraftCommand =
 
 interface ComposerProps {
   thread: Thread;
+  draftStore: ComposerDraftStore;
   workspaces: Workspace[];
   workspaceName: string;
   effectiveCwd: string;
@@ -373,6 +378,7 @@ const PermissionModePicker = memo(function PermissionModePicker({
 
 export const Composer = memo(function Composer({
   thread,
+  draftStore,
   workspaces,
   workspaceName,
   effectiveCwd,
@@ -405,8 +411,23 @@ export const Composer = memo(function Composer({
   onClearSession,
   onOpenSettings,
 }: ComposerProps) {
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const subscribeDraft = useCallback(
+    (listener: () => void) => draftStore.subscribe(thread.id, listener),
+    [draftStore, thread.id],
+  );
+  const getDraft = useCallback(
+    () => draftStore.get(thread.id),
+    [draftStore, thread.id],
+  );
+  const { text, attachments } = useSyncExternalStore(subscribeDraft, getDraft, getDraft);
+  const setText = useCallback(
+    (action: SetStateAction<string>) => draftStore.setText(thread.id, action),
+    [draftStore, thread.id],
+  );
+  const setAttachments = useCallback(
+    (action: SetStateAction<ImageAttachment[]>) => draftStore.setAttachments(thread.id, action),
+    [draftStore, thread.id],
+  );
   const [dragging, setDragging] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -447,13 +468,6 @@ export const Composer = memo(function Composer({
   activeCwdRef.current = effectiveCwd;
   const activeThreadIdRef = useRef(thread.id);
   const prevThreadIdRef = useRef(thread.id);
-  const textRef = useRef(text);
-  textRef.current = text;
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  const draftsByThreadRef = useRef<Map<string, { text: string; attachments: ImageAttachment[] }>>(
-    new Map(),
-  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -462,24 +476,12 @@ export const Composer = memo(function Composer({
     };
   }, []);
 
-  // Save/restore per-thread draft text & attachments and clear transient popovers on thread switch
+  // Clear transient popovers/flags on thread switch; text & attachments live in draftStore
   useEffect(() => {
     const prevId = prevThreadIdRef.current;
+    activeThreadIdRef.current = thread.id;
     if (prevId !== thread.id) {
-      if (textRef.current || attachmentsRef.current.length > 0) {
-        draftsByThreadRef.current.set(prevId, {
-          text: textRef.current,
-          attachments: attachmentsRef.current,
-        });
-      } else {
-        draftsByThreadRef.current.delete(prevId);
-      }
       prevThreadIdRef.current = thread.id;
-      activeThreadIdRef.current = thread.id;
-
-      const restored = draftsByThreadRef.current.get(thread.id);
-      setText(restored?.text ?? "");
-      setAttachments(restored?.attachments ?? []);
       setAttachmentError(null);
       setDragging(false);
       setMentionQuery(null);
@@ -490,8 +492,6 @@ export const Composer = memo(function Composer({
       setPlusMenuOpen(false);
       setWorkspaceMenuOpen(false);
       setDispatchModeManual(false);
-    } else {
-      activeThreadIdRef.current = thread.id;
     }
   }, [thread.id]);
 
@@ -643,7 +643,7 @@ export const Composer = memo(function Composer({
       return `${prefix}${insertion}${suffix}`;
     });
     setMentionQuery(null);
-  }, [draftCommand, onDraftCommandConsumed]);
+  }, [draftCommand, onDraftCommandConsumed, setAttachments, setText]);
 
   const mentionCandidates = useMemo(() => {
     if (!mentionQuery) return [];
@@ -1051,22 +1051,10 @@ export const Composer = memo(function Composer({
         lastError = error instanceof Error ? error.message : "添加图片失败";
       }
     }
-    if (!mountedRef.current) return;
     if (saved.length > 0) {
-      if (activeThreadIdRef.current === targetThreadId) {
-        setAttachments((prev) => [...prev, ...saved]);
-      } else {
-        const existing = draftsByThreadRef.current.get(targetThreadId) ?? {
-          text: "",
-          attachments: [],
-        };
-        draftsByThreadRef.current.set(targetThreadId, {
-          text: existing.text,
-          attachments: [...existing.attachments, ...saved],
-        });
-      }
+      draftStore.appendAttachments(targetThreadId, saved);
     }
-    if (lastError && activeThreadIdRef.current === targetThreadId) {
+    if (lastError && mountedRef.current && activeThreadIdRef.current === targetThreadId) {
       setAttachmentError(lastError);
     }
   };
@@ -1077,19 +1065,8 @@ export const Composer = memo(function Composer({
     setAttachmentError(null);
     try {
       const picked = await api.pickImages();
-      if (!mountedRef.current || picked.length === 0) return;
-      if (activeThreadIdRef.current === targetThreadId) {
-        setAttachments((prev) => [...prev, ...picked]);
-      } else {
-        const existing = draftsByThreadRef.current.get(targetThreadId) ?? {
-          text: "",
-          attachments: [],
-        };
-        draftsByThreadRef.current.set(targetThreadId, {
-          text: existing.text,
-          attachments: [...existing.attachments, ...picked],
-        });
-      }
+      if (picked.length === 0) return;
+      draftStore.appendAttachments(targetThreadId, picked);
     } catch (error) {
       if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
         setAttachmentError(error instanceof Error ? error.message : "选择图片失败");
@@ -1158,6 +1135,8 @@ export const Composer = memo(function Composer({
       !isRunning
     ) {
       const submittedThreadId = thread.id;
+      const submittedText = text;
+      const submittedAttachments = attachments;
       setSending(true);
       setSlashQuery(null);
       setMentionQuery(null);
@@ -1168,10 +1147,7 @@ export const Composer = memo(function Composer({
           activeParticipantKey,
           compactMatch[1]?.trim() || undefined,
         );
-        draftsByThreadRef.current.delete(submittedThreadId);
-        if (mountedRef.current && activeThreadIdRef.current === submittedThreadId) {
-          setText("");
-        }
+        draftStore.clearIfMatching(submittedThreadId, submittedText, submittedAttachments);
       } catch {
         // Error surfaced by parent banner; keep /compact draft intact
       } finally {
@@ -1183,6 +1159,8 @@ export const Composer = memo(function Composer({
     if (!targetReadyToSend) return;
 
     const submittedThreadId = thread.id;
+    const submittedText = text;
+    const submittedAttachments = attachments;
     setSending(true);
     setAttachmentError(null);
     setMentionQuery(null);
@@ -1199,7 +1177,7 @@ export const Composer = memo(function Composer({
     try {
       const sendResult = await onSend(
         trimmed,
-        attachments,
+        [...submittedAttachments],
         effectiveDispatchMode,
         interrupt || effectiveParallelWriteMode
           ? {
@@ -1211,10 +1189,8 @@ export const Composer = memo(function Composer({
           : undefined,
       );
       if (sendResult !== false) {
-        draftsByThreadRef.current.delete(submittedThreadId);
+        draftStore.clearIfMatching(submittedThreadId, submittedText, submittedAttachments);
         if (mountedRef.current && activeThreadIdRef.current === submittedThreadId) {
-          setText("");
-          setAttachments([]);
           setDispatchMode("parallel");
           setDispatchModeManual(false);
           setParallelWriteMode("read-only");
