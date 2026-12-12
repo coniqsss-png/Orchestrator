@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Check, ShieldAlert, X } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowRight, Check, ShieldAlert, X } from "lucide-react";
 import { buildMentionCatalog } from "../../shared/catalog";
 import {
   PERMISSION_MODE_LABELS,
@@ -11,11 +11,18 @@ import {
   type ReasoningEffort,
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
+import {
+  canConfirmPendingRelay,
+  createInitialPendingRelayFormState,
+  getPendingRelayIdentityKey,
+  reconcilePendingRelayFormState,
+  resolvePendingRelayTargetView,
+} from "../lib/pendingRelay";
 import { ModelLogoIcon } from "./ModelLogo";
 
 const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
 
-interface PendingRelayCardProps {
+export interface PendingRelayCardProps {
   pending: PendingRelay;
   currentPermissionMode: PermissionMode;
   detections: Record<AgentId, AgentDetection>;
@@ -28,47 +35,75 @@ interface PendingRelayCardProps {
   onCancel: () => Promise<void>;
 }
 
-export function PendingRelayCard({
+export const PendingRelayCard = memo(function PendingRelayCard({
   pending,
   currentPermissionMode,
   detections,
   onConfirm,
   onCancel,
 }: PendingRelayCardProps) {
-  const catalog = useMemo(
-    () => buildMentionCatalog(detections).filter((item) => item.ready),
-    [detections],
+  const allCatalog = useMemo(() => buildMentionCatalog(detections), [detections]);
+  const readyCatalog = useMemo(
+    () => allCatalog.filter((item) => item.ready),
+    [allCatalog],
   );
-  const [targetKey, setTargetKey] = useState(pending.toParticipantKey);
-  const [effort, setEffort] = useState<ReasoningEffort | undefined>(pending.toEffort);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    pending.suggestedPermissionMode ?? currentPermissionMode,
+
+  const [formState, setFormState] = useState(() =>
+    createInitialPendingRelayFormState(pending, currentPermissionMode),
   );
-  const [extraNote, setExtraNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    setTargetKey(pending.toParticipantKey);
-    setEffort(pending.toEffort);
-    setPermissionMode(pending.suggestedPermissionMode ?? currentPermissionMode);
-    setExtraNote("");
-  }, [
-    pending.createdAt,
-    pending.toParticipantKey,
-    pending.toEffort,
-    pending.suggestedPermissionMode,
-    currentPermissionMode,
-  ]);
-
-  const selectedModel = useMemo(
-    () => catalog.find((item) => item.participantKey === targetKey) ?? null,
-    [catalog, targetKey],
+  const mountedRef = useRef(true);
+  const lastRelayKeyRef = useRef(getPendingRelayIdentityKey(pending));
+  const currentPermissionModeRef = useRef(currentPermissionMode);
+  currentPermissionModeRef.current = currentPermissionMode;
+  const knownHandlesRef = useRef<Map<string, string>>(
+    new Map([[pending.toParticipantKey, pending.toHandle]]),
   );
-  const hasTargetInCatalog = Boolean(selectedModel);
-  const supportedEfforts = selectedModel?.supportedEfforts ?? pending.supportedEfforts;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Reset form state ONLY when a genuinely new pending relay arrives (not on external permissionMode changes)
+  const relayKey = getPendingRelayIdentityKey(pending);
+  useEffect(() => {
+    const prevKey = lastRelayKeyRef.current;
+    if (relayKey === prevKey) return;
+    lastRelayKeyRef.current = relayKey;
+    knownHandlesRef.current.set(pending.toParticipantKey, pending.toHandle);
+    setFormState((prev) =>
+      reconcilePendingRelayFormState(
+        prevKey,
+        prev,
+        pending,
+        currentPermissionModeRef.current,
+      ).state,
+    );
+  }, [relayKey, pending]);
+
+  const { targetKey, effort, permissionMode, extraNote } = formState;
+
+  const targetView = useMemo(
+    () =>
+      resolvePendingRelayTargetView(
+        pending,
+        targetKey,
+        allCatalog,
+        readyCatalog,
+        knownHandlesRef.current.get(targetKey),
+      ),
+    [pending, targetKey, allCatalog, readyCatalog],
+  );
+
+  const canConfirm = canConfirmPendingRelay(submitting, targetView);
+  const { supportedEfforts, headerTarget, fallbackOption, unavailableReason } = targetView;
 
   const handleConfirm = async () => {
-    if (submitting) return;
+    if (!canConfirm) return;
     setSubmitting(true);
     try {
       await onConfirm({
@@ -80,7 +115,9 @@ export function PendingRelayCard({
     } catch {
       // Error surfaced by parent banner
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -92,7 +129,9 @@ export function PendingRelayCard({
     } catch {
       // Error surfaced by parent banner
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -111,13 +150,13 @@ export function PendingRelayCard({
           <ArrowRight className="h-3 w-3 text-zinc-400" />
           <span className="inline-flex items-center gap-1 font-medium text-zinc-900">
             <ModelLogoIcon
-              agentId={selectedModel?.agentId ?? pending.toAgentId}
-              model={selectedModel?.model ?? pending.toModel}
-              handle={selectedModel?.handle ?? pending.toHandle}
-              badge={selectedModel?.badge}
+              agentId={headerTarget.agentId}
+              model={headerTarget.model}
+              handle={headerTarget.handle}
+              badge={headerTarget.badge}
               className="h-3.5 w-3.5"
             />
-            <span>@{selectedModel?.handle ?? pending.toHandle}</span>
+            <span>@{headerTarget.handle}</span>
           </span>
         </div>
       </div>
@@ -135,16 +174,24 @@ export function PendingRelayCard({
             value={targetKey}
             onChange={(event) => {
               const nextKey = event.target.value;
-              setTargetKey(nextKey);
-              const nextModel = catalog.find((item) => item.participantKey === nextKey);
-              setEffort(nextModel?.reasoningEffort ?? nextModel?.supportedEfforts[0]);
+              const nextModel = readyCatalog.find((item) => item.participantKey === nextKey);
+              if (nextModel) {
+                knownHandlesRef.current.set(nextKey, nextModel.handle);
+              }
+              setFormState((prev) => ({
+                ...prev,
+                targetKey: nextKey,
+                effort: nextModel?.reasoningEffort ?? nextModel?.supportedEfforts[0],
+              }));
             }}
             className="field px-2.5 py-1 text-[12px] font-medium text-zinc-900"
           >
-            {!hasTargetInCatalog && (
-              <option value={pending.toParticipantKey}>@{pending.toHandle}（未就绪）</option>
+            {fallbackOption && (
+              <option value={fallbackOption.value} disabled={fallbackOption.disabled}>
+                {fallbackOption.label}
+              </option>
             )}
-            {catalog.map((item) => (
+            {readyCatalog.map((item) => (
               <option key={item.participantKey} value={item.participantKey}>
                 @{item.handle}
               </option>
@@ -156,7 +203,12 @@ export function PendingRelayCard({
               <label className="ml-1 text-[11px] font-medium text-zinc-500">思考强度</label>
               <select
                 value={effort ?? supportedEfforts[0]}
-                onChange={(event) => setEffort(event.target.value as ReasoningEffort)}
+                onChange={(event) =>
+                  setFormState((prev) => ({
+                    ...prev,
+                    effort: event.target.value as ReasoningEffort,
+                  }))
+                }
                 className="field px-2 py-1 text-[11.5px] font-medium text-zinc-800"
               >
                 {supportedEfforts.map((eff) => (
@@ -171,7 +223,12 @@ export function PendingRelayCard({
           <label className="ml-1 text-[11px] font-medium text-zinc-500">接棒权限</label>
           <select
             value={permissionMode}
-            onChange={(event) => setPermissionMode(event.target.value as PermissionMode)}
+            onChange={(event) =>
+              setFormState((prev) => ({
+                ...prev,
+                permissionMode: event.target.value as PermissionMode,
+              }))
+            }
             title={PERMISSION_MODE_LABELS[permissionMode].description}
             className="field px-2 py-1 text-[11.5px] font-medium text-zinc-800"
           >
@@ -188,14 +245,28 @@ export function PendingRelayCard({
           )}
         </div>
 
+        {unavailableReason && (
+          <div
+            role="status"
+            className="flex items-center gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/75 px-3 py-2 text-[11.5px] text-amber-800"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <span>{unavailableReason}</span>
+          </div>
+        )}
+
         <input
           type="text"
           value={extraNote}
-          onChange={(event) => setExtraNote(event.target.value)}
+          onChange={(event) =>
+            setFormState((prev) => ({ ...prev, extraNote: event.target.value }))
+          }
           onKeyDown={(event) => {
             if (event.key === "Enter" && !isImeComposing(event)) {
               event.preventDefault();
-              void handleConfirm();
+              if (canConfirm) {
+                void handleConfirm();
+              }
             }
           }}
           placeholder="可选：补充一句提醒给下一棒模型（留空直接按原交接内容放行）…"
@@ -214,7 +285,8 @@ export function PendingRelayCard({
           </button>
           <button
             type="button"
-            disabled={submitting}
+            disabled={!canConfirm}
+            title={unavailableReason ?? undefined}
             onClick={() => void handleConfirm()}
             className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
           >
@@ -225,4 +297,4 @@ export function PendingRelayCard({
       </div>
     </div>
   );
-}
+});
