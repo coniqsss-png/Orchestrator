@@ -153,4 +153,215 @@ describe("PreviewService helpers", () => {
       await service.stopWorkspace(root);
     }
   });
+
+  it("resolves relative cwd inside workspace and blocks out-of-workspace & symlink-escaped cwd", async () => {
+    const parent = createTempDir("orchestrator-preview-boundary-");
+    const root = path.join(parent, "repo");
+    const sub = path.join(root, "sub");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(sub, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(sub, "index.html"), "<h1>Sub Preview</h1>", "utf8");
+    fs.writeFileSync(path.join(outside, "index.html"), "<h1>Outside Secret</h1>", "utf8");
+    fs.writeFileSync(
+      path.join(outside, "package.json"),
+      JSON.stringify({ name: "escaped", scripts: { dev: "vite", build: "vite build" } }),
+      "utf8",
+    );
+    fs.symlinkSync(outside, path.join(root, "frontend"));
+
+    // Symlinked subfolder pointing outside workspace must not be detected as a preview target
+    const targets = detectPreviewTargets(root);
+    expect(targets.some((t) => t.relativeCwd === "frontend")).toBe(false);
+
+    const service = new PreviewService();
+    try {
+      // Relative cwd resolves against workspacePath (not process.cwd())
+      const relStatic = await service.startDevServer({
+        workspacePath: root,
+        cwd: "sub",
+        command: "__builtin_static__",
+      });
+      expect(relStatic.devStatus).toBe("running");
+      expect(relStatic.devCwd).toBe(sub);
+      const res = await fetch(relStatic.detectedUrl!);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Sub Preview");
+
+      // HEAD request returns 200 with empty body
+      const headRes = await fetch(relStatic.detectedUrl!, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(await headRes.text()).toBe("");
+
+      // Unreadable file returns HTTP 500 instead of prematurely sending 200 OK
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const unreadable = path.join(sub, "secret.txt");
+        fs.writeFileSync(unreadable, "locked", "utf8");
+        fs.chmodSync(unreadable, 0o000);
+        try {
+          const errRes = await fetch(`${relStatic.detectedUrl!}secret.txt`);
+          expect(errRes.status).toBe(500);
+        } finally {
+          fs.chmodSync(unreadable, 0o644);
+        }
+      }
+
+      // Relative traversal, absolute external path, and symlink escape are all blocked for dev server
+      for (const badCwd of ["../outside", outside, "frontend", "../does-not-exist"]) {
+        const blocked = await service.startDevServer({
+          workspacePath: root,
+          cwd: badCwd,
+          command: "__builtin_static__",
+        });
+        expect(blocked.devStatus).toBe("error");
+        expect(blocked.devError).toContain("安全限制");
+        expect(blocked.detectedUrl).toBeNull();
+        expect(blocked.devCwd).toBe(sub);
+      }
+
+      // Same workspace boundary enforcement applies to runBuild
+      const blockedBuild = await service.runBuild({
+        workspacePath: root,
+        cwd: "../outside",
+        command: "echo should-not-run",
+      });
+      expect(blockedBuild.buildStatus).toBe("error");
+      expect(blockedBuild.logs.some((log) => log.text.includes("安全限制"))).toBe(true);
+
+      // Relative cwd inside workspace works for runBuild
+      const markerPath = path.join(sub, "built-ok.txt");
+      const okBuild = await service.runBuild({
+        workspacePath: root,
+        cwd: "sub",
+        command: `${JSON.stringify(process.execPath)} -e "require('node:fs').writeFileSync('built-ok.txt', 'ok')"`,
+      });
+      expect(okBuild.buildStatus).toBe("building");
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && service.getState(root).buildStatus === "building") {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(service.getState(root).buildStatus).toBe("success");
+      expect(fs.readFileSync(markerPath, "utf8")).toBe("ok");
+    } finally {
+      await service.stopWorkspace(root);
+    }
+  });
+
+  it("prevents orphan dev processes and zombie servers under concurrent startDevServer and stopWorkspace", async () => {
+    const root = createTempDir("orchestrator-preview-race-");
+    fs.writeFileSync(path.join(root, "index.html"), "<h1>Static</h1>", "utf8");
+
+    const service = new PreviewService();
+    try {
+      // Seed an active static server so the first startDevServer awaits HTTP server close
+      const initial = await service.startDevServer({
+        workspacePath: root,
+        command: "__builtin_static__",
+      });
+      expect(initial.devStatus).toBe("running");
+
+      const pidAPath = path.join(root, "pid-a.txt");
+      const pidBPath = path.join(root, "pid-b.txt");
+      const scriptA = path.join(root, "dev-a.cjs");
+      const scriptB = path.join(root, "dev-b.cjs");
+      fs.writeFileSync(
+        scriptA,
+        `require("node:fs").writeFileSync(${JSON.stringify(pidAPath)}, String(process.pid)); setTimeout(() => {}, 30000);\n`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        scriptB,
+        `require("node:fs").writeFileSync(${JSON.stringify(pidBPath)}, String(process.pid)); console.log("Ready at http://localhost:5199/"); setTimeout(() => {}, 30000);\n`,
+        "utf8",
+      );
+      const cmdA = `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptA)}`;
+      const cmdB = `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptB)}`;
+
+      // Race two overlapping startDevServer calls: Call A must be superseded cleanly without spawning an orphan
+      const [resA, resB] = await Promise.all([
+        service.startDevServer({ workspacePath: root, cwd: root, command: cmdA }),
+        service.startDevServer({ workspacePath: root, cwd: root, command: cmdB }),
+      ]);
+      expect(resA.devStatus).not.toBe("error");
+      expect(resB.devStatus).not.toBe("error");
+
+      const readyDeadline = Date.now() + 4000;
+      while (Date.now() < readyDeadline) {
+        if (service.getState(root).detectedUrl === "http://localhost:5199/" && fs.existsSync(pidBPath)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(service.getState(root).detectedUrl).toBe("http://localhost:5199/");
+      expect(fs.existsSync(pidAPath)).toBe(false);
+      expect(fs.existsSync(pidBPath)).toBe(true);
+      const pidB = Number(fs.readFileSync(pidBPath, "utf8").trim());
+
+      // Stopping workspace must terminate winner process cleanly
+      await service.stopWorkspace(root);
+      const killDeadline = Date.now() + 3000;
+      let pidBAlive = true;
+      while (Date.now() < killDeadline) {
+        try {
+          process.kill(pidB, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch {
+          pidBAlive = false;
+          break;
+        }
+      }
+      expect(pidBAlive).toBe(false);
+
+      // Race startDevServer (while closing a static server) against stopWorkspace:
+      // must not spawn an untracked child onto the disposed entry or resurrect it
+      const seeded = await service.startDevServer({
+        workspacePath: root,
+        command: "__builtin_static__",
+      });
+      expect(seeded.devStatus).toBe("running");
+
+      const leakedPidPath = path.join(root, "pid-leaked.txt");
+      const scriptLeaked = path.join(root, "dev-leaked.cjs");
+      fs.writeFileSync(
+        scriptLeaked,
+        `require("node:fs").writeFileSync(${JSON.stringify(leakedPidPath)}, String(process.pid)); setTimeout(() => {}, 30000);\n`,
+        "utf8",
+      );
+      const cmdLeaked = `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptLeaked)}`;
+      const [racedStart] = await Promise.all([
+        service.startDevServer({ workspacePath: root, cwd: root, command: cmdLeaked }),
+        service.stopWorkspace(root),
+      ]);
+      expect(racedStart.devStatus).toBe("stopped");
+      await new Promise((r) => setTimeout(r, 150));
+      expect(fs.existsSync(leakedPidPath)).toBe(false);
+
+      // Race static server startup directly against stopWorkspace: server must close and not emit running
+      const observedRunningAfterStop: string[] = [];
+      let stopIssued = false;
+      const unsub = service.subscribe((s) => {
+        if (stopIssued && s.devStatus === "running" && s.detectedUrl) {
+          observedRunningAfterStop.push(s.detectedUrl);
+        }
+      });
+      try {
+        const startStaticPromise = service.startDevServer({
+          workspacePath: root,
+          command: "__builtin_static__",
+        });
+        stopIssued = true;
+        const stopPromise = service.stopWorkspace(root);
+        const [staticRes] = await Promise.all([startStaticPromise, stopPromise]);
+        expect(staticRes.devStatus).toBe("stopped");
+        expect(observedRunningAfterStop).toEqual([]);
+        // Calling getState after stopWorkspace starts fresh with empty logs (no zombie entry retained)
+        expect(service.getState(root).logs).toEqual([]);
+      } finally {
+        unsub();
+      }
+    } finally {
+      await service.stopWorkspace(root);
+      service.stopAll(true);
+    }
+  });
 });

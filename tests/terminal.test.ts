@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { TerminalService } from "../electron/terminal/TerminalService";
 
@@ -106,5 +108,39 @@ describe("TerminalService interactive shell", () => {
       }
     }
     expect(alive).toBe(false);
+  });
+
+  it("refuses to spawn on a missing directory and reports accurate isRunning() state across lifecycle", async () => {
+    const service = new TerminalService();
+    activeService = service;
+
+    const missingDir = path.join(os.tmpdir(), `orchestrator-missing-term-${Date.now()}`);
+    expect(fs.existsSync(missingDir)).toBe(false);
+
+    const missingRes = service.start(missingDir);
+    expect(missingRes.running).toBe(false);
+    expect(missingRes.buffer).toContain("工作目录不存在");
+    expect(service.isRunning(missingDir)).toBe(false);
+
+    // Calling write() on a missing directory must also remain non-running
+    service.write(missingDir, "echo should-not-run\n");
+    expect(service.isRunning(missingDir)).toBe(false);
+
+    // Valid directory transitions cleanly through start -> isRunning -> stopAll(true)
+    const validDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-term-valid-"));
+    try {
+      const started = service.start(validDir);
+      expect(started.running).toBe(true);
+      expect(service.isRunning(validDir)).toBe(true);
+
+      service.stop(validDir);
+      expect(service.isRunning(validDir)).toBe(false);
+
+      // Force stopAll cleans up any pending kill timers cleanly
+      service.stopAll(true);
+      expect(service.isRunning(validDir)).toBe(false);
+    } finally {
+      fs.rmSync(validDir, { recursive: true, force: true });
+    }
   });
 });

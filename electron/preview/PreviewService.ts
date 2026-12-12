@@ -160,7 +160,16 @@ function inspectPackageDir(
 }
 
 export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
-  if (!fs.existsSync(workspacePath)) return [];
+  const workspaceRoot = path.resolve(workspacePath);
+  let realWorkspaceRoot: string;
+  try {
+    if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
+      return [];
+    }
+    realWorkspaceRoot = fs.realpathSync(workspaceRoot);
+  } catch {
+    return [];
+  }
 
   const seenDirs = new Set<string>();
   const candidateDirs: string[] = [];
@@ -171,14 +180,17 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
     seenDirs.add(resolved);
     try {
       if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-        candidateDirs.push(resolved);
+        const realDir = fs.realpathSync(resolved);
+        if (isPathInsideOrEqual(realDir, realWorkspaceRoot)) {
+          candidateDirs.push(resolved);
+        }
       }
     } catch {
       // Ignore broken symlink or permission error
     }
   };
 
-  addCandidate(workspacePath);
+  addCandidate(workspaceRoot);
 
   const commonSubdirs = [
     "frontend",
@@ -194,7 +206,7 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
     "packages/frontend",
   ];
   for (const sub of commonSubdirs) {
-    addCandidate(path.join(workspacePath, sub));
+    addCandidate(path.join(workspaceRoot, sub));
   }
 
   // Also check other depth-1 directories for package.json
@@ -212,11 +224,11 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
     "__pycache__",
   ]);
   try {
-    for (const entry of fs.readdirSync(workspacePath, { withFileTypes: true })) {
+    for (const entry of fs.readdirSync(workspaceRoot, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith(".") || ignoredNames.has(entry.name)) {
         continue;
       }
-      addCandidate(path.join(workspacePath, entry.name));
+      addCandidate(path.join(workspaceRoot, entry.name));
     }
   } catch {
     // Ignore permission errors while scanning
@@ -224,7 +236,7 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
 
   const found: Array<{ target: PreviewTarget; priority: number }> = [];
   for (const dir of candidateDirs) {
-    const inspected = inspectPackageDir(dir, workspacePath);
+    const inspected = inspectPackageDir(dir, workspaceRoot);
     if (inspected) found.push(inspected);
   }
 
@@ -234,23 +246,36 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
   // Static HTML fallback when no package.json dev target exists
   if (targets.length === 0) {
     const staticRoots = [
-      workspacePath,
-      path.join(workspacePath, "public"),
-      path.join(workspacePath, "dist"),
-      path.join(workspacePath, "frontend"),
+      workspaceRoot,
+      path.join(workspaceRoot, "public"),
+      path.join(workspaceRoot, "dist"),
+      path.join(workspaceRoot, "frontend"),
     ];
     for (const root of staticRoots) {
-      if (fs.existsSync(path.join(root, "index.html"))) {
-        const rel = path.relative(workspacePath, root) || ".";
+      const indexPath = path.join(root, "index.html");
+      try {
+        if (!fs.existsSync(indexPath)) continue;
+        const realRoot = fs.realpathSync(root);
+        const realIndex = fs.realpathSync(indexPath);
+        if (
+          !isPathInsideOrEqual(realRoot, realWorkspaceRoot) ||
+          !isPathInsideOrEqual(realIndex, realWorkspaceRoot) ||
+          !fs.statSync(realIndex).isFile()
+        ) {
+          continue;
+        }
+        const rel = path.relative(workspaceRoot, root) || ".";
         targets.push({
           id: rel === "." ? "static-root" : `static-${rel}`,
-          label: rel === "." ? `${path.basename(workspacePath)} (静态)` : `${rel} (静态)`,
+          label: rel === "." ? `${path.basename(workspaceRoot)} (静态)` : `${rel} (静态)`,
           cwd: root,
           relativeCwd: rel,
           framework: "Static HTML",
           devCommand: "__builtin_static__",
         });
         break;
+      } catch {
+        // Ignore broken symlink or permission error
       }
     }
   }
@@ -357,10 +382,22 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       }
 
       const ext = path.extname(realFile).toLowerCase();
-      res.writeHead(200, {
-        "Content-Type": STATIC_MIME_TYPES[ext] ?? "application/octet-stream",
-      });
       const stream = fs.createReadStream(realFile);
+      stream.once("open", () => {
+        if (res.writableEnded || res.destroyed) {
+          stream.destroy();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": STATIC_MIME_TYPES[ext] ?? "application/octet-stream",
+        });
+        if (req.method === "HEAD") {
+          stream.destroy();
+          res.end();
+          return;
+        }
+        stream.pipe(res);
+      });
       stream.on("error", () => {
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
@@ -370,7 +407,6 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       res.on("close", () => {
         stream.destroy();
       });
-      stream.pipe(res);
     });
 
     server.on("error", reject);
@@ -380,6 +416,57 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       resolve({ server, url: `http://127.0.0.1:${port}/` });
     });
   });
+}
+
+function resolvePreviewCwd(
+  workspacePath: string,
+  requestedCwd?: string,
+  fallbackCwd?: string,
+  label = "预览",
+): { ok: true; cwd: string; realCwd: string } | { ok: false; error: string } {
+  const workspaceRoot = path.resolve(workspacePath);
+  let realWorkspaceRoot: string;
+  try {
+    if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
+      return { ok: false, error: `${label}工作区目录不存在：${workspaceRoot}` };
+    }
+    realWorkspaceRoot = fs.realpathSync(workspaceRoot);
+  } catch {
+    return { ok: false, error: `无法访问${label}工作区目录：${workspaceRoot}` };
+  }
+
+  const trimmedRequested = requestedCwd?.trim();
+  const candidateCwd = trimmedRequested
+    ? path.resolve(workspaceRoot, trimmedRequested)
+    : path.resolve(fallbackCwd || workspaceRoot);
+
+  let realCandidate: string;
+  try {
+    if (!fs.existsSync(candidateCwd) || !fs.statSync(candidateCwd).isDirectory()) {
+      if (
+        !isPathInsideOrEqual(candidateCwd, workspaceRoot) &&
+        !isPathInsideOrEqual(candidateCwd, realWorkspaceRoot)
+      ) {
+        return {
+          ok: false,
+          error: `安全限制：${label}工作目录必须位于当前工作区内（${candidateCwd}）。`,
+        };
+      }
+      return { ok: false, error: `${label}工作目录不存在：${candidateCwd}` };
+    }
+    realCandidate = fs.realpathSync(candidateCwd);
+  } catch {
+    return { ok: false, error: `无法访问${label}工作目录：${candidateCwd}` };
+  }
+
+  if (!isPathInsideOrEqual(realCandidate, realWorkspaceRoot)) {
+    return {
+      ok: false,
+      error: `安全限制：${label}工作目录必须位于当前工作区内（${candidateCwd}）。`,
+    };
+  }
+
+  return { ok: true, cwd: candidateCwd, realCwd: realCandidate };
 }
 
 function forceKillPid(pid: number, child?: ChildProcess): void {
@@ -400,18 +487,24 @@ function forceKillPid(pid: number, child?: ChildProcess): void {
 
 function killProcessTree(
   child: ChildProcess,
-  pendingKillPids: Set<number>,
+  pendingKillTimers: Map<number, ReturnType<typeof setTimeout>>,
   immediateForce = false,
 ): void {
   const pid = child.pid;
   if (!pid) return;
+  const existingTimer = pendingKillTimers.get(pid);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    pendingKillTimers.delete(pid);
+  }
   if (immediateForce) {
     forceKillPid(pid, child);
-    pendingKillPids.delete(pid);
+    return;
+  }
+  if ((child.exitCode !== null || child.signalCode !== null) && !isProcessGroupAlive(pid)) {
     return;
   }
 
-  pendingKillPids.add(pid);
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
@@ -423,19 +516,29 @@ function killProcessTree(
   }
 
   const forceTimer = setTimeout(() => {
+    if (pendingKillTimers.get(pid) === forceTimer) {
+      pendingKillTimers.delete(pid);
+    }
     if (isProcessGroupAlive(pid)) {
       forceKillPid(pid, child);
     }
-    pendingKillPids.delete(pid);
   }, 1500);
   forceTimer.unref();
+  pendingKillTimers.set(pid, forceTimer);
 
-  child.once("exit", () => {
+  const clearIfDead = () => {
     if (!isProcessGroupAlive(pid)) {
-      clearTimeout(forceTimer);
-      pendingKillPids.delete(pid);
+      if (pendingKillTimers.get(pid) === forceTimer) {
+        clearTimeout(forceTimer);
+        pendingKillTimers.delete(pid);
+      }
     }
-  });
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    clearIfDead();
+  } else {
+    child.once("exit", clearIfDead);
+  }
 }
 
 function closeHttpServerFast(server: http.Server): Promise<void> {
@@ -529,12 +632,13 @@ interface ManagedPreview {
   staticServer?: http.Server;
   buildChild?: ChildProcess;
   devEpoch: number;
+  disposed: boolean;
 }
 
 export class PreviewService {
   private entries = new Map<string, ManagedPreview>();
   private listeners = new Set<(state: PreviewWorkspaceState) => void>();
-  private pendingKillPids = new Set<number>();
+  private pendingKillTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
   subscribe(listener: (state: PreviewWorkspaceState) => void): () => void {
     this.listeners.add(listener);
@@ -543,12 +647,41 @@ export class PreviewService {
     };
   }
 
-  private emit(state: PreviewWorkspaceState): void {
-    const snapshot: PreviewWorkspaceState = {
+  private snapshotState(state: PreviewWorkspaceState): PreviewWorkspaceState {
+    return {
       ...state,
       targets: [...state.targets],
       logs: [...state.logs],
     };
+  }
+
+  private getSnapshotOrDetached(key: string, fallback: ManagedPreview): PreviewWorkspaceState {
+    const current = this.entries.get(key);
+    return this.snapshotState((current ?? fallback).state);
+  }
+
+  private isCurrentDevAttempt(key: string, managed: ManagedPreview, epoch: number): boolean {
+    return !managed.disposed && this.entries.get(key) === managed && managed.devEpoch === epoch;
+  }
+
+  private detachDevHandles(managed: ManagedPreview): Promise<void> {
+    if (managed.devChild) {
+      const child = managed.devChild;
+      managed.devChild = undefined;
+      managed.state.devStatus = "stopped";
+      killProcessTree(child, this.pendingKillTimers);
+    }
+    if (managed.staticServer) {
+      const srv = managed.staticServer;
+      managed.staticServer = undefined;
+      managed.state.devStatus = "stopped";
+      return closeHttpServerFast(srv);
+    }
+    return Promise.resolve();
+  }
+
+  private emit(state: PreviewWorkspaceState): void {
+    const snapshot = this.snapshotState(state);
     for (const listener of this.listeners) {
       listener(snapshot);
     }
@@ -590,6 +723,7 @@ export class PreviewService {
         logs: [],
       },
       devEpoch: 0,
+      disposed: false,
     };
     this.entries.set(key, managed);
     return managed;
@@ -664,11 +798,7 @@ export class PreviewService {
 
   getState(workspacePath: string): PreviewWorkspaceState {
     const managed = this.ensureEntry(workspacePath);
-    return {
-      ...managed.state,
-      targets: [...managed.state.targets],
-      logs: [...managed.state.logs],
-    };
+    return this.snapshotState(managed.state);
   }
 
   async startDevServer(input: {
@@ -677,9 +807,15 @@ export class PreviewService {
     cwd?: string;
     command?: string;
   }): Promise<PreviewWorkspaceState> {
-    const managed = this.ensureEntry(input.workspacePath);
-    await this.stopDevServer(input.workspacePath, false);
+    const key = path.resolve(input.workspacePath);
+    const managed = this.ensureEntry(key);
+    // Claim a new epoch synchronously BEFORE awaiting previous server teardown so concurrent
+    // startDevServer / stopDevServer / stopWorkspace calls never spawn onto a stale or deleted entry.
     const epoch = ++managed.devEpoch;
+    await this.detachDevHandles(managed);
+    if (!this.isCurrentDevAttempt(key, managed, epoch)) {
+      return this.getSnapshotOrDetached(key, managed);
+    }
 
     const targets = detectPreviewTargets(managed.state.workspacePath);
     managed.state.targets = targets;
@@ -691,59 +827,59 @@ export class PreviewService {
         : undefined) ??
       targets[0];
 
-    const cwd = input.cwd?.trim() || chosenTarget?.cwd || managed.state.workspacePath;
     const command = input.command?.trim() || chosenTarget?.devCommand || "";
 
     managed.state.activeTargetId = chosenTarget?.id ?? null;
-    managed.state.devCwd = cwd;
     managed.state.devCommand = command;
     managed.state.detectedUrl = null;
     managed.state.devError = undefined;
 
     if (!command) {
+      managed.state.devCwd = chosenTarget?.cwd || managed.state.workspacePath;
       managed.state.devStatus = "error";
       managed.state.devError = "未检测到可运行的启动脚本，请手动输入启动命令或直接填写预览网址。";
       this.emit(managed.state);
-      return this.getState(input.workspacePath);
+      return this.snapshotState(managed.state);
     }
 
-    try {
-      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-        managed.state.devStatus = "error";
-        managed.state.devError = `预览工作目录不存在：${cwd}`;
-        this.emit(managed.state);
-        return this.getState(input.workspacePath);
-      }
-    } catch {
+    const resolvedCwd = resolvePreviewCwd(
+      managed.state.workspacePath,
+      input.cwd,
+      chosenTarget?.cwd,
+      "预览",
+    );
+    if (!resolvedCwd.ok) {
       managed.state.devStatus = "error";
-      managed.state.devError = `无法访问预览工作目录：${cwd}`;
+      managed.state.devError = resolvedCwd.error;
       this.emit(managed.state);
-      return this.getState(input.workspacePath);
+      return this.snapshotState(managed.state);
     }
+    const { cwd, realCwd } = resolvedCwd;
+    managed.state.devCwd = cwd;
 
     // Built-in static HTML server mode
     if (command === "__builtin_static__") {
       try {
         managed.state.devStatus = "starting";
         this.appendLogs(managed, "dev", "system", `正在启动内置静态文件服务 (${cwd})…`);
-        const { server, url } = await startStaticHttpServer(cwd);
-        // Guard against concurrent stop/start while server was binding
-        if (managed.devEpoch !== epoch) {
+        const { server, url } = await startStaticHttpServer(realCwd);
+        // Guard against concurrent stop/start/dispose while server was binding
+        if (!this.isCurrentDevAttempt(key, managed, epoch)) {
           await closeHttpServerFast(server);
-          return this.getState(input.workspacePath);
+          return this.getSnapshotOrDetached(key, managed);
         }
         managed.staticServer = server;
         managed.state.detectedUrl = url;
         managed.state.devStatus = "running";
         this.appendLogs(managed, "dev", "system", `静态预览已就绪：${url}`);
-        return this.getState(input.workspacePath);
+        return this.snapshotState(managed.state);
       } catch (error) {
-        if (managed.devEpoch === epoch) {
+        if (this.isCurrentDevAttempt(key, managed, epoch)) {
           managed.state.devStatus = "error";
           managed.state.devError = error instanceof Error ? error.message : String(error);
           this.appendLogs(managed, "dev", "stderr", `启动静态服务失败：${managed.state.devError}`);
         }
-        return this.getState(input.workspacePath);
+        return this.getSnapshotOrDetached(key, managed);
       }
     }
 
@@ -757,7 +893,7 @@ export class PreviewService {
 
     const shellPath = process.platform === "darwin" ? "/bin/zsh" : "/bin/sh";
     const child = spawn(shellPath, ["-lc", command], {
-      cwd,
+      cwd: realCwd,
       env: {
         ...process.env,
         PATH: buildAugmentedPath(),
@@ -769,7 +905,8 @@ export class PreviewService {
     });
     managed.devChild = child;
 
-    const isCurrentDevChild = () => managed.devChild === child && managed.devEpoch === epoch;
+    const isCurrentDevChild = () =>
+      this.isCurrentDevAttempt(key, managed, epoch) && managed.devChild === child;
     const handlePartialUrl = (partial: string) => {
       if (this.maybeDetectUrl(managed, partial)) {
         this.emit(managed.state);
@@ -790,7 +927,7 @@ export class PreviewService {
     );
 
     child.on("error", (error) => {
-      if (managed.devChild !== child) return;
+      if (!isCurrentDevChild()) return;
       managed.devChild = undefined;
       managed.state.devStatus = "error";
       managed.state.devError = error.message;
@@ -798,7 +935,7 @@ export class PreviewService {
     });
 
     child.on("close", (code, signal) => {
-      if (managed.devChild !== child) return;
+      if (!isCurrentDevChild()) return;
       managed.devChild = undefined;
       if (managed.state.devStatus === "stopped") {
         this.emit(managed.state);
@@ -814,28 +951,18 @@ export class PreviewService {
       }
     });
 
-    return this.getState(input.workspacePath);
+    return this.snapshotState(managed.state);
   }
 
   async stopDevServer(workspacePath: string, emitUpdate = true): Promise<PreviewWorkspaceState> {
-    const managed = this.ensureEntry(workspacePath);
-    managed.devEpoch += 1;
-    if (managed.devChild) {
-      const child = managed.devChild;
-      managed.devChild = undefined;
-      managed.state.devStatus = "stopped";
-      killProcessTree(child, this.pendingKillPids);
-    }
-    if (managed.staticServer) {
-      const srv = managed.staticServer;
-      managed.staticServer = undefined;
-      managed.state.devStatus = "stopped";
-      await closeHttpServerFast(srv);
-    }
-    if (emitUpdate) {
+    const key = path.resolve(workspacePath);
+    const managed = this.ensureEntry(key);
+    const epoch = ++managed.devEpoch;
+    await this.detachDevHandles(managed);
+    if (emitUpdate && this.isCurrentDevAttempt(key, managed, epoch)) {
       this.appendLogs(managed, "dev", "system", "已手动停止预览服务。");
     }
-    return this.getState(workspacePath);
+    return this.getSnapshotOrDetached(key, managed);
   }
 
   async runBuild(input: {
@@ -844,9 +971,10 @@ export class PreviewService {
     cwd?: string;
     command?: string;
   }): Promise<PreviewWorkspaceState> {
-    const managed = this.ensureEntry(input.workspacePath);
+    const key = path.resolve(input.workspacePath);
+    const managed = this.ensureEntry(key);
     if (managed.buildChild) {
-      killProcessTree(managed.buildChild, this.pendingKillPids);
+      killProcessTree(managed.buildChild, this.pendingKillTimers);
       managed.buildChild = undefined;
     }
 
@@ -859,26 +987,26 @@ export class PreviewService {
         : undefined) ??
       targets[0];
 
-    const cwd = input.cwd?.trim() || chosenTarget?.cwd || managed.state.workspacePath;
     const command = input.command?.trim() || chosenTarget?.buildCommand || "";
 
     if (!command) {
       managed.state.buildStatus = "error";
       this.appendLogs(managed, "build", "stderr", "未检测到 build 编译脚本。");
-      return this.getState(input.workspacePath);
+      return this.snapshotState(managed.state);
     }
 
-    try {
-      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-        managed.state.buildStatus = "error";
-        this.appendLogs(managed, "build", "stderr", `编译工作目录不存在：${cwd}`);
-        return this.getState(input.workspacePath);
-      }
-    } catch {
+    const resolvedCwd = resolvePreviewCwd(
+      managed.state.workspacePath,
+      input.cwd,
+      chosenTarget?.cwd,
+      "编译",
+    );
+    if (!resolvedCwd.ok) {
       managed.state.buildStatus = "error";
-      this.appendLogs(managed, "build", "stderr", `无法访问编译工作目录：${cwd}`);
-      return this.getState(input.workspacePath);
+      this.appendLogs(managed, "build", "stderr", resolvedCwd.error);
+      return this.snapshotState(managed.state);
     }
+    const { cwd, realCwd } = resolvedCwd;
 
     managed.state.activeTargetId = chosenTarget?.id ?? managed.state.activeTargetId;
     managed.state.buildStatus = "building";
@@ -895,7 +1023,7 @@ export class PreviewService {
 
     const shellPath = process.platform === "darwin" ? "/bin/zsh" : "/bin/sh";
     const child = spawn(shellPath, ["-lc", command], {
-      cwd,
+      cwd: realCwd,
       env: {
         ...process.env,
         PATH: buildAugmentedPath(),
@@ -906,7 +1034,8 @@ export class PreviewService {
     });
     managed.buildChild = child;
 
-    const isCurrentBuildChild = () => managed.buildChild === child;
+    const isCurrentBuildChild = () =>
+      !managed.disposed && this.entries.get(key) === managed && managed.buildChild === child;
     attachLineStream(child.stdout, isCurrentBuildChild, (lines) =>
       this.appendLogLines(managed, "build", "stdout", lines),
     );
@@ -915,7 +1044,7 @@ export class PreviewService {
     );
 
     child.on("error", (error) => {
-      if (managed.buildChild !== child) return;
+      if (!isCurrentBuildChild()) return;
       managed.buildChild = undefined;
       managed.state.buildStatus = "error";
       managed.state.buildDurationMs = Date.now() - startedAt;
@@ -923,7 +1052,7 @@ export class PreviewService {
     });
 
     child.on("close", (code) => {
-      if (managed.buildChild !== child) return;
+      if (!isCurrentBuildChild()) return;
       managed.buildChild = undefined;
       const durationMs = Date.now() - startedAt;
       managed.state.buildDurationMs = durationMs;
@@ -947,47 +1076,46 @@ export class PreviewService {
       }
     });
 
-    return this.getState(input.workspacePath);
+    return this.snapshotState(managed.state);
   }
 
   clearLogs(workspacePath: string): PreviewWorkspaceState {
     const managed = this.ensureEntry(workspacePath);
     managed.state.logs = [];
     this.emit(managed.state);
-    return this.getState(workspacePath);
+    return this.snapshotState(managed.state);
   }
 
   async stopWorkspace(workspacePath: string): Promise<void> {
     const key = path.resolve(workspacePath);
     const managed = this.entries.get(key);
     if (!managed) return;
+    managed.disposed = true;
     managed.devEpoch += 1;
-    if (managed.devChild) {
-      killProcessTree(managed.devChild, this.pendingKillPids);
-      managed.devChild = undefined;
-    }
+    managed.state.devStatus = "stopped";
+    managed.state.detectedUrl = null;
+    this.entries.delete(key);
     if (managed.buildChild) {
-      killProcessTree(managed.buildChild, this.pendingKillPids);
+      killProcessTree(managed.buildChild, this.pendingKillTimers);
       managed.buildChild = undefined;
     }
-    if (managed.staticServer) {
-      const srv = managed.staticServer;
-      managed.staticServer = undefined;
-      await closeHttpServerFast(srv);
-    }
-    this.entries.delete(key);
+    await this.detachDevHandles(managed);
   }
 
   stopAll(force = false): void {
     for (const managed of this.entries.values()) {
       managed.devEpoch += 1;
       if (managed.devChild) {
-        killProcessTree(managed.devChild, this.pendingKillPids, force);
+        killProcessTree(managed.devChild, this.pendingKillTimers, force);
         managed.devChild = undefined;
+        managed.state.devStatus = "stopped";
       }
       if (managed.buildChild) {
-        killProcessTree(managed.buildChild, this.pendingKillPids, force);
+        killProcessTree(managed.buildChild, this.pendingKillTimers, force);
         managed.buildChild = undefined;
+        if (managed.state.buildStatus === "building") {
+          managed.state.buildStatus = "idle";
+        }
       }
       if (managed.staticServer) {
         try {
@@ -999,14 +1127,16 @@ export class PreviewService {
           // ignore
         }
         managed.staticServer = undefined;
+        managed.state.devStatus = "stopped";
       }
     }
     if (force) {
-      for (const pid of Array.from(this.pendingKillPids)) {
+      for (const [pid, timer] of Array.from(this.pendingKillTimers.entries())) {
+        clearTimeout(timer);
+        this.pendingKillTimers.delete(pid);
         if (isProcessGroupAlive(pid)) {
           forceKillPid(pid);
         }
-        this.pendingKillPids.delete(pid);
       }
     }
   }

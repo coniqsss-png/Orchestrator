@@ -188,6 +188,14 @@ function collectAuthorizedWorkspaceRoots(): string[] {
 
 function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
   if (!isNonEmptyString(targetDir)) return false;
+  try {
+    const realTarget = fs.realpathSync(path.resolve(targetDir));
+    if (!fs.statSync(realTarget).isDirectory()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
   return isUnderAuthorizedRoots(targetDir, collectAuthorizedWorkspaceRoots());
 }
 
@@ -198,6 +206,32 @@ function isAuthorizedFilesystemPath(targetPath: unknown): boolean {
     collectAuthorizedWorkspaceRoots(),
     userAuthorizedExternalPaths,
   );
+}
+
+function collectActiveParallelWorktreePaths(
+  turns: Thread["turns"],
+  parallelGroupId?: string,
+): string[] {
+  const paths: string[] = [];
+  for (const turn of turns) {
+    const wt = turn.parallelWorktree;
+    if (!wt || wt.status !== "active" || !wt.path) continue;
+    if (parallelGroupId && turn.parallelGroupId !== parallelGroupId) continue;
+    paths.push(wt.path);
+  }
+  return paths;
+}
+
+async function disposeWorktreeServices(paths: Iterable<string>): Promise<void> {
+  const seen = new Set<string>();
+  for (const rawPath of paths) {
+    if (!rawPath) continue;
+    const normalized = path.resolve(rawPath);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    terminalService.dispose(normalized);
+    await previewService.stopWorkspace(normalized);
+  }
 }
 
 function writeWorkspaceAgentsMd(workspacePath: string, rules: string): void {
@@ -504,6 +538,10 @@ function registerIpcHandlers(): void {
         const cleanupErrors: string[] = [];
         for (const thread of threads) {
           orchestrator.abortThread(thread.id);
+          await disposeWorktreeServices([
+            ...collectActiveParallelWorktreePaths(thread.turns),
+            ...(thread.worktreePath ? [thread.worktreePath] : []),
+          ]);
           const parRes = await orchestrator.cleanupParallelWorktreesForTurns(
             thread.turns,
             thread.worktreePath ?? workspace?.path,
@@ -513,8 +551,6 @@ function registerIpcHandlers(): void {
             cleanupErrors.push(parRes.error);
           }
           if (thread.worktreePath && workspace) {
-            terminalService.dispose(thread.worktreePath);
-            await previewService.stopWorkspace(thread.worktreePath);
             const wtRes = await gitService.removeWorktree(
               workspace.path,
               thread.worktreePath,
@@ -540,10 +576,10 @@ function registerIpcHandlers(): void {
       } else {
         for (const thread of threads) {
           orchestrator.abortThread(thread.id);
-          if (thread.worktreePath) {
-            terminalService.dispose(thread.worktreePath);
-            await previewService.stopWorkspace(thread.worktreePath);
-          }
+          await disposeWorktreeServices([
+            ...collectActiveParallelWorktreePaths(thread.turns),
+            ...(thread.worktreePath ? [thread.worktreePath] : []),
+          ]);
         }
       }
 
@@ -811,6 +847,10 @@ function registerIpcHandlers(): void {
         }
 
         orchestrator.abortThread(threadId);
+        await disposeWorktreeServices([
+          ...collectActiveParallelWorktreePaths(thread.turns),
+          ...(thread.worktreePath ? [thread.worktreePath] : []),
+        ]);
         const cleanupErrors: string[] = [];
         const parRes = await orchestrator.cleanupParallelWorktreesForTurns(
           thread.turns,
@@ -821,8 +861,6 @@ function registerIpcHandlers(): void {
           cleanupErrors.push(parRes.error);
         }
         if (thread.worktreePath && workspace) {
-          terminalService.dispose(thread.worktreePath);
-          await previewService.stopWorkspace(thread.worktreePath);
           const wtRes = await gitService.removeWorktree(
             workspace.path,
             thread.worktreePath,
@@ -846,9 +884,11 @@ function registerIpcHandlers(): void {
         }
       } else {
         orchestrator.abortThread(threadId);
-        if (thread?.worktreePath) {
-          terminalService.dispose(thread.worktreePath);
-          await previewService.stopWorkspace(thread.worktreePath);
+        if (thread) {
+          await disposeWorktreeServices([
+            ...collectActiveParallelWorktreePaths(thread.turns),
+            ...(thread.worktreePath ? [thread.worktreePath] : []),
+          ]);
         }
       }
 
@@ -995,7 +1035,14 @@ function registerIpcHandlers(): void {
       if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
         return { ok: false, error: "采纳方案参数无效。" };
       }
+      const winnerWtPath = store
+        .getThread(threadId)
+        ?.turns.find((t) => t.id === turnId)
+        ?.parallelWorktree?.path;
       const result = await orchestrator.adoptParallelWorktree(threadId, turnId);
+      if (result.ok && winnerWtPath) {
+        await disposeWorktreeServices([winnerWtPath]);
+      }
       return { ...result, state: buildStateSnapshot() };
     },
   );
@@ -1006,11 +1053,27 @@ function registerIpcHandlers(): void {
       if (!isNonEmptyString(threadId) || !isNonEmptyString(parallelGroupId)) {
         return { ok: false, error: "清理对比分支参数无效。" };
       }
+      const preThread = store.getThread(threadId);
+      const preActivePaths = preThread
+        ? collectActiveParallelWorktreePaths(preThread.turns, parallelGroupId)
+        : [];
       const result = await orchestrator.discardParallelWorktrees(
         threadId,
         parallelGroupId,
         options,
       );
+      if (preActivePaths.length > 0) {
+        const postThread = store.getThread(threadId);
+        const remainingActive = new Set(
+          postThread
+            ? collectActiveParallelWorktreePaths(postThread.turns, parallelGroupId).map((p) =>
+                path.resolve(p),
+              )
+            : [],
+        );
+        const disposedPaths = preActivePaths.filter((p) => !remainingActive.has(path.resolve(p)));
+        await disposeWorktreeServices(disposedPaths);
+      }
       return { ...result, state: buildStateSnapshot() };
     },
   );
@@ -1079,6 +1142,9 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("orchestrator:terminal-write", async (_event, workspacePath: string, data: string) => {
     if (!isNonEmptyString(workspacePath) || typeof data !== "string") return;
+    if (!terminalService.isRunning(workspacePath) && !isAuthorizedWorkspaceDir(workspacePath)) {
+      return;
+    }
     terminalService.write(workspacePath, data);
   });
   ipcMain.handle("orchestrator:terminal-stop", async (_event, workspacePath: string) => {

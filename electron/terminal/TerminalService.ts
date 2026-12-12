@@ -216,18 +216,24 @@ function forceKillPid(pid: number, child?: ChildProcess): void {
 
 function killProcessTree(
   child: ChildProcess,
-  pendingKillPids: Set<number>,
+  pendingKillTimers: Map<number, ReturnType<typeof setTimeout>>,
   immediateForce = false,
 ): void {
   const pid = child.pid;
   if (!pid) return;
+  const existingTimer = pendingKillTimers.get(pid);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    pendingKillTimers.delete(pid);
+  }
   if (immediateForce) {
     forceKillPid(pid, child);
-    pendingKillPids.delete(pid);
+    return;
+  }
+  if ((child.exitCode !== null || child.signalCode !== null) && !isProcessGroupAlive(pid)) {
     return;
   }
 
-  pendingKillPids.add(pid);
   try {
     child.stdin?.end();
   } catch {
@@ -243,31 +249,47 @@ function killProcessTree(
     }
   }
   const timer = setTimeout(() => {
+    if (pendingKillTimers.get(pid) === timer) {
+      pendingKillTimers.delete(pid);
+    }
     if (isProcessGroupAlive(pid)) {
       forceKillPid(pid, child);
     }
-    pendingKillPids.delete(pid);
   }, 1000);
   timer.unref();
+  pendingKillTimers.set(pid, timer);
 
-  child.once("exit", () => {
+  const clearIfDead = () => {
     if (!isProcessGroupAlive(pid)) {
-      clearTimeout(timer);
-      pendingKillPids.delete(pid);
+      if (pendingKillTimers.get(pid) === timer) {
+        clearTimeout(timer);
+        pendingKillTimers.delete(pid);
+      }
     }
-  });
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    clearIfDead();
+  } else {
+    child.once("exit", clearIfDead);
+  }
 }
 
 export class TerminalService {
   private sessions = new Map<string, TerminalSession>();
   private listeners = new Set<(event: TerminalEvent) => void>();
-  private pendingKillPids = new Set<number>();
+  private pendingKillTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
   subscribe(listener: (event: TerminalEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  isRunning(workspacePath: string): boolean {
+    const key = path.resolve(workspacePath);
+    const session = this.sessions.get(key);
+    return Boolean(session && isChildRunning(session.child));
   }
 
   private emit(event: TerminalEvent): void {
@@ -296,13 +318,21 @@ export class TerminalService {
       return { running: true, buffer: session.buffer };
     }
 
-    let cwd = process.cwd();
+    let cwd: string;
     try {
-      if (fs.existsSync(session.workspacePath) && fs.statSync(session.workspacePath).isDirectory()) {
-        cwd = session.workspacePath;
+      if (!fs.existsSync(session.workspacePath) || !fs.statSync(session.workspacePath).isDirectory()) {
+        const errMsg = `[终端启动失败: 工作目录不存在 (${session.workspacePath})]\n`;
+        session.buffer = `${session.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
+        this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: errMsg });
+        return { running: false, buffer: session.buffer };
       }
-    } catch {
-      // fall back to process.cwd()
+      cwd = session.workspacePath;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const errMsg = `[终端启动失败: 无法访问工作目录 (${detail})]\n`;
+      session.buffer = `${session.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
+      this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: errMsg });
+      return { running: false, buffer: session.buffer };
     }
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -424,7 +454,7 @@ export class TerminalService {
     if (!session?.child) return;
     const child = session.child;
     session.child = null;
-    killProcessTree(child, this.pendingKillPids);
+    killProcessTree(child, this.pendingKillTimers);
   }
 
   dispose(workspacePath: string): void {
@@ -434,7 +464,7 @@ export class TerminalService {
     if (session.child) {
       const child = session.child;
       session.child = null;
-      killProcessTree(child, this.pendingKillPids);
+      killProcessTree(child, this.pendingKillTimers);
     }
     this.sessions.delete(key);
   }
@@ -447,16 +477,17 @@ export class TerminalService {
   stopAll(force = false): void {
     for (const session of this.sessions.values()) {
       if (session.child) {
-        killProcessTree(session.child, this.pendingKillPids, force);
+        killProcessTree(session.child, this.pendingKillTimers, force);
         session.child = null;
       }
     }
     if (force) {
-      for (const pid of Array.from(this.pendingKillPids)) {
+      for (const [pid, timer] of Array.from(this.pendingKillTimers.entries())) {
+        clearTimeout(timer);
+        this.pendingKillTimers.delete(pid);
         if (isProcessGroupAlive(pid)) {
           forceKillPid(pid);
         }
-        this.pendingKillPids.delete(pid);
       }
     }
   }
