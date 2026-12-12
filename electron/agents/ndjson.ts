@@ -1,43 +1,175 @@
 import type { AgentId, ToolCallItem, UsageStats } from "../../shared/types";
 import type { NormalizedAgentEvent } from "./types";
 
+/**
+ * Maximum UTF-8 byte length buffered for a single newline-delimited line before
+ * forcibly flushing chunks. Generous enough to keep normal large NDJSON tool-result
+ * frames intact while preventing unbounded memory growth from newline-less blobs.
+ */
+export const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Maximum UTF-8 byte length accumulated while buffering a multi-line pretty-printed
+ * JSON object (ZCode) before flushing partial text and resetting the buffer.
+ */
+export const DEFAULT_MAX_MULTILINE_JSON_BYTES = 8 * 1024 * 1024;
+
+export interface LineBufferOptions {
+  preserveEmptyLines?: boolean;
+  maxLineBytes?: number;
+}
+
+export interface AgentStdoutParserOptions {
+  maxLineBytes?: number;
+  maxMultiLineJsonBytes?: number;
+}
+
+function normalizeMaxBytes(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return fallback;
+  }
+  return Math.floor(value);
+}
+
+function utf8CodePointByteLength(text: string, index: number): { bytes: number; units: number } {
+  const code = text.charCodeAt(index);
+  if (code < 0x80) return { bytes: 1, units: 1 };
+  if (code < 0x800) return { bytes: 2, units: 1 };
+  if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+    const next = text.charCodeAt(index + 1);
+    if (next >= 0xdc00 && next <= 0xdfff) {
+      return { bytes: 4, units: 2 };
+    }
+  }
+  return { bytes: 3, units: 1 };
+}
+
+function computeBoundedUtf8Slice(
+  text: string,
+  start: number,
+  maxBytes: number,
+): { end: number; bytes: number } {
+  let index = start;
+  let bytes = 0;
+  const len = text.length;
+  while (index < len) {
+    const step = utf8CodePointByteLength(text, index);
+    if (bytes + step.bytes > maxBytes) {
+      // Guarantee forward progress without splitting a surrogate pair even if maxBytes < 4.
+      if (index === start) {
+        return { end: index + step.units, bytes: step.bytes };
+      }
+      break;
+    }
+    bytes += step.bytes;
+    index += step.units;
+  }
+  return { end: index, bytes };
+}
+
 export class LineBuffer {
   private remainder = "";
+  private remainderBytes = 0;
   private readonly onLine: (line: string) => void;
   private readonly preserveEmptyLines: boolean;
+  private readonly maxLineBytes: number;
 
   constructor(
     onLine: (line: string) => void,
-    options?: { preserveEmptyLines?: boolean },
+    options?: LineBufferOptions,
   ) {
     this.onLine = onLine;
     this.preserveEmptyLines = options?.preserveEmptyLines ?? false;
+    this.maxLineBytes = normalizeMaxBytes(options?.maxLineBytes, DEFAULT_MAX_LINE_BYTES);
   }
 
   push(chunk: string): void {
+    if (!chunk) return;
+    if (!chunk.includes("\n")) {
+      this.remainder += chunk;
+      this.remainderBytes += Buffer.byteLength(chunk, "utf8");
+      this.flushOversizedRemainder();
+      return;
+    }
+
     this.remainder += chunk;
     const lines = this.remainder.split(/\r?\n/);
     this.remainder = lines.pop() ?? "";
+    this.remainderBytes = this.remainder.length > 0 ? Buffer.byteLength(this.remainder, "utf8") : 0;
     for (const line of lines) {
-      if (this.preserveEmptyLines || line.length > 0) {
-        this.onLine(line);
-      }
+      this.emitCompletedLine(line);
     }
+    this.flushOversizedRemainder();
   }
 
   flush(): void {
     if (this.remainder.length > 0) {
       const last = this.remainder;
       this.remainder = "";
-      this.onLine(last);
+      this.remainderBytes = 0;
+      this.emitBoundedChunks(last);
+    }
+  }
+
+  private emitCompletedLine(line: string): void {
+    if (line.length === 0) {
+      if (this.preserveEmptyLines) {
+        this.onLine(line);
+      }
+      return;
+    }
+    this.emitBoundedChunks(line);
+  }
+
+  private emitBoundedChunks(text: string): void {
+    // Fast path: every UTF-16 code unit encodes to at most 3 UTF-8 bytes.
+    if (text.length * 3 <= this.maxLineBytes || Buffer.byteLength(text, "utf8") <= this.maxLineBytes) {
+      this.onLine(text);
+      return;
+    }
+    let offset = 0;
+    while (offset < text.length) {
+      const { end } = computeBoundedUtf8Slice(text, offset, this.maxLineBytes);
+      this.onLine(text.slice(offset, end));
+      offset = end;
+    }
+  }
+
+  private flushOversizedRemainder(): void {
+    if (this.remainderBytes <= this.maxLineBytes) return;
+    // Allow a single trailing `\r` right at the boundary to wait for a possible `\n`
+    // in the next chunk so `\r\n` splits cleanly without emitting a spurious empty line.
+    if (this.remainderBytes === this.maxLineBytes + 1 && this.remainder.endsWith("\r")) {
+      return;
+    }
+
+    const raw = this.remainder;
+    let offset = 0;
+    let remainingBytes = this.remainderBytes;
+    try {
+      while (offset < raw.length && remainingBytes > this.maxLineBytes) {
+        if (remainingBytes === this.maxLineBytes + 1 && raw.endsWith("\r")) {
+          break;
+        }
+        const { end, bytes } = computeBoundedUtf8Slice(raw, offset, this.maxLineBytes);
+        const piece = raw.slice(offset, end);
+        offset = end;
+        remainingBytes -= bytes;
+        this.onLine(piece);
+      }
+    } finally {
+      this.remainder = offset > 0 ? raw.slice(offset) : raw;
+      this.remainderBytes =
+        this.remainder.length > 0 ? Buffer.byteLength(this.remainder, "utf8") : 0;
     }
   }
 }
 
 /**
- * Handles both single-line NDJSON (Codex, DeepSeek Harness) and multi-line pretty-printed
- * JSON objects (ZCode `--json`), while keeping plain-text streaming CLIs (Devin `--print`)
- * untouched so Markdown blank lines and JSON code blocks are never corrupted.
+ * Handles both single-line NDJSON (Codex, Claude Code, DeepSeek Harness, OpenCode,
+ * Qoder, Antigravity) and multi-line pretty-printed JSON objects (ZCode `--json`),
+ * while keeping plain-text streaming CLIs (Devin `--print`) untouched so Markdown
+ * blank lines and JSON code blocks are never corrupted.
  */
 interface AgentStreamState {
   messages: Map<string, string>;
@@ -49,6 +181,7 @@ interface AgentStreamState {
 }
 
 const PLAIN_TEXT_STREAM_AGENTS = new Set<AgentId>(["devin"]);
+export const MULTI_LINE_JSON_AGENTS: ReadonlySet<AgentId> = new Set<AgentId>(["zcode"]);
 
 function createStreamState(): AgentStreamState {
   return {
@@ -70,13 +203,27 @@ function nextSyntheticId(prefix: string, state?: AgentStreamState): string {
   return `${prefix}_${Date.now()}`;
 }
 
+function tryParseJsonRecord(trimmed: string): JsonRecord | null {
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export class AgentStdoutParser {
   private readonly agentId: AgentId;
   private readonly onEvents: (events: NormalizedAgentEvent[], raw: string) => void;
   private readonly lineBuffer: LineBuffer;
   private readonly isPlainTextAgent: boolean;
+  private readonly allowsMultiLineJson: boolean;
+  private readonly maxMultiLineJsonBytes: number;
   private jsonLines: string[] = [];
+  private jsonBufferBytes = 0;
   private braceDepth = 0;
+  private bracketDepth = 0;
   private inString = false;
   private escaping = false;
   private readonly streamState: AgentStreamState = createStreamState();
@@ -84,12 +231,19 @@ export class AgentStdoutParser {
   constructor(
     agentId: AgentId,
     onEvents: (events: NormalizedAgentEvent[], raw: string) => void,
+    options?: AgentStdoutParserOptions,
   ) {
     this.agentId = agentId;
     this.onEvents = onEvents;
     this.isPlainTextAgent = PLAIN_TEXT_STREAM_AGENTS.has(agentId);
+    this.allowsMultiLineJson = MULTI_LINE_JSON_AGENTS.has(agentId);
+    this.maxMultiLineJsonBytes = normalizeMaxBytes(
+      options?.maxMultiLineJsonBytes,
+      DEFAULT_MAX_MULTILINE_JSON_BYTES,
+    );
     this.lineBuffer = new LineBuffer((line) => this.handleLine(line), {
       preserveEmptyLines: this.isPlainTextAgent,
+      maxLineBytes: options?.maxLineBytes,
     });
   }
 
@@ -109,9 +263,31 @@ export class AgentStdoutParser {
 
   private resetJsonBuffer(): void {
     this.jsonLines = [];
+    this.jsonBufferBytes = 0;
     this.braceDepth = 0;
+    this.bracketDepth = 0;
     this.inString = false;
     this.escaping = false;
+  }
+
+  private flushJsonBufferAsText(): void {
+    if (this.jsonLines.length === 0) return;
+    const combined = this.jsonLines.join("\n");
+    this.resetJsonBuffer();
+    this.onEvents([{ type: "text_delta", text: `${combined}\n` }], combined);
+  }
+
+  private lastBufferedNonWhitespaceChar(): string | undefined {
+    for (let i = this.jsonLines.length - 1; i >= 0; i -= 1) {
+      const buffered = this.jsonLines[i];
+      for (let j = buffered.length - 1; j >= 0; j -= 1) {
+        const ch = buffered[j];
+        if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+          return ch;
+        }
+      }
+    }
+    return undefined;
   }
 
   private advanceBraces(text: string): void {
@@ -134,7 +310,39 @@ export class AgentStdoutParser {
         this.braceDepth += 1;
       } else if (ch === "}") {
         this.braceDepth -= 1;
+      } else if (ch === "[") {
+        this.bracketDepth += 1;
+      } else if (ch === "]") {
+        this.bracketDepth = Math.max(0, this.bracketDepth - 1);
       }
+    }
+  }
+
+  private startMultiLineJsonBuffer(line: string, trimmed: string): void {
+    // In RFC 8259 JSON, after `{` the next non-whitespace character must be `"` (or EOL).
+    // Anything else (e.g. `{ warning: unclosed`) can never become valid multi-line JSON.
+    const afterOpen = trimmed.slice(1).trimStart();
+    if (afterOpen.length > 0 && !afterOpen.startsWith('"')) {
+      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      return;
+    }
+
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (lineBytes > this.maxMultiLineJsonBytes) {
+      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      return;
+    }
+
+    this.jsonLines = [line];
+    this.jsonBufferBytes = lineBytes;
+    this.braceDepth = 0;
+    this.bracketDepth = 0;
+    this.inString = false;
+    this.escaping = false;
+    this.advanceBraces(line);
+    if (this.braceDepth <= 0 || this.inString) {
+      this.resetJsonBuffer();
+      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
     }
   }
 
@@ -145,14 +353,47 @@ export class AgentStdoutParser {
     }
 
     if (this.jsonLines.length > 0) {
+      const trimmed = line.trim();
+      const isUnindentedBrace = line.startsWith("{");
+      const standaloneRecord = tryParseJsonRecord(trimmed);
+      if (standaloneRecord) {
+        const canContinueWithObjectValue =
+          !isUnindentedBrace &&
+          (this.bracketDepth > 0 || this.lastBufferedNonWhitespaceChar() === ":");
+        if (!canContinueWithObjectValue) {
+          this.flushJsonBufferAsText();
+          this.onEvents(
+            normalizeParsedRecord(this.agentId, standaloneRecord, this.streamState),
+            line,
+          );
+          return;
+        }
+      } else if (
+        isUnindentedBrace &&
+        this.bracketDepth === 0 &&
+        this.lastBufferedNonWhitespaceChar() !== ":"
+      ) {
+        // A column-0 `{` cannot legally continue a non-array JSON object unless it follows `:`.
+        // Flush the stuck partial buffer and treat the new line as a fresh event/object start.
+        this.flushJsonBufferAsText();
+        this.handleLine(line);
+        return;
+      }
+
+      const nextBytes = this.jsonBufferBytes + 1 + Buffer.byteLength(line, "utf8");
+      if (nextBytes > this.maxMultiLineJsonBytes) {
+        this.flushJsonBufferAsText();
+        this.handleLine(line);
+        return;
+      }
+
       this.jsonLines.push(line);
+      this.jsonBufferBytes = nextBytes;
       this.advanceBraces(line);
       if (this.inString) {
         // RFC 8259 JSON strings cannot contain unescaped newlines; bail out to plain text
         // so an unclosed quote never blocks live streaming for the rest of the turn.
-        const combined = this.jsonLines.join("\n");
-        this.resetJsonBuffer();
-        this.onEvents([{ type: "text_delta", text: `${combined}\n` }], combined);
+        this.flushJsonBufferAsText();
         return;
       }
       if (this.braceDepth <= 0) {
@@ -168,23 +409,13 @@ export class AgentStdoutParser {
     if (!trimmed) return;
 
     if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (isRecord(parsed)) {
-          this.onEvents(normalizeParsedRecord(this.agentId, parsed, this.streamState), line);
-          return;
-        }
-      } catch {
-        // Multi-line pretty-printed JSON object (e.g. ZCode `--json`)
-        this.jsonLines = [line];
-        this.braceDepth = 0;
-        this.inString = false;
-        this.escaping = false;
-        this.advanceBraces(line);
-        if (this.braceDepth <= 0 || this.inString) {
-          this.resetJsonBuffer();
-          this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
-        }
+      const parsed = tryParseJsonRecord(trimmed);
+      if (parsed) {
+        this.onEvents(normalizeParsedRecord(this.agentId, parsed, this.streamState), line);
+        return;
+      }
+      if (this.allowsMultiLineJson) {
+        this.startMultiLineJsonBuffer(line, trimmed);
         return;
       }
     }

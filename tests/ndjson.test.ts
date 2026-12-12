@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { AgentStdoutParser, LineBuffer, normalizeAgentLine } from "../electron/agents/ndjson";
+import {
+  AgentStdoutParser,
+  DEFAULT_MAX_LINE_BYTES,
+  DEFAULT_MAX_MULTILINE_JSON_BYTES,
+  LineBuffer,
+  MULTI_LINE_JSON_AGENTS,
+  normalizeAgentLine,
+} from "../electron/agents/ndjson";
+import type { AgentId } from "../shared/types";
 import type { NormalizedAgentEvent } from "../electron/agents/types";
 
 describe("LineBuffer", () => {
@@ -10,6 +18,55 @@ describe("LineBuffer", () => {
     buf.push('2}\nplain');
     buf.flush();
     expect(lines).toEqual(['{"a":1}', '{"b":2}', "plain"]);
+  });
+
+  it("flushes oversized newline-less input under maxLineBytes without corrupting UTF-8 or surrogate pairs", () => {
+    const lines: string[] = [];
+    const buf = new LineBuffer((line) => lines.push(line), { maxLineBytes: 10 });
+
+    // 1. ASCII chunks with no newline flush eagerly once the cap is exceeded
+    buf.push("0123456789");
+    expect(lines).toEqual([]);
+    buf.push("abcdefghij");
+    expect(lines).toEqual(["0123456789"]);
+    buf.push("klm");
+    expect(lines).toEqual(["0123456789", "abcdefghij"]);
+    buf.flush();
+    expect(lines).toEqual(["0123456789", "abcdefghij", "klm"]);
+
+    // 2. Multi-byte CJK (3 bytes each) + 4-byte emoji (surrogate pairs) never split mid-codepoint
+    const utf8Lines: string[] = [];
+    const utf8Buf = new LineBuffer((line) => utf8Lines.push(line), { maxLineBytes: 7 });
+    const payload = "你😀好世界🚀end";
+    utf8Buf.push(payload);
+    utf8Buf.flush();
+
+    expect(utf8Lines.join("")).toBe(payload);
+    for (const chunk of utf8Lines) {
+      expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(7);
+      // Round-tripping through UTF-8 must not introduce U+FFFD replacement characters
+      expect(Buffer.from(chunk, "utf8").toString("utf8")).toBe(chunk);
+    }
+
+    // 3. Even if maxLineBytes < 4, a 4-byte emoji still makes forward progress without splitting surrogates
+    const tinyLines: string[] = [];
+    const tinyBuf = new LineBuffer((line) => tinyLines.push(line), { maxLineBytes: 2 });
+    tinyBuf.push("😀😀");
+    tinyBuf.flush();
+    expect(tinyLines).toEqual(["😀", "😀"]);
+  });
+
+  it("keeps exact-cap lines and split CRLF intact without spurious empty lines", () => {
+    const lines: string[] = [];
+    const buf = new LineBuffer((line) => lines.push(line), {
+      preserveEmptyLines: true,
+      maxLineBytes: 8,
+    });
+    buf.push("12345678\r");
+    expect(lines).toEqual([]);
+    buf.push("\nexact123\n");
+    buf.flush();
+    expect(lines).toEqual(["12345678", "exact123"]);
   });
 });
 
@@ -467,5 +524,232 @@ describe("normalizeAgentLine", () => {
       },
     ]);
     expect(agyEvents).toContainEqual({ type: "error", message: "rate limit" });
+  });
+
+  it("restricts multi-line JSON buffering to zcode and keeps NDJSON parsing intact after stray unclosed braces", () => {
+    expect(Array.from(MULTI_LINE_JSON_AGENTS)).toEqual(["zcode"]);
+    expect(DEFAULT_MAX_LINE_BYTES).toBeGreaterThanOrEqual(1024 * 1024);
+    expect(DEFAULT_MAX_MULTILINE_JSON_BYTES).toBeGreaterThanOrEqual(1024 * 1024);
+
+    const strayPrefix = '{ warning: unclosed diagnostic\n{"truncated": 1,\n{\n';
+
+    const agentCases: Array<{
+      agentId: AgentId;
+      frames: string[];
+      expectedSessionId: string;
+      expectedToolId: string;
+      expectedTextSubstring: string;
+    }> = [
+      {
+        agentId: "codex",
+        frames: [
+          '{"type":"thread.started","thread_id":"thr_resilient"}',
+          '{"type":"item.completed","item":{"id":"cmd_r1","type":"command_execution","command":"ls","aggregated_output":"ok","exit_code":0}}',
+          '{"type":"item.completed","item":{"id":"msg_r1","type":"agent_message","text":"Codex survived stray brace."}}',
+          '{"type":"turn.completed","usage":{"input_tokens":80,"output_tokens":20}}',
+        ],
+        expectedSessionId: "thr_resilient",
+        expectedToolId: "cmd_r1",
+        expectedTextSubstring: "Codex survived stray brace.",
+      },
+      {
+        agentId: "claude-code",
+        frames: [
+          '{"type":"system","subtype":"init","session_id":"cc_resilient"}',
+          '{"type":"assistant","session_id":"cc_resilient","message":{"id":"cc_m1","usage":{"input_tokens":40,"output_tokens":10},"content":[{"type":"tool_use","id":"tu_r1","name":"Read","input":{"file_path":"a.ts"}}]}}',
+          '{"type":"result","subtype":"success","session_id":"cc_resilient","result":"Claude survived stray brace."}',
+        ],
+        expectedSessionId: "cc_resilient",
+        expectedToolId: "tu_r1",
+        expectedTextSubstring: "Claude survived stray brace.",
+      },
+      {
+        agentId: "deepseek-harness",
+        frames: [
+          '{"type":"session","sessionId":"dsh_resilient"}',
+          '{"type":"tool_result","tool_call_id":"dsh_t1","tool_name":"bash","command":"pwd","output":"/repo","status":"completed"}',
+          '{"type":"step_usage","usage":{"inputTokens":60,"outputTokens":15,"totalTokens":75}}',
+          '{"type":"final","sessionId":"dsh_resilient","text":"DeepSeek survived stray brace."}',
+        ],
+        expectedSessionId: "dsh_resilient",
+        expectedToolId: "dsh_t1",
+        expectedTextSubstring: "DeepSeek survived stray brace.",
+      },
+      {
+        agentId: "opencode",
+        frames: [
+          '{"type":"tool_use","sessionID":"oc_resilient","part":{"callID":"oc_t1","type":"tool","tool":"bash","state":{"status":"completed","title":"Check","input":{"command":"ls"},"output":"ok"}}}',
+          '{"type":"text","sessionID":"oc_resilient","part":{"type":"text","text":"OpenCode survived stray brace."}}',
+          '{"type":"step_finish","sessionID":"oc_resilient","part":{"type":"step-finish","tokens":{"input":90,"output":30}}}',
+        ],
+        expectedSessionId: "oc_resilient",
+        expectedToolId: "oc_t1",
+        expectedTextSubstring: "OpenCode survived stray brace.",
+      },
+      {
+        agentId: "antigravity",
+        frames: [
+          '{"event":"init","conversation_id":"agy_resilient","init":{"model":"gemini-4-carbon-medium"}}',
+          '{"event":"step_update","step_update":{"conversation_id":"agy_resilient","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"},"output":"/repo"}}}',
+          '{"event":"step_update","step_update":{"conversation_id":"agy_resilient","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Antigravity survived stray brace.","usage":{"input_tokens":110,"output_tokens":25,"total_tokens":135}}}',
+        ],
+        expectedSessionId: "agy_resilient",
+        expectedToolId: "agy_step_2",
+        expectedTextSubstring: "Antigravity survived stray brace.",
+      },
+      {
+        agentId: "qoder",
+        frames: [
+          '{"type":"system","subtype":"init","session_id":"qd_resilient"}',
+          '{"type":"assistant","session_id":"qd_resilient","message":{"id":"qd_m1","usage":{"input_tokens":25,"output_tokens":5},"content":[{"type":"tool_use","id":"qd_t1","name":"Bash","input":{"command":"pwd"}}]}}',
+          '{"type":"result","subtype":"success","session_id":"qd_resilient","result":"Qoder survived stray brace."}',
+        ],
+        expectedSessionId: "qd_resilient",
+        expectedToolId: "qd_t1",
+        expectedTextSubstring: "Qoder survived stray brace.",
+      },
+    ];
+
+    for (const tc of agentCases) {
+      const received: NormalizedAgentEvent[] = [];
+      const parser = new AgentStdoutParser(tc.agentId, (events) => received.push(...events));
+      parser.push(strayPrefix);
+      for (const frame of tc.frames) {
+        parser.push(`${frame}\n`);
+      }
+      // Verify live streaming parsed events BEFORE flush() (never trapped waiting for EOF)
+      expect(received).toContainEqual({ type: "session", sessionId: tc.expectedSessionId });
+      expect(
+        received.some((e) => e.type === "tool_call" && e.toolCall.id === tc.expectedToolId),
+      ).toBe(true);
+      expect(received.some((e) => e.type === "usage")).toBe(true);
+      expect(
+        received.some(
+          (e) =>
+            (e.type === "text_delta" || e.type === "text_replace") &&
+            e.text.includes(tc.expectedTextSubstring),
+        ),
+      ).toBe(true);
+      expect(
+        received.some(
+          (e) => e.type === "text_delta" && e.text.includes("{ warning: unclosed diagnostic"),
+        ),
+      ).toBe(true);
+      parser.flush();
+    }
+  });
+
+  it("keeps ZCode multi-line pretty JSON intact (including nested arrays) and recovers from stray unclosed braces", () => {
+    // 1. Pretty-printed ZCode JSON with indented inline objects inside an array stays intact
+    const nestedEvents: NormalizedAgentEvent[] = [];
+    const nestedParser = new AgentStdoutParser("zcode", (events) => nestedEvents.push(...events));
+    nestedParser.push(
+      [
+        "{",
+        '  "sessionId": "z_nested_1",',
+        '  "items": [',
+        '    {"id": 1},',
+        '    {"id": 2}',
+        "  ],",
+        '  "response": "Nested array intact"',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    nestedParser.flush();
+    expect(nestedEvents).toContainEqual({ type: "session", sessionId: "z_nested_1" });
+    expect(nestedEvents).toContainEqual({ type: "text_replace", text: "Nested array intact" });
+
+    // 2. Stray bare `{` followed by a valid single-line JSON event flushes partial text and parses the event
+    const bareEvents: NormalizedAgentEvent[] = [];
+    const bareParser = new AgentStdoutParser("zcode", (events) => bareEvents.push(...events));
+    bareParser.push("{\n");
+    bareParser.push(
+      '{"sessionId":"z_recovered_1","response":"Recovered after bare brace","usage":{"inputTokens":20,"outputTokens":5,"totalTokens":25}}\n',
+    );
+    expect(bareEvents).toContainEqual({ type: "text_delta", text: "{\n" });
+    expect(bareEvents).toContainEqual({ type: "session", sessionId: "z_recovered_1" });
+    expect(bareEvents).toContainEqual({
+      type: "text_replace",
+      text: "Recovered after bare brace",
+    });
+    expect(bareEvents.some((e) => e.type === "usage")).toBe(true);
+    bareParser.flush();
+
+    // 3. Truncated multi-line JSON prefix followed by a valid single-line JSON event recovers cleanly
+    const partialEvents: NormalizedAgentEvent[] = [];
+    const partialParser = new AgentStdoutParser("zcode", (events) => partialEvents.push(...events));
+    partialParser.push('{\n  "partial": 1,\n');
+    partialParser.push('{"sessionId":"z_recovered_2","response":"Recovered after partial"}\n');
+    expect(partialEvents).toContainEqual({ type: "text_delta", text: '{\n  "partial": 1,\n' });
+    expect(partialEvents).toContainEqual({ type: "session", sessionId: "z_recovered_2" });
+    expect(partialEvents).toContainEqual({
+      type: "text_replace",
+      text: "Recovered after partial",
+    });
+    partialParser.flush();
+
+    // 4. Stray bare `{` followed by a fresh valid multi-line pretty JSON object also recovers cleanly
+    const multiRecoverEvents: NormalizedAgentEvent[] = [];
+    const multiRecoverParser = new AgentStdoutParser("zcode", (events) =>
+      multiRecoverEvents.push(...events),
+    );
+    multiRecoverParser.push("{\n");
+    multiRecoverParser.push('{\n  "sessionId": "z_recovered_3",\n  "response": "Multi ok"\n}\n');
+    expect(multiRecoverEvents).toContainEqual({ type: "text_delta", text: "{\n" });
+    expect(multiRecoverEvents).toContainEqual({ type: "session", sessionId: "z_recovered_3" });
+    expect(multiRecoverEvents).toContainEqual({ type: "text_replace", text: "Multi ok" });
+    multiRecoverParser.flush();
+  });
+
+  it("bounds unmatched ZCode multi-line jsonLines and newline-less parser blobs under configured byte caps", () => {
+    const rawChunks: string[] = [];
+    const received: NormalizedAgentEvent[] = [];
+    const zcodeParser = new AgentStdoutParser(
+      "zcode",
+      (events, raw) => {
+        rawChunks.push(raw);
+        received.push(...events);
+      },
+      { maxLineBytes: 64, maxMultiLineJsonBytes: 72 },
+    );
+
+    // Push an unmatched multi-line JSON object exceeding maxMultiLineJsonBytes (72 bytes)
+    zcodeParser.push("{\n");
+    zcodeParser.push('  "line1": "aaaaaaaaaaaaaaaaaaaaaaaa",\n');
+    zcodeParser.push('  "line2": "bbbbbbbbbbbbbbbbbbbbbbbb",\n');
+    // Must have flushed eagerly during push() without waiting for EOF
+    expect(received.some((e) => e.type === "text_delta" && e.text.includes('"line1"'))).toBe(true);
+    for (const raw of rawChunks) {
+      expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(72);
+    }
+
+    // Subsequent valid JSON event still parses cleanly after cap flush
+    zcodeParser.push('{"sessionId":"z_post_cap","response":"Still alive"}\n');
+    expect(received).toContainEqual({ type: "session", sessionId: "z_post_cap" });
+    expect(received).toContainEqual({ type: "text_replace", text: "Still alive" });
+    zcodeParser.flush();
+
+    // Oversized newline-less blob on an NDJSON parser flushes safely under maxLineBytes,
+    // and subsequent valid NDJSON frames parse normally.
+    const codexRaw: string[] = [];
+    const codexEvents: NormalizedAgentEvent[] = [];
+    const codexParser = new AgentStdoutParser(
+      "codex",
+      (events, raw) => {
+        codexRaw.push(raw);
+        codexEvents.push(...events);
+      },
+      { maxLineBytes: 80 },
+    );
+    codexParser.push("{" + "x".repeat(200) + "\n");
+    codexParser.push('{"type":"thread.started","thread_id":"thr_post_blob"}\n');
+    codexParser.flush();
+
+    expect(codexRaw.length).toBeGreaterThanOrEqual(4);
+    for (const raw of codexRaw) {
+      expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(80);
+    }
+    expect(codexEvents).toContainEqual({ type: "session", sessionId: "thr_post_blob" });
   });
 });
