@@ -1,10 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { FileEditorSessions, type ViewerTab } from "../src/lib/fileEditorSessions";
+import {
+  FileEditorSessions,
+  shouldSilentRefreshTab,
+  type ViewerTab,
+} from "../src/lib/fileEditorSessions";
 
-function tab(cwd: string, basename: string): ViewerTab {
+function tab(
+  cwd: string,
+  basename: string,
+  overrides?: {
+    content?: string;
+    revision?: string;
+    binary?: boolean;
+    truncated?: boolean;
+    line?: number;
+    endLine?: number;
+  },
+): ViewerTab {
   const file = `${cwd}/${basename}`;
-  return { id: file, resolvedPath: file, kind: "file", displayPath: basename, name: basename,
-    data: { ok: true, resolvedPath: file, displayPath: basename, content: "base", revision: "original" } };
+  return {
+    id: file,
+    resolvedPath: file,
+    kind: "file",
+    displayPath: basename,
+    name: basename,
+    line: overrides?.line,
+    endLine: overrides?.endLine,
+    data: {
+      ok: true,
+      resolvedPath: file,
+      displayPath: basename,
+      content: overrides && "content" in overrides ? overrides.content : "base",
+      revision: overrides && "revision" in overrides ? overrides.revision : "original",
+      binary: overrides?.binary,
+      truncated: overrides?.truncated,
+    },
+  };
 }
 
 describe("workbench editor sessions", () => {
@@ -59,5 +90,237 @@ describe("workbench editor sessions", () => {
 
     expect(state.get(workspace).tabs[0].data.revision).toBe("saved");
     expect(state.get(workspace).draftsByTabId[file.id]).toBe("newer draft");
+  });
+
+  describe("hasDirtyDrafts", () => {
+    it("returns false for empty sessions and clean tabs", () => {
+      const sessions = new FileEditorSessions();
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+
+      const ws = "/fixture/clean";
+      const file = tab(ws, "clean.ts", { content: "const x = 1;" });
+      const emptyContentFile = tab(ws, "empty.ts", { content: undefined });
+      const unsub = sessions.subscribe(ws, () => {});
+      sessions.setter(ws, "tabs")([file, emptyContentFile]);
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+
+      // Entering edit mode without modifying content stays clean.
+      sessions.setter(ws, "editingTabIds")({ [file.id]: true, [emptyContentFile.id]: true });
+      sessions.setter(ws, "draftsByTabId")({
+        [file.id]: "const x = 1;",
+        [emptyContentFile.id]: "",
+      });
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      unsub();
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+    });
+
+    it("detects modified drafts, empty-string drafts, and reverting back to clean", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/dirty";
+      const file = tab(ws, "notes.md", { content: "hello" });
+      const unsub = sessions.subscribe(ws, () => {});
+      sessions.setter(ws, "tabs")([file]);
+
+      // Regular non-empty edit
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "hello world" });
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+
+      // Clearing the entire file to an empty string must still be treated as dirty
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "" });
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+
+      // Reverting back to original disk content clears the dirty flag
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "hello" });
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      unsub();
+    });
+
+    it("detects unsaved drafts across multiple tracked worktree sessions even when unsubscribed", () => {
+      const sessions = new FileEditorSessions();
+      const main = "/fixture/main";
+      const wt = "/fixture/worktree-a";
+      const mainFile = tab(main, "index.ts", { content: "main" });
+      const wtFile = tab(wt, "feature.ts", { content: "feature" });
+
+      const unsubWt = sessions.subscribe(wt, () => {});
+      sessions.setter(wt, "tabs")([wtFile]);
+      sessions.setter(wt, "editingTabIds")({ [wtFile.id]: true });
+      sessions.setter(wt, "draftsByTabId")({ [wtFile.id]: "feature edited" });
+      unsubWt(); // Switch away from worktree-a; dirty tab remains retained
+
+      const unsubMain = sessions.subscribe(main, () => {});
+      sessions.setter(main, "tabs")([mainFile]);
+      // Active workspace is clean, but inactive worktree still has an unsaved draft
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+
+      // Discard worktree draft and prune
+      sessions.setter(wt, "draftsByTabId")({});
+      sessions.pruneIfUnused(wt);
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      unsubMain();
+    });
+
+    it("returns true while a save is in flight even if the draft matches base content", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/saving";
+      const file = tab(ws, "app.ts", { content: "v1" });
+      const unsub = sessions.subscribe(ws, () => {});
+      sessions.setter(ws, "tabs")([file]);
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "v1" });
+      sessions.setter(ws, "savingTabIds")({ [file.id]: true });
+
+      expect(sessions.hasDirtyDrafts()).toBe(true);
+
+      sessions.setter(ws, "savingTabIds")({});
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      unsub();
+    });
+  });
+
+  describe("clean-edit-mode reload and silent background refresh", () => {
+    it("replaces content, revision, and clears stale save errors on explicit clean-edit reload", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/reload";
+      const initial = tab(ws, "config.json", { content: "{\"a\":1}", revision: "rev-1" });
+      const unsub = sessions.subscribe(ws, () => {});
+
+      sessions.applyLoadedTab(ws, initial);
+      sessions.setter(ws, "editingTabIds")({ [initial.id]: true });
+      sessions.setter(ws, "draftsByTabId")({ [initial.id]: "{\"a\":1}" });
+      sessions.setter(ws, "saveErrorsByTabId")({
+        [initial.id]: { message: "写入冲突，请重新加载" },
+      });
+
+      const reloaded = tab(ws, "config.json", { content: "{\"a\":2}", revision: "rev-2" });
+      sessions.applyLoadedTab(ws, reloaded, { forceReplaceContent: true });
+
+      const after = sessions.get(ws);
+      expect(after.tabs[0].data.content).toBe("{\"a\":2}");
+      expect(after.tabs[0].data.revision).toBe("rev-2");
+      expect(after.draftsByTabId[initial.id]).toBeUndefined();
+      expect(after.saveErrorsByTabId[initial.id]).toBeUndefined();
+      // Still editable, so edit mode stays active showing the reloaded content
+      expect(after.editingTabIds[initial.id]).toBe(true);
+      expect(sessions.hasDirtyDrafts()).toBe(false);
+      unsub();
+    });
+
+    it("exits edit mode when an explicit reload discovers the file is now truncated or binary", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/reload-non-editable";
+      const initial = tab(ws, "bundle.txt", { content: "small", revision: "rev-1" });
+      const unsub = sessions.subscribe(ws, () => {});
+
+      sessions.applyLoadedTab(ws, initial);
+      sessions.setter(ws, "editingTabIds")({ [initial.id]: true });
+      sessions.setter(ws, "draftsByTabId")({ [initial.id]: "small" });
+
+      const reloadedTruncated = tab(ws, "bundle.txt", {
+        content: "huge...",
+        revision: "rev-2",
+        truncated: true,
+      });
+      sessions.applyLoadedTab(ws, reloadedTruncated, { forceReplaceContent: true });
+
+      const after = sessions.get(ws);
+      expect(after.tabs[0].data.truncated).toBe(true);
+      expect(after.editingTabIds[initial.id]).toBeUndefined();
+      expect(after.draftsByTabId[initial.id]).toBeUndefined();
+      unsub();
+    });
+
+    it("preserves editor content on normal re-open without forceReplaceContent", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/nav";
+      const initial = tab(ws, "main.ts", { content: "original", revision: "rev-1", line: 1 });
+      const unsub = sessions.subscribe(ws, () => {});
+
+      sessions.applyLoadedTab(ws, initial);
+      sessions.setter(ws, "editingTabIds")({ [initial.id]: true });
+      sessions.setter(ws, "draftsByTabId")({ [initial.id]: "original" });
+
+      const jumped = tab(ws, "main.ts", { content: "from-disk", revision: "rev-2", line: 42, endLine: 45 });
+      sessions.applyLoadedTab(ws, jumped);
+
+      const after = sessions.get(ws);
+      expect(after.tabs[0].data.content).toBe("original");
+      expect(after.tabs[0].data.revision).toBe("rev-1");
+      expect(after.tabs[0].line).toBe(42);
+      expect(after.tabs[0].endLine).toBe(45);
+      unsub();
+    });
+
+    it("skips silent refresh when a tab is in edit mode, saving, or dirty, and updates clean view-mode tabs", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/silent";
+      const file = tab(ws, "readme.md", { content: "v1", revision: "rev-1" });
+      const other = tab(ws, "other.md", { content: "other", revision: "rev-o1" });
+      const unsub = sessions.subscribe(ws, () => {});
+
+      sessions.applyLoadedTab(ws, file);
+      sessions.applyLoadedTab(ws, other);
+      expect(sessions.get(ws).activeTabId).toBe(other.id);
+
+      // Clean view-mode tab is eligible for silent refresh without hijacking activeTabId
+      expect(shouldSilentRefreshTab(sessions.get(ws), file)).toBe(true);
+      sessions.applyLoadedTab(
+        ws,
+        tab(ws, "readme.md", { content: "v2", revision: "rev-2" }),
+        { silent: true },
+      );
+      expect(sessions.get(ws).tabs[0].data.content).toBe("v2");
+      expect(sessions.get(ws).activeTabId).toBe(other.id);
+
+      // Clean tab in edit mode must skip silent refresh (avoids wasted IPC & clobbering)
+      sessions.setter(ws, "editingTabIds")({ [file.id]: true });
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "v2" });
+      expect(shouldSilentRefreshTab(sessions.get(ws), sessions.get(ws).tabs[0])).toBe(false);
+      sessions.applyLoadedTab(
+        ws,
+        tab(ws, "readme.md", { content: "v3", revision: "rev-3" }),
+        { silent: true },
+      );
+      expect(sessions.get(ws).tabs[0].data.content).toBe("v2");
+
+      // In-flight save also blocks silent refresh
+      sessions.setter(ws, "editingTabIds")({});
+      sessions.setter(ws, "savingTabIds")({ [file.id]: true });
+      expect(shouldSilentRefreshTab(sessions.get(ws), sessions.get(ws).tabs[0])).toBe(false);
+
+      // Dirty draft also blocks silent refresh
+      sessions.setter(ws, "savingTabIds")({});
+      sessions.setter(ws, "draftsByTabId")({ [file.id]: "dirty" });
+      expect(shouldSilentRefreshTab(sessions.get(ws), sessions.get(ws).tabs[0])).toBe(false);
+      unsub();
+    });
+
+    it("evicts the oldest clean non-saving tab at maxOpenTabs and cleans its transient maps", () => {
+      const sessions = new FileEditorSessions();
+      const ws = "/fixture/evict";
+      const dirtyTab = tab(ws, "dirty.ts", { content: "a" });
+      const savingTab = tab(ws, "saving.ts", { content: "b" });
+      const cleanTab = tab(ws, "clean.ts", { content: "c" });
+      const incoming = tab(ws, "new.ts", { content: "d" });
+      const unsub = sessions.subscribe(ws, () => {});
+
+      sessions.applyLoadedTab(ws, dirtyTab, { maxOpenTabs: 3 });
+      sessions.setter(ws, "draftsByTabId")({ [dirtyTab.id]: "a-edited" });
+      sessions.applyLoadedTab(ws, savingTab, { maxOpenTabs: 3 });
+      sessions.setter(ws, "savingTabIds")({ [savingTab.id]: true });
+      sessions.applyLoadedTab(ws, cleanTab, { maxOpenTabs: 3 });
+      sessions.setter(ws, "editingTabIds")({ [cleanTab.id]: true });
+      sessions.setter(ws, "viewModesByTabId")({ [cleanTab.id]: "source" });
+
+      sessions.applyLoadedTab(ws, incoming, { maxOpenTabs: 3 });
+      const after = sessions.get(ws);
+      expect(after.tabs.map((t) => t.id)).toEqual([dirtyTab.id, savingTab.id, incoming.id]);
+      expect(after.activeTabId).toBe(incoming.id);
+      expect(after.editingTabIds[cleanTab.id]).toBeUndefined();
+      expect(after.viewModesByTabId[cleanTab.id]).toBeUndefined();
+      expect(after.draftsByTabId[dirtyTab.id]).toBe("a-edited");
+      expect(after.savingTabIds[savingTab.id]).toBe(true);
+      unsub();
+    });
   });
 });

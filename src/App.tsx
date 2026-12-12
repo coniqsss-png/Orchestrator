@@ -153,6 +153,16 @@ export function App() {
   const handleFileOpenCommandConsumed = useCallback((id: number) => {
     setFileOpenCommand((current) => current?.id === id ? null : current);
   }, []);
+
+  useEffect(() => {
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!fileEditorSessions.hasDirtyDrafts()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [fileEditorSessions]);
   const [activeVisualId, setActiveVisualId] = useState<string | null>(null);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [groupRosterOpen, setGroupRosterOpen] = useState(false);

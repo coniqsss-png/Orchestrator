@@ -18,5 +18,6 @@
       "@shared/*": ["shared/*"]
     }
   },
-  "include": ["electron/**/*", "shared/**/*", "tests/**/*", "electron.vite.config.ts"]
+  "include": ["electron/**/*", "shared/**/*", "tests/**/*", "electron.vite.config.ts"],
+  "exclude": ["tests/contextIndicator.test.ts"]
 }

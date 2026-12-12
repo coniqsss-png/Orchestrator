@@ -43,7 +43,13 @@ import {
   tokenizeCodeLine,
   type HighlightToken,
 } from "../lib/syntaxHighlight";
-import type { FileEditorSessions, ViewerTab } from "../lib/fileEditorSessions";
+import {
+  isViewerTabDirty,
+  isViewerTabEditable,
+  shouldSilentRefreshTab,
+  type FileEditorSessions,
+  type ViewerTab,
+} from "../lib/fileEditorSessions";
 import { cn, copyToClipboard } from "../lib/utils";
 import { MarkdownBlock, type FileLinkClickPayload } from "./MarkdownBlock";
 
@@ -308,9 +314,8 @@ export function FileViewerPanel({
   );
   const { tabs, activeTabId, viewModesByTabId, editingTabIds, draftsByTabId,
     savingTabIds, saveErrorsByTabId } = useSyncExternalStore(subscribeEditor, getEditorState);
-  const { setTabs, setActiveTabId, setViewModesByTabId, setEditingTabIds,
+  const { setActiveTabId, setViewModesByTabId, setEditingTabIds,
     setDraftsByTabId, setSavingTabIds, setSaveErrorsByTabId } = useMemo(() => ({
-    setTabs: editorSessions.setter(effectiveCwd, "tabs"),
     setActiveTabId: editorSessions.setter(effectiveCwd, "activeTabId"),
     setViewModesByTabId: editorSessions.setter(effectiveCwd, "viewModesByTabId"),
     setEditingTabIds: editorSessions.setter(effectiveCwd, "editingTabIds"),
@@ -343,7 +348,6 @@ export function FileViewerPanel({
   const repoSearchSeqRef = useRef(0);
   const tabsRef = useRef(tabs);
   const activeTabIdRef = useRef(activeTabId);
-  const draftsByTabIdRef = useRef(draftsByTabId);
   const treeEntriesRef = useRef(treeEntriesByDir);
   const expandedDirsRef = useRef(expandedDirs);
   const pendingScrollLineRef = useRef<number | null>(null);
@@ -360,7 +364,6 @@ export function FileViewerPanel({
 
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
-  draftsByTabIdRef.current = draftsByTabId;
   treeEntriesRef.current = treeEntriesByDir;
   expandedDirsRef.current = expandedDirs;
   onDirtyCountChangeRef.current = onDirtyCountChange;
@@ -398,9 +401,7 @@ export function FileViewerPanel({
   );
 
   const isTabDirty = useCallback(
-    (tab: ViewerTab): boolean =>
-      Object.prototype.hasOwnProperty.call(draftsByTabId, tab.id) &&
-      draftsByTabId[tab.id] !== (tab.data.content ?? ""),
+    (tab: ViewerTab): boolean => isViewerTabDirty(draftsByTabId, tab),
     [draftsByTabId],
   );
 
@@ -555,59 +556,17 @@ export function FileViewerPanel({
         };
 
         if (options?.silent) {
-          // Silent background refresh: never hijack active tab, never resurrect closed tabs,
-          // and never clobber a tab that currently has unsaved user edits.
-          setTabs((prev) => {
-            const existing = prev.find((t) => t.id === tabId);
-            if (!existing) return prev;
-            if (getEditorState().editingTabIds[tabId]) return prev;
-            return prev.map((t) => (t.id === tabId ? nextTab : t));
-          });
+          editorSessions.applyLoadedTab(effectiveCwd, nextTab, { silent: true });
           if (kind === "directory" && res.entries) {
             setTreeEntriesByDir((prev) => ({ ...prev, [res.resolvedPath]: res.entries! }));
           }
           return;
         }
 
-        if (options?.forceReplaceContent) {
-          setDraftsByTabId((prev) => {
-            if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
-            const next = { ...prev };
-            delete next[tabId];
-            return next;
-          });
-          setSaveErrorsByTabId((prev) => {
-            if (!Object.prototype.hasOwnProperty.call(prev, tabId)) return prev;
-            const next = { ...prev };
-            delete next[tabId];
-            return next;
-          });
-        }
-
-        setTabs((prev) => {
-          const existing = prev.find((t) => t.id === tabId);
-          if (existing) {
-            const preserveEditor = !options?.forceReplaceContent && getEditorState().editingTabIds[tabId];
-            const mergedTab = preserveEditor
-              ? { ...existing, line: payload.line, endLine: payload.endLine }
-              : nextTab;
-            return prev.map((t) => (t.id === tabId ? mergedTab : t));
-          }
-          if (prev.length < MAX_OPEN_TABS) {
-            return [...prev, nextTab];
-          }
-          // Evict oldest clean tab so dirty tabs with unsaved edits are never silently lost
-          const cleanIdx = prev.findIndex((t) => {
-            const draft = getEditorState().draftsByTabId[t.id];
-            return draft === undefined || draft === (t.data.content ?? "");
-          });
-          if (cleanIdx === -1) {
-            return [...prev, nextTab];
-          }
-          return [...prev.slice(0, cleanIdx), ...prev.slice(cleanIdx + 1), nextTab];
+        editorSessions.applyLoadedTab(effectiveCwd, nextTab, {
+          forceReplaceContent: options?.forceReplaceContent,
+          maxOpenTabs: MAX_OPEN_TABS,
         });
-
-        setActiveTabId(tabId);
         setErrorBanner(null);
 
         if (!options?.keepViewMode) {
@@ -659,8 +618,7 @@ export function FileViewerPanel({
         }
       }
     },
-    [api, effectiveCwd, getEditorState, revealPathInTree, setTabs, setDraftsByTabId,
-      setSaveErrorsByTabId, setActiveTabId, setViewModesByTabId],
+    [api, editorSessions, effectiveCwd, revealPathInTree, setViewModesByTabId],
   );
 
   // React to incoming openCommand from Chat links / App
@@ -776,26 +734,23 @@ export function FileViewerPanel({
         // ignore
       });
 
-    const currentActiveId = activeTabIdRef.current;
+    const editorState = getEditorState();
+    const currentActiveId = editorState.activeTabId;
     const currentTab = currentActiveId
-      ? tabsRef.current.find((t) => t.id === currentActiveId) ?? null
+      ? editorState.tabs.find((t) => t.id === currentActiveId) ?? null
       : null;
-    if (currentTab) {
-      const draft = draftsByTabIdRef.current[currentTab.id];
-      const hasUnsaved = draft !== undefined && draft !== (currentTab.data.content ?? "");
-      if (!hasUnsaved) {
-        void openTarget(
-          {
-            path: currentTab.resolvedPath,
-            line: currentTab.line,
-            endLine: currentTab.endLine,
-          },
-          { silent: true, keepViewMode: true },
-        );
-      }
+    if (currentTab && shouldSilentRefreshTab(editorState, currentTab)) {
+      void openTarget(
+        {
+          path: currentTab.resolvedPath,
+          line: currentTab.line,
+          endLine: currentTab.endLine,
+        },
+        { silent: true, keepViewMode: true },
+      );
     }
     void loadDirectoryEntries(effectiveCwd);
-  }, [refreshSignal, api, effectiveCwd, openTarget, loadDirectoryEntries]);
+  }, [refreshSignal, api, effectiveCwd, getEditorState, openTarget, loadDirectoryEntries]);
 
   const isEditingActive = Boolean(activeTab && editingTabIds[activeTab.id]);
   const activeDraft = activeTab
@@ -807,13 +762,7 @@ export function FileViewerPanel({
   const savingActiveFile = Boolean(activeTab && savingTabIds[activeTab.id]);
   const activeSaveError = activeTab ? saveErrorsByTabId[activeTab.id] ?? null : null;
 
-  const canEditActiveFile = Boolean(
-    activeTab &&
-      activeTab.kind === "file" &&
-      !activeTab.data.binary &&
-      !activeTab.data.truncated &&
-      activeTab.data.revision,
-  );
+  const canEditActiveFile = Boolean(activeTab && isViewerTabEditable(activeTab));
   const canToggleMarkdownPreview = Boolean(
     activeTab &&
       activeTab.kind === "file" &&
@@ -1201,7 +1150,7 @@ export function FileViewerPanel({
   };
 
   const handleRequestReloadActive = () => {
-    if (!activeTab) return;
+    if (!activeTab || savingTabIds[activeTab.id]) return;
     if (isTabDirty(activeTab)) {
       setPendingUnsavedAction({ kind: "reload", tabId: activeTab.id });
       return;
@@ -1212,7 +1161,7 @@ export function FileViewerPanel({
         line: selectedRange?.start ?? activeTab.line,
         endLine: selectedRange?.end ?? activeTab.endLine,
       },
-      { keepViewMode: true },
+      { keepViewMode: true, forceReplaceContent: true },
     );
   };
 
@@ -1987,9 +1936,10 @@ export function FileViewerPanel({
 
               <button
                 type="button"
+                disabled={savingActiveFile}
                 onClick={handleRequestReloadActive}
                 title="重新读取文件内容"
-                className="rounded-md p-1 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                className="rounded-md p-1 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>

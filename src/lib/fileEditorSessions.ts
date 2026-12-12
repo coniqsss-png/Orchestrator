@@ -18,7 +18,7 @@ export interface ViewerSaveError {
   disk?: LocalFilePreviewResult;
 }
 
-interface FileEditorState {
+export interface FileEditorState {
   tabs: ViewerTab[];
   activeTabId: string | null;
   viewModesByTabId: Record<string, "preview" | "source">;
@@ -26,6 +26,52 @@ interface FileEditorState {
   draftsByTabId: Record<string, string>;
   savingTabIds: Record<string, boolean>;
   saveErrorsByTabId: Record<string, ViewerSaveError>;
+}
+
+export interface ApplyLoadedTabOptions {
+  silent?: boolean;
+  forceReplaceContent?: boolean;
+  maxOpenTabs?: number;
+}
+
+const DEFAULT_MAX_OPEN_TABS = 12;
+
+export function isViewerTabEditable(tab: ViewerTab): boolean {
+  return Boolean(
+    tab.kind === "file" &&
+      !tab.data.binary &&
+      !tab.data.truncated &&
+      tab.data.revision,
+  );
+}
+
+export function isViewerTabDirty(
+  draftsByTabId: Record<string, string>,
+  tab: ViewerTab,
+): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(draftsByTabId, tab.id) &&
+    draftsByTabId[tab.id] !== undefined &&
+    draftsByTabId[tab.id] !== (tab.data.content ?? "")
+  );
+}
+
+export function shouldSilentRefreshTab(
+  state: Pick<FileEditorState, "editingTabIds" | "savingTabIds" | "draftsByTabId">,
+  tab: ViewerTab,
+): boolean {
+  return (
+    !state.editingTabIds[tab.id] &&
+    !state.savingTabIds[tab.id] &&
+    !isViewerTabDirty(state.draftsByTabId, tab)
+  );
+}
+
+function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return record;
+  const copy = { ...record };
+  delete copy[key];
+  return copy;
 }
 
 const emptyState: FileEditorState = {
@@ -80,12 +126,103 @@ export class FileEditorSessions {
     };
   }
 
+  applyLoadedTab(
+    path: string,
+    nextTab: ViewerTab,
+    options?: ApplyLoadedTabOptions,
+  ): void {
+    const tabId = nextTab.id;
+    const maxOpenTabs = options?.maxOpenTabs ?? DEFAULT_MAX_OPEN_TABS;
+
+    this.update(path, (state) => {
+      const existing = state.tabs.find((tab) => tab.id === tabId);
+
+      if (options?.silent) {
+        // Silent background refresh: never hijack active tab, never resurrect closed tabs,
+        // and never clobber a tab currently in edit mode, saving, or holding unsaved edits.
+        if (!existing || !shouldSilentRefreshTab(state, existing)) {
+          return state;
+        }
+        return {
+          ...state,
+          tabs: state.tabs.map((tab) => (tab.id === tabId ? nextTab : tab)),
+        };
+      }
+
+      let viewModesByTabId = state.viewModesByTabId;
+      let editingTabIds = state.editingTabIds;
+      let draftsByTabId = state.draftsByTabId;
+      let saveErrorsByTabId = state.saveErrorsByTabId;
+
+      if (options?.forceReplaceContent) {
+        draftsByTabId = omitRecordKey(draftsByTabId, tabId);
+        saveErrorsByTabId = omitRecordKey(saveErrorsByTabId, tabId);
+        if (editingTabIds[tabId] && !isViewerTabEditable(nextTab)) {
+          editingTabIds = omitRecordKey(editingTabIds, tabId);
+        }
+      }
+
+      let tabs: ViewerTab[];
+      if (existing) {
+        const preserveEditor =
+          !options?.forceReplaceContent && Boolean(state.editingTabIds[tabId]);
+        const mergedTab = preserveEditor
+          ? { ...existing, line: nextTab.line, endLine: nextTab.endLine }
+          : nextTab;
+        tabs = state.tabs.map((tab) => (tab.id === tabId ? mergedTab : tab));
+      } else if (state.tabs.length < maxOpenTabs) {
+        tabs = [...state.tabs, nextTab];
+      } else {
+        // Evict oldest clean, non-saving tab so unsaved edits or in-flight saves are never lost.
+        const cleanIdx = state.tabs.findIndex(
+          (tab) => !state.savingTabIds[tab.id] && !isViewerTabDirty(state.draftsByTabId, tab),
+        );
+        if (cleanIdx === -1) {
+          tabs = [...state.tabs, nextTab];
+        } else {
+          const evictedId = state.tabs[cleanIdx].id;
+          tabs = [...state.tabs.slice(0, cleanIdx), ...state.tabs.slice(cleanIdx + 1), nextTab];
+          viewModesByTabId = omitRecordKey(viewModesByTabId, evictedId);
+          editingTabIds = omitRecordKey(editingTabIds, evictedId);
+          draftsByTabId = omitRecordKey(draftsByTabId, evictedId);
+          saveErrorsByTabId = omitRecordKey(saveErrorsByTabId, evictedId);
+        }
+      }
+
+      return {
+        ...state,
+        tabs,
+        activeTabId: tabId,
+        viewModesByTabId,
+        editingTabIds,
+        draftsByTabId,
+        saveErrorsByTabId,
+      };
+    });
+  }
+
+  hasDirtyDrafts(): boolean {
+    for (const state of this.states.values()) {
+      if (
+        state.tabs.some(
+          (tab) => Boolean(state.savingTabIds[tab.id]) || isViewerTabDirty(state.draftsByTabId, tab),
+        )
+      ) {
+        return true;
+      }
+      if (Object.values(state.savingTabIds).some(Boolean)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   pruneIfUnused(path: string): void {
     if (this.listeners.has(path)) return;
     const state = this.get(path);
-    const tabs = state.tabs.filter((tab) => state.savingTabIds[tab.id] ||
-      (state.draftsByTabId[tab.id] !== undefined &&
-        state.draftsByTabId[tab.id] !== (tab.data.content ?? "")));
+    const tabs = state.tabs.filter(
+      (tab) => Boolean(state.savingTabIds[tab.id]) || isViewerTabDirty(state.draftsByTabId, tab),
+    );
     if (!tabs.length) {
       this.states.delete(path);
       return;
