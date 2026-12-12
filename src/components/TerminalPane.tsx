@@ -117,7 +117,7 @@ const TerminalOutputView = memo(function TerminalOutputView({ output }: Terminal
   );
 });
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
   cwd,
   output,
   running,
@@ -599,4 +599,4 @@ export function TerminalPane({
       </div>
     </div>
   );
-}
+});

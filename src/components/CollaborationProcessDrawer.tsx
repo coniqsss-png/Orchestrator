@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
 import type { VisualArtifact } from "../../shared/visualBlocks";
+import { areCollaborationDrawerPropsEqual } from "../lib/renderMemo";
 import { cn, formatDuration } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
 import type { FileLinkClickPayload } from "./MarkdownBlock";
@@ -220,4 +221,4 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
       </CollapsibleSection>
     </div>
   );
-});
+}, areCollaborationDrawerPropsEqual);

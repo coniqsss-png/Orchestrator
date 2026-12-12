@@ -192,7 +192,7 @@ const ConsoleLogsList = memo(function ConsoleLogsList({ logs }: { logs: ConsoleE
   );
 });
 
-export function PreviewPanel({
+export const PreviewPanel = memo(function PreviewPanel({
   workspace,
   previewState,
   refreshSignal,
@@ -1538,4 +1538,4 @@ export function PreviewPanel({
       {content}
     </aside>
   );
-}
+});

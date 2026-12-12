@@ -277,7 +277,7 @@ const CodeLineRow = memo(function CodeLineRow({
   );
 });
 
-export function FileViewerPanel({
+export const FileViewerPanel = memo(function FileViewerPanel({
   effectiveCwd,
   workspaceName,
   editorSessions,
@@ -2394,4 +2394,4 @@ export function FileViewerPanel({
       </div>
     </div>
   );
-}
+});

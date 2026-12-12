@@ -60,6 +60,7 @@ import {
 } from "../../shared/types";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
 import { useAnimatedPresence } from "../lib/motion";
+import { areComposerPropsEqual } from "../lib/renderMemo";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ContextWindowIndicator } from "./ContextWindowIndicator";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
@@ -2529,4 +2530,4 @@ export const Composer = memo(function Composer({
       </div>
     </div>
   );
-});
+}, areComposerPropsEqual);

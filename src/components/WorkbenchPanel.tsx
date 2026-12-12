@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AtSign,
@@ -27,6 +27,7 @@ import {
   type Workspace,
 } from "../../shared/types";
 import type { VisualArtifact } from "../../shared/visualBlocks";
+import { areWorkbenchPanelPropsEqual } from "../lib/renderMemo";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { CanvasPanel } from "./CanvasPanel";
 import { FileViewerPanel, type FileViewerOpenCommand } from "./FileViewerPanel";
@@ -97,7 +98,7 @@ function formatWorkbenchError(error: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
-export function WorkbenchPanel({
+export const WorkbenchPanel = memo(function WorkbenchPanel({
   activeTab,
   workspace,
   effectiveCwd,
@@ -962,4 +963,4 @@ export function WorkbenchPanel({
       )}
     </aside>
   );
-}
+}, areWorkbenchPanelPropsEqual);

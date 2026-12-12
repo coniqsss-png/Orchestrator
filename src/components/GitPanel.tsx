@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -25,6 +25,7 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import { areGitPanelPropsEqual } from "../lib/renderMemo";
 import { cn } from "../lib/utils";
 
 const MAX_DIFF_RENDER_LINES = 2000;
@@ -57,7 +58,7 @@ interface GitPanelProps {
   onRemoveWorktree?: () => Promise<void>;
 }
 
-export function GitPanel({
+export const GitPanel = memo(function GitPanel({
   workspace,
   thread,
   effectiveCwd,
@@ -978,4 +979,4 @@ export function GitPanel({
       {body}
     </aside>
   );
-}
+}, areGitPanelPropsEqual);

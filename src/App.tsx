@@ -77,10 +77,13 @@ import { PendingRelayCard } from "./components/PendingRelayCard";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
 import { useAnimatedPresence } from "./lib/motion";
+import { areVisualArtifactArraysEqual } from "./lib/renderMemo";
 import { cn } from "./lib/utils";
 
 const TERMINAL_BUFFER_MAX = 80_000;
 const WEEKDAYS_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+const DEFAULT_PREFERENCES = createDefaultPreferences();
+const DEFAULT_SLASH_COMMANDS = createDefaultSlashCommands();
 
 function getWeekdayGreeting(): string {
   const day = WEEKDAYS_CN[new Date().getDay()] ?? "今天";
@@ -421,6 +424,25 @@ export function App() {
 
   const effectiveCwd = activeThread?.worktreePath || activeWorkspace?.path || "";
   const isGroupChat = activeThread?.mode === "group";
+  const relayMode: RelayMode =
+    activeThread?.relayMode ?? (activeThread?.autoRelayEnabled === false ? "manual" : "auto");
+
+  // Latest-value refs keep action callbacks referentially stable across 60fps streaming ticks
+  const stateRef = useRef(state);
+  const activeThreadRef = useRef(activeThread);
+  const activeWorkspaceRef = useRef(activeWorkspace);
+  const effectiveCwdRef = useRef(effectiveCwd);
+  const relayModeRef = useRef(relayMode);
+  const workbenchOpenRef = useRef(workbenchOpen);
+  const workbenchTabRef = useRef(workbenchTab);
+  const prevVisualArtifactsRef = useRef<VisualArtifact[]>([]);
+  stateRef.current = state;
+  activeThreadRef.current = activeThread;
+  activeWorkspaceRef.current = activeWorkspace;
+  effectiveCwdRef.current = effectiveCwd;
+  relayModeRef.current = relayMode;
+  workbenchOpenRef.current = workbenchOpen;
+  workbenchTabRef.current = workbenchTab;
 
   const collapsedNavPresence = useAnimatedPresence(!sidebarOpen, 130);
   const headerMenuPresence = useAnimatedPresence(headerMenuOpen, 130);
@@ -581,10 +603,14 @@ export function App() {
 
   const activeThreadIdForVisuals = activeThread?.id ?? null;
   const activeThreadTurns = activeThread?.turns;
-  const threadVisualArtifacts = useMemo(
-    () => (activeThreadTurns ? getVisualArtifactsForTurns(activeThreadTurns) : []),
-    [activeThreadTurns],
-  );
+  const threadVisualArtifacts = useMemo(() => {
+    const next = activeThreadTurns ? getVisualArtifactsForTurns(activeThreadTurns) : [];
+    if (areVisualArtifactArraysEqual(prevVisualArtifactsRef.current, next)) {
+      return prevVisualArtifactsRef.current;
+    }
+    prevVisualArtifactsRef.current = next;
+    return next;
+  }, [activeThreadTurns]);
 
   const hasStreamingVisual = useMemo(
     () => threadVisualArtifacts.some((artifact) => !artifact.closed),
@@ -793,17 +819,37 @@ export function App() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, []);
 
-  const openOrToggleWorkbenchTab = useCallback(
-    (tab: WorkbenchTab) => {
-      if (workbenchOpen && workbenchTab === tab) {
-        setWorkbenchOpen(false);
-      } else {
-        setWorkbenchTab(tab);
-        setWorkbenchOpen(true);
-      }
-    },
-    [workbenchOpen, workbenchTab],
-  );
+  const openOrToggleWorkbenchTab = useCallback((tab: WorkbenchTab) => {
+    if (workbenchOpenRef.current && workbenchTabRef.current === tab) {
+      setWorkbenchOpen(false);
+    } else {
+      setWorkbenchTab(tab);
+      setWorkbenchOpen(true);
+    }
+  }, []);
+
+  const handleOpenFilesTab = useCallback(() => {
+    openOrToggleWorkbenchTab("files");
+  }, [openOrToggleWorkbenchTab]);
+
+  const handleOpenChangesTab = useCallback(() => {
+    openOrToggleWorkbenchTab("changes");
+  }, [openOrToggleWorkbenchTab]);
+
+  const handleCloseWorkbench = useCallback(() => {
+    setWorkbenchOpen(false);
+  }, []);
+
+  const handleFileSaved = useCallback(() => {
+    setGitRefreshTick((tick) => tick + 1);
+  }, []);
+
+  const handleUpdatePreviewState = useCallback((nextState: PreviewWorkspaceState) => {
+    setPreviewStates((prev) => ({
+      ...prev,
+      [nextState.workspacePath]: nextState,
+    }));
+  }, []);
 
   const handleDraftCommandConsumed = useCallback((id: number) => {
     setDraftCommand((prev) => (prev?.id === id ? null : prev));
@@ -1137,7 +1183,20 @@ export function App() {
   }, [api, handlePickAndAddWorkspace]);
 
   const handleOpenSettings = useCallback(() => setShowSettings(true), []);
+  const handleCloseSettings = useCallback(() => setShowSettings(false), []);
+  const handleCloseGroupModal = useCallback(
+    () => setGroupModal((prev) => ({ ...prev, open: false })),
+    [],
+  );
   const handleCollapseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleOpenManageActiveGroup = useCallback(() => {
+    const thread = activeThreadRef.current;
+    if (thread) handleOpenEditGroup(thread);
+  }, [handleOpenEditGroup]);
+  const handleOpenFilePathInViewer = useCallback(
+    (filePath: string) => handleOpenFileLink({ path: filePath, label: filePath }),
+    [handleOpenFileLink],
+  );
 
   const handleRollbackCheckpoint = useCallback(
     async (turnId: string) => {
@@ -1287,6 +1346,499 @@ export function App() {
     openOrToggleWorkbenchTab,
   ]);
 
+  const handleChangeThreadWorkspace = useCallback(
+    async (workspaceId: string) => {
+      const thread = activeThreadRef.current;
+      const currentState = stateRef.current;
+      if (!api || !thread || !currentState || thread.workspaceId === workspaceId) return;
+      const targetWs = currentState.workspaces.find((ws) => ws.id === workspaceId);
+      try {
+        const nextState = await api.updateThreadSettings(thread.id, { workspaceId });
+        setState(nextState);
+        setGitRefreshTick((tick) => tick + 1);
+        if (targetWs) {
+          setBannerMessage(
+            thread.turns.length > 0
+              ? `已将当前${thread.mode === "group" ? "群聊" : "会话"}工作区切换至「${targetWs.name}」，后续命令将在新目录中执行。`
+              : `工作区已切换至「${targetWs.name}」。`,
+          );
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "切换工作区失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleAddAndSwitchWorkspace = useCallback(async () => {
+    if (!api) return;
+    const added = await handlePickAndAddWorkspace();
+    if (!added) return;
+    const thread = activeThreadRef.current;
+    if (thread) {
+      try {
+        const nextState = await api.updateThreadSettings(thread.id, { workspaceId: added.id });
+        setState(nextState);
+        setGitRefreshTick((tick) => tick + 1);
+        setBannerMessage(`已添加并切换至工作区「${added.name}」。`);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "切换至新工作区失败。"));
+      }
+    }
+  }, [api, handlePickAndAddWorkspace]);
+
+  const handleSaveAgentConfig = useCallback(
+    async (agentId: AgentId, patch: Partial<AgentConfig>) => {
+      if (!api) return;
+      let nextState = await api.updateAgentConfig(agentId, patch);
+      const thread = activeThreadRef.current;
+      if (
+        patch.enabled === false &&
+        thread &&
+        thread.mode !== "group" &&
+        thread.agentId === agentId &&
+        !nextState.activeRunThreadIds.includes(thread.id)
+      ) {
+        const fallbackAgent =
+          AGENT_ORDER.find(
+            (id) =>
+              nextState.agentConfigs[id].enabled !== false &&
+              nextState.agentDetections[id].status === "ready",
+          ) ?? AGENT_ORDER.find((id) => nextState.agentConfigs[id].enabled !== false);
+        if (fallbackAgent) {
+          const fallbackModel = nextState.agentDetections[fallbackAgent].models?.[0];
+          nextState = await api.updateThreadSettings(thread.id, {
+            agentId: fallbackAgent,
+            model: fallbackModel?.id ?? "",
+            reasoningEffort: fallbackModel?.defaultEffort ?? fallbackModel?.supportedEfforts[0],
+          });
+        }
+      }
+      setState(nextState);
+    },
+    [api],
+  );
+
+  const handleUpdatePreferences = useCallback(
+    async (patch: Partial<AppPreferences>) => {
+      if (!api) return;
+      const nextState = await api.updatePreferences(patch);
+      setState(nextState);
+    },
+    [api],
+  );
+
+  const handleSaveSlashCommands = useCallback(
+    async (commands: SlashCommand[]) => {
+      if (!api) return;
+      const nextState = await api.saveSlashCommands(commands);
+      setState(nextState);
+    },
+    [api],
+  );
+
+  const handleSaveWorkspaceRules = useCallback(
+    async (rules: string, syncToAgentsMd: boolean) => {
+      const workspace = activeWorkspaceRef.current;
+      if (!api || !workspace) return;
+      const nextState = await api.updateWorkspaceRules(workspace.id, rules, syncToAgentsMd);
+      setState(nextState);
+      if (syncToAgentsMd) {
+        setGitRefreshTick((tick) => tick + 1);
+      }
+    },
+    [api],
+  );
+
+  const handleSend = useCallback(
+    async (
+      prompt: string,
+      attachments: ImageAttachment[],
+      dispatchMode: DispatchMode,
+      options?: { interrupt?: boolean; parallelWriteMode?: ParallelWriteMode },
+    ): Promise<boolean> => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return false;
+      setBannerMessage(null);
+      nearBottomRef.current = true;
+      try {
+        const result = await api.sendMessage({
+          threadId: thread.id,
+          prompt,
+          attachments,
+          agentId: thread.agentId,
+          permissionMode: thread.permissionMode,
+          model: thread.model,
+          reasoningEffort: thread.reasoningEffort,
+          dispatchMode,
+          parallelWriteMode: options?.parallelWriteMode,
+          interrupt: options?.interrupt,
+        });
+        if (!result.ok) {
+          if (result.error) setBannerMessage(result.error);
+          return false;
+        }
+        return true;
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "发送消息失败，请稍后重试。"));
+        return false;
+      }
+    },
+    [api],
+  );
+
+  const handleCreateGroupThread = useCallback(
+    async (input: CreateGroupThreadInput) => {
+      if (!api) return;
+      setBannerMessage(null);
+      const created = await api.createGroupThread(input);
+      setState(created.state);
+      setActiveThreadId(created.thread.id);
+    },
+    [api],
+  );
+
+  const handleUpdateGroupThread = useCallback(
+    async (
+      threadId: string,
+      patch: Partial<
+        Pick<
+          Thread,
+          | "workspaceId"
+          | "title"
+          | "members"
+          | "groupMode"
+          | "groupTopic"
+          | "groupMaxRounds"
+          | "permissionMode"
+        >
+      >,
+    ) => {
+      if (!api) return;
+      setBannerMessage(null);
+      const nextState = await api.updateThreadSettings(threadId, patch);
+      setState(nextState);
+      if (patch.workspaceId) {
+        setGitRefreshTick((tick) => tick + 1);
+      }
+    },
+    [api],
+  );
+
+  const handleCycleGroupMode = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread || thread.mode !== "group") return;
+    const current: GroupChatMode = thread.groupMode ?? "free";
+    const next: GroupChatMode =
+      current === "free" ? "round-robin" : current === "round-robin" ? "broadcast" : "free";
+    try {
+      const nextState = await api.updateThreadSettings(thread.id, { groupMode: next });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换群聊模式失败。"));
+    }
+  }, [api]);
+
+  const handleCycleGroupMaxRounds = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread || thread.mode !== "group") return;
+    const options = [4, 6, 8, 12, 0];
+    const current = thread.groupMaxRounds ?? 6;
+    const idx = options.indexOf(current);
+    const next = options[(idx + 1) % options.length] ?? 6;
+    try {
+      const nextState = await api.updateThreadSettings(thread.id, { groupMaxRounds: next });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "调整群聊轮数上限失败。"));
+    }
+  }, [api]);
+
+  const handleContinueGroupChat = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread || thread.mode !== "group") return;
+    setBannerMessage(null);
+    nearBottomRef.current = true;
+    try {
+      const res = await api.continueGroupChat(thread.id);
+      if (!res.ok && res.error) {
+        setBannerMessage(res.error);
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "继续群聊失败。"));
+    }
+  }, [api]);
+
+  const handleSelectModel = useCallback(
+    async (selection: {
+      agentId: AgentId;
+      model: string;
+      reasoningEffort?: ReasoningEffort;
+    }) => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return;
+      const participantKey = makeParticipantKey(selection.agentId, selection.model);
+      try {
+        const nextState = await api.updateThreadSettings(thread.id, {
+          agentId: selection.agentId,
+          model: selection.model,
+          reasoningEffort: selection.reasoningEffort,
+          ...(selection.reasoningEffort
+            ? { memberEfforts: { [participantKey]: selection.reasoningEffort } }
+            : {}),
+        });
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "切换模型失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleChangeMemberEffort = useCallback(
+    async (participantKey: string, effort: ReasoningEffort) => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return;
+      const currentActiveKey = makeParticipantKey(thread.agentId, thread.model);
+      try {
+        const nextState = await api.updateThreadSettings(thread.id, {
+          memberEfforts: { [participantKey]: effort },
+          ...(participantKey === currentActiveKey ? { reasoningEffort: effort } : {}),
+        });
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "调整思考强度失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleChangePermissionMode = useCallback(
+    async (permissionMode: PermissionMode) => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return;
+      try {
+        const nextState = await api.updateThreadSettings(thread.id, { permissionMode });
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "切换权限模式失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleCycleRelayMode = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread) return;
+    const currentRelay = relayModeRef.current;
+    const nextMode: RelayMode =
+      currentRelay === "auto" ? "confirm" : currentRelay === "confirm" ? "manual" : "auto";
+    try {
+      const nextState = await api.updateThreadSettings(thread.id, {
+        relayMode: nextMode,
+        autoRelayEnabled: nextMode !== "manual",
+      });
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "切换接力模式失败。"));
+    }
+  }, [api]);
+
+  const handleConfirmPendingRelay = useCallback(
+    async (options: {
+      extraNote?: string;
+      overrideParticipantKey?: string;
+      overrideEffort?: ReasoningEffort;
+      overridePermissionMode?: PermissionMode;
+    }) => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return;
+      setBannerMessage(null);
+      nearBottomRef.current = true;
+      try {
+        const res = await api.confirmPendingRelay({
+          threadId: thread.id,
+          ...options,
+        });
+        if (!res.ok && res.error) {
+          setBannerMessage(res.error);
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "确认放行交接失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleCancelPendingRelay = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread) return;
+    try {
+      const nextState = await api.cancelPendingRelay(thread.id);
+      setState(nextState);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "取消交接失败。"));
+    }
+  }, [api]);
+
+  const handleMergeWorktree = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread) return;
+    setBannerMessage(null);
+    try {
+      const res = await api.mergeWorktreeThread(thread.id);
+      setState(res.state);
+      setGitRefreshTick((tick) => tick + 1);
+      if (!res.ok) {
+        setBannerMessage(res.error ?? "合并 Worktree 失败");
+      } else {
+        setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+      }
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
+    }
+  }, [api]);
+
+  const handleRemoveWorktree = useCallback(
+    async (options?: { force?: boolean; threadId?: string }) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        options?.threadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.removeWorktreeThread(
+          targetThreadId,
+          options?.force ? { force: true } : undefined,
+        );
+        setState(res.state);
+        setGitRefreshTick((tick) => tick + 1);
+        if (!res.ok) {
+          if (res.requiresForce && !options?.force) {
+            setWorktreeConfirmDialog({
+              kind: "remove-worktree",
+              title: "确认清理并丢弃隔离 Worktree 改动？",
+              message:
+                res.error ??
+                "该 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
+              safetyItems: res.safety ? [res.safety] : [],
+              threadId: targetThreadId,
+            });
+            return;
+          }
+          setBannerMessage(res.error ?? "清理 Worktree 失败");
+        } else {
+          setBannerMessage("已清理隔离 Worktree 并重置旧会话绑定，该会话已切回主工作区。");
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "清理 Worktree 失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleTerminalStart = useCallback(async () => {
+    const cwd = effectiveCwdRef.current;
+    if (!api || !cwd) return;
+    const res = await api.terminalStart(cwd);
+    pendingTerminalChunksRef.current.delete(cwd);
+    setTerminalBuffers((prev) => ({ ...prev, [cwd]: res.buffer }));
+    setTerminalRunningByPath((prev) => ({ ...prev, [cwd]: res.running }));
+  }, [api]);
+
+  const handleTerminalWrite = useCallback(
+    async (data: string) => {
+      const cwd = effectiveCwdRef.current;
+      if (!api || !cwd) return;
+      await api.terminalWrite(cwd, data);
+    },
+    [api],
+  );
+
+  const handleTerminalStop = useCallback(async () => {
+    const cwd = effectiveCwdRef.current;
+    if (!api || !cwd) return;
+    await api.terminalStop(cwd);
+    setTerminalRunningByPath((prev) => ({ ...prev, [cwd]: false }));
+  }, [api]);
+
+  const handleTerminalClear = useCallback(async () => {
+    const cwd = effectiveCwdRef.current;
+    if (!api || !cwd) return;
+    await api.terminalClear(cwd);
+    pendingTerminalChunksRef.current.delete(cwd);
+    setTerminalBuffers((prev) => ({ ...prev, [cwd]: "" }));
+  }, [api]);
+
+  const handleClearSession = useCallback(
+    async (agentId: AgentId, participantKey?: string) => {
+      const thread = activeThreadRef.current;
+      if (!api || !thread) return;
+      try {
+        const nextState = await api.clearThreadSession(thread.id, agentId, participantKey);
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "清空上下文失败。"));
+      }
+    },
+    [api],
+  );
+
+  const handleAbortRun = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread) return;
+    try {
+      await api.abortRun(thread.id);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "停止运行失败。"));
+    }
+  }, [api]);
+
+  const handleExportMarkdown = useCallback(async () => {
+    const thread = activeThreadRef.current;
+    if (!api || !thread) return;
+    try {
+      const res = await api.exportThreadMarkdown(thread.id);
+      if (res.canceled) return;
+      if (!res.ok) {
+        setBannerMessage(res.error ?? "导出 Markdown 失败。");
+        return;
+      }
+      setBannerMessage(`已导出对话到 ${res.filePath}`);
+    } catch (error) {
+      setBannerMessage(getErrorMessage(error, "导出 Markdown 失败。"));
+    }
+  }, [api]);
+
+  const handleCompactSession = useCallback(
+    async (agentId: AgentId, participantKey?: string, focusNote?: string) => {
+      const thread = activeThreadRef.current;
+      if (!thread || !api) return;
+      const threadId = thread.id;
+      setCompactingThreadId(threadId);
+      setBannerMessage("正在由当前模型提炼结构化工程状态摘要，请稍候…");
+      try {
+        const nextState = await api.compactThreadSession(
+          threadId,
+          agentId,
+          participantKey,
+          focusNote,
+        );
+        setState(nextState);
+        setBannerMessage(
+          "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。",
+        );
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "智能上下文压缩失败，请稍后重试。"));
+        throw error;
+      } finally {
+        setCompactingThreadId((prev) => (prev === threadId ? null : prev));
+      }
+    },
+    [api],
+  );
+
   if (!api) {
     return (
       <div className="flex h-full items-center justify-center bg-canvas p-8 text-center">
@@ -1326,8 +1878,6 @@ export function App() {
   }
 
   const isRunning = activeThread ? state.activeRunThreadIds.includes(activeThread.id) : false;
-  const relayMode: RelayMode =
-    activeThread?.relayMode ?? (activeThread?.autoRelayEnabled === false ? "manual" : "auto");
   const gitChangeCount = gitSummary?.isGitRepo ? gitSummary.files.length : 0;
   const gitBranch = gitSummary?.isGitRepo ? gitSummary.branch : undefined;
   const activePreviewState = effectiveCwd ? previewStates[effectiveCwd] ?? null : null;
@@ -1335,340 +1885,13 @@ export function App() {
     activePreviewState?.devStatus === "running" || activePreviewState?.devStatus === "starting";
   const terminalOutput = effectiveCwd ? terminalBuffers[effectiveCwd] ?? "" : "";
   const terminalRunning = effectiveCwd ? Boolean(terminalRunningByPath[effectiveCwd]) : false;
-  const preferences = state.preferences ?? createDefaultPreferences();
-  const slashCommands = state.slashCommands ?? createDefaultSlashCommands();
+  const preferences = state.preferences ?? DEFAULT_PREFERENCES;
+  const slashCommands = state.slashCommands ?? DEFAULT_SLASH_COMMANDS;
   const isEmptyThread = activeThread ? activeThread.turns.length === 0 : false;
   const weekdayGreeting = getWeekdayGreeting();
   const editingGroupThread = groupModal.editingThreadId
     ? state.threads.find((t) => t.id === groupModal.editingThreadId) ?? null
     : null;
-
-  const handleChangeThreadWorkspace = async (workspaceId: string) => {
-    if (!activeThread || activeThread.workspaceId === workspaceId) return;
-    const targetWs = state.workspaces.find((ws) => ws.id === workspaceId);
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId });
-      setState(nextState);
-      setGitRefreshTick((tick) => tick + 1);
-      if (targetWs) {
-        setBannerMessage(
-          activeThread.turns.length > 0
-            ? `已将当前${activeThread.mode === "group" ? "群聊" : "会话"}工作区切换至「${targetWs.name}」，后续命令将在新目录中执行。`
-            : `工作区已切换至「${targetWs.name}」。`,
-        );
-      }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "切换工作区失败。"));
-    }
-  };
-
-  const handleAddAndSwitchWorkspace = async () => {
-    const added = await handlePickAndAddWorkspace();
-    if (!added) return;
-    if (activeThread) {
-      try {
-        const nextState = await api.updateThreadSettings(activeThread.id, { workspaceId: added.id });
-        setState(nextState);
-        setGitRefreshTick((tick) => tick + 1);
-        setBannerMessage(`已添加并切换至工作区「${added.name}」。`);
-      } catch (error) {
-        setBannerMessage(getErrorMessage(error, "切换至新工作区失败。"));
-      }
-    }
-  };
-
-  const handleSaveAgentConfig = async (agentId: AgentId, patch: Partial<AgentConfig>) => {
-    let nextState = await api.updateAgentConfig(agentId, patch);
-    if (
-      patch.enabled === false &&
-      activeThread &&
-      activeThread.mode !== "group" &&
-      activeThread.agentId === agentId &&
-      !nextState.activeRunThreadIds.includes(activeThread.id)
-    ) {
-      const fallbackAgent =
-        AGENT_ORDER.find(
-          (id) =>
-            nextState.agentConfigs[id].enabled !== false &&
-            nextState.agentDetections[id].status === "ready",
-        ) ?? AGENT_ORDER.find((id) => nextState.agentConfigs[id].enabled !== false);
-      if (fallbackAgent) {
-        const fallbackModel = nextState.agentDetections[fallbackAgent].models?.[0];
-        nextState = await api.updateThreadSettings(activeThread.id, {
-          agentId: fallbackAgent,
-          model: fallbackModel?.id ?? "",
-          reasoningEffort: fallbackModel?.defaultEffort ?? fallbackModel?.supportedEfforts[0],
-        });
-      }
-    }
-    setState(nextState);
-  };
-
-  const handleUpdatePreferences = async (patch: Partial<AppPreferences>) => {
-    const nextState = await api.updatePreferences(patch);
-    setState(nextState);
-  };
-
-  const handleSaveSlashCommands = async (commands: SlashCommand[]) => {
-    const nextState = await api.saveSlashCommands(commands);
-    setState(nextState);
-  };
-
-  const handleSaveWorkspaceRules = async (rules: string, syncToAgentsMd: boolean) => {
-    if (!activeWorkspace) return;
-    const nextState = await api.updateWorkspaceRules(activeWorkspace.id, rules, syncToAgentsMd);
-    setState(nextState);
-    if (syncToAgentsMd) {
-      setGitRefreshTick((tick) => tick + 1);
-    }
-  };
-
-  const handleSend = async (
-    prompt: string,
-    attachments: ImageAttachment[],
-    dispatchMode: DispatchMode,
-    options?: { interrupt?: boolean; parallelWriteMode?: ParallelWriteMode },
-  ): Promise<boolean> => {
-    if (!activeThread) return false;
-    setBannerMessage(null);
-    nearBottomRef.current = true;
-    try {
-      const result = await api.sendMessage({
-        threadId: activeThread.id,
-        prompt,
-        attachments,
-        agentId: activeThread.agentId,
-        permissionMode: activeThread.permissionMode,
-        model: activeThread.model,
-        reasoningEffort: activeThread.reasoningEffort,
-        dispatchMode,
-        parallelWriteMode: options?.parallelWriteMode,
-        interrupt: options?.interrupt,
-      });
-      if (!result.ok) {
-        if (result.error) setBannerMessage(result.error);
-        return false;
-      }
-      return true;
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "发送消息失败，请稍后重试。"));
-      return false;
-    }
-  };
-
-  const handleCreateGroupThread = async (input: CreateGroupThreadInput) => {
-    setBannerMessage(null);
-    const created = await api.createGroupThread(input);
-    setState(created.state);
-    setActiveThreadId(created.thread.id);
-  };
-
-  const handleUpdateGroupThread = async (
-    threadId: string,
-    patch: Partial<
-      Pick<
-        Thread,
-        | "workspaceId"
-        | "title"
-        | "members"
-        | "groupMode"
-        | "groupTopic"
-        | "groupMaxRounds"
-        | "permissionMode"
-      >
-    >,
-  ) => {
-    setBannerMessage(null);
-    const nextState = await api.updateThreadSettings(threadId, patch);
-    setState(nextState);
-    if (patch.workspaceId) {
-      setGitRefreshTick((tick) => tick + 1);
-    }
-  };
-
-  const handleCycleGroupMode = async () => {
-    if (!activeThread || activeThread.mode !== "group") return;
-    const current: GroupChatMode = activeThread.groupMode ?? "free";
-    const next: GroupChatMode =
-      current === "free" ? "round-robin" : current === "round-robin" ? "broadcast" : "free";
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, { groupMode: next });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "切换群聊模式失败。"));
-    }
-  };
-
-  const handleCycleGroupMaxRounds = async () => {
-    if (!activeThread || activeThread.mode !== "group") return;
-    const options = [4, 6, 8, 12, 0];
-    const current = activeThread.groupMaxRounds ?? 6;
-    const idx = options.indexOf(current);
-    const next = options[(idx + 1) % options.length] ?? 6;
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, { groupMaxRounds: next });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "调整群聊轮数上限失败。"));
-    }
-  };
-
-  const handleContinueGroupChat = async () => {
-    if (!activeThread || activeThread.mode !== "group") return;
-    setBannerMessage(null);
-    nearBottomRef.current = true;
-    try {
-      const res = await api.continueGroupChat(activeThread.id);
-      if (!res.ok && res.error) {
-        setBannerMessage(res.error);
-      }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "继续群聊失败。"));
-    }
-  };
-
-  const handleSelectModel = async (selection: {
-    agentId: AgentId;
-    model: string;
-    reasoningEffort?: ReasoningEffort;
-  }) => {
-    if (!activeThread) return;
-    const participantKey = makeParticipantKey(selection.agentId, selection.model);
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, {
-        agentId: selection.agentId,
-        model: selection.model,
-        reasoningEffort: selection.reasoningEffort,
-        ...(selection.reasoningEffort
-          ? { memberEfforts: { [participantKey]: selection.reasoningEffort } }
-          : {}),
-      });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "切换模型失败。"));
-    }
-  };
-
-  const handleChangeMemberEffort = async (participantKey: string, effort: ReasoningEffort) => {
-    if (!activeThread) return;
-    const currentActiveKey = makeParticipantKey(activeThread.agentId, activeThread.model);
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, {
-        memberEfforts: { [participantKey]: effort },
-        ...(participantKey === currentActiveKey ? { reasoningEffort: effort } : {}),
-      });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "调整思考强度失败。"));
-    }
-  };
-
-  const handleChangePermissionMode = async (permissionMode: PermissionMode) => {
-    if (!activeThread) return;
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, { permissionMode });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "切换权限模式失败。"));
-    }
-  };
-
-  const handleCycleRelayMode = async () => {
-    if (!activeThread) return;
-    const nextMode: RelayMode =
-      relayMode === "auto" ? "confirm" : relayMode === "confirm" ? "manual" : "auto";
-    try {
-      const nextState = await api.updateThreadSettings(activeThread.id, {
-        relayMode: nextMode,
-        autoRelayEnabled: nextMode !== "manual",
-      });
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "切换接力模式失败。"));
-    }
-  };
-
-  const handleConfirmPendingRelay = async (options: {
-    extraNote?: string;
-    overrideParticipantKey?: string;
-    overrideEffort?: ReasoningEffort;
-    overridePermissionMode?: PermissionMode;
-  }) => {
-    if (!activeThread) return;
-    setBannerMessage(null);
-    nearBottomRef.current = true;
-    try {
-      const res = await api.confirmPendingRelay({
-        threadId: activeThread.id,
-        ...options,
-      });
-      if (!res.ok && res.error) {
-        setBannerMessage(res.error);
-      }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "确认放行交接失败。"));
-    }
-  };
-
-  const handleCancelPendingRelay = async () => {
-    if (!activeThread) return;
-    try {
-      const nextState = await api.cancelPendingRelay(activeThread.id);
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "取消交接失败。"));
-    }
-  };
-
-  const handleMergeWorktree = async () => {
-    if (!activeThread) return;
-    setBannerMessage(null);
-    try {
-      const res = await api.mergeWorktreeThread(activeThread.id);
-      setState(res.state);
-      setGitRefreshTick((tick) => tick + 1);
-      if (!res.ok) {
-        setBannerMessage(res.error ?? "合并 Worktree 失败");
-      } else {
-        setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
-      }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
-    }
-  };
-
-  const handleRemoveWorktree = async (options?: { force?: boolean; threadId?: string }) => {
-    const targetThreadId = resolveWorktreeTargetThreadId(options?.threadId, activeThread?.id);
-    if (!targetThreadId) return;
-    setBannerMessage(null);
-    try {
-      const res = await api.removeWorktreeThread(
-        targetThreadId,
-        options?.force ? { force: true } : undefined,
-      );
-      setState(res.state);
-      setGitRefreshTick((tick) => tick + 1);
-      if (!res.ok) {
-        if (res.requiresForce && !options?.force) {
-          setWorktreeConfirmDialog({
-            kind: "remove-worktree",
-            title: "确认清理并丢弃隔离 Worktree 改动？",
-            message:
-              res.error ??
-              "该 Worktree 中仍有未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
-            safetyItems: res.safety ? [res.safety] : [],
-            threadId: targetThreadId,
-          });
-          return;
-        }
-        setBannerMessage(res.error ?? "清理 Worktree 失败");
-      } else {
-        setBannerMessage("已清理隔离 Worktree 并重置旧会话绑定，该会话已切回主工作区。");
-      }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "清理 Worktree 失败。"));
-    }
-  };
 
   const handleConfirmWorktreeAction = async (mode: WorktreeConfirmMode) => {
     if (!worktreeConfirmDialog || worktreeConfirmDialog.busy) return;
@@ -1694,94 +1917,6 @@ export function App() {
       }
     } finally {
       setWorktreeConfirmDialog(null);
-    }
-  };
-
-  const handleTerminalStart = async () => {
-    if (!effectiveCwd) return;
-    const res = await api.terminalStart(effectiveCwd);
-    pendingTerminalChunksRef.current.delete(effectiveCwd);
-    setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: res.buffer }));
-    setTerminalRunningByPath((prev) => ({ ...prev, [effectiveCwd]: res.running }));
-  };
-
-  const handleTerminalWrite = async (data: string) => {
-    if (!effectiveCwd) return;
-    await api.terminalWrite(effectiveCwd, data);
-  };
-
-  const handleTerminalStop = async () => {
-    if (!effectiveCwd) return;
-    await api.terminalStop(effectiveCwd);
-    setTerminalRunningByPath((prev) => ({ ...prev, [effectiveCwd]: false }));
-  };
-
-  const handleTerminalClear = async () => {
-    if (!effectiveCwd) return;
-    await api.terminalClear(effectiveCwd);
-    pendingTerminalChunksRef.current.delete(effectiveCwd);
-    setTerminalBuffers((prev) => ({ ...prev, [effectiveCwd]: "" }));
-  };
-
-  const handleClearSession = async (agentId: AgentId, participantKey?: string) => {
-    if (!activeThread) return;
-    try {
-      const nextState = await api.clearThreadSession(activeThread.id, agentId, participantKey);
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "清空上下文失败。"));
-    }
-  };
-
-  const handleAbortRun = async () => {
-    if (!activeThread) return;
-    try {
-      await api.abortRun(activeThread.id);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "停止运行失败。"));
-    }
-  };
-
-  const handleExportMarkdown = async () => {
-    if (!activeThread) return;
-    try {
-      const res = await api.exportThreadMarkdown(activeThread.id);
-      if (res.canceled) return;
-      if (!res.ok) {
-        setBannerMessage(res.error ?? "导出 Markdown 失败。");
-        return;
-      }
-      setBannerMessage(`已导出对话到 ${res.filePath}`);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "导出 Markdown 失败。"));
-    }
-  };
-
-  const handleCompactSession = async (
-    agentId: AgentId,
-    participantKey?: string,
-    focusNote?: string,
-  ) => {
-    if (!activeThread || !api) return;
-    const threadId = activeThread.id;
-    setCompactingThreadId(threadId);
-    setBannerMessage("正在由当前模型提炼结构化工程状态摘要，请稍候…");
-    try {
-      const nextState = await api.compactThreadSession(
-        threadId,
-        agentId,
-        participantKey,
-        focusNote,
-      );
-      setState(nextState);
-      setBannerMessage(
-        "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。",
-      );
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "智能上下文压缩失败，请稍后重试。"));
-      throw error;
-    } finally {
-      setCompactingThreadId((prev) => (prev === threadId ? null : prev));
     }
   };
 
@@ -2365,15 +2500,15 @@ export function App() {
                     onChangePermissionMode={handleChangePermissionMode}
                     onChangeMemberEffort={handleChangeMemberEffort}
                     onChangeWorkspace={handleChangeThreadWorkspace}
-                    onAddWorkspace={() => void handleAddAndSwitchWorkspace()}
-                    onCycleRelayMode={() => void handleCycleRelayMode()}
-                    onOpenManageGroup={isGroupChat ? () => handleOpenEditGroup(activeThread) : undefined}
+                    onAddWorkspace={handleAddAndSwitchWorkspace}
+                    onCycleRelayMode={handleCycleRelayMode}
+                    onOpenManageGroup={isGroupChat ? handleOpenManageActiveGroup : undefined}
                     onCycleGroupMode={isGroupChat ? handleCycleGroupMode : undefined}
                     onCycleGroupMaxRounds={
                       isGroupChat ? handleCycleGroupMaxRounds : undefined
                     }
-                    onOpenFiles={() => openOrToggleWorkbenchTab("files")}
-                    onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
+                    onOpenFiles={handleOpenFilesTab}
+                    onOpenChanges={handleOpenChangesTab}
                     autoCompactWindowPercent={
                       preferences.costGuardEnabled
                         ? (preferences.autoCompactWindowPercent ?? 85)
@@ -2385,7 +2520,7 @@ export function App() {
                     compacting={compactingThreadId === activeThread.id}
                     onCompactSession={handleCompactSession}
                     onClearSession={handleClearSession}
-                    onOpenSettings={() => setShowSettings(true)}
+                    onOpenSettings={handleOpenSettings}
                   />
                 </div>
 
@@ -2690,15 +2825,15 @@ export function App() {
                   onChangePermissionMode={handleChangePermissionMode}
                   onChangeMemberEffort={handleChangeMemberEffort}
                   onChangeWorkspace={handleChangeThreadWorkspace}
-                  onAddWorkspace={() => void handleAddAndSwitchWorkspace()}
-                  onCycleRelayMode={() => void handleCycleRelayMode()}
-                  onOpenManageGroup={isGroupChat ? () => handleOpenEditGroup(activeThread) : undefined}
+                  onAddWorkspace={handleAddAndSwitchWorkspace}
+                  onCycleRelayMode={handleCycleRelayMode}
+                  onOpenManageGroup={isGroupChat ? handleOpenManageActiveGroup : undefined}
                   onCycleGroupMode={isGroupChat ? handleCycleGroupMode : undefined}
                   onCycleGroupMaxRounds={
                     isGroupChat ? handleCycleGroupMaxRounds : undefined
                   }
-                  onOpenFiles={() => openOrToggleWorkbenchTab("files")}
-                  onOpenChanges={() => openOrToggleWorkbenchTab("changes")}
+                  onOpenFiles={handleOpenFilesTab}
+                  onOpenChanges={handleOpenChangesTab}
                   autoCompactWindowPercent={
                     preferences.costGuardEnabled
                       ? (preferences.autoCompactWindowPercent ?? 85)
@@ -2710,7 +2845,7 @@ export function App() {
                   compacting={compactingThreadId === activeThread.id}
                   onCompactSession={handleCompactSession}
                   onClearSession={handleClearSession}
-                  onOpenSettings={() => setShowSettings(true)}
+                  onOpenSettings={handleOpenSettings}
                 />
               </>
             )}
@@ -2847,7 +2982,7 @@ export function App() {
               activeVisualId,
             ]}
             secondaryActionLabel="关闭工作台"
-            onSecondaryAction={() => setWorkbenchOpen(false)}
+            onSecondaryAction={handleCloseWorkbench}
           >
             <WorkbenchPanel
               activeTab={workbenchTab}
@@ -2868,14 +3003,9 @@ export function App() {
               activeVisualId={activeVisualId}
               onSelectVisualId={setActiveVisualId}
               onSendVisualPrompt={handleVisualPromptAction}
-              onFileSaved={() => setGitRefreshTick((tick) => tick + 1)}
+              onFileSaved={handleFileSaved}
               onChangeTab={setWorkbenchTab}
-              onUpdatePreviewState={(nextState) =>
-                setPreviewStates((prev) => ({
-                  ...prev,
-                  [nextState.workspacePath]: nextState,
-                }))
-              }
+              onUpdatePreviewState={handleUpdatePreviewState}
               onTerminalStart={handleTerminalStart}
               onTerminalWrite={handleTerminalWrite}
               onTerminalStop={handleTerminalStop}
@@ -2883,14 +3013,14 @@ export function App() {
               onAttachScreenshot={dispatchAttachImage}
               onSendErrorToComposer={dispatchDraftReplace}
               onQuoteFileRef={dispatchFileQuoteInsert}
-              onOpenFileInViewer={(filePath) => handleOpenFileLink({ path: filePath, label: filePath })}
+              onOpenFileInViewer={handleOpenFilePathInViewer}
               onMentionHandle={dispatchMentionInsert}
               onChangeMemberEffort={handleChangeMemberEffort}
               onSaveWorkspaceRules={handleSaveWorkspaceRules}
               onClearSession={handleClearSession}
               onMergeWorktree={handleMergeWorktree}
               onRemoveWorktree={handleRemoveWorktree}
-              onClose={() => setWorkbenchOpen(false)}
+              onClose={handleCloseWorkbench}
             />
           </ErrorBoundary>
         </div>
@@ -2903,7 +3033,7 @@ export function App() {
         preferences={preferences}
         slashCommands={slashCommands}
         scanning={scanning}
-        onClose={() => setShowSettings(false)}
+        onClose={handleCloseSettings}
         onRescan={handleRescanAgents}
         onSaveConfig={handleSaveAgentConfig}
         onUpdatePreferences={handleUpdatePreferences}
@@ -2916,7 +3046,7 @@ export function App() {
         workspaces={state.workspaces}
         editingThread={editingGroupThread}
         detections={state.agentDetections}
-        onClose={() => setGroupModal((prev) => ({ ...prev, open: false }))}
+        onClose={handleCloseGroupModal}
         onAddWorkspace={handlePickAndAddWorkspace}
         onCreate={handleCreateGroupThread}
         onUpdate={handleUpdateGroupThread}
