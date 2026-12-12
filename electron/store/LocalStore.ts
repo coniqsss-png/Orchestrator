@@ -850,7 +850,7 @@ export class LocalStore {
 
   renameThread(threadId: string, title: string): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
+    if (!thread || typeof title !== "string") return;
     const trimmed = title.trim();
     if (!trimmed) return;
     thread.title = trimmed;
@@ -881,30 +881,38 @@ export class LocalStore {
       >
     >,
   ): void {
+    if (!isPlainObject(patch)) return;
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return;
-    if (
-      patch.workspaceId !== undefined &&
-      patch.workspaceId !== thread.workspaceId &&
-      this.data.workspaces.some((ws) => ws.id === patch.workspaceId)
-    ) {
-      thread.workspaceId = patch.workspaceId;
-      delete thread.worktreePath;
-      delete thread.worktreeBranch;
-      delete thread.worktreeBaseBranch;
-      delete thread.worktreeBaseHead;
-      // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
-      thread.providerSessionIds = {};
-      delete thread.providerSessionCwds;
-      delete thread.memberSessionIds;
-      delete thread.memberSessionCwds;
-      delete thread.memberCursors;
-      delete thread.memberLastActiveAt;
-      delete thread.memberContextTokens;
-      delete thread.memberSessionUsageSnapshots;
-      delete thread.memberPendingCompaction;
-      delete thread.memberCompactedSummaries;
-      thread.pendingRelay = undefined;
+    if (patch.workspaceId !== undefined && patch.workspaceId !== thread.workspaceId) {
+      if (thread.worktreePath || thread.worktreeBranch) {
+        throw new Error(
+          "当前会话已绑定独立 Git Worktree，无法直接切换工作区。请先合入或清理该 Worktree 后再切换。",
+        );
+      }
+      if (thread.turns.some((turn) => turn.parallelWorktree?.status === "active")) {
+        throw new Error(
+          "当前会话存在尚未处理的并行对比 Worktree 分支，无法直接切换工作区。请先采纳或清理候选分支后再切换。",
+        );
+      }
+      if (thread.turns.some((turn) => turn.status === "running")) {
+        throw new Error("当前会话正在执行中，无法切换工作区。请先等待完成或中止后再切换。");
+      }
+      if (this.data.workspaces.some((ws) => ws.id === patch.workspaceId)) {
+        thread.workspaceId = patch.workspaceId;
+        // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
+        thread.providerSessionIds = {};
+        delete thread.providerSessionCwds;
+        delete thread.memberSessionIds;
+        delete thread.memberSessionCwds;
+        delete thread.memberCursors;
+        delete thread.memberLastActiveAt;
+        delete thread.memberContextTokens;
+        delete thread.memberSessionUsageSnapshots;
+        delete thread.memberPendingCompaction;
+        delete thread.memberCompactedSummaries;
+        thread.pendingRelay = undefined;
+      }
     }
     if (patch.title !== undefined && typeof patch.title === "string" && patch.title.trim()) {
       thread.title = patch.title.trim();

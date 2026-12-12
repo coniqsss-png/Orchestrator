@@ -1848,4 +1848,111 @@ describe("End-to-end Orchestrator workflows", () => {
     await p3;
     expect(seenCalls[2]).toEqual({ cwd: repo, sessionId: undefined });
   });
+
+  it("blocks workspaceId switches via AgentOrchestrator while running, mutating, or holding worktrees", async () => {
+    const repo1 = createSampleBuggyRepo();
+    const repo2 = createSampleBuggyRepo();
+    const wtRoot = makeTempDir("orch-e2e-ws-switch-wt-");
+
+    const store = new LocalStore(path.join(wtRoot, "state.json"));
+    const gitService = new GitService(wtRoot);
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws1 = store.addWorkspace(repo1);
+    const ws2 = store.addWorkspace(repo2);
+
+    // 1. Live running turn blocks workspaceId switch, allows non-workspace edits, unblocks once done
+    const liveThread = store.createThread(ws1.id, "codex");
+    const detections = makeReadyDetections();
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    let enteredRun!: () => void;
+    const runStarted = new Promise<void>((resolve) => {
+      enteredRun = resolve;
+    });
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        enteredRun();
+        await runGate;
+        input.emit({ type: "text_replace", text: "done" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const finished = waitForTurnFinished(orchestrator, liveThread.id);
+    await orchestrator.sendMessage({
+      threadId: liveThread.id,
+      prompt: "慢速执行",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await runStarted;
+
+    expect(orchestrator.isThreadActive(liveThread.id)).toBe(true);
+    expect(() =>
+      orchestrator.updateThreadSettings(liveThread.id, { workspaceId: ws2.id }),
+    ).toThrow(/正在执行|整理状态/);
+    expect(store.getThread(liveThread.id)?.workspaceId).toBe(ws1.id);
+
+    // Same-workspace edit still succeeds while running
+    orchestrator.updateThreadSettings(liveThread.id, {
+      workspaceId: ws1.id,
+      title: "运行中改名",
+    });
+    expect(store.getThread(liveThread.id)?.title).toBe("运行中改名");
+
+    releaseRun();
+    await finished;
+
+    // 2. Pending thread mutation lock also blocks workspaceId switch
+    expect(orchestrator.tryBeginThreadMutation(liveThread.id)).toBe(true);
+    expect(() =>
+      orchestrator.updateThreadSettings(liveThread.id, { workspaceId: ws2.id }),
+    ).toThrow(/正在执行|整理状态/);
+    orchestrator.endThreadMutation(liveThread.id);
+
+    // After execution and mutation lock clear, switching workspaceId succeeds
+    orchestrator.updateThreadSettings(liveThread.id, { workspaceId: ws2.id });
+    expect(store.getThread(liveThread.id)?.workspaceId).toBe(ws2.id);
+
+    // 3. Worktree-bound thread refuses workspaceId switch until worktree is removed and cleared
+    const headRef = await gitService.getHeadRef(repo1);
+    const createdWt = await gitService.createWorktree(repo1, "guard-switch", {
+      startPoint: headRef.headSha!,
+    });
+    expect(createdWt.ok).toBe(true);
+    const wtThread = store.createThread(ws1.id, "codex", {
+      path: createdWt.worktreePath!,
+      branch: createdWt.branch!,
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+
+    expect(() =>
+      orchestrator.updateThreadSettings(wtThread.id, { workspaceId: ws2.id }),
+    ).toThrow(/Worktree/);
+    expect(store.getThread(wtThread.id)?.worktreePath).toBe(createdWt.worktreePath);
+    expect(fs.existsSync(createdWt.worktreePath!)).toBe(true);
+
+    const rmRes = await gitService.removeWorktree(repo1, createdWt.worktreePath!, createdWt.branch!, {
+      baseBranch: headRef.branch ?? undefined,
+      baseHead: headRef.headSha ?? undefined,
+    });
+    expect(rmRes.ok).toBe(true);
+    store.clearThreadWorktree(wtThread.id);
+
+    orchestrator.updateThreadSettings(wtThread.id, { workspaceId: ws2.id });
+    expect(store.getThread(wtThread.id)?.workspaceId).toBe(ws2.id);
+  });
 });

@@ -2,12 +2,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AgentOrchestrator } from "../electron/agents/registry";
+import { AgentOrchestrator, resolveEffectiveProjectRules } from "../electron/agents/registry";
 import {
   resolveLocalTargetPath,
   writeLocalFile,
   readLocalTarget,
 } from "../electron/files/localPathResolver";
+import {
+  readWorkspaceRulesFile,
+  writeWorkspaceAgentsMd,
+} from "../electron/files/workspaceRules";
 import {
   isAuthorizedLocalTarget,
   UserAuthorizedPathSet,
@@ -199,5 +203,62 @@ describe("review fixes: file mode, mutation lock, path auth, store lock", () => 
     expect(fs.readFileSync(lockPath, "utf8")).toBe("not json {{{");
 
     fs.rmSync(lockPath, { force: true });
+  });
+
+  it("blocks symlink escapes when reading or writing workspace rules files and resolving prompt rules", () => {
+    const parent = makeTempDir("orch-rules-sec-");
+    const ws = path.join(parent, "repo");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const outsideSecret = path.join(outside, "secret.md");
+    fs.writeFileSync(outsideSecret, "TOP_SECRET_CREDENTIAL\n", "utf8");
+
+    // 1. Symlinked AGENTS.md pointing outside workspace must be skipped; valid CLAUDE.md inside workspace still loads
+    fs.symlinkSync(outsideSecret, path.join(ws, "AGENTS.md"));
+    fs.writeFileSync(path.join(ws, "CLAUDE.md"), "Inside workspace rules\n", "utf8");
+
+    const readFallback = readWorkspaceRulesFile(ws);
+    expect(readFallback.source).toBe("CLAUDE.md");
+    expect(readFallback.content).toBe("Inside workspace rules\n");
+    expect(readFallback.content).not.toContain("TOP_SECRET_CREDENTIAL");
+
+    // Prompt injection helper must also refuse outside-workspace symlinks
+    expect(resolveEffectiveProjectRules(ws, undefined, "codex")).toBe("Inside workspace rules");
+
+    // writeWorkspaceAgentsMd refuses writing through an external symlink
+    expect(() => writeWorkspaceAgentsMd(ws, "new rules")).toThrow(/外部路径/);
+    expect(fs.readFileSync(outsideSecret, "utf8")).toBe("TOP_SECRET_CREDENTIAL\n");
+
+    // 2. Symlinked .orchestrator directory pointing outside workspace must also be blocked
+    fs.rmSync(path.join(ws, "AGENTS.md"));
+    fs.rmSync(path.join(ws, "CLAUDE.md"));
+    fs.writeFileSync(path.join(outside, "rules.md"), "ESCAPED_DIR_SECRET\n", "utf8");
+    fs.symlinkSync(outside, path.join(ws, ".orchestrator"));
+    fs.symlinkSync(outsideSecret, path.join(ws, "CLAUDE.md"));
+
+    expect(readWorkspaceRulesFile(ws)).toEqual({ content: "", source: null });
+    expect(resolveEffectiveProjectRules(ws, undefined, "codex")).toBe("");
+
+    // 3. Dangling symlink for AGENTS.md is rejected on write and skipped on read
+    fs.symlinkSync(path.join(outside, "dangling-target.md"), path.join(ws, "AGENTS.md"));
+    expect(() => writeWorkspaceAgentsMd(ws, "should not write")).toThrow(/失效软链接/);
+    expect(fs.existsSync(path.join(outside, "dangling-target.md"))).toBe(false);
+
+    // 4. Symlink strictly inside the same workspace is allowed for both read and write
+    fs.rmSync(path.join(ws, "AGENTS.md"));
+    fs.mkdirSync(path.join(ws, "docs"), { recursive: true });
+    const internalDoc = path.join(ws, "docs", "RULES.md");
+    fs.writeFileSync(internalDoc, "Internal rule v1\n", "utf8");
+    fs.symlinkSync(internalDoc, path.join(ws, "AGENTS.md"));
+
+    expect(readWorkspaceRulesFile(ws)).toEqual({
+      content: "Internal rule v1\n",
+      source: "AGENTS.md",
+    });
+    writeWorkspaceAgentsMd(ws, "Internal rule v2");
+    expect(fs.readFileSync(internalDoc, "utf8")).toBe("Internal rule v2\n");
+    expect(fs.lstatSync(path.join(ws, "AGENTS.md")).isSymbolicLink()).toBe(true);
   });
 });

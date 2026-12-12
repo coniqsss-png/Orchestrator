@@ -43,6 +43,7 @@ import {
   usesUncachedInputSemantics,
 } from "../../shared/usage";
 import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
+import { readContainedWorkspaceFile } from "../files/workspaceRules";
 import { sameCheckpointOrigin, type GitService } from "../git/GitService";
 import type { LocalStore, UserMessageSettings } from "../store/LocalStore";
 import { AntigravityAdapter } from "./antigravityAdapter";
@@ -192,23 +193,15 @@ export function resolveEffectiveProjectRules(
   workspaceRules?: string,
   agentId?: AgentId,
 ): string {
-  const readTrimmed = (filePath: string): string => {
-    try {
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        return fs.readFileSync(filePath, "utf8").trim();
-      }
-    } catch {
-      // ignore read failure
-    }
-    return "";
-  };
+  const readTrimmed = (segments: readonly string[]): string =>
+    readContainedWorkspaceFile(cwd, segments)?.trim() ?? "";
 
   if (workspaceRules && workspaceRules.trim().length > 0) {
     const trimmed = workspaceRules.trim();
     // If user synced Orchestrator rules verbatim into AGENTS.md and this CLI natively loads AGENTS.md,
     // skip injecting a second duplicate copy into the user prompt.
     if (agentId && AGENTS_NATIVE_AGENTS_MD.has(agentId)) {
-      const nativeAgentsMd = readTrimmed(path.join(cwd, "AGENTS.md"));
+      const nativeAgentsMd = readTrimmed(["AGENTS.md"]);
       if (nativeAgentsMd && nativeAgentsMd === trimmed) {
         return "";
       }
@@ -216,22 +209,22 @@ export function resolveEffectiveProjectRules(
     return trimmed.slice(0, 6000);
   }
 
-  const candidates: Array<{ file: string; nativeSkip: boolean }> = [
+  const candidates: Array<{ segments: readonly string[]; nativeSkip: boolean }> = [
     {
-      file: path.join(cwd, "AGENTS.md"),
+      segments: ["AGENTS.md"],
       nativeSkip: Boolean(agentId && AGENTS_NATIVE_AGENTS_MD.has(agentId)),
     },
     {
-      file: path.join(cwd, ".orchestrator", "rules.md"),
+      segments: [".orchestrator", "rules.md"],
       nativeSkip: false,
     },
     {
-      file: path.join(cwd, "CLAUDE.md"),
+      segments: ["CLAUDE.md"],
       nativeSkip: Boolean(agentId && AGENTS_NATIVE_CLAUDE_MD.has(agentId)),
     },
   ];
   for (const candidate of candidates) {
-    const text = readTrimmed(candidate.file);
+    const text = readTrimmed(candidate.segments);
     if (!text) continue;
     if (candidate.nativeSkip) return "";
     return text.slice(0, 6000);
@@ -4769,6 +4762,33 @@ export class AgentOrchestrator {
       fromUserTurnId: sourceUserTurn.id,
       rollbackCode: options?.rollbackCode,
     });
+  }
+
+  /** True when a thread currently has an active run controller. */
+  isThreadActive(threadId: string): boolean {
+    return this.activeControllers.has(threadId) || this.activeStepControllers.has(threadId);
+  }
+
+  /**
+   * Updates thread settings while refusing workspaceId switches on threads that are currently
+   * running/mutating or have active Git Worktrees / parallel candidate Worktrees.
+   */
+  updateThreadSettings(
+    threadId: string,
+    patch: Parameters<LocalStore["updateThreadSettings"]>[1],
+  ): void {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) return;
+    const existing = this.store.getThread(threadId);
+    if (
+      existing &&
+      typeof patch.workspaceId === "string" &&
+      patch.workspaceId !== existing.workspaceId
+    ) {
+      if (this.isThreadActive(threadId) || this.isThreadMutationPending(threadId)) {
+        throw new Error("当前会话正在执行或整理状态，无法切换工作区。请先等待完成或中止后再切换。");
+      }
+    }
+    this.store.updateThreadSettings(threadId, patch);
   }
 
   /** True when a merge/rollback/adopt/cleanup mutation lock is held for this thread. */

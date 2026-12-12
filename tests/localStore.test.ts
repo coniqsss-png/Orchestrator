@@ -472,4 +472,98 @@ describe("LocalStore", () => {
     expect(fs.readFileSync(stateFile, "utf8")).not.toContain("previewDataUrl");
     expect(upgraded.getThread(thread.id)?.turns[0]?.attachments?.[0]?.previewDataUrl).toBe(validDataUrl);
   });
+
+  it("refuses workspaceId switches on worktree-bound, parallel-worktree-active, or running threads without losing metadata", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-ws-switch-guard-"));
+    tempDirs.push(dir);
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws1 = store.addWorkspace(path.join(dir, "repo-1"));
+    const ws2 = store.addWorkspace(path.join(dir, "repo-2"));
+
+    // 1. Thread bound to a Git Worktree refuses workspaceId switch and keeps all worktree metadata intact
+    const wtThread = store.createThread(ws1.id, "codex", {
+      path: path.join(dir, "wt-1"),
+      branch: "orch/feature-a",
+      baseBranch: "main",
+      baseHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const originalTitle = wtThread.title;
+
+    expect(() =>
+      store.updateThreadSettings(wtThread.id, { workspaceId: ws2.id, title: "Should Not Apply" }),
+    ).toThrow(/Worktree/);
+
+    const afterRejectedWt = store.getThread(wtThread.id)!;
+    expect(afterRejectedWt.workspaceId).toBe(ws1.id);
+    expect(afterRejectedWt.title).toBe(originalTitle);
+    expect(afterRejectedWt.worktreePath).toBe(path.join(dir, "wt-1"));
+    expect(afterRejectedWt.worktreeBranch).toBe("orch/feature-a");
+    expect(afterRejectedWt.worktreeBaseBranch).toBe("main");
+    expect(afterRejectedWt.worktreeBaseHead).toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    // Non-workspace updates (including passing the unchanged workspaceId as GroupChatModal does) still succeed
+    store.updateThreadSettings(wtThread.id, {
+      workspaceId: ws1.id,
+      title: "Same Workspace Rename",
+      permissionMode: "edit",
+    });
+    expect(store.getThread(wtThread.id)?.title).toBe("Same Workspace Rename");
+    expect(store.getThread(wtThread.id)?.worktreePath).toBe(path.join(dir, "wt-1"));
+
+    // Once the worktree is explicitly cleared, switching workspaceId succeeds cleanly
+    store.clearThreadWorktree(wtThread.id);
+    store.updateThreadSettings(wtThread.id, { workspaceId: ws2.id });
+    expect(store.getThread(wtThread.id)?.workspaceId).toBe(ws2.id);
+
+    // 2. Thread with an active parallel compare worktree refuses workspaceId switch until adopted/discarded
+    const parallelThread = store.createThread(ws1.id, "codex");
+    store.appendTurn(parallelThread.id, {
+      id: "turn_par_1",
+      role: "assistant",
+      agentId: "codex",
+      content: "candidate",
+      parallelGroupId: "pg_1",
+      parallelWorktree: {
+        path: path.join(dir, "par-wt-1"),
+        branch: "orch/par-1",
+        baseCwd: ws1.path,
+        status: "active",
+      },
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+    expect(() => store.updateThreadSettings(parallelThread.id, { workspaceId: ws2.id })).toThrow(
+      /并行对比 Worktree/,
+    );
+    expect(store.getThread(parallelThread.id)?.workspaceId).toBe(ws1.id);
+
+    store.updateTurn(parallelThread.id, "turn_par_1", (t) => {
+      if (t.parallelWorktree) t.parallelWorktree.status = "discarded";
+    });
+    store.updateThreadSettings(parallelThread.id, { workspaceId: ws2.id });
+    expect(store.getThread(parallelThread.id)?.workspaceId).toBe(ws2.id);
+
+    // 3. Thread with a running turn refuses workspaceId switch until turn completes
+    const runningThread = store.createThread(ws1.id, "codex");
+    store.appendTurn(runningThread.id, {
+      id: "turn_run_1",
+      role: "assistant",
+      agentId: "codex",
+      content: "working...",
+      status: "running",
+      startedAt: new Date().toISOString(),
+    });
+    expect(() => store.updateThreadSettings(runningThread.id, { workspaceId: ws2.id })).toThrow(
+      /执行中/,
+    );
+    expect(store.getThread(runningThread.id)?.workspaceId).toBe(ws1.id);
+
+    store.updateTurn(runningThread.id, "turn_run_1", (t) => {
+      t.status = "completed";
+      t.finishedAt = new Date().toISOString();
+    });
+    store.updateThreadSettings(runningThread.id, { workspaceId: ws2.id });
+    expect(store.getThread(runningThread.id)?.workspaceId).toBe(ws2.id);
+  });
 });

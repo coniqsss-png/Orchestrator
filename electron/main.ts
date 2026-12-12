@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,11 +30,13 @@ import {
   searchWorkspaceContent,
   writeLocalFile,
 } from "./files/LocalFileService";
+import { readWorkspaceRulesFile, writeWorkspaceAgentsMd } from "./files/workspaceRules";
 import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
 import {
   isAuthorizedLocalTarget,
   isUnderAuthorizedRoots,
+  tryRealpath,
   UserAuthorizedPathSet,
 } from "./security/workspaceAccess";
 import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
@@ -161,14 +162,6 @@ function isSafeExternalUrl(rawUrl: unknown): rawUrl is string {
   }
 }
 
-function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
-  const normTarget = path.resolve(targetPath);
-  const normRoot = path.resolve(rootDir);
-  if (normTarget === normRoot) return true;
-  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
-  return normTarget.startsWith(prefix);
-}
-
 /** Paths the user explicitly selected via system dialogs (may be outside workspaces). */
 const userAuthorizedExternalPaths = new UserAuthorizedPathSet();
 
@@ -234,39 +227,6 @@ async function disposeWorktreeServices(paths: Iterable<string>): Promise<void> {
     seen.add(normalized);
     terminalService.dispose(normalized);
     await previewService.stopWorkspace(normalized);
-  }
-}
-
-function writeWorkspaceAgentsMd(workspacePath: string, rules: string): void {
-  const resolvedRoot = path.resolve(workspacePath);
-  const realRoot = fs.realpathSync(resolvedRoot);
-  if (!fs.statSync(realRoot).isDirectory()) return;
-
-  const targetPath = path.join(realRoot, "AGENTS.md");
-  let writeDest = targetPath;
-  if (fs.existsSync(targetPath)) {
-    const stat = fs.statSync(targetPath);
-    if (!stat.isFile()) {
-      throw new Error("AGENTS.md 不是普通文件，无法同步写入。");
-    }
-    const realTarget = fs.realpathSync(targetPath);
-    if (!isPathInsideOrEqual(realTarget, realRoot)) {
-      throw new Error("AGENTS.md 指向工作区外部路径，已拒绝同步写入。");
-    }
-    writeDest = realTarget;
-  }
-
-  const tmpPath = `${writeDest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, `${rules.trim()}\n`, "utf8");
-    fs.renameSync(tmpPath, writeDest);
-  } catch (error) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore
-    }
-    throw error;
   }
 }
 
@@ -783,7 +743,10 @@ function registerIpcHandlers(): void {
         >
       >,
     ) => {
-      store.updateThreadSettings(threadId, patch);
+      if (!isNonEmptyString(threadId) || !patch || typeof patch !== "object" || Array.isArray(patch)) {
+        return buildStateSnapshot();
+      }
+      orchestrator.updateThreadSettings(threadId, patch);
       return buildStateSnapshot();
     },
   );
@@ -1118,13 +1081,13 @@ function registerIpcHandlers(): void {
     return gitService.commit(cwd, message);
   });
   ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) => {
-    if (!isNonEmptyString(cwd)) return [];
+    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) return [];
     return gitService.listWorkspaceFiles(cwd);
   });
   ipcMain.handle(
     "orchestrator:get-checkpoint-diff",
     async (_event, cwd: string, beforeTree: string, afterTree?: string) => {
-      if (!isNonEmptyString(cwd)) return "";
+      if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) return "";
       return gitService.getCheckpointDiff(cwd, beforeTree, afterTree);
     },
   );
@@ -1195,39 +1158,25 @@ function registerIpcHandlers(): void {
     if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
       return { content: "", source: null };
     }
-    const resolvedRoot = path.resolve(workspacePath);
-    const candidates = [
-      { file: "AGENTS.md", full: path.join(resolvedRoot, "AGENTS.md") },
-      { file: ".orchestrator/rules.md", full: path.join(resolvedRoot, ".orchestrator", "rules.md") },
-      { file: "CLAUDE.md", full: path.join(resolvedRoot, "CLAUDE.md") },
-    ];
-    for (const item of candidates) {
-      try {
-        if (!fs.existsSync(item.full)) continue;
-        const stat = fs.statSync(item.full);
-        if (stat.isFile() && stat.size <= 1024 * 1024) {
-          return { content: fs.readFileSync(item.full, "utf8"), source: item.file };
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return { content: "", source: null };
+    return readWorkspaceRulesFile(workspacePath);
   });
 
   ipcMain.handle("orchestrator:open-in-finder", async (_event, targetPath: string) => {
-    if (!isNonEmptyString(targetPath)) return;
-    shell.showItemInFolder(path.resolve(targetPath));
+    if (!isNonEmptyString(targetPath) || !isAuthorizedFilesystemPath(targetPath)) return;
+    const realTarget = tryRealpath(targetPath);
+    if (!realTarget) return;
+    shell.showItemInFolder(realTarget);
   });
 
   ipcMain.handle("orchestrator:open-in-terminal", async (_event, targetPath: string) => {
-    if (!isNonEmptyString(targetPath)) return;
-    const resolved = path.resolve(targetPath);
-    let targetDir = resolved;
+    if (!isNonEmptyString(targetPath) || !isAuthorizedFilesystemPath(targetPath)) return;
+    const realResolved = tryRealpath(targetPath);
+    if (!realResolved) return;
+    let targetDir = realResolved;
     try {
-      const stat = fs.statSync(resolved);
+      const stat = fs.statSync(realResolved);
       if (!stat.isDirectory()) {
-        targetDir = path.dirname(resolved);
+        targetDir = path.dirname(realResolved);
       }
     } catch {
       return;
