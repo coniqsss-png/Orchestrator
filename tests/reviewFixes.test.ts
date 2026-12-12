@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentOrchestrator, resolveEffectiveProjectRules } from "../electron/agents/registry";
 import {
+  readAuthorizedLocalTarget,
+  resolveAuthorizedLocalTarget,
   resolveLocalTargetPath,
   writeLocalFile,
   readLocalTarget,
@@ -14,6 +16,7 @@ import {
 } from "../electron/files/workspaceRules";
 import {
   isAuthorizedLocalTarget,
+  isAuthorizedWorkspaceDirectory,
   UserAuthorizedPathSet,
 } from "../electron/security/workspaceAccess";
 import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
@@ -260,5 +263,158 @@ describe("review fixes: file mode, mutation lock, path auth, store lock", () => 
     writeWorkspaceAgentsMd(ws, "Internal rule v2");
     expect(fs.readFileSync(internalDoc, "utf8")).toBe("Internal rule v2\n");
     expect(fs.lstatSync(path.join(ws, "AGENTS.md")).isSymbolicLink()).toBe(true);
+  });
+
+  it("authorizes local-path read/open BEFORE disk I/O, avoids existence/path leaks, and skips content reads on open", () => {
+    const parent = makeTempDir("orch-local-auth-");
+    const ws = path.join(parent, "repo");
+    const subWeb = path.join(ws, "web-vue", "src");
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(subWeb, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const insideFile = path.join(ws, "hello.txt");
+    const monorepoTarget = path.join(subWeb, "main.js");
+    const monorepoHint = path.join(subWeb, "permission.js");
+    const largeBinary = path.join(ws, "big-artifact.bin");
+    const outsideSecret = path.join(outside, "secret.txt");
+    const outsideMissing = path.join(outside, "does-not-exist.txt");
+    const outsidePicked = path.join(outside, "picked.png");
+
+    fs.writeFileSync(insideFile, "hello workspace\n", "utf8");
+    fs.writeFileSync(monorepoTarget, "export const main = true;\n", "utf8");
+    fs.writeFileSync(monorepoHint, "export const perm = true;\n", "utf8");
+    // > 8 MiB sparse/binary file to verify open-local-path never reads file bytes
+    const fd = fs.openSync(largeBinary, "w");
+    try {
+      fs.ftruncateSync(fd, 9 * 1024 * 1024);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.writeFileSync(outsideSecret, "TOP_SECRET_DATA\n", "utf8");
+    fs.writeFileSync(outsidePicked, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    // Symlinks inside workspace pointing outside (both file and directory)
+    const escapingFileLink = path.join(ws, "escape.txt");
+    const escapingDirLink = path.join(ws, "escape-dir");
+    const internalLink = path.join(ws, "internal-link.txt");
+    fs.symlinkSync(outsideSecret, escapingFileLink);
+    fs.symlinkSync(outside, escapingDirLink);
+    fs.symlinkSync(insideFile, internalLink);
+
+    const userAuthorizedPaths = new UserAuthorizedPathSet();
+    const policy = { authorizedRoots: [ws], userAuthorizedPaths };
+
+    const openSpy = vi.spyOn(fs, "openSync");
+    const readFileSpy = vi.spyOn(fs, "readFileSync");
+    const accessSpy = vi.spyOn(fs, "accessSync");
+    const readdirSpy = vi.spyOn(fs, "readdirSync");
+    try {
+      // 1. Unauthorized absolute existing vs missing paths: zero disk probes/reads, identical error, no leaked resolvedPath
+      const existingRead = readAuthorizedLocalTarget({ targetPath: outsideSecret, cwd: ws }, policy);
+      const missingRead = readAuthorizedLocalTarget({ targetPath: outsideMissing, cwd: ws }, policy);
+      expect(existingRead).toEqual(missingRead);
+      expect(existingRead.ok).toBe(false);
+      expect(existingRead.resolvedPath).toBe("");
+      expect(existingRead.displayPath).toBe("");
+      expect(existingRead.error).toContain("安全限制");
+
+      const existingOpen = resolveAuthorizedLocalTarget({ targetPath: outsideSecret, cwd: ws }, policy, "open");
+      const missingOpen = resolveAuthorizedLocalTarget({ targetPath: outsideMissing, cwd: ws }, policy, "open");
+      expect(existingOpen).toEqual(missingOpen);
+      expect(existingOpen.ok).toBe(false);
+
+      // Relative traversal & unauthorized hintPaths without cwd must also never probe/read outside disk
+      const traversalRes = readAuthorizedLocalTarget({ targetPath: "../outside/secret.txt", cwd: ws }, policy);
+      expect(traversalRes.ok).toBe(false);
+      expect(traversalRes.resolvedPath).toBe("");
+      expect(traversalRes.error).toContain("安全限制");
+
+      const outsideHintRes = readAuthorizedLocalTarget(
+        { targetPath: "secret.txt", hintPaths: [path.join(outside, "other.txt")] },
+        policy,
+      );
+      expect(outsideHintRes.ok).toBe(false);
+      expect(outsideHintRes.resolvedPath).toBe("");
+
+      // Unauthorized cwd rejected before touching disk
+      const badCwdRes = readAuthorizedLocalTarget({ targetPath: "secret.txt", cwd: outside }, policy);
+      expect(badCwdRes.ok).toBe(false);
+      expect(badCwdRes.resolvedPath).toBe("");
+      expect(badCwdRes.error).toContain("安全限制");
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(readFileSpy).not.toHaveBeenCalled();
+      expect(accessSpy).not.toHaveBeenCalled();
+      expect(readdirSpy).not.toHaveBeenCalled();
+
+      // 2. Symlink escapes inside workspace (both direct file symlink and symlinked dir) never read bytes or leak path/existence
+      const escapeFileRead = readAuthorizedLocalTarget({ targetPath: "escape.txt", cwd: ws }, policy);
+      expect(escapeFileRead.ok).toBe(false);
+      expect(escapeFileRead.resolvedPath).toBe("");
+      expect(escapeFileRead.displayPath).toBe("");
+      expect(escapeFileRead.error).toContain("安全限制");
+
+      const escapeDirExisting = readAuthorizedLocalTarget({ targetPath: "escape-dir/secret.txt", cwd: ws }, policy);
+      const escapeDirMissing = readAuthorizedLocalTarget({ targetPath: "escape-dir/does-not-exist.txt", cwd: ws }, policy);
+      expect(escapeDirExisting).toEqual(escapeDirMissing);
+      expect(escapeDirExisting.ok).toBe(false);
+      expect(escapeDirExisting.resolvedPath).toBe("");
+      expect(escapeDirExisting.error).toContain("安全限制");
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(readFileSpy).not.toHaveBeenCalled();
+
+      // 3. Authorized open-local-path resolution works on >8 MiB binary, hintPaths, internal symlink, and user-picked file WITHOUT reading file content
+      const openLarge = resolveAuthorizedLocalTarget({ targetPath: "big-artifact.bin", cwd: ws }, policy, "open");
+      expect(openLarge.ok).toBe(true);
+      if (openLarge.ok) {
+        expect(openLarge.realPath).toBe(fs.realpathSync(largeBinary));
+      }
+
+      const openViaHint = resolveAuthorizedLocalTarget(
+        { targetPath: "src/main.js", cwd: ws, hintPaths: [monorepoHint, path.join(outside, "ignored.js")] },
+        policy,
+        "open",
+      );
+      expect(openViaHint.ok).toBe(true);
+      if (openViaHint.ok) {
+        expect(openViaHint.realPath).toBe(fs.realpathSync(monorepoTarget));
+      }
+
+      const openInternalLink = resolveAuthorizedLocalTarget({ targetPath: "internal-link.txt", cwd: ws }, policy, "open");
+      expect(openInternalLink.ok).toBe(true);
+      if (openInternalLink.ok) {
+        expect(openInternalLink.realPath).toBe(fs.realpathSync(insideFile));
+      }
+
+      // User-picked external file becomes authorized without authorizing sibling outside files
+      userAuthorizedPaths.add(outsidePicked);
+      const openPicked = resolveAuthorizedLocalTarget({ targetPath: outsidePicked }, policy, "open");
+      expect(openPicked.ok).toBe(true);
+      const stillBlockedSibling = resolveAuthorizedLocalTarget({ targetPath: outsideSecret }, policy, "open");
+      expect(stillBlockedSibling.ok).toBe(false);
+
+      // Zero file-content reads across every open-local-path resolution above!
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(readFileSpy).not.toHaveBeenCalled();
+
+      // 4. Authorized read-local-path reads valid workspace file cleanly
+      const readOk = readAuthorizedLocalTarget({ targetPath: "hello.txt", cwd: ws }, policy);
+      expect(readOk.ok).toBe(true);
+      expect(readOk.content).toBe("hello workspace\n");
+
+      // 5. isAuthorizedWorkspaceDirectory allows workspace dirs & rejects outside dirs / regular files / symlink escapes
+      expect(isAuthorizedWorkspaceDirectory(ws, [ws])).toBe(true);
+      expect(isAuthorizedWorkspaceDirectory(subWeb, [ws])).toBe(true);
+      expect(isAuthorizedWorkspaceDirectory(outside, [ws])).toBe(false);
+      expect(isAuthorizedWorkspaceDirectory(insideFile, [ws])).toBe(false);
+      expect(isAuthorizedWorkspaceDirectory(escapingDirLink, [ws])).toBe(false);
+    } finally {
+      openSpy.mockRestore();
+      readFileSpy.mockRestore();
+      accessSpy.mockRestore();
+      readdirSpy.mockRestore();
+    }
   });
 });

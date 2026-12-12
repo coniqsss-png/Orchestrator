@@ -15,6 +15,14 @@ import type {
   WorkspaceSearchRequest,
   WorkspaceSearchResult,
 } from "../../shared/types";
+import {
+  hasEscapingSymlinkAncestor,
+  isAuthorizedLocalTarget,
+  isAuthorizedWorkspaceDirectory,
+  isLexicallyUnderAuthorizedRoots,
+  tryRealpath,
+  type UserAuthorizedPathSet,
+} from "../security/workspaceAccess";
 
 const MAX_READ_BYTES = 256 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -178,11 +186,17 @@ function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   return actualLen < expectedLen ? buf.subarray(0, idx) : buf;
 }
 
-function collectSubRootsFromHints(hintPaths: string[] | undefined, cwd?: string): string[] {
+function collectSubRootsFromHints(
+  hintPaths: string[] | undefined,
+  cwd?: string,
+  allowedRoots?: string[],
+): string[] {
   if (!hintPaths || hintPaths.length === 0) return [];
   const roots: string[] = [];
   const seen = new Set<string>();
   const normalizedCwd = cwd ? path.resolve(cwd) : null;
+  const normalizedAllowed =
+    allowedRoots && allowedRoots.length > 0 ? allowedRoots.map((root) => path.resolve(root)) : null;
 
   for (const rawHint of hintPaths) {
     const expanded = expandHome(rawHint);
@@ -193,6 +207,12 @@ function collectSubRootsFromHints(hintPaths: string[] | undefined, cwd?: string)
     while (cursor && cursor !== path.dirname(cursor) && depth < 8) {
       // When a workspace cwd is known, never treat outside ancestors as resolve roots.
       if (normalizedCwd && !isPathInsideOrEqual(cursor, normalizedCwd)) {
+        break;
+      }
+      if (
+        normalizedAllowed &&
+        !normalizedAllowed.some((allowed) => isPathInsideOrEqual(cursor, allowed))
+      ) {
         break;
       }
       if (!seen.has(cursor)) {
@@ -262,10 +282,11 @@ function searchSubdirectories(
  *    (so `src/main.js` next to `/repo/web-vue/src/permission.js` resolves to `/repo/web-vue/src/main.js`).
  * 4. Shallow subdirectory scan inside `cwd` (depth <= 2 for multi-segment, <= 3 for bare filenames).
  */
-export function resolveLocalTargetPath(
+function resolveLocalTargetPathInternal(
   rawPath: string,
   cwd?: string,
   hintPaths?: string[],
+  allowedHintRoots?: string[],
 ): string | null {
   if (typeof rawPath !== "string") return null;
   const cleaned = rawPath.trim().replace(/^file:\/\//i, "");
@@ -288,7 +309,7 @@ export function resolveLocalTargetPath(
   }
 
   // 2. Sibling monorepo sub-roots from explicit paths mentioned in the same turn
-  const hintRoots = collectSubRootsFromHints(hintPaths, cwd);
+  const hintRoots = collectSubRootsFromHints(hintPaths, cwd, allowedHintRoots);
   for (const root of hintRoots) {
     const candidate = path.resolve(root, normalizedRel);
     if (isPathInsideOrEqual(candidate, root) && safeExists(candidate)) return candidate;
@@ -302,6 +323,181 @@ export function resolveLocalTargetPath(
   }
 
   return null;
+}
+
+export function resolveLocalTargetPath(
+  rawPath: string,
+  cwd?: string,
+  hintPaths?: string[],
+): string | null {
+  return resolveLocalTargetPathInternal(rawPath, cwd, hintPaths);
+}
+
+const UNAUTHORIZED_TARGET_ERROR =
+  "安全限制：目标路径不在已添加的工作区内。工作区外文件请通过系统对话框选择后打开。";
+
+export interface LocalTargetAuthPolicy {
+  authorizedRoots: Iterable<string>;
+  userAuthorizedPaths: UserAuthorizedPathSet;
+}
+
+export type AuthorizedLocalResolution =
+  | {
+      ok: true;
+      resolvedPath: string;
+      realPath: string;
+    }
+  | {
+      ok: false;
+      reason: "invalid" | "unauthorized" | "not_found";
+      error: string;
+    };
+
+function expandLexicalRoots(rootsList: string[]): string[] {
+  const expanded = new Set<string>();
+  for (const root of rootsList) {
+    const resolvedRoot = path.resolve(root);
+    expanded.add(resolvedRoot);
+    const realRoot = tryRealpath(resolvedRoot);
+    if (realRoot) {
+      expanded.add(realRoot);
+      if (process.platform === "darwin") {
+        if (realRoot.startsWith("/private/var/") || realRoot.startsWith("/private/tmp/")) {
+          expanded.add(realRoot.slice("/private".length));
+        }
+      }
+    }
+  }
+  return Array.from(expanded);
+}
+
+/**
+ * Resolves and authorizes a local target BEFORE reading any file bytes or probing
+ * unauthorized filesystem paths. Never discloses unauthorized path existence or paths.
+ */
+export function resolveAuthorizedLocalTarget(
+  input: LocalFileRequest | null | undefined,
+  policy: LocalTargetAuthPolicy,
+  action: "read" | "open" = "read",
+): AuthorizedLocalResolution {
+  if (!input || typeof input.targetPath !== "string" || !input.targetPath.trim()) {
+    return { ok: false, reason: "invalid", error: "文件路径无效。" };
+  }
+
+  const rootsList = Array.from(policy.authorizedRoots).filter(
+    (root): root is string => typeof root === "string" && root.trim().length > 0,
+  );
+
+  if (input.cwd !== undefined && input.cwd !== "") {
+    if (
+      typeof input.cwd !== "string" ||
+      (!isAuthorizedWorkspaceDirectory(input.cwd, rootsList) &&
+        !policy.userAuthorizedPaths.has(input.cwd))
+    ) {
+      return {
+        ok: false,
+        reason: "unauthorized",
+        error:
+          action === "open"
+            ? "安全限制：仅允许打开已添加的工作区目录内的文件。"
+            : "安全限制：仅允许读取已添加的工作区目录内的文件。",
+      };
+    }
+  }
+
+  const cleaned = input.targetPath.trim().replace(/^file:\/\//i, "");
+  if (!cleaned) {
+    return { ok: false, reason: "invalid", error: "文件路径无效。" };
+  }
+  const expanded = expandHome(cleaned);
+
+  if (path.isAbsolute(expanded)) {
+    const normalized = path.normalize(expanded);
+    const isUserPicked = policy.userAuthorizedPaths.has(normalized);
+    if (!isUserPicked && !isLexicallyUnderAuthorizedRoots(normalized, rootsList)) {
+      return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+    }
+    if (!isUserPicked && hasEscapingSymlinkAncestor(normalized, rootsList)) {
+      return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+    }
+
+    const resolved = resolveLocalTargetPathInternal(input.targetPath);
+    if (!resolved) {
+      return {
+        ok: false,
+        reason: "not_found",
+        error: `未在本地找到路径：${input.targetPath}`,
+      };
+    }
+    if (!isAuthorizedLocalTarget(resolved, rootsList, policy.userAuthorizedPaths)) {
+      return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+    }
+    const realPath = tryRealpath(resolved);
+    if (!realPath) {
+      return {
+        ok: false,
+        reason: "not_found",
+        error: `未在本地找到路径：${input.targetPath}`,
+      };
+    }
+    return { ok: true, resolvedPath: resolved, realPath };
+  }
+
+  const effectiveRoots = input.cwd ? [...rootsList, input.cwd] : rootsList;
+  const lexicalHintRoots = expandLexicalRoots(effectiveRoots);
+  const rawHints = Array.isArray(input.hintPaths) ? input.hintPaths : [];
+  const authorizedHints = rawHints.filter((rawHint) => {
+    if (typeof rawHint !== "string" || !rawHint.trim()) return false;
+    const expandedHint = expandHome(rawHint.trim());
+    return (
+      path.isAbsolute(expandedHint) &&
+      isLexicallyUnderAuthorizedRoots(expandedHint, effectiveRoots)
+    );
+  });
+
+  if (!input.cwd && authorizedHints.length === 0) {
+    return rawHints.length > 0
+      ? { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR }
+      : { ok: false, reason: "not_found", error: `未在本地找到路径：${input.targetPath}` };
+  }
+
+  const normalizedRel = expanded.replace(/^\.\//, "");
+  if (input.cwd) {
+    const resolvedCwd = path.resolve(input.cwd);
+    const direct = path.resolve(resolvedCwd, normalizedRel);
+    if (!isPathInsideOrEqual(direct, resolvedCwd)) {
+      return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+    }
+    if (hasEscapingSymlinkAncestor(direct, rootsList)) {
+      return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+    }
+  }
+
+  const resolved = resolveLocalTargetPathInternal(
+    input.targetPath,
+    input.cwd,
+    authorizedHints,
+    lexicalHintRoots,
+  );
+  if (!resolved) {
+    return {
+      ok: false,
+      reason: "not_found",
+      error: `未在本地找到路径：${input.targetPath}`,
+    };
+  }
+  if (!isAuthorizedLocalTarget(resolved, rootsList, policy.userAuthorizedPaths)) {
+    return { ok: false, reason: "unauthorized", error: UNAUTHORIZED_TARGET_ERROR };
+  }
+  const realPath = tryRealpath(resolved);
+  if (!realPath) {
+    return {
+      ok: false,
+      reason: "not_found",
+      error: `未在本地找到路径：${input.targetPath}`,
+    };
+  }
+  return { ok: true, resolvedPath: resolved, realPath };
 }
 
 function toDisplayPath(resolvedPath: string, cwd?: string): string {
@@ -322,22 +518,16 @@ function toDisplayPath(resolvedPath: string, cwd?: string): string {
   return resolvedPath;
 }
 
-export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult {
-  const resolved = resolveLocalTargetPath(input.targetPath, input.cwd, input.hintPaths);
-  if (!resolved) {
-    return {
-      ok: false,
-      error: `未在本地找到路径：${input.targetPath}`,
-      resolvedPath: input.targetPath,
-      displayPath: input.targetPath,
-    };
-  }
-
+function readResolvedLocalTarget(
+  resolved: string,
+  realPath: string,
+  input: LocalFileRequest,
+): LocalFilePreviewResult {
   const displayPath = toDisplayPath(resolved, input.cwd);
 
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(resolved);
+    stat = fs.statSync(realPath);
   } catch (error) {
     return {
       ok: false,
@@ -349,22 +539,23 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
 
   if (stat.isDirectory()) {
     try {
-      const dirents = fs.readdirSync(resolved, { withFileTypes: true });
+      const dirents = fs.readdirSync(realPath, { withFileTypes: true });
       const entries: LocalFileEntry[] = [];
       for (const dirent of dirents) {
         if (dirent.name === ".DS_Store") continue;
         const fullPath = path.join(resolved, dirent.name);
+        const realEntryPath = path.join(realPath, dirent.name);
         let isDirectory = dirent.isDirectory();
         let sizeBytes: number | undefined;
         if (dirent.isFile()) {
           try {
-            sizeBytes = fs.statSync(fullPath).size;
+            sizeBytes = fs.statSync(realEntryPath).size;
           } catch {
             // ignore stat error on race
           }
         } else if (dirent.isSymbolicLink()) {
           try {
-            const targetStat = fs.statSync(fullPath);
+            const targetStat = fs.statSync(realEntryPath);
             isDirectory = targetStat.isDirectory();
             if (targetStat.isFile()) {
               sizeBytes = targetStat.size;
@@ -423,7 +614,7 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
     // Raster image preview (up to 8 MB)
     if (mimeType && ext !== "svg") {
       if (sizeBytes <= MAX_IMAGE_BYTES) {
-        const imgBuf = fs.readFileSync(resolved);
+        const imgBuf = fs.readFileSync(realPath);
         if (imgBuf.length <= MAX_IMAGE_BYTES) {
           return {
             ok: true,
@@ -451,7 +642,7 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
     const readLen = Math.min(sizeBytes, MAX_READ_BYTES);
     const buffer = Buffer.alloc(readLen);
     let totalRead = 0;
-    const fd = fs.openSync(resolved, "r");
+    const fd = fs.openSync(realPath, "r");
     try {
       while (totalRead < readLen) {
         const bytesRead = fs.readSync(fd, buffer, totalRead, readLen - totalRead, totalRead);
@@ -518,6 +709,36 @@ export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult
       displayPath,
     };
   }
+}
+
+export function readLocalTarget(input: LocalFileRequest): LocalFilePreviewResult {
+  const resolved = resolveLocalTargetPath(input.targetPath, input.cwd, input.hintPaths);
+  if (!resolved) {
+    return {
+      ok: false,
+      error: `未在本地找到路径：${input.targetPath}`,
+      resolvedPath: input.targetPath,
+      displayPath: input.targetPath,
+    };
+  }
+  const realPath = tryRealpath(resolved) ?? resolved;
+  return readResolvedLocalTarget(resolved, realPath, input);
+}
+
+export function readAuthorizedLocalTarget(
+  input: LocalFileRequest,
+  policy: LocalTargetAuthPolicy,
+): LocalFilePreviewResult {
+  const resolution = resolveAuthorizedLocalTarget(input, policy, "read");
+  if (!resolution.ok) {
+    return {
+      ok: false,
+      error: resolution.error,
+      resolvedPath: "",
+      displayPath: "",
+    };
+  }
+  return readResolvedLocalTarget(resolution.resolvedPath, resolution.realPath, input);
 }
 
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;

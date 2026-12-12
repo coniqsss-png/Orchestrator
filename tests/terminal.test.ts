@@ -143,4 +143,34 @@ describe("TerminalService interactive shell", () => {
       fs.rmSync(validDir, { recursive: true, force: true });
     }
   });
+
+  it("treats clear() and stop() on untracked paths as no-ops without inserting session Map entries", () => {
+    const service = new TerminalService();
+    activeService = service;
+
+    const unknownDir = path.join(os.tmpdir(), `orchestrator-untracked-term-${Date.now()}`);
+    expect(service.hasSession(unknownDir)).toBe(false);
+
+    service.clear(unknownDir);
+    service.stop(unknownDir);
+    expect(service.hasSession(unknownDir)).toBe(false);
+    expect(service.isRunning(unknownDir)).toBe(false);
+
+    const validDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-term-clear-"));
+    try {
+      const started = service.start(validDir);
+      expect(started.running).toBe(true);
+      expect(started.buffer.length).toBeGreaterThan(0);
+      expect(service.hasSession(validDir)).toBe(true);
+
+      service.clear(validDir);
+      // Calling start() on an already-running session returns the cleared buffer
+      expect(service.start(validDir).buffer).toBe("");
+
+      service.dispose(validDir);
+      expect(service.hasSession(validDir)).toBe(false);
+    } finally {
+      fs.rmSync(validDir, { recursive: true, force: true });
+    }
+  });
 });

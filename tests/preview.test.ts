@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   detectPreviewTargets,
   extractLocalPreviewUrl,
@@ -361,6 +361,54 @@ describe("PreviewService helpers", () => {
       }
     } finally {
       await service.stopWorkspace(root);
+      service.stopAll(true);
+    }
+  });
+
+  it("treats clearLogs and stopDevServer on missing entries as no-ops without inserting Map entries or probing disk", async () => {
+    const unknownDir = createTempDir("orchestrator-preview-unknown-");
+    const validDir = createTempDir("orchestrator-preview-known-");
+    fs.writeFileSync(path.join(unknownDir, "index.html"), "<h1>Untracked</h1>", "utf8");
+    fs.writeFileSync(path.join(validDir, "index.html"), "<h1>Tracked</h1>", "utf8");
+
+    const service = new PreviewService();
+    const emitted: string[] = [];
+    const unsubscribe = service.subscribe((s) => emitted.push(s.workspacePath));
+    const readdirSpy = vi.spyOn(fs, "readdirSync");
+    try {
+      expect(service.hasEntry(unknownDir)).toBe(false);
+
+      const cleared = service.clearLogs(unknownDir);
+      expect(cleared.workspacePath).toBe(path.resolve(unknownDir));
+      expect(cleared.logs).toEqual([]);
+      expect(cleared.devStatus).toBe("idle");
+      expect(service.hasEntry(unknownDir)).toBe(false);
+
+      const stopped = await service.stopDevServer(unknownDir);
+      expect(stopped.workspacePath).toBe(path.resolve(unknownDir));
+      expect(stopped.devStatus).toBe("idle");
+      expect(service.hasEntry(unknownDir)).toBe(false);
+
+      // Neither call should have emitted updates or probed the directory via detectPreviewTargets
+      expect(emitted).toEqual([]);
+      expect(readdirSpy).not.toHaveBeenCalled();
+
+      // Once an authorized entry exists and has logs, clearLogs clears it and emits cleanly
+      const started = await service.startDevServer({
+        workspacePath: validDir,
+        command: "__builtin_static__",
+      });
+      expect(service.hasEntry(validDir)).toBe(true);
+      expect(started.logs.length).toBeGreaterThan(0);
+
+      const emittedBeforeClear = emitted.length;
+      const afterClear = service.clearLogs(validDir);
+      expect(afterClear.logs).toEqual([]);
+      expect(emitted.length).toBe(emittedBeforeClear + 1);
+    } finally {
+      readdirSpy.mockRestore();
+      unsubscribe();
+      await service.stopWorkspace(validDir);
       service.stopAll(true);
     }
   });

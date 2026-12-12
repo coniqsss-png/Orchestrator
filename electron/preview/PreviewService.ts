@@ -647,6 +647,24 @@ export class PreviewService {
     };
   }
 
+  hasEntry(workspacePath: string): boolean {
+    return this.entries.has(path.resolve(workspacePath));
+  }
+
+  private createEmptyState(key: string): PreviewWorkspaceState {
+    return {
+      workspacePath: key,
+      targets: [],
+      activeTargetId: null,
+      devStatus: "idle",
+      devCommand: "",
+      devCwd: key,
+      detectedUrl: null,
+      buildStatus: "idle",
+      logs: [],
+    };
+  }
+
   private snapshotState(state: PreviewWorkspaceState): PreviewWorkspaceState {
     return {
       ...state,
@@ -956,7 +974,10 @@ export class PreviewService {
 
   async stopDevServer(workspacePath: string, emitUpdate = true): Promise<PreviewWorkspaceState> {
     const key = path.resolve(workspacePath);
-    const managed = this.ensureEntry(key);
+    const managed = this.entries.get(key);
+    if (!managed) {
+      return this.createEmptyState(key);
+    }
     const epoch = ++managed.devEpoch;
     await this.detachDevHandles(managed);
     if (emitUpdate && this.isCurrentDevAttempt(key, managed, epoch)) {
@@ -1080,7 +1101,11 @@ export class PreviewService {
   }
 
   clearLogs(workspacePath: string): PreviewWorkspaceState {
-    const managed = this.ensureEntry(workspacePath);
+    const key = path.resolve(workspacePath);
+    const managed = this.entries.get(key);
+    if (!managed) {
+      return this.createEmptyState(key);
+    }
     managed.state.logs = [];
     this.emit(managed.state);
     return this.snapshotState(managed.state);

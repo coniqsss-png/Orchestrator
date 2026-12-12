@@ -25,8 +25,9 @@ import {
 import { AgentOrchestrator } from "./agents/registry";
 import { AttachmentStore } from "./attachments/AttachmentStore";
 import {
-  openLocalTarget,
-  readLocalTarget,
+  openResolvedLocalTarget,
+  readAuthorizedLocalTarget,
+  resolveAuthorizedLocalTarget,
   searchWorkspaceContent,
   writeLocalFile,
 } from "./files/LocalFileService";
@@ -35,7 +36,7 @@ import { GitService } from "./git/GitService";
 import { PreviewService } from "./preview/PreviewService";
 import {
   isAuthorizedLocalTarget,
-  isUnderAuthorizedRoots,
+  isAuthorizedWorkspaceDirectory,
   tryRealpath,
   UserAuthorizedPathSet,
 } from "./security/workspaceAccess";
@@ -183,16 +184,14 @@ function collectAuthorizedWorkspaceRoots(): string[] {
 }
 
 function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
-  if (!isNonEmptyString(targetDir)) return false;
-  try {
-    const realTarget = fs.realpathSync(path.resolve(targetDir));
-    if (!fs.statSync(realTarget).isDirectory()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  return isUnderAuthorizedRoots(targetDir, collectAuthorizedWorkspaceRoots());
+  return isAuthorizedWorkspaceDirectory(targetDir, collectAuthorizedWorkspaceRoots());
+}
+
+function getLocalTargetAuthPolicy() {
+  return {
+    authorizedRoots: collectAuthorizedWorkspaceRoots(),
+    userAuthorizedPaths: userAuthorizedExternalPaths,
+  };
 }
 
 function isAuthorizedFilesystemPath(targetPath: unknown): boolean {
@@ -1116,11 +1115,11 @@ function registerIpcHandlers(): void {
     terminalService.write(workspacePath, data);
   });
   ipcMain.handle("orchestrator:terminal-stop", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) return;
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) return;
     terminalService.stop(workspacePath);
   });
   ipcMain.handle("orchestrator:terminal-clear", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) return;
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) return;
     terminalService.clear(workspacePath);
   });
 
@@ -1197,57 +1196,15 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:read-local-path", async (_event, input: LocalFileRequest) => {
-    if (!input || !isNonEmptyString(input.targetPath)) {
-      return {
-        ok: false,
-        error: "文件路径无效。",
-        resolvedPath: "",
-        displayPath: "",
-      };
-    }
-    if (input.cwd && !isAuthorizedWorkspaceDir(input.cwd) && !userAuthorizedExternalPaths.has(input.cwd)) {
-      return {
-        ok: false,
-        error: "安全限制：仅允许读取已添加的工作区目录内的文件。",
-        resolvedPath: "",
-        displayPath: "",
-      };
-    }
-    const preview = readLocalTarget(input);
-    if (preview.ok && preview.resolvedPath && !isAuthorizedFilesystemPath(preview.resolvedPath)) {
-      return {
-        ok: false,
-        error: "安全限制：目标路径不在已添加的工作区内。工作区外文件请通过系统对话框选择后打开。",
-        resolvedPath: preview.resolvedPath,
-        displayPath: preview.displayPath || preview.resolvedPath,
-      };
-    }
-    return preview;
+    return readAuthorizedLocalTarget(input, getLocalTargetAuthPolicy());
   });
 
   ipcMain.handle("orchestrator:open-local-path", async (_event, input: LocalFileOpenRequest) => {
-    if (!input || !isNonEmptyString(input.targetPath)) {
-      return { ok: false, error: "文件路径无效。" };
+    const resolution = resolveAuthorizedLocalTarget(input, getLocalTargetAuthPolicy(), "open");
+    if (!resolution.ok) {
+      return { ok: false, error: resolution.error };
     }
-    if (input.cwd && !isAuthorizedWorkspaceDir(input.cwd) && !userAuthorizedExternalPaths.has(input.cwd)) {
-      return { ok: false, error: "安全限制：仅允许打开已添加的工作区目录内的文件。" };
-    }
-    const preview = readLocalTarget({
-      targetPath: input.targetPath,
-      cwd: input.cwd,
-      hintPaths: input.hintPaths,
-    });
-    if (!preview.ok || !preview.resolvedPath) {
-      return { ok: false, error: preview.error ?? ("未在本地找到路径：" + input.targetPath) };
-    }
-    if (!isAuthorizedFilesystemPath(preview.resolvedPath)) {
-      return {
-        ok: false,
-        resolvedPath: preview.resolvedPath,
-        error: "安全限制：目标路径不在已添加的工作区内。工作区外文件请通过系统对话框选择后打开。",
-      };
-    }
-    return openLocalTarget(input);
+    return openResolvedLocalTarget(resolution.realPath, input);
   });
 
   ipcMain.handle("orchestrator:write-local-file", async (_event, input: LocalFileWriteRequest) => {
@@ -1274,8 +1231,8 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:preview-get-state", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) {
-      throw new Error("无效的工作区路径。");
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
+      throw new Error("无效的工作区路径，或不在已添加的工作区内。");
     }
     return previewService.getState(workspacePath);
   });
@@ -1294,8 +1251,8 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:preview-stop", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) {
-      throw new Error("无效的工作区路径。");
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
+      throw new Error("无效的工作区路径，或不在已添加的工作区内。");
     }
     return previewService.stopDevServer(workspacePath);
   });
@@ -1314,8 +1271,8 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:preview-clear-logs", async (_event, workspacePath: string) => {
-    if (!isNonEmptyString(workspacePath)) {
-      throw new Error("无效的工作区路径。");
+    if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
+      throw new Error("无效的工作区路径，或不在已添加的工作区内。");
     }
     return previewService.clearLogs(workspacePath);
   });

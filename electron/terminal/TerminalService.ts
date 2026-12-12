@@ -292,6 +292,10 @@ export class TerminalService {
     return Boolean(session && isChildRunning(session.child));
   }
 
+  hasSession(workspacePath: string): boolean {
+    return this.sessions.has(path.resolve(workspacePath));
+  }
+
   private emit(event: TerminalEvent): void {
     for (const listener of this.listeners) {
       listener(event);
@@ -470,7 +474,9 @@ export class TerminalService {
   }
 
   clear(workspacePath: string): void {
-    const session = this.getOrCreate(workspacePath);
+    const key = path.resolve(workspacePath);
+    const session = this.sessions.get(key);
+    if (!session) return;
     session.buffer = "";
   }
 
