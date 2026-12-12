@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ImageAttachment } from "../../shared/types";
 
-const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+export const MAX_ATTACHMENT_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_IMAGE_BYTES = MAX_ATTACHMENT_IMAGE_BYTES;
 // Base64 expands raw bytes by 4/3; cap input length upfront before regex/decoding to prevent OOM
 const MAX_DATA_URL_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 256;
+const DEFAULT_PREVIEW_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_PREVIEW_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 
 const EXT_TO_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -23,6 +27,206 @@ const MIME_TO_EXT: Record<string, string> = {
   "image/gif": ".gif",
 };
 
+function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootDir);
+  if (normTarget === normRoot) return false;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+export function resolveDefaultAttachmentsDir(): string {
+  const envDataDir = process.env.ORCHESTRATOR_DATA_DIR?.trim();
+  return envDataDir
+    ? path.join(path.resolve(envDataDir), "attachments")
+    : path.join(os.homedir(), ".orchestrator", "attachments");
+}
+
+interface CachedPreviewEntry {
+  mtimeMs: number;
+  size: number;
+  dataUrl: string;
+  byteWeight: number;
+  rawPaths: Set<string>;
+}
+
+/**
+ * Bounded LRU in-memory cache that safely rehydrates image `previewDataUrl` strings
+ * from regular image files strictly inside the configured attachments root directory.
+ */
+export class AttachmentPreviewCache {
+  private readonly entries = new Map<string, CachedPreviewEntry>();
+  private readonly rawPathToKey = new Map<string, string>();
+  private totalBytes = 0;
+  private readonly maxEntries: number;
+  private readonly maxCacheBytes: number;
+
+  constructor(options?: { maxEntries?: number; maxCacheBytes?: number }) {
+    this.maxEntries = Math.max(1, options?.maxEntries ?? DEFAULT_PREVIEW_CACHE_MAX_ENTRIES);
+    this.maxCacheBytes = Math.max(1, options?.maxCacheBytes ?? DEFAULT_PREVIEW_CACHE_MAX_BYTES);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  private deleteKey(key: string): void {
+    const existing = this.entries.get(key);
+    if (!existing) return;
+    this.entries.delete(key);
+    this.totalBytes = Math.max(0, this.totalBytes - existing.byteWeight);
+    for (const rawPath of existing.rawPaths) {
+      if (this.rawPathToKey.get(rawPath) === key) {
+        this.rawPathToKey.delete(rawPath);
+      }
+    }
+  }
+
+  private evictRawPath(resolvedFilePath: string): void {
+    const prevKey = this.rawPathToKey.get(resolvedFilePath);
+    if (prevKey) {
+      this.deleteKey(prevKey);
+    }
+  }
+
+  private setEntry(key: string, resolvedFilePath: string, entry: Omit<CachedPreviewEntry, "rawPaths">): void {
+    this.deleteKey(key);
+    if (entry.byteWeight > this.maxCacheBytes) {
+      return;
+    }
+    while (
+      this.entries.size > 0 &&
+      (this.entries.size >= this.maxEntries || this.totalBytes + entry.byteWeight > this.maxCacheBytes)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.deleteKey(oldestKey);
+    }
+    const stored: CachedPreviewEntry = {
+      ...entry,
+      rawPaths: new Set([resolvedFilePath]),
+    };
+    this.entries.set(key, stored);
+    this.rawPathToKey.set(resolvedFilePath, key);
+    this.totalBytes += entry.byteWeight;
+  }
+
+  getPreviewDataUrl(
+    filePath: unknown,
+    rootDir: string,
+    maxBytes = MAX_ATTACHMENT_IMAGE_BYTES,
+  ): string | undefined {
+    if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
+      return undefined;
+    }
+    const resolvedFilePath = path.resolve(filePath);
+    let realRoot: string;
+    try {
+      const resolvedRoot = path.resolve(rootDir);
+      if (!fsSync.statSync(resolvedRoot).isDirectory()) {
+        this.evictRawPath(resolvedFilePath);
+        return undefined;
+      }
+      realRoot = fsSync.realpathSync(resolvedRoot);
+    } catch {
+      this.evictRawPath(resolvedFilePath);
+      return undefined;
+    }
+
+    let realTarget: string;
+    try {
+      realTarget = fsSync.realpathSync(resolvedFilePath);
+    } catch {
+      this.evictRawPath(resolvedFilePath);
+      return undefined;
+    }
+
+    if (!isPathStrictlyInside(realTarget, realRoot)) {
+      this.evictRawPath(resolvedFilePath);
+      return undefined;
+    }
+
+    const ext = path.extname(realTarget).toLowerCase();
+    const mimeType = EXT_TO_MIME[ext];
+    if (!mimeType) {
+      this.evictRawPath(resolvedFilePath);
+      return undefined;
+    }
+
+    const cacheKey = `${realRoot}\0${realTarget}`;
+    let stat: fsSync.Stats;
+    try {
+      stat = fsSync.statSync(realTarget);
+    } catch {
+      this.deleteKey(cacheKey);
+      return undefined;
+    }
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) {
+      this.deleteKey(cacheKey);
+      return undefined;
+    }
+
+    const cached = this.entries.get(cacheKey);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      this.entries.delete(cacheKey);
+      this.entries.set(cacheKey, cached);
+      cached.rawPaths.add(resolvedFilePath);
+      this.rawPathToKey.set(resolvedFilePath, cacheKey);
+      return cached.dataUrl;
+    }
+
+    let fd: number | undefined;
+    let rawBytes: Buffer;
+    let finalStat: fsSync.Stats;
+    try {
+      fd = fsSync.openSync(realTarget, "r");
+      finalStat = fsSync.fstatSync(fd);
+      if (!finalStat.isFile() || finalStat.size <= 0 || finalStat.size > maxBytes) {
+        this.deleteKey(cacheKey);
+        return undefined;
+      }
+      const buf = Buffer.alloc(finalStat.size + 1);
+      let totalRead = 0;
+      while (totalRead < buf.length) {
+        const n = fsSync.readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      if (totalRead <= 0 || totalRead > maxBytes) {
+        this.deleteKey(cacheKey);
+        return undefined;
+      }
+      rawBytes = buf.subarray(0, totalRead);
+    } catch {
+      this.deleteKey(cacheKey);
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fsSync.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+
+    const dataUrl = `data:${mimeType};base64,${rawBytes.toString("base64")}`;
+    this.setEntry(cacheKey, resolvedFilePath, {
+      mtimeMs: finalStat.mtimeMs,
+      size: rawBytes.length,
+      dataUrl,
+      byteWeight: dataUrl.length,
+    });
+    return dataUrl;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.rawPathToKey.clear();
+    this.totalBytes = 0;
+  }
+}
+
 function sanitizeAttachmentName(rawName: string | undefined, fallback: string): string {
   if (typeof rawName !== "string") return fallback;
   const cleaned = path
@@ -38,7 +242,7 @@ export class AttachmentStore {
   readonly rootDir: string;
 
   constructor(customRootDir?: string) {
-    this.rootDir = customRootDir ?? path.join(os.homedir(), ".orchestrator", "attachments");
+    this.rootDir = customRootDir ? path.resolve(customRootDir) : resolveDefaultAttachmentsDir();
   }
 
   private async ensureDir(): Promise<void> {

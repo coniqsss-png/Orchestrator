@@ -3,6 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  AttachmentPreviewCache,
+  MAX_ATTACHMENT_IMAGE_BYTES,
+} from "../attachments/AttachmentStore";
+import {
   AGENT_ORDER,
   createDefaultAgentConfigs,
   createDefaultPreferences,
@@ -81,14 +85,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Strips dead/oversized payload fields (`rawEvents`, huge tool outputs, runaway thinking)
- * from a Turn before writing to `state.json`. Returns true if any mutation occurred.
+ * Strips dead/oversized payload fields (`rawEvents`, persisted `previewDataUrl` blobs,
+ * huge tool outputs, runaway thinking) from a Turn before writing to `state.json`.
+ * Returns true if any mutation occurred.
  */
 export function sanitizeTurnForStorage(turn: Turn): boolean {
   let mutated = false;
   if (turn.rawEvents !== undefined) {
     delete turn.rawEvents;
     mutated = true;
+  }
+  if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+    for (const att of turn.attachments) {
+      if (isPlainObject(att) && att.previewDataUrl !== undefined) {
+        delete att.previewDataUrl;
+        mutated = true;
+      }
+    }
   }
   if (typeof turn.thinking === "string" && turn.thinking.length > MAX_THINKING_CHARS) {
     turn.thinking = trimStoredString(turn.thinking, MAX_THINKING_CHARS);
@@ -223,18 +236,35 @@ export function formatThreadAsMarkdown(thread: Thread, workspaceName?: string): 
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export interface LocalStoreOptions {
+  attachmentsDir?: string;
+  maxAttachmentPreviewBytes?: number;
+}
+
 export class LocalStore {
   private readonly filePath: string;
+  private readonly attachmentsDir: string;
+  private readonly maxAttachmentPreviewBytes: number;
+  private readonly previewCache = new AttachmentPreviewCache();
   private data: PersistedData;
   private loadedNeedsCompactSave = false;
   private lastKnownDiskHash: string | null = null;
 
-  constructor(customFilePath?: string) {
+  constructor(customFilePath?: string, options?: LocalStoreOptions) {
     const envDataDir = process.env.ORCHESTRATOR_DATA_DIR?.trim();
     const defaultDir = envDataDir
       ? path.resolve(envDataDir)
       : path.join(os.homedir(), ".orchestrator");
     this.filePath = customFilePath ?? path.join(defaultDir, "state.json");
+    this.attachmentsDir = options?.attachmentsDir
+      ? path.resolve(options.attachmentsDir)
+      : path.join(path.dirname(path.resolve(this.filePath)), "attachments");
+    this.maxAttachmentPreviewBytes =
+      typeof options?.maxAttachmentPreviewBytes === "number" &&
+      Number.isFinite(options.maxAttachmentPreviewBytes) &&
+      options.maxAttachmentPreviewBytes > 0
+        ? Math.floor(options.maxAttachmentPreviewBytes)
+        : MAX_ATTACHMENT_IMAGE_BYTES;
     if (!customFilePath && !envDataDir) {
       this.migrateLegacyStateIfNeeded();
     }
@@ -577,8 +607,38 @@ export class LocalStore {
     }
   }
 
-  getData(): PersistedData {
-    return structuredClone(this.data);
+  private rehydrateTurnAttachments(turn: Turn): void {
+    if (!Array.isArray(turn.attachments) || turn.attachments.length === 0) return;
+    for (const att of turn.attachments) {
+      if (!isPlainObject(att)) continue;
+      const dataUrl = this.previewCache.getPreviewDataUrl(
+        att.path,
+        this.attachmentsDir,
+        this.maxAttachmentPreviewBytes,
+      );
+      if (dataUrl) {
+        att.previewDataUrl = dataUrl;
+      } else if (att.previewDataUrl !== undefined) {
+        delete att.previewDataUrl;
+      }
+    }
+  }
+
+  private rehydrateThreadAttachments(thread: Thread): void {
+    if (!Array.isArray(thread.turns) || thread.turns.length === 0) return;
+    for (const turn of thread.turns) {
+      this.rehydrateTurnAttachments(turn);
+    }
+  }
+
+  getData(options?: { includeAttachmentPreviews?: boolean }): PersistedData {
+    const cloned = structuredClone(this.data);
+    if (options?.includeAttachmentPreviews !== false) {
+      for (const thread of cloned.threads) {
+        this.rehydrateThreadAttachments(thread);
+      }
+    }
+    return cloned;
   }
 
   getWorkspace(workspaceId: string): Workspace | undefined {
@@ -588,7 +648,10 @@ export class LocalStore {
 
   getThread(threadId: string): Thread | undefined {
     const thread = this.data.threads.find((item) => item.id === threadId);
-    return thread ? structuredClone(thread) : undefined;
+    if (!thread) return undefined;
+    const cloned = structuredClone(thread);
+    this.rehydrateThreadAttachments(cloned);
+    return cloned;
   }
 
   getAgentConfig(agentId: AgentId): AgentConfig {
@@ -780,7 +843,9 @@ export class LocalStore {
     thread.pendingRelay = pendingRelay;
     thread.updatedAt = new Date().toISOString();
     this.save();
-    return structuredClone(thread);
+    const cloned = structuredClone(thread);
+    this.rehydrateThreadAttachments(cloned);
+    return cloned;
   }
 
   renameThread(threadId: string, title: string): void {
@@ -1189,7 +1254,9 @@ export class LocalStore {
       this.data.threads[index] = original;
       throw error;
     }
-    return structuredClone(next);
+    const cloned = structuredClone(next);
+    this.rehydrateThreadAttachments(cloned);
+    return cloned;
   }
 
   appendTurn(threadId: string, turn: Turn): Turn {
@@ -1208,7 +1275,9 @@ export class LocalStore {
     thread.turns.push(cloned);
     thread.updatedAt = new Date().toISOString();
     this.save();
-    return structuredClone(cloned);
+    const result = structuredClone(cloned);
+    this.rehydrateTurnAttachments(result);
+    return result;
   }
 
   updateTurn(threadId: string, turnId: string, updater: (turn: Turn) => void, persist = true): Turn | undefined {
@@ -1219,12 +1288,20 @@ export class LocalStore {
     updater(turn);
     if (persist) {
       sanitizeTurnForStorage(turn);
+    } else if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+      for (const att of turn.attachments) {
+        if (isPlainObject(att) && att.previewDataUrl !== undefined) {
+          delete att.previewDataUrl;
+        }
+      }
     }
     thread.updatedAt = new Date().toISOString();
     if (persist) {
       this.save();
     }
-    return structuredClone(turn);
+    const result = structuredClone(turn);
+    this.rehydrateTurnAttachments(result);
+    return result;
   }
 
   /**
@@ -1240,14 +1317,19 @@ export class LocalStore {
     if (fromIndex < 0 || fromIndex >= thread.turns.length) return null;
 
     const removedTurns = structuredClone(thread.turns.slice(fromIndex));
+    for (const removed of removedTurns) {
+      this.rehydrateTurnAttachments(removed);
+    }
     thread.turns = thread.turns.slice(0, fromIndex);
     // Reset all CLI sessions & cursors so remaining history reseeds the next run.
     this.resetThreadBindings(thread);
     thread.updatedAt = new Date().toISOString();
     this.save();
+    const clonedThread = structuredClone(thread);
+    this.rehydrateThreadAttachments(clonedThread);
     return {
       removedTurns,
-      thread: structuredClone(thread),
+      thread: clonedThread,
     };
   }
 
@@ -1310,7 +1392,9 @@ export class LocalStore {
 
     this.data.threads.unshift(forked);
     this.save();
-    return structuredClone(forked);
+    const result = structuredClone(forked);
+    this.rehydrateThreadAttachments(result);
+    return result;
   }
 
   setProviderSessionId(

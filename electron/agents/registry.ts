@@ -964,7 +964,7 @@ export class AgentOrchestrator {
     compactionOverhead?: AuxiliaryUsageOverhead;
   }> {
     const existingSessionId = getParticipantSessionId(thread, participant, cwd);
-    const prefs = this.store.getData().preferences;
+    const prefs = this.store.getData({ includeAttachmentPreviews: false }).preferences;
     const key = participant.participantKey;
     const deltaIds = new Set(deltaTurns.map((t) => t.id));
     const earlierTurns = thread.turns.filter((t) => !deltaIds.has(t.id));
@@ -1192,7 +1192,7 @@ export class AgentOrchestrator {
 
     const adapter = this.adapters[participant.agentId];
     const config = this.store.getAgentConfig(participant.agentId);
-    const prefs = this.store.getData().preferences;
+    const prefs = this.store.getData({ includeAttachmentPreviews: false }).preferences;
     const isFreeModel = participant.badge?.toLowerCase() === "free";
     const startMs = Date.now();
 

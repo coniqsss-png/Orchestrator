@@ -68,10 +68,13 @@ if (hasSingleInstanceLock) {
   const customWorktreeDir = customDataDir
     ? path.join(path.resolve(customDataDir), "worktrees")
     : undefined;
-  store = new LocalStore(customStatePath);
+  const customAttachmentsDir = customDataDir
+    ? path.join(path.resolve(customDataDir), "attachments")
+    : undefined;
+  store = new LocalStore(customStatePath, { attachmentsDir: customAttachmentsDir });
   gitService = new GitService(customWorktreeDir);
   orchestrator = new AgentOrchestrator(store, gitService);
-  attachmentStore = new AttachmentStore();
+  attachmentStore = new AttachmentStore(customAttachmentsDir);
   previewService = new PreviewService();
   terminalService = new TerminalService();
 }
@@ -104,7 +107,7 @@ function showDesktopNotificationIfUnfocused(summary: {
   kind: "completed" | "error" | "confirm";
   detail: string;
 }): void {
-  const prefs = store.getData().preferences;
+  const prefs = store.getData({ includeAttachmentPreviews: false }).preferences;
   if (!prefs.desktopNotifications || !Notification.isSupported()) return;
 
   const mainWin = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
@@ -170,7 +173,7 @@ function isPathInsideOrEqual(targetPath: string, rootDir: string): boolean {
 const userAuthorizedExternalPaths = new UserAuthorizedPathSet();
 
 function collectAuthorizedWorkspaceRoots(): string[] {
-  const persisted = store.getData();
+  const persisted = store.getData({ includeAttachmentPreviews: false });
   const allowedRoots: string[] = [];
   for (const ws of persisted.workspaces) {
     if (ws.path) allowedRoots.push(ws.path);
@@ -471,7 +474,9 @@ function registerIpcHandlers(): void {
         return { ok: false, error: "无效的工作区 ID。", state: buildStateSnapshot() };
       }
       const workspace = store.getWorkspace(workspaceId);
-      const threads = store.getData().threads.filter((item) => item.workspaceId === workspaceId);
+      const threads = store
+        .getData({ includeAttachmentPreviews: false })
+        .threads.filter((item) => item.workspaceId === workspaceId);
       const force = Boolean(options?.force);
       const keepWorktrees = Boolean(options?.keepWorktrees);
 

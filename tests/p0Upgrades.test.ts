@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AttachmentStore } from "../electron/attachments/AttachmentStore";
+import { AttachmentPreviewCache, AttachmentStore } from "../electron/attachments/AttachmentStore";
 import { readLocalTarget, searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
 import {
   formatThreadAsMarkdown,
@@ -45,6 +45,15 @@ describe("P0 Storage Slimming & Sanitization", () => {
           output: "o".repeat(12_000),
         },
       ],
+      attachments: [
+        {
+          id: "img_1",
+          name: "demo.png",
+          path: "/tmp/attachments/img_1.png",
+          mimeType: "image/png",
+          previewDataUrl: "data:image/png;base64,AAAA",
+        },
+      ],
       rawEvents: [
         { timestamp: "2026-12-02T00:00:00Z", stream: "stdout", raw: "huge raw payload" },
       ],
@@ -55,6 +64,8 @@ describe("P0 Storage Slimming & Sanitization", () => {
     const mutated = sanitizeTurnForStorage(turn);
     expect(mutated).toBe(true);
     expect(turn.rawEvents).toBeUndefined();
+    expect(turn.attachments?.[0].path).toBe("/tmp/attachments/img_1.png");
+    expect(turn.attachments?.[0].previewDataUrl).toBeUndefined();
     expect(turn.thinking!.length).toBeLessThan(24_200);
     expect(turn.thinking).toContain("已截断");
     expect(turn.toolCalls![0].input!.length).toBeLessThan(2_600);
@@ -488,5 +499,62 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
 
     await expect(attStore.saveDataUrl("data:image/png;base64,!!!invalid!!!")).rejects.toThrow();
     await expect(attStore.saveDataUrl("data:text/html;base64,PGgxPg==")).rejects.toThrow();
+  });
+
+  it("isolates AttachmentStore under ORCHESTRATOR_DATA_DIR and bounds AttachmentPreviewCache LRU eviction", async () => {
+    const dir = makeTempDir("orch-att-isolation-");
+    const customDataDir = path.join(dir, "isolated-data");
+    const prevEnv = process.env.ORCHESTRATOR_DATA_DIR;
+    process.env.ORCHESTRATOR_DATA_DIR = customDataDir;
+    try {
+      const envAttStore = new AttachmentStore();
+      expect(envAttStore.rootDir).toBe(path.join(path.resolve(customDataDir), "attachments"));
+
+      const png1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+      const png2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x02]);
+      const png3 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x03]);
+      const a1 = await envAttStore.saveDataUrl(`data:image/png;base64,${png1.toString("base64")}`, "1.png");
+      const a2 = await envAttStore.saveDataUrl(`data:image/png;base64,${png2.toString("base64")}`, "2.png");
+      const a3 = await envAttStore.saveDataUrl(`data:image/png;base64,${png3.toString("base64")}`, "3.png");
+
+      expect(path.dirname(a1.path)).toBe(path.join(path.resolve(customDataDir), "attachments"));
+
+      // LocalStore without explicit customFilePath also resolves both state.json and attachments under ORCHESTRATOR_DATA_DIR
+      const envStore = new LocalStore();
+      const ws = envStore.addWorkspace(path.join(dir, "proj"));
+      const th = envStore.createThread(ws.id, "codex");
+      envStore.appendTurn(th.id, {
+        id: "t1",
+        role: "user",
+        content: "img",
+        attachments: [a1],
+        status: "completed",
+        startedAt: new Date().toISOString(),
+      });
+      const persistedRaw = fs.readFileSync(path.join(customDataDir, "state.json"), "utf8");
+      expect(persistedRaw).not.toContain("previewDataUrl");
+      expect(envStore.getThread(th.id)?.turns[0]?.attachments?.[0]?.previewDataUrl).toBe(a1.previewDataUrl);
+
+      // AttachmentPreviewCache respects maxEntries LRU bound and refreshes when a file updates
+      const cache = new AttachmentPreviewCache({ maxEntries: 2 });
+      expect(cache.getPreviewDataUrl(a1.path, envAttStore.rootDir)).toBe(a1.previewDataUrl);
+      expect(cache.getPreviewDataUrl(a2.path, envAttStore.rootDir)).toBe(a2.previewDataUrl);
+      expect(cache.size).toBe(2);
+      expect(cache.getPreviewDataUrl(a3.path, envAttStore.rootDir)).toBe(a3.previewDataUrl);
+      expect(cache.size).toBe(2);
+
+      // Updating file contents invalidates cache and returns fresh data URL
+      const updatedPng3 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x99, 0x99]);
+      fs.writeFileSync(a3.path, updatedPng3);
+      expect(cache.getPreviewDataUrl(a3.path, envAttStore.rootDir)).toBe(
+        `data:image/png;base64,${updatedPng3.toString("base64")}`,
+      );
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.ORCHESTRATOR_DATA_DIR;
+      } else {
+        process.env.ORCHESTRATOR_DATA_DIR = prevEnv;
+      }
+    }
   });
 });

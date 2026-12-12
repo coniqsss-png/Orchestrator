@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { AttachmentStore } from "../electron/attachments/AttachmentStore";
 import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
 
 const tempDirs: string[] = [];
@@ -312,5 +313,163 @@ describe("LocalStore", () => {
     expect(reloaded.memberCursors).toBeUndefined();
     expect(reloaded.memberContextTokens).toBeUndefined();
     expect(reloaded.memberSessionUsageSnapshots).toBeUndefined();
+  });
+
+  it("strips previewDataUrl blobs from state.json on disk while safely rehydrating valid in-root attachments", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-att-rehydrate-"));
+    tempDirs.push(dir);
+    const dataDir = path.join(dir, "data");
+    const attDir = path.join(dataDir, "attachments");
+    const siblingEvilDir = path.join(dataDir, "attachments-evil");
+    const outsideDir = path.join(dir, "outside");
+    fs.mkdirSync(siblingEvilDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const stateFile = path.join(dataDir, "state.json");
+    const attStore = new AttachmentStore(attDir);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03]);
+    const expectedDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+    const savedAtt = await attStore.saveDataUrl(expectedDataUrl, "screen.png");
+    expect(savedAtt.previewDataUrl).toBe(expectedDataUrl);
+
+    // Prepare attack & edge-case targets
+    const outsidePng = path.join(outsideDir, "secret.png");
+    const siblingPng = path.join(siblingEvilDir, "sibling.png");
+    fs.writeFileSync(outsidePng, pngBytes);
+    fs.writeFileSync(siblingPng, pngBytes);
+    const escapedLink = path.join(attDir, "escape.png");
+    fs.symlinkSync(outsidePng, escapedLink);
+    const nonImageInside = path.join(attDir, "note.txt");
+    fs.writeFileSync(nonImageInside, "secret text", "utf8");
+    const dirAsPng = path.join(attDir, "folder.png");
+    fs.mkdirSync(dirAsPng, { recursive: true });
+    const oversizedPng = path.join(attDir, "huge.png");
+    fs.writeFileSync(oversizedPng, Buffer.alloc(128, 0x41));
+    const missingPng = path.join(attDir, "deleted.png");
+
+    const store = new LocalStore(stateFile, {
+      attachmentsDir: attDir,
+      maxAttachmentPreviewBytes: 64,
+    });
+    const ws = store.addWorkspace(path.join(dir, "repo"));
+    const thread = store.createThread(ws.id, "codex");
+
+    const appended = store.appendTurn(thread.id, {
+      id: "turn_img",
+      role: "user",
+      content: "看看这些图片",
+      attachments: [
+        // Valid attachment inside attachmentsDir (even with forged mimeType, extension dictates MIME)
+        { ...savedAtt, mimeType: "text/html" },
+        // Missing file inside attachmentsDir
+        { id: "att_missing", name: "deleted.png", path: missingPng, mimeType: "image/png", previewDataUrl: "data:image/png;base64,AAAA" },
+        // Direct out-of-root path
+        { id: "att_outside", name: "secret.png", path: outsidePng, mimeType: "image/png", previewDataUrl: "data:image/png;base64,BBBB" },
+        // Parent traversal path
+        { id: "att_traversal", name: "trav.png", path: path.join(attDir, "..", "..", "outside", "secret.png"), mimeType: "image/png" },
+        // Sibling prefix directory path
+        { id: "att_sibling", name: "sibling.png", path: siblingPng, mimeType: "image/png" },
+        // Symlink inside attachmentsDir escaping outside
+        { id: "att_symlink", name: "escape.png", path: escapedLink, mimeType: "image/png" },
+        // Non-image file inside attachmentsDir
+        { id: "att_nonimg", name: "note.txt", path: nonImageInside, mimeType: "image/png" },
+        // Directory disguised with .png extension
+        { id: "att_dir", name: "folder.png", path: dirAsPng, mimeType: "image/png" },
+        // Oversized image exceeding maxAttachmentPreviewBytes
+        { id: "att_big", name: "huge.png", path: oversizedPng, mimeType: "image/png" },
+      ],
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+
+    // Disk state.json MUST NOT persist any previewDataUrl or base64 blobs
+    const rawDiskJson = fs.readFileSync(stateFile, "utf8");
+    expect(rawDiskJson).not.toContain("previewDataUrl");
+    expect(rawDiskJson).not.toContain("data:image/");
+
+    // Valid attachment rehydrates immediately on appendTurn return, using safe extension-derived MIME
+    const checkTurnAttachments = (atts: typeof appended.attachments) => {
+      expect(atts).toBeDefined();
+      expect(atts![0].path).toBe(savedAtt.path);
+      expect(atts![0].previewDataUrl).toBe(expectedDataUrl);
+      for (let i = 1; i < atts!.length; i += 1) {
+        expect(atts![i].previewDataUrl).toBeUndefined();
+      }
+    };
+    checkTurnAttachments(appended.attachments);
+
+    // Reloading into a fresh LocalStore rehydrates from disk on getThread / getData / forkThread
+    const reloadedStore = new LocalStore(stateFile, {
+      attachmentsDir: attDir,
+      maxAttachmentPreviewBytes: 64,
+    });
+    checkTurnAttachments(reloadedStore.getThread(thread.id)?.turns[0]?.attachments);
+    checkTurnAttachments(reloadedStore.getData().threads[0]?.turns[0]?.attachments);
+    // Opt-out snapshot skips attachment rehydration
+    expect(
+      reloadedStore.getData({ includeAttachmentPreviews: false }).threads[0]?.turns[0]
+        ?.attachments?.[0]?.previewDataUrl,
+    ).toBeUndefined();
+
+    const forked = reloadedStore.forkThread(thread.id, "turn_img");
+    checkTurnAttachments(forked?.turns[0]?.attachments);
+
+    // commitUserMessage also strips previewDataUrl on disk and returns rehydrated attachments
+    const beforeCommit = reloadedStore.getThread(thread.id)!;
+    const committed = reloadedStore.commitUserMessage(
+      thread.id,
+      {
+        id: "turn_img_2",
+        role: "user",
+        content: "再发一张",
+        attachments: [{ ...savedAtt }],
+        status: "completed",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      },
+      {
+        expectedUpdatedAt: beforeCommit.updatedAt,
+        settings: {},
+      },
+    );
+    expect(committed?.turns[1]?.attachments?.[0]?.previewDataUrl).toBe(expectedDataUrl);
+    expect(fs.readFileSync(stateFile, "utf8")).not.toContain("previewDataUrl");
+
+    // Deleting the attachment file on disk evicts the cached preview and degrades gracefully
+    fs.rmSync(savedAtt.path);
+    expect(reloadedStore.getThread(thread.id)?.turns[0]?.attachments?.[0]?.previewDataUrl).toBeUndefined();
+    expect(reloadedStore.getThread(thread.id)?.turns[0]?.attachments?.[0]?.path).toBe(savedAtt.path);
+  });
+
+  it("auto-strips legacy previewDataUrl blobs from pre-existing state.json on startup", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-att-legacy-"));
+    tempDirs.push(dir);
+    const stateFile = path.join(dir, "state.json");
+    const attDir = path.join(dir, "attachments");
+    const attStore = new AttachmentStore(attDir);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x05]);
+    const validDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+    const saved = await attStore.saveDataUrl(validDataUrl, "legacy.png");
+
+    const seed = new LocalStore(stateFile);
+    const ws = seed.addWorkspace(path.join(dir, "repo"));
+    const thread = seed.createThread(ws.id, "codex");
+    const legacySnapshot = seed.getData();
+    legacySnapshot.threads[0].turns.push({
+      id: "turn_legacy",
+      role: "user",
+      content: "旧版本附件",
+      attachments: [{ ...saved, previewDataUrl: `data:image/png;base64,${"A".repeat(4096)}` }],
+      status: "completed",
+      startedAt: new Date().toISOString(),
+    });
+    fs.writeFileSync(stateFile, JSON.stringify(legacySnapshot), "utf8");
+    expect(fs.readFileSync(stateFile, "utf8")).toContain("previewDataUrl");
+
+    // Reloading must strip legacy previewDataUrl from state.json on disk and rehydrate from att.path
+    const upgraded = new LocalStore(stateFile);
+    expect(fs.readFileSync(stateFile, "utf8")).not.toContain("previewDataUrl");
+    expect(upgraded.getThread(thread.id)?.turns[0]?.attachments?.[0]?.previewDataUrl).toBe(validDataUrl);
   });
 });
