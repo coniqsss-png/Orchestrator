@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentOrchestrator } from "../electron/agents/registry";
+import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { AttachmentStore } from "../electron/attachments/AttachmentStore";
 import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
+import { AGENT_DESCRIPTORS, type AgentDetection, type AgentId } from "../shared/types";
 
 const tempDirs: string[] = [];
 
@@ -565,5 +568,144 @@ describe("LocalStore", () => {
     });
     store.updateThreadSettings(runningThread.id, { workspaceId: ws2.id });
     expect(store.getThread(runningThread.id)?.workspaceId).toBe(ws2.id);
+  });
+
+  it("supports non-cloning live turn mutations, isolated getTurn snapshots, and throttled streaming clones", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-live-turn-"));
+    tempDirs.push(dir);
+    const stateFile = path.join(dir, "state.json");
+    const attDir = path.join(dir, "attachments");
+    const attStore = new AttachmentStore(attDir);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x07]);
+    const savedAtt = await attStore.saveDataUrl(
+      `data:image/png;base64,${pngBytes.toString("base64")}`,
+      "live.png",
+    );
+
+    const store = new LocalStore(stateFile, { attachmentsDir: attDir });
+    const repoDir = path.join(dir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const ws = store.addWorkspace(repoDir);
+    const thread = store.createThread(ws.id, "codex");
+
+    store.appendTurn(thread.id, {
+      id: "turn_stream",
+      role: "assistant",
+      agentId: "codex",
+      content: "",
+      attachments: [savedAtt],
+      status: "running",
+      startedAt: new Date().toISOString(),
+    });
+
+    const diskBefore = fs.readFileSync(stateFile, "utf8");
+    expect(store.mutateTurnLive("missing-thread", "turn_stream", () => {})).toBe(false);
+    expect(store.mutateTurnLive(thread.id, "missing-turn", () => {})).toBe(false);
+
+    // mutateTurnLive updates in-memory state without touching disk or persisting previewDataUrl
+    expect(
+      store.mutateTurnLive(thread.id, "turn_stream", (turn) => {
+        turn.content += "chunk-1 ";
+        turn.thinking = "plan-1";
+        turn.toolCalls = [{ id: "tc_1", name: "read_file", status: "done" }];
+      }),
+    ).toBe(true);
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(diskBefore);
+
+    // getTurn returns an isolated clone (with rehydrated attachment preview)
+    const snap1 = store.getTurn(thread.id, "turn_stream");
+    expect(snap1?.content).toBe("chunk-1 ");
+    expect(snap1?.thinking).toBe("plan-1");
+    expect(snap1?.attachments?.[0]?.previewDataUrl).toBe(savedAtt.previewDataUrl);
+    snap1!.content = "MUTATED_OUTSIDE";
+    snap1!.toolCalls![0].name = "MUTATED_TOOL";
+
+    const snap2 = store.getTurn(thread.id, "turn_stream");
+    expect(snap2?.content).toBe("chunk-1 ");
+    expect(snap2?.toolCalls?.[0]?.name).toBe("read_file");
+
+    // End-to-end streaming burst: 60 synchronous text_delta chunks must NOT call updateTurn(false)
+    // or getTurn per token — only on throttled flush / completion!
+    const orch = new AgentOrchestrator(store);
+    const detections = Object.fromEntries(
+      Object.values(AGENT_DESCRIPTORS).map((d) => [
+        d.id,
+        {
+          id: d.id,
+          status: "ready" as const,
+          binaryPath: `/usr/local/bin/${d.id}`,
+          runnerCommand: d.id,
+          version: "1.0.0",
+          detail: "ready",
+          checkedAt: new Date().toISOString(),
+          models: [
+            {
+              id: "gpt-6.1-sol",
+              name: "GPT-6.1",
+              agentId: d.id,
+              supportedEfforts: ["medium", "high"],
+            },
+          ],
+        } satisfies AgentDetection,
+      ]),
+    ) as Record<AgentId, AgentDetection>;
+
+    const internals = orch as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = detections;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        for (let i = 0; i < 60; i += 1) {
+          input.emit({ type: "text_delta", text: `tok${i} ` });
+        }
+        input.emit({ type: "thinking_delta", text: "thought" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const mutateSpy = vi.spyOn(store, "mutateTurnLive");
+    const getTurnSpy = vi.spyOn(store, "getTurn");
+    const updateTurnSpy = vi.spyOn(store, "updateTurn");
+    const streamedContents: string[] = [];
+
+    const finished = new Promise<void>((resolve) => {
+      const unsub = orch.subscribe((ev) => {
+        if (ev.type === "turn-updated") {
+          streamedContents.push(ev.turn.content);
+        }
+        if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    await orch.sendMessage({
+      threadId: thread.id,
+      prompt: "流式性能检查",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await finished;
+
+    // 61 live delta mutations happened via mutateTurnLive (zero per-token structuredClone)
+    expect(mutateSpy).toHaveBeenCalledTimes(61);
+    // Cloned snapshot read occurred only on flush (<= 2), NOT 61 times!
+    expect(getTurnSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    // updateTurn was only called for commandPreview + final persist (NOT for each delta)
+    expect(updateTurnSpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    const lastTurn = store.getThread(thread.id)!.turns.at(-1)!;
+    expect(lastTurn.status).toBe("completed");
+    expect(lastTurn.content).toContain("tok0 ");
+    expect(lastTurn.content).toContain("tok59 ");
+    expect(lastTurn.thinking).toBe("thought");
+    expect(streamedContents.at(-1)).toBe(lastTurn.content);
   });
 });

@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +11,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  cleanupSpawnSpecFiles,
   expandHomePath,
   findInPath,
   formatCommandPreview,
@@ -21,6 +21,7 @@ import {
   resolveNodeExecutable,
   spawnStreamingCli,
   splitExtraArgs,
+  writePrivateTempFile,
   type AgentAdapter,
   type AgentRunInput,
   type AgentRunResult,
@@ -382,10 +383,11 @@ function createSelectedZCodePersonalConfig(
   selectedModelKey?: string,
   reasoningEffort?: ReasoningEffort,
   binaryPath?: string,
+  config?: AgentConfig,
 ): string | null {
   const key = selectedModelKey?.trim();
   if (!key) return null;
-  const personalPath = getPersonalProviderConfigPath();
+  const personalPath = getPersonalProviderConfigPath(config);
   if (!isReadableFile(personalPath)) return null;
 
   const { providerId, modelId } = decodeZCodeModelKey(key);
@@ -450,18 +452,17 @@ function createSelectedZCodePersonalConfig(
       ...(zcodeReasoningLevel ? { options: { reasoningLevel: zcodeReasoningLevel } } : {}),
     };
 
-    const dir = path.join(os.tmpdir(), "orchestrator-zcode-configs");
-    fs.mkdirSync(dir, { recursive: true });
     const levelSuffix = zcodeReasoningLevel ? `_${zcodeReasoningLevel}` : "";
     const safeName = `${targetProvider.providerId}_${modelId}${levelSuffix}`.replace(
       /[^a-zA-Z0-9._-]/g,
       "_",
     );
-    const targetPath = path.join(dir, `${safeName}.json`);
-    const tmpPath = path.join(dir, `.${safeName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
-    fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, targetPath);
-    return targetPath;
+    return writePrivateTempFile(
+      "orchestrator-zcode-configs",
+      safeName,
+      ".json",
+      `${JSON.stringify(parsed, null, 2)}\n`,
+    );
   } catch {
     return null;
   }
@@ -654,6 +655,7 @@ export class ZCodeAdapter implements AgentAdapter {
       input.model || input.config.model,
       input.reasoningEffort ?? input.config.defaultEffort,
       runner.binaryPath,
+      input.config,
     );
 
     return {
@@ -663,15 +665,20 @@ export class ZCodeAdapter implements AgentAdapter {
         ...process.env,
         PATH: buildAugmentedPath(),
         ...runner.envOverrides,
-        ...(personalOverride ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalOverride } : {}),
         ...input.config.envVars,
+        ...(personalOverride ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalOverride } : {}),
       },
       preview: formatCommandPreview(runner.command, fullArgs),
+      ...(personalOverride ? { cleanupFiles: [personalOverride] } : {}),
     };
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
     const spec = await this.buildSpawnSpec(input);
-    return spawnStreamingCli(this.id, spec, input);
+    try {
+      return await spawnStreamingCli(this.id, spec, input);
+    } finally {
+      cleanupSpawnSpecFiles(spec);
+    }
   }
 }

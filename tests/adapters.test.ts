@@ -19,6 +19,7 @@ import {
 } from "../electron/agents/deepseekHarnessAdapter";
 import {
   buildDevinArgs,
+  DevinAdapter,
   parseDevinExportJson,
   parseDevinModelsJson,
   resolveDevinModelUid,
@@ -38,8 +39,11 @@ import {
   encodeZCodeModelKey,
   mapZCodeReasoningLevels,
   resolveZCodeReasoningLevelValue,
+  ZCodeAdapter,
 } from "../electron/agents/zcodeAdapter";
 import {
+  cleanupSpawnSpecFiles,
+  ensurePrivateTempDir,
   expandHomePath,
   spawnStreamingCli,
   splitExtraArgs,
@@ -278,12 +282,16 @@ describe("CLI argument builders", () => {
     const patchIdx = spec.args.indexOf("--patch");
     expect(patchIdx).toBeGreaterThan(-1);
     const patchPath = spec.args[patchIdx + 1]!;
-    const patchContent = fs.readFileSync(patchPath, "utf8");
-    expect(patchContent).toContain("id: credentials");
-    expect(patchContent).toContain("disabled: false");
-    expect(patchContent).toContain("provider: deepseek-official");
-    expect(patchContent).not.toContain("provider: deepseek-account");
-    expect(patchContent).toContain("model: deepseek-flash");
+    try {
+      const patchContent = fs.readFileSync(patchPath, "utf8");
+      expect(patchContent).toContain("id: credentials");
+      expect(patchContent).toContain("disabled: false");
+      expect(patchContent).toContain("provider: deepseek-official");
+      expect(patchContent).not.toContain("provider: deepseek-account");
+      expect(patchContent).toContain("model: deepseek-flash");
+    } finally {
+      cleanupSpawnSpecFiles(spec);
+    }
   });
 
   it("encodes and decodes ZCode provider/model keys and maps reasoning levels", () => {
@@ -709,8 +717,12 @@ describe("CLI argument builders", () => {
       },
     });
     const patchPath = spec.args[spec.args.indexOf("--patch") + 1]!;
-    const patchContent = fs.readFileSync(patchPath, "utf8");
-    expect(patchContent).toContain('model: "deepseek/deepseek-chat:free"');
+    try {
+      const patchContent = fs.readFileSync(patchPath, "utf8");
+      expect(patchContent).toContain('model: "deepseek/deepseek-chat:free"');
+    } finally {
+      cleanupSpawnSpecFiles(spec);
+    }
   });
 
   it("does not double-count prior Devin final_metrics when a resumed turn fails right after source:user", () => {
@@ -878,5 +890,262 @@ describe("CLI argument builders", () => {
       { cwd: os.tmpdir(), signal: abortController.signal, emit: () => {} },
     );
     expect(abortRes.aborted).toBe(true);
+  });
+
+  it("creates 0o700/0o600 unique per-run temp files and cleans them up after runTurn exit or failure", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-adapter-tmp-sec-"));
+    tempDirs.push(workDir);
+
+    // 1. ensurePrivateTempDir refuses a pre-existing symlink at the target path
+    const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+    const symlinkPrefix = `orch-symlink-guard-${Date.now()}`;
+    const symlinkPath = path.join(os.tmpdir(), `${symlinkPrefix}${uidSuffix}`);
+    fs.symlinkSync(workDir, symlinkPath);
+    try {
+      expect(() => ensurePrivateTempDir(symlinkPrefix)).toThrow(/Unsafe temporary directory/);
+    } finally {
+      fs.rmSync(symlinkPath, { force: true });
+    }
+
+    // 2. DeepSeekHarnessAdapter: unique per-run patch files, 0o700 dir / 0o600 file, cleaned up on exit & failure
+    const dshLog = path.join(workDir, "dsh-seen.txt");
+    const dshStub = path.join(workDir, "dsh-stub.sh");
+    fs.writeFileSync(
+      dshStub,
+      [
+        "#!/bin/sh",
+        'PATCH=""',
+        'while [ $# -gt 0 ]; do',
+        '  if [ "$1" = "--patch" ]; then PATCH="$2"; shift 2; continue; fi',
+        "  shift",
+        "done",
+        `printf '%s\\n' "$PATCH" >> ${JSON.stringify(dshLog)}`,
+        '[ -f "$PATCH" ] || exit 42',
+        'if [ "$FORCE_FAIL" = "1" ]; then exit 7; fi',
+        "exit 0",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const dshAdapter = new DeepSeekHarnessAdapter();
+    const dshConfig = {
+      enabled: true,
+      binaryPath: dshStub,
+      defaultMode: "edit" as const,
+      model: "deepseek-official::deepseek-flash",
+      extraArgs: "",
+      envVars: {},
+    };
+
+    const [dshSpec1, dshSpec2] = await Promise.all([
+      dshAdapter.buildSpawnSpec({
+        cwd: workDir,
+        prompt: "run 1",
+        permissionMode: "edit",
+        model: "deepseek-official::deepseek-flash",
+        reasoningEffort: "high",
+        config: dshConfig,
+      }),
+      dshAdapter.buildSpawnSpec({
+        cwd: workDir,
+        prompt: "run 2",
+        permissionMode: "edit",
+        model: "deepseek-official::deepseek-flash",
+        reasoningEffort: "high",
+        config: dshConfig,
+      }),
+    ]);
+    const patch1 = dshSpec1.args[dshSpec1.args.indexOf("--patch") + 1]!;
+    const patch2 = dshSpec2.args[dshSpec2.args.indexOf("--patch") + 1]!;
+    try {
+      expect(patch1).not.toBe(patch2);
+      expect(fs.existsSync(patch1)).toBe(true);
+      expect(fs.existsSync(patch2)).toBe(true);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(path.dirname(patch1)).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(patch1).mode & 0o777).toBe(0o600);
+        expect(fs.statSync(patch2).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      cleanupSpawnSpecFiles(dshSpec1);
+      cleanupSpawnSpecFiles(dshSpec2);
+    }
+    expect(fs.existsSync(patch1)).toBe(false);
+    expect(fs.existsSync(patch2)).toBe(false);
+
+    // runTurn success & non-zero exit both remove per-run patch file in finally
+    const dshOk = await dshAdapter.runTurn({
+      cwd: workDir,
+      prompt: "ok",
+      permissionMode: "edit",
+      model: "deepseek-official::deepseek-flash",
+      config: dshConfig,
+      signal: new AbortController().signal,
+      emit: () => {},
+    });
+    expect(dshOk.exitCode).toBe(0);
+
+    const dshFail = await dshAdapter.runTurn({
+      cwd: workDir,
+      prompt: "fail",
+      permissionMode: "edit",
+      model: "deepseek-official::deepseek-flash",
+      config: { ...dshConfig, envVars: { FORCE_FAIL: "1" } },
+      signal: new AbortController().signal,
+      emit: () => {},
+    });
+    expect(dshFail.exitCode).toBe(7);
+
+    const seenPatches = fs.readFileSync(dshLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    expect(seenPatches).toHaveLength(2);
+    expect(seenPatches[0]).not.toBe(seenPatches[1]);
+    for (const p of seenPatches) {
+      expect(fs.existsSync(p)).toBe(false);
+    }
+
+    // 3. ZCodeAdapter: unique per-run personal config files, 0o700/0o600 modes, cleaned up on exit
+    const personalSrc = path.join(workDir, "provider_config.json");
+    fs.writeFileSync(
+      personalSrc,
+      JSON.stringify({
+        schemaVersion: 2,
+        config: {
+          providerOrder: ["my-provider"],
+          providerConfigRules: {
+            providerRules: [
+              {
+                providerId: "my-provider",
+                providerName: "My Provider",
+                config: {
+                  modelOrder: ["glm-5"],
+                  personalModelIds: ["glm-5"],
+                  apiKey: "secret-token-should-stay-0600",
+                },
+              },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const zcodeLog = path.join(workDir, "zcode-seen.txt");
+    const zcodeStub = path.join(workDir, "zcode-stub.sh");
+    fs.writeFileSync(
+      zcodeStub,
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$ZCODE_PERSONAL_PROVIDER_CONFIG_FILE" >> ${JSON.stringify(zcodeLog)}`,
+        '[ -f "$ZCODE_PERSONAL_PROVIDER_CONFIG_FILE" ] || exit 43',
+        "exit 0",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const zcodeAdapter = new ZCodeAdapter();
+    const zcodeConfig = {
+      enabled: true,
+      binaryPath: zcodeStub,
+      defaultMode: "edit" as const,
+      model: "my-provider::glm-5",
+      extraArgs: "",
+      envVars: { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalSrc },
+    };
+
+    const [zSpec1, zSpec2] = await Promise.all([
+      zcodeAdapter.buildSpawnSpec({
+        cwd: workDir,
+        prompt: "z1",
+        permissionMode: "edit",
+        model: "my-provider::glm-5",
+        config: zcodeConfig,
+      }),
+      zcodeAdapter.buildSpawnSpec({
+        cwd: workDir,
+        prompt: "z2",
+        permissionMode: "edit",
+        model: "my-provider::glm-5",
+        config: zcodeConfig,
+      }),
+    ]);
+    const zCfg1 = zSpec1.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE!;
+    const zCfg2 = zSpec2.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE!;
+    try {
+      expect(zCfg1).not.toBe(personalSrc);
+      expect(zCfg2).not.toBe(personalSrc);
+      expect(zCfg1).not.toBe(zCfg2);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(path.dirname(zCfg1)).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(zCfg1).mode & 0o777).toBe(0o600);
+        expect(fs.statSync(zCfg2).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      cleanupSpawnSpecFiles(zSpec1);
+      cleanupSpawnSpecFiles(zSpec2);
+    }
+    expect(fs.existsSync(zCfg1)).toBe(false);
+    expect(fs.existsSync(zCfg2)).toBe(false);
+
+    const zRunRes = await zcodeAdapter.runTurn({
+      cwd: workDir,
+      prompt: "z run",
+      permissionMode: "edit",
+      model: "my-provider::glm-5",
+      config: zcodeConfig,
+      signal: new AbortController().signal,
+      emit: () => {},
+    });
+    expect(zRunRes.exitCode).toBe(0);
+    const seenZCfg = fs.readFileSync(zcodeLog, "utf8").trim();
+    expect(seenZCfg).not.toBe("");
+    expect(seenZCfg).not.toBe(personalSrc);
+    expect(fs.existsSync(seenZCfg)).toBe(false);
+
+    // 4. DevinAdapter: 0o700 export dir, parses exported session/usage, and deletes export file after runTurn
+    const devinLog = path.join(workDir, "devin-export-path.txt");
+    const devinStub = path.join(workDir, "devin-stub.sh");
+    fs.writeFileSync(
+      devinStub,
+      [
+        "#!/bin/sh",
+        'EXPORT=""',
+        'while [ $# -gt 0 ]; do',
+        '  if [ "$1" = "--export" ]; then EXPORT="$2"; shift 2; continue; fi',
+        "  shift",
+        "done",
+        `printf '%s\\n' "$EXPORT" > ${JSON.stringify(devinLog)}`,
+        `cat <<'EOF' > "$EXPORT"`,
+        '{"session_id":"dv-priv-1","steps":[{"source":"user"},{"source":"agent","metrics":{"prompt_tokens":100,"completion_tokens":20}}]}',
+        "EOF",
+        "exit 0",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const devinAdapter = new DevinAdapter();
+    const devinEvents: NormalizedAgentEvent[] = [];
+    const devinRes = await devinAdapter.runTurn({
+      cwd: workDir,
+      prompt: "devin check",
+      permissionMode: "edit",
+      config: {
+        enabled: true,
+        binaryPath: devinStub,
+        defaultMode: "edit",
+        model: "",
+        extraArgs: "",
+        envVars: {},
+      },
+      signal: new AbortController().signal,
+      emit: (ev) => devinEvents.push(ev),
+    });
+    expect(devinRes.exitCode).toBe(0);
+    const devinExportPath = fs.readFileSync(devinLog, "utf8").trim();
+    expect(devinExportPath).toBeTruthy();
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.dirname(devinExportPath)).mode & 0o777).toBe(0o700);
+    }
+    expect(fs.existsSync(devinExportPath)).toBe(false);
+    expect(devinEvents.some((e) => e.type === "session" && e.sessionId === "dv-priv-1")).toBe(true);
+    expect(devinEvents.some((e) => e.type === "usage")).toBe(true);
   });
 });

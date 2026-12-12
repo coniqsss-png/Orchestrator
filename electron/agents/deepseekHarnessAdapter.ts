@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +11,7 @@ import type {
 } from "../../shared/types";
 import {
   buildAugmentedPath,
+  cleanupSpawnSpecFiles,
   expandHomePath,
   findInPath,
   formatCommandPreview,
@@ -20,6 +20,7 @@ import {
   probeVersion,
   spawnStreamingCli,
   splitExtraArgs,
+  writePrivateTempFile,
   type AgentAdapter,
   type AgentRunInput,
   type AgentRunResult,
@@ -408,13 +409,10 @@ function writeDeepSeekPatchFile(input: {
   llmDeepseekConfigYaml?: string;
   llmPiAiConfigYaml?: string;
 }): string {
-  const dir = path.join(os.tmpdir(), "orchestrator-dsh-patches");
-  fs.mkdirSync(dir, { recursive: true });
   const safeName = `${input.provider}_${input.modelId}_${input.effort ?? "default"}`.replace(
     /[^a-zA-Z0-9._-]/g,
     "_",
   );
-  const filePath = path.join(dir, `${safeName}.yml`);
 
   const blocks: string[] = [
     // dsh's headless profile disables @deepseek-ai/dsh-credentials-local by default;
@@ -440,10 +438,12 @@ function writeDeepSeekPatchFile(input: {
   }
   blocks.push(modelLines.join("\n"));
 
-  const tmpPath = path.join(dir, `.${safeName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
-  fs.writeFileSync(tmpPath, `${blocks.join("\n")}\n`, "utf8");
-  fs.renameSync(tmpPath, filePath);
-  return filePath;
+  return writePrivateTempFile(
+    "orchestrator-dsh-patches",
+    safeName,
+    ".yml",
+    `${blocks.join("\n")}\n`,
+  );
 }
 
 function resolveDeepSeekHarnessBinary(config: AgentConfig): string | null {
@@ -654,11 +654,16 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
         ...input.config.envVars,
       },
       preview: formatCommandPreview(binary, args),
+      cleanupFiles: [patchFile],
     };
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
     const spec = await this.buildSpawnSpec(input);
-    return spawnStreamingCli(this.id, spec, input);
+    try {
+      return await spawnStreamingCli(this.id, spec, input);
+    } finally {
+      cleanupSpawnSpecFiles(spec);
+    }
   }
 }

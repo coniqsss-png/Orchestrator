@@ -68,7 +68,11 @@ import {
 } from "./groupProtocol";
 import { OpenCodeAdapter } from "./openCodeAdapter";
 import { QoderAdapter } from "./qoderAdapter";
-import type { AgentAdapter, NormalizedAgentEvent } from "./types";
+import {
+  cleanupSpawnSpecFiles,
+  type AgentAdapter,
+  type NormalizedAgentEvent,
+} from "./types";
 import { ZCodeAdapter } from "./zcodeAdapter";
 
 export interface RunNotificationSummary {
@@ -1228,7 +1232,7 @@ export class AgentOrchestrator {
     let repeatedTextLineCount = 0;
     const seenToolIds = new Set<string>();
     const settledToolIds = new Set<string>();
-    let pendingDeltaTurn: Turn | null = null;
+    let hasPendingDeltaBroadcast = false;
     let deltaBroadcastTimer: NodeJS.Timeout | undefined;
 
     const resetTurnTracking = () => {
@@ -1244,27 +1248,35 @@ export class AgentOrchestrator {
       latestSessionSnapshot = undefined;
     };
 
-    const flushDeltaBroadcast = () => {
+    const clearDeltaBroadcastTimer = () => {
       if (deltaBroadcastTimer) {
         clearTimeout(deltaBroadcastTimer);
         deltaBroadcastTimer = undefined;
       }
-      if (pendingDeltaTurn) {
-        const turnToSend = pendingDeltaTurn;
-        pendingDeltaTurn = null;
-        this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+    };
+
+    const flushDeltaBroadcast = () => {
+      clearDeltaBroadcastTimer();
+      if (hasPendingDeltaBroadcast) {
+        hasPendingDeltaBroadcast = false;
+        const turnToSend = this.store.getTurn(threadId, assistantTurnId);
+        if (turnToSend) {
+          this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+        }
       }
     };
 
-    const scheduleDeltaBroadcast = (turn: Turn) => {
-      pendingDeltaTurn = turn;
+    const scheduleDeltaBroadcast = () => {
+      hasPendingDeltaBroadcast = true;
       if (deltaBroadcastTimer) return;
       deltaBroadcastTimer = setTimeout(() => {
         deltaBroadcastTimer = undefined;
-        if (pendingDeltaTurn) {
-          const turnToSend = pendingDeltaTurn;
-          pendingDeltaTurn = null;
-          this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+        if (hasPendingDeltaBroadcast) {
+          hasPendingDeltaBroadcast = false;
+          const turnToSend = this.store.getTurn(threadId, assistantTurnId);
+          if (turnToSend) {
+            this.broadcast({ type: "turn-updated", threadId, turn: turnToSend });
+          }
         }
       }, 32);
       deltaBroadcastTimer.unref?.();
@@ -1312,7 +1324,8 @@ export class AgentOrchestrator {
       }
 
       let mergedToolCall: ToolCallItem | undefined;
-      const updated = this.store.updateTurn(
+      let latestUsage: UsageStats | undefined;
+      const mutated = this.store.mutateTurnLive(
         threadId,
         assistantTurnId,
         (turn) => {
@@ -1394,8 +1407,8 @@ export class AgentOrchestrator {
               turn.error = turn.error ? `${turn.error}\n${event.message}` : event.message;
               break;
           }
+          latestUsage = turn.usage;
         },
-        false,
       );
 
       if (mergedToolCall) {
@@ -1428,15 +1441,15 @@ export class AgentOrchestrator {
         }
       }
 
-      if (!updated) return;
+      if (!mutated) return;
 
       // Real-time Cost Guard safety net:
       // - Always blocks real doom loops (consecutive tool errors or identical repeated calls)
       // - Uses billable-weighted effective tokens (cache read = 0.1x) so healthy 90%+ cache-hit
       //   coding/review tasks are never killed prematurely, and exempts Free-tier models.
       if (prefs.costGuardEnabled && !guardReason && !signal.aborted) {
-        const billableTokens = computeEffectiveBillableTokens(updated.usage, participant.agentId);
-        const apiSteps = updated.usage?.apiCalls ?? 0;
+        const billableTokens = computeEffectiveBillableTokens(latestUsage, participant.agentId);
+        const apiSteps = latestUsage?.apiCalls ?? 0;
         // Prefer exact LLM API step count when emitted; only fall back to tool count for CLIs
         // (e.g. Codex) that emit usage once at turn.completed so parallel read_file bursts don't multiply steps.
         const observedSteps = apiSteps > 0 ? apiSteps : seenToolIds.size;
@@ -1455,7 +1468,7 @@ export class AgentOrchestrator {
           );
         } else if (
           !isFreeModel &&
-          !updated.usage?.turnUsageUnknown &&
+          !latestUsage?.turnUsageUnknown &&
           prefs.maxCumulativeTokensPerTurn > 0 &&
           billableTokens >= prefs.maxCumulativeTokensPerTurn
         ) {
@@ -1470,10 +1483,14 @@ export class AgentOrchestrator {
       }
 
       if (event.type === "text_delta" || event.type === "thinking_delta") {
-        scheduleDeltaBroadcast(updated);
+        scheduleDeltaBroadcast();
       } else {
-        flushDeltaBroadcast();
-        this.broadcast({ type: "turn-updated", threadId, turn: updated });
+        clearDeltaBroadcastTimer();
+        hasPendingDeltaBroadcast = false;
+        const snapshot = this.store.getTurn(threadId, assistantTurnId);
+        if (snapshot) {
+          this.broadcast({ type: "turn-updated", threadId, turn: snapshot });
+        }
       }
     };
 
@@ -1488,6 +1505,9 @@ export class AgentOrchestrator {
         sessionId: existingSessionId,
         config,
       });
+      // `buildSpawnSpec` above is only used for `commandPreview`; clean up any ephemeral per-run
+      // config files it created before `adapter.runTurn` allocates its own run files.
+      cleanupSpawnSpecFiles(spec);
 
       const withPreview = this.store.updateTurn(
         threadId,
@@ -1620,6 +1640,7 @@ export class AgentOrchestrator {
               sessionId: undefined,
               config,
             });
+            cleanupSpawnSpecFiles(retrySpec);
             const resetTurn = this.store.updateTurn(
               threadId,
               assistantTurnId,
@@ -1825,8 +1846,8 @@ export class AgentOrchestrator {
       }
       return finalTurn;
     } finally {
-      if (deltaBroadcastTimer) clearTimeout(deltaBroadcastTimer);
-      pendingDeltaTurn = null;
+      clearDeltaBroadcastTimer();
+      hasPendingDeltaBroadcast = false;
       if (durationTimer) clearTimeout(durationTimer);
       signal.removeEventListener("abort", onParentAbort);
     }

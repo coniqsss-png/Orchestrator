@@ -16,6 +16,7 @@ import type {
 import { stripAnsi } from "../preview/PreviewService";
 import {
   buildAugmentedPath,
+  ensurePrivateTempDir,
   expandHomePath,
   findInPath,
   formatCommandPreview,
@@ -648,15 +649,15 @@ export class DevinAdapter implements AgentAdapter {
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
-    const exportDir = path.join(os.tmpdir(), "orchestrator-devin-exports");
-    fs.mkdirSync(exportDir, { recursive: true });
-    const exportPath = path.join(exportDir, `devin-${randomUUID().slice(0, 10)}.json`);
-    const spec = await this.buildSpawnSpec(input, exportPath);
+    const exportDir = ensurePrivateTempDir("orchestrator-devin-exports");
+    const exportPath = path.join(exportDir, `devin-${process.pid}-${randomUUID().slice(0, 12)}.json`);
 
     try {
+      const spec = await this.buildSpawnSpec(input, exportPath);
       const result = await spawnStreamingCli(this.id, spec, input);
       try {
-        if (fs.existsSync(exportPath)) {
+        const lstat = fs.lstatSync(exportPath);
+        if (!lstat.isSymbolicLink() && lstat.isFile()) {
           const raw = fs.readFileSync(exportPath, "utf8");
           const exported = parseDevinExportJson(raw);
           if (exported.sessionId) {
@@ -667,7 +668,7 @@ export class DevinAdapter implements AgentAdapter {
           }
         }
       } catch {
-        // Ignore unreadable export file so completed turn output is preserved
+        // Ignore missing or unreadable export file so completed turn output is preserved
       }
       return result;
     } finally {

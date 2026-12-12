@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -48,6 +49,8 @@ export interface AgentSpawnSpec {
   env: NodeJS.ProcessEnv;
   preview: string;
   stdinText?: string;
+  /** Per-run temporary files allocated by `buildSpawnSpec` that must be removed after execution. */
+  cleanupFiles?: string[];
 }
 
 export interface AgentRunResult {
@@ -230,6 +233,98 @@ export async function probeVersion(
       version: null,
       error: error instanceof Error ? error.message : String(error),
     };
+  }
+}
+
+export function ensurePrivateTempDir(dirPrefix: string): string {
+  const safePrefix = dirPrefix.replace(/[^a-zA-Z0-9._-]/g, "_") || "orchestrator-tmp";
+  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const dir = path.join(os.tmpdir(), `${safePrefix}${uidSuffix}`);
+
+  let preStat: fs.Stats | null = null;
+  try {
+    preStat = fs.lstatSync(dir);
+  } catch {
+    preStat = null;
+  }
+  if (preStat && (preStat.isSymbolicLink() || !preStat.isDirectory())) {
+    throw new Error(`Unsafe temporary directory path: ${dir}`);
+  }
+  if (!preStat) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const lstat = fs.lstatSync(dir);
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    throw new Error(`Unsafe temporary directory path: ${dir}`);
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && lstat.uid !== process.getuid()) {
+      throw new Error(`Temporary directory is not owned by current user: ${dir}`);
+    }
+    fs.chmodSync(dir, 0o700);
+  }
+  return dir;
+}
+
+export function writePrivateTempFile(
+  dirPrefix: string,
+  filePrefix: string,
+  ext: string,
+  content: string,
+): string {
+  const dir = ensurePrivateTempDir(dirPrefix);
+  const safeName =
+    filePrefix
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .replace(/^[._-]+/, "")
+      .slice(0, 64) || "run";
+  const safeExt = ext.startsWith(".") ? ext : ext ? `.${ext}` : "";
+  const filePath = path.join(dir, `${safeName}-${process.pid}-${randomUUID().slice(0, 12)}${safeExt}`);
+  const payload = Buffer.from(content, "utf8");
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "wx", 0o600);
+    if (process.platform !== "win32") {
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // ignore if filesystem does not support fchmod
+      }
+    }
+    let written = 0;
+    while (written < payload.length) {
+      written += fs.writeSync(fd, payload, written, payload.length - written);
+    }
+    return filePath;
+  } catch (error) {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+export function cleanupSpawnSpecFiles(
+  spec?: Pick<AgentSpawnSpec, "cleanupFiles"> | null,
+): void {
+  if (!spec?.cleanupFiles || spec.cleanupFiles.length === 0) return;
+  for (const filePath of spec.cleanupFiles) {
+    if (!filePath) continue;
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 

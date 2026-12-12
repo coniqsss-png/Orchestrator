@@ -1288,6 +1288,42 @@ export class LocalStore {
     return result;
   }
 
+  getTurn(threadId: string, turnId: string): Turn | undefined {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return undefined;
+    const turn = thread.turns.find((item) => item.id === turnId);
+    if (!turn) return undefined;
+    const result = structuredClone(turn);
+    this.rehydrateTurnAttachments(result);
+    return result;
+  }
+
+  /**
+   * High-frequency in-memory turn mutation for live streaming deltas.
+   * Avoids per-token `structuredClone` and disk writes; callers should take an isolated
+   * snapshot via `getTurn(threadId, turnId)` only when flushing a throttled broadcast.
+   */
+  mutateTurnLive(
+    threadId: string,
+    turnId: string,
+    updater: (turn: Turn) => void,
+  ): boolean {
+    const thread = this.data.threads.find((item) => item.id === threadId);
+    if (!thread) return false;
+    const turn = thread.turns.find((item) => item.id === turnId);
+    if (!turn) return false;
+    updater(turn);
+    if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+      for (const att of turn.attachments) {
+        if (isPlainObject(att) && att.previewDataUrl !== undefined) {
+          delete att.previewDataUrl;
+        }
+      }
+    }
+    thread.updatedAt = new Date().toISOString();
+    return true;
+  }
+
   updateTurn(threadId: string, turnId: string, updater: (turn: Turn) => void, persist = true): Turn | undefined {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return undefined;
