@@ -731,8 +731,7 @@ function collectSafeDirectoryTree(
     }
 
     for (const entry of entries) {
-      if (entry.name === ".DS_Store") continue;
-      if (entry.name === "." || entry.name === "..") continue;
+      if (entry.name.startsWith(".")) continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
@@ -2263,6 +2262,13 @@ export class PluginService {
           fs.mkdirSync(path.dirname(destFile), { recursive: true });
           fs.copyFileSync(item.sourcePath, destFile);
         }
+        // Always write the already-validated manifest last so a concurrent edit
+        // between validation and copy cannot smuggle unvalidated fields.
+        fs.writeFileSync(
+          path.join(stagingDir, PLUGIN_MANIFEST_FILENAME),
+          `${JSON.stringify(manifest, null, 2)}\n`,
+          "utf8",
+        );
         swapStagedDir(stagingDir, destDir);
       } catch (error) {
         if (fs.existsSync(stagingDir)) {

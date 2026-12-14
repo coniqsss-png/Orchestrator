@@ -14,6 +14,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 const GIT_SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
+const MAX_TRACKED_DIFF_CHARS = 200_000;
 
 function isValidGitSha(sha: string): boolean {
   return typeof sha === "string" && GIT_SHA_PATTERN.test(sha);
@@ -25,6 +26,25 @@ function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
   if (normTarget === normRoot) return false;
   const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
   return normTarget.startsWith(prefix);
+}
+
+function resolveWorkspaceGitPath(cwd: string, filePath: string): string | null {
+  if (typeof filePath !== "string") return null;
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes("\0") || path.isAbsolute(trimmed)) return null;
+  const resolvedRoot = path.resolve(cwd);
+  const resolvedTarget = path.resolve(resolvedRoot, trimmed);
+  if (!isPathStrictlyInside(resolvedTarget, resolvedRoot)) return null;
+  const rel = path.relative(resolvedRoot, resolvedTarget).split(path.sep).join("/");
+  return rel || null;
+}
+
+function isMaxBufferError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /maxBuffer/i.test(message);
 }
 
 export function sameCheckpointOrigin(a: CheckpointOrigin, b: CheckpointOrigin): boolean {
@@ -43,7 +63,12 @@ async function runGit(
     cwd,
     maxBuffer: 12 * 1024 * 1024,
     timeout: 25_000,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...(extraEnv ?? {}) },
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_TERMINAL_PROMPT: "0",
+      ...(extraEnv ?? {}),
+    },
   });
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
@@ -66,7 +91,10 @@ function parseBranchHeader(line: string): { branch: string; ahead: number; behin
   return { branch, ahead, behind };
 }
 
-function parsePorcelainStatusZ(output: string): {
+function parsePorcelainStatusZ(
+  output: string,
+  repoPrefix = "",
+): {
   branch: string;
   ahead: number;
   behind: number;
@@ -77,6 +105,9 @@ function parsePorcelainStatusZ(output: string): {
   let ahead = 0;
   let behind = 0;
   const files: GitFileChange[] = [];
+  const normalizedPrefix = repoPrefix
+    ? repoPrefix.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/?$/, "/")
+    : "";
 
   for (let i = 0; i < records.length; i += 1) {
     const record = records[i];
@@ -91,7 +122,7 @@ function parsePorcelainStatusZ(output: string): {
     if (record.length < 4) continue;
     const indexStatus = record[0] ?? " ";
     const worktreeStatus = record[1] ?? " ";
-    const filePath = record.slice(3);
+    let filePath = record.slice(3);
     // In `--porcelain=v1 -z`, renamed/copied entries emit `XY newpath\0oldpath\0`
     if (
       indexStatus === "R" ||
@@ -100,6 +131,11 @@ function parsePorcelainStatusZ(output: string): {
       worktreeStatus === "C"
     ) {
       i += 1;
+    }
+    if (normalizedPrefix) {
+      if (!filePath.startsWith(normalizedPrefix)) continue;
+      filePath = filePath.slice(normalizedPrefix.length);
+      if (!filePath) continue;
     }
     const untracked = indexStatus === "?" && worktreeStatus === "?";
     files.push({
@@ -221,7 +257,7 @@ export class GitService {
 
   async getStatus(cwd: string): Promise<GitStatusSnapshot> {
     try {
-      const [statusRes, headSummary] = await Promise.all([
+      const [statusRes, headSummary, repoPrefix] = await Promise.all([
         runGit(cwd, [
           "-c",
           "core.quotepath=false",
@@ -230,12 +266,17 @@ export class GitService {
           "-b",
           "-z",
           "--untracked-files=all",
+          "--",
+          ".",
         ]),
         runGit(cwd, ["log", "-1", "--oneline"])
           .then((log) => log.stdout.trim())
           .catch(() => "尚无提交记录"),
+        runGit(cwd, ["rev-parse", "--show-prefix"])
+          .then((res) => res.stdout.trim())
+          .catch(() => ""),
       ]);
-      const parsed = parsePorcelainStatusZ(statusRes.stdout);
+      const parsed = parsePorcelainStatusZ(statusRes.stdout, repoPrefix);
       return {
         isGitRepo: true,
         ...parsed,
@@ -269,21 +310,32 @@ export class GitService {
     try {
       const args = ["-c", "core.quotepath=false", "diff"];
       if (staged) args.push("--cached");
-      if (filePath) {
-        args.push("--", filePath);
+      let safeRelPath: string | undefined;
+      if (filePath !== undefined && filePath !== "") {
+        const resolved = resolveWorkspaceGitPath(cwd, filePath);
+        if (!resolved) {
+          return "安全限制：文件路径无效或超出当前工作区范围。";
+        }
+        safeRelPath = resolved;
+        args.push("--", safeRelPath);
+      } else {
+        args.push("--", ".");
       }
       const { stdout } = await runGit(cwd, args);
       if (stdout.trim().length > 0) {
+        if (stdout.length > MAX_TRACKED_DIFF_CHARS) {
+          return `${stdout.slice(0, MAX_TRACKED_DIFF_CHARS)}\n\n... [Diff 输出过大，已截断至前 ${MAX_TRACKED_DIFF_CHARS.toLocaleString()} 字符]`;
+        }
         return stdout;
       }
 
-      if (filePath && !staged) {
-        const isTracked = await runGit(cwd, ["ls-files", "--error-unmatch", "--", filePath])
+      if (safeRelPath && !staged) {
+        const isTracked = await runGit(cwd, ["ls-files", "--error-unmatch", "--", safeRelPath])
           .then(() => true)
           .catch(() => false);
         if (!isTracked) {
           const resolvedRoot = path.resolve(cwd);
-          const absolute = path.resolve(resolvedRoot, filePath);
+          const absolute = path.resolve(resolvedRoot, safeRelPath);
           if (isPathStrictlyInside(absolute, resolvedRoot)) {
             const [realRoot, realTarget] = await Promise.all([
               fs.realpath(resolvedRoot).catch(() => null),
@@ -310,12 +362,12 @@ export class GitService {
                     await fh?.close().catch(() => undefined);
                   }
                   if (isBinary) {
-                    return `Binary files /dev/null and b/${filePath} differ`;
+                    return `Binary files /dev/null and b/${safeRelPath} differ`;
                   }
                   const sizeKb = Math.ceil(stat.size / 1024);
                   return [
                     `--- /dev/null`,
-                    `+++ b/${filePath}`,
+                    `+++ b/${safeRelPath}`,
                     `@@ -0,0 +1,1 @@`,
                     `+[未跟踪文件体积 ${sizeKb} KB，超过 256 KB 预览上限，已截断省略全文 Diff]`,
                   ].join("\n");
@@ -330,13 +382,13 @@ export class GitService {
                   }
                 }
                 if (isBinary) {
-                  return `Binary files /dev/null and b/${filePath} differ`;
+                  return `Binary files /dev/null and b/${safeRelPath} differ`;
                 }
                 const content = rawBuf.toString("utf8");
                 const previewLines = content.split(/\r?\n/).slice(0, 200);
                 return [
                   `--- /dev/null`,
-                  `+++ b/${filePath}`,
+                  `+++ b/${safeRelPath}`,
                   `@@ -0,0 +1,${previewLines.length} @@`,
                   ...previewLines.map((line) => `+${line}`),
                 ].join("\n");
@@ -348,6 +400,9 @@ export class GitService {
 
       return "";
     } catch (error) {
+      if (isMaxBufferError(error)) {
+        return "[Diff 输出超过单次预览缓冲区上限，请按单个文件查看差异或使用外部 Git 客户端查看。]";
+      }
       return `无法获取 Diff: ${error instanceof Error ? error.message : String(error)}`;
     }
   }
@@ -356,7 +411,11 @@ export class GitService {
     if (typeof filePath !== "string" || !filePath.trim()) {
       return this.getStatus(cwd);
     }
-    await runGit(cwd, ["add", "--", filePath]);
+    const safeRelPath = resolveWorkspaceGitPath(cwd, filePath);
+    if (!safeRelPath) {
+      throw new Error("安全限制：文件路径无效或超出当前工作区范围。");
+    }
+    await runGit(cwd, ["add", "--", safeRelPath]);
     return this.getStatus(cwd);
   }
 
@@ -364,17 +423,30 @@ export class GitService {
     if (typeof filePath !== "string" || !filePath.trim()) {
       return this.getStatus(cwd);
     }
+    const safeRelPath = resolveWorkspaceGitPath(cwd, filePath);
+    if (!safeRelPath) {
+      throw new Error("安全限制：文件路径无效或超出当前工作区范围。");
+    }
     try {
-      await runGit(cwd, ["reset", "HEAD", "--", filePath]);
-    } catch {
-      // Unborn HEAD (repository has no commits yet): remove from index instead
-      await runGit(cwd, ["rm", "--cached", "--ignore-unmatch", "--", filePath]);
+      await runGit(cwd, ["reset", "HEAD", "--", safeRelPath]);
+    } catch (resetError) {
+      // Only fall back to `git rm --cached` when HEAD is genuinely unborn (no commits yet).
+      // On a repository with commits, transient errors like `.git/index.lock` must NEVER
+      // stage a tracked file deletion (`D`).
+      const hasHead = await runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"])
+        .then(() => true)
+        .catch(() => false);
+      if (!hasHead) {
+        await runGit(cwd, ["rm", "--cached", "--ignore-unmatch", "--", safeRelPath]);
+      } else {
+        throw resetError;
+      }
     }
     return this.getStatus(cwd);
   }
 
   async stageAll(cwd: string): Promise<GitStatusSnapshot> {
-    await runGit(cwd, ["add", "-A"]);
+    await runGit(cwd, ["add", "-A", "--", "."]);
     return this.getStatus(cwd);
   }
 

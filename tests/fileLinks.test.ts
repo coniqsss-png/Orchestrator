@@ -3,11 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  readAuthorizedLocalTarget,
   readLocalTarget,
   resolveLocalTargetPath,
   searchWithNodeFallback,
   searchWithRipgrep,
+  writeLocalFile,
 } from "../electron/files/localPathResolver";
+import { writeWorkspaceAgentsMd } from "../electron/files/workspaceRules";
+import { UserAuthorizedPathSet } from "../electron/security/workspaceAccess";
 import {
   extractHintPathsFromMarkdown,
   formatFileLinkLabel,
@@ -298,6 +302,68 @@ describe("localPathResolver monorepo resolution & preview", () => {
       expect(rgRes?.engine).toBe("rg");
       expect(elapsedMs).toBeLessThan(3_000);
     }
+  });
+
+  it("blocks pre-auth write oracles, fuzzy subdir overwrites, symlink metadata leaks in dir listings, and invalid AGENTS.md writes", () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "orch-file-b26-"));
+    tempDirs.push(parent);
+    const workspace = path.join(parent, "workspace");
+    const outsideDir = path.join(parent, "outside-secret");
+    fs.mkdirSync(path.join(workspace, "nested"), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const nestedSameName = path.join(workspace, "nested", "target.txt");
+    fs.writeFileSync(nestedSameName, "keep-me\n", "utf8");
+    const outsideExisting = path.join(outsideDir, "exists.txt");
+    fs.writeFileSync(outsideExisting, "secret-data-12345\n", "utf8");
+    const outsideMissing = path.join(outsideDir, "does-not-exist.txt");
+
+    // 1. Outside writes must return identical security error BEFORE probing existence (no oracle)
+    const writeExistingOutside = writeLocalFile({
+      cwd: workspace,
+      targetPath: outsideExisting,
+      content: "pwned",
+      expectedRevision: "dummy-rev",
+    });
+    const writeMissingOutside = writeLocalFile({
+      cwd: workspace,
+      targetPath: outsideMissing,
+      content: "pwned",
+      expectedRevision: "dummy-rev",
+    });
+    expect(writeExistingOutside.ok).toBe(false);
+    expect(writeMissingOutside.ok).toBe(false);
+    expect(writeExistingOutside.error).toBe(writeMissingOutside.error);
+    expect(writeExistingOutside.error).toContain("安全限制");
+
+    // 2. Fuzzy subdirectory lookup must NEVER overwrite `nested/target.txt` when writing `target.txt`
+    const fuzzyWrite = writeLocalFile({
+      cwd: workspace,
+      targetPath: "target.txt",
+      content: "overwritten",
+      expectedRevision: "dummy-rev",
+    });
+    expect(fuzzyWrite.ok).toBe(false);
+    expect(fs.readFileSync(nestedSameName, "utf8")).toBe("keep-me\n");
+
+    // 3. Directory listing must not leak sizeBytes or isDirectory of escaping symlinks
+    fs.symlinkSync(outsideExisting, path.join(workspace, "escape-file-link"));
+    fs.symlinkSync(outsideDir, path.join(workspace, "escape-dir-link"));
+    const dirListing = readAuthorizedLocalTarget(
+      { targetPath: workspace, cwd: workspace },
+      { authorizedRoots: [workspace], userAuthorizedPaths: new UserAuthorizedPathSet() },
+    );
+    expect(dirListing.ok).toBe(true);
+    const fileLinkEntry = dirListing.entries?.find((e) => e.name === "escape-file-link");
+    const dirLinkEntry = dirListing.entries?.find((e) => e.name === "escape-dir-link");
+    expect(fileLinkEntry?.isDirectory).toBe(false);
+    expect(fileLinkEntry?.sizeBytes).toBeUndefined();
+    expect(dirLinkEntry?.isDirectory).toBe(false);
+    expect(dirLinkEntry?.sizeBytes).toBeUndefined();
+
+    // 4. writeWorkspaceAgentsMd enforces NUL rejection and 1 MiB cap matching read limits
+    expect(() => writeWorkspaceAgentsMd(workspace, "good\0bad")).toThrow(/NUL/);
+    expect(() => writeWorkspaceAgentsMd(workspace, "a".repeat(1024 * 1024 + 32))).toThrow(/上限/);
   });
 });
 

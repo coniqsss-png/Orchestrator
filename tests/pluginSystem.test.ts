@@ -3753,4 +3753,52 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(3);
   });
+
+  it("skips dotfiles and dot-directories when importing a local plugin directory", () => {
+    const root = makeTempDir("orch-plugin-dotfile-");
+    const sourceDir = path.join(root, "src-plugin");
+    const globalPluginsDir = path.join(root, "plugins");
+    fs.mkdirSync(path.join(sourceDir, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sourceDir, "rules"), { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, ".env"), "API_KEY=secret\n", "utf8");
+    fs.writeFileSync(path.join(sourceDir, ".git", "config"), "[core]\n", "utf8");
+    fs.writeFileSync(path.join(sourceDir, "rules", "guide.md"), "# Guide\nSafe rule\n", "utf8");
+    fs.writeFileSync(
+      path.join(sourceDir, PLUGIN_MANIFEST_FILENAME),
+      JSON.stringify(
+        {
+          sdkVersion: PLUGIN_SDK_VERSION,
+          id: "dotfile-filtered-pack",
+          name: "Dotfile Filtered Pack",
+          version: "1.0.0",
+          description: "Verifies dotfiles are excluded during import.",
+          contributes: {
+            skills: [
+              {
+                id: "guide",
+                name: "Guide",
+                file: "rules/guide.md",
+                activation: "on-demand",
+                keywords: ["dotfile-import-check"],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const store = new LocalStore(path.join(root, "state.json"));
+    const service = new PluginService(store, { globalPluginsDir });
+    const imported = service.importLocalPlugin(sourceDir, "global");
+    expect(imported.ok, imported.error).toBe(true);
+
+    const installedDir = path.join(globalPluginsDir, "dotfile-filtered-pack");
+    expect(fs.existsSync(path.join(installedDir, PLUGIN_MANIFEST_FILENAME))).toBe(true);
+    expect(fs.existsSync(path.join(installedDir, "rules", "guide.md"))).toBe(true);
+    expect(fs.existsSync(path.join(installedDir, ".env"))).toBe(false);
+    expect(fs.existsSync(path.join(installedDir, ".git"))).toBe(false);
+  });
 });

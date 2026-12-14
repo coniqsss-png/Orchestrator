@@ -20,6 +20,7 @@ import {
   isAuthorizedLocalTarget,
   isAuthorizedWorkspaceDirectory,
   isLexicallyUnderAuthorizedRoots,
+  isUnderAuthorizedRoots,
   tryRealpath,
   type UserAuthorizedPathSet,
 } from "../security/workspaceAccess";
@@ -522,6 +523,7 @@ function readResolvedLocalTarget(
   resolved: string,
   realPath: string,
   input: LocalFileRequest,
+  allowedRoots?: Iterable<string>,
 ): LocalFilePreviewResult {
   const displayPath = toDisplayPath(resolved, input.cwd);
 
@@ -541,6 +543,7 @@ function readResolvedLocalTarget(
     try {
       const dirents = fs.readdirSync(realPath, { withFileTypes: true });
       const entries: LocalFileEntry[] = [];
+      const containmentRoots = allowedRoots ? Array.from(allowedRoots) : null;
       for (const dirent of dirents) {
         if (dirent.name === ".DS_Store") continue;
         const fullPath = path.join(resolved, dirent.name);
@@ -555,10 +558,18 @@ function readResolvedLocalTarget(
           }
         } else if (dirent.isSymbolicLink()) {
           try {
-            const targetStat = fs.statSync(realEntryPath);
-            isDirectory = targetStat.isDirectory();
-            if (targetStat.isFile()) {
-              sizeBytes = targetStat.size;
+            const realTarget = tryRealpath(realEntryPath);
+            const targetContained =
+              realTarget !== null &&
+              (containmentRoots
+                ? isUnderAuthorizedRoots(realTarget, containmentRoots)
+                : isPathInsideOrEqual(realTarget, realPath));
+            if (targetContained && realTarget) {
+              const targetStat = fs.statSync(realTarget);
+              isDirectory = targetStat.isDirectory();
+              if (targetStat.isFile()) {
+                sizeBytes = targetStat.size;
+              }
             }
           } catch {
             // ignore broken symlink
@@ -611,21 +622,42 @@ function readResolvedLocalTarget(
     const mimeType = IMAGE_MIME_BY_EXT[ext];
     const language = inferLanguage(resolved);
 
-    // Raster image preview (up to 8 MB)
+    // Raster image preview (up to 8 MB, bounded fd read to prevent TOCTOU memory spikes)
     if (mimeType && ext !== "svg") {
       if (sizeBytes <= MAX_IMAGE_BYTES) {
-        const imgBuf = fs.readFileSync(realPath);
-        if (imgBuf.length <= MAX_IMAGE_BYTES) {
-          return {
-            ok: true,
-            kind: "file",
-            resolvedPath: resolved,
-            displayPath,
-            sizeBytes: imgBuf.length,
-            mimeType,
-            imageDataUrl: `data:${mimeType};base64,${imgBuf.toString("base64")}`,
-            binary: true,
-          };
+        let fd: number | undefined;
+        try {
+          fd = fs.openSync(realPath, "r");
+          const fstat = fs.fstatSync(fd);
+          if (fstat.isFile() && fstat.size <= MAX_IMAGE_BYTES) {
+            const limit = MAX_IMAGE_BYTES + 1;
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            const chunkSize = 64 * 1024;
+            while (totalBytes < limit) {
+              const toRead = Math.min(chunkSize, limit - totalBytes);
+              const buf = Buffer.allocUnsafe(toRead);
+              const bytesRead = fs.readSync(fd, buf, 0, toRead, totalBytes);
+              if (bytesRead <= 0) break;
+              chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+              totalBytes += bytesRead;
+            }
+            if (totalBytes <= MAX_IMAGE_BYTES) {
+              const imgBuf = Buffer.concat(chunks, totalBytes);
+              return {
+                ok: true,
+                kind: "file",
+                resolvedPath: resolved,
+                displayPath,
+                sizeBytes: imgBuf.length,
+                mimeType,
+                imageDataUrl: `data:${mimeType};base64,${imgBuf.toString("base64")}`,
+                binary: true,
+              };
+            }
+          }
+        } finally {
+          if (fd !== undefined) fs.closeSync(fd);
         }
       }
       return {
@@ -738,7 +770,12 @@ export function readAuthorizedLocalTarget(
       displayPath: "",
     };
   }
-  return readResolvedLocalTarget(resolution.resolvedPath, resolution.realPath, input);
+  return readResolvedLocalTarget(
+    resolution.resolvedPath,
+    resolution.realPath,
+    input,
+    policy.authorizedRoots,
+  );
 }
 
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;
@@ -791,9 +828,9 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
     };
   }
 
+  const resolvedCwd = path.resolve(input.cwd);
   let realCwd: string;
   try {
-    const resolvedCwd = path.resolve(input.cwd);
     const cwdStat = fs.statSync(resolvedCwd);
     if (!cwdStat.isDirectory()) {
       return {
@@ -809,8 +846,32 @@ export function writeLocalFile(input: LocalFileWriteRequest): LocalFileWriteResu
     };
   }
 
-  const resolved = resolveLocalTargetPath(input.targetPath, input.cwd);
-  if (!resolved) {
+  if (typeof input.targetPath !== "string" || !input.targetPath.trim() || input.targetPath.includes("\0")) {
+    return {
+      ok: false,
+      error: "安全限制：目标文件路径无效。",
+    };
+  }
+
+  // Strictly resolve against cwd BEFORE probing the filesystem to avoid existence
+  // oracles outside cwd and prevent fuzzy subdirectory searches from overwriting a
+  // different file of the same name.
+  const cleanedTarget = expandHome(input.targetPath.trim().replace(/^file:\/\//i, ""));
+  const directCandidate = path.isAbsolute(cleanedTarget)
+    ? path.resolve(cleanedTarget)
+    : path.resolve(resolvedCwd, cleanedTarget.replace(/^\.\//, ""));
+  const lexicallyContained =
+    isPathStrictlyInside(directCandidate, resolvedCwd) ||
+    isPathStrictlyInside(directCandidate, realCwd);
+  if (!lexicallyContained) {
+    return {
+      ok: false,
+      error: "安全限制：仅允许在当前工作区目录内保存文件，工作区外文件请使用外部编辑器修改。",
+    };
+  }
+
+  const resolved = directCandidate;
+  if (!safeExists(resolved)) {
     return {
       ok: false,
       error: `未找到目标文件：${input.targetPath}`,

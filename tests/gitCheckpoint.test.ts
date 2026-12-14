@@ -356,4 +356,82 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(fs.existsSync(outsideSentinel)).toBe(true);
     expect(fs.existsSync(nestedSentinel)).toBe(true);
   });
+
+  it("never stages a tracked file deletion when unstageFile fails on a committed repo, supports unborn HEAD, bounds tracked diff, and scopes monorepo subdirs", async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "orch-git-b25-"));
+    tempDirs.push(repo);
+    const git = new GitService(path.join(repo, ".worktrees-unused"));
+    const pkgA = path.join(repo, "packages", "web");
+    const pkgB = path.join(repo, "packages", "api");
+    fs.mkdirSync(pkgA, { recursive: true });
+    fs.mkdirSync(pkgB, { recursive: true });
+    fs.writeFileSync(path.join(pkgA, "app.ts"), "export const v = 1;\n", "utf8");
+    fs.writeFileSync(path.join(pkgB, "server.ts"), "export const port = 3000;\n", "utf8");
+
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+
+    // 1. Unborn HEAD: stage & unstage works via `git rm --cached`
+    await git.stageFile(pkgA, "app.ts");
+    let unbornStatus = await git.getStatus(pkgA);
+    expect(unbornStatus.files.find((f) => f.path === "app.ts")?.staged).toBe(true);
+    await git.unstageFile(pkgA, "app.ts");
+    unbornStatus = await git.getStatus(pkgA);
+    expect(unbornStatus.files.find((f) => f.path === "app.ts")?.staged).toBe(false);
+
+    // Commit baseline
+    execFileSync("git", ["add", "-A"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+
+    // 2. Monorepo subdirectory scoping: edits in pkgB do not leak into pkgA status/stageAll
+    fs.writeFileSync(path.join(pkgA, "app.ts"), "export const v = 2;\n", "utf8");
+    fs.writeFileSync(path.join(pkgB, "server.ts"), "export const port = 4000;\n", "utf8");
+    const subStatus = await git.getStatus(pkgA);
+    expect(subStatus.files.map((f) => f.path)).toEqual(["app.ts"]);
+
+    const subDiff = await git.getDiff(pkgA, "app.ts", false);
+    expect(subDiff).toContain("+export const v = 2;");
+
+    // Escape paths rejected
+    expect(await git.getDiff(pkgA, "../api/server.ts", false)).toContain("安全限制");
+    await expect(git.stageFile(pkgA, "../api/server.ts")).rejects.toThrow(/安全限制/);
+    await expect(git.unstageFile(pkgA, "../api/server.ts")).rejects.toThrow(/安全限制/);
+
+    // stageAll inside pkgA only stages pkgA, never pkgB
+    await git.stageAll(pkgA);
+    const fullPorcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+    expect(fullPorcelain).toContain("M  packages/web/app.ts");
+    expect(fullPorcelain).toContain(" M packages/api/server.ts");
+
+    // 3. Committed repo: simulated `.git/index.lock` contention during unstageFile MUST throw
+    //    and NEVER fall back to `git rm --cached` staging a deletion (`D`).
+    const indexLock = path.join(repo, ".git", "index.lock");
+    fs.writeFileSync(indexLock, "locked\n", "utf8");
+    try {
+      await expect(git.unstageFile(pkgA, "app.ts")).rejects.toThrow();
+    } finally {
+      fs.rmSync(indexLock, { force: true });
+    }
+    const afterLockPorcelain = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+    expect(afterLockPorcelain).toContain("M  packages/web/app.ts");
+    expect(afterLockPorcelain).not.toContain("D  packages/web/app.ts");
+
+    // Normal unstage succeeds once lock clears
+    await git.unstageFile(pkgA, "app.ts");
+    const unstagedStatus = await git.getStatus(pkgA);
+    expect(unstagedStatus.files.find((f) => f.path === "app.ts")?.staged).toBe(false);
+
+    // 4. Large tracked diff is bounded to 200,000 chars with a clear Chinese truncation notice
+    fs.writeFileSync(path.join(pkgA, "app.ts"), `${"x".repeat(100)}\n`.repeat(2_600), "utf8");
+    const bigDiff = await git.getDiff(pkgA, "app.ts", false);
+    expect(bigDiff).toContain("Diff 输出过大，已截断至前 200,000 字符");
+    expect(bigDiff.length).toBeLessThan(201_000);
+  });
 });

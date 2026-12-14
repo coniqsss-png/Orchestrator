@@ -316,27 +316,81 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       return;
     }
 
+    const STATIC_SECURITY_HEADERS = {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    };
+
+    const isAllowedLoopbackHost = (rawHost: string | undefined): boolean => {
+      if (!rawHost) return true;
+      const trimmed = rawHost.trim().toLowerCase();
+      if (!trimmed) return false;
+      return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(trimmed);
+    };
+
+    const hasDotPathSegment = (relPath: string): boolean => {
+      const segments = relPath.split(/[\\/]+/);
+      return segments.some((seg) => seg.length > 0 && seg.startsWith("."));
+    };
+
     const server = http.createServer((req, res) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, {
+          ...STATIC_SECURITY_HEADERS,
+          Allow: "GET, HEAD",
+          "Content-Type": "text/plain; charset=utf-8",
+        });
+        res.end("Method Not Allowed");
+        return;
+      }
+
+      if (!isAllowedLoopbackHost(req.headers.host)) {
+        res.writeHead(403, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
+        res.end("Forbidden");
+        return;
+      }
+
       let urlPath: string;
       try {
         urlPath = decodeURIComponent((req.url ?? "/").split("?")[0]);
       } catch {
-        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.writeHead(400, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
         res.end("Bad Request");
         return;
       }
 
       if (urlPath.includes("\0")) {
-        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.writeHead(400, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
         res.end("Bad Request");
         return;
       }
 
       const safeRel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+      if (hasDotPathSegment(safeRel)) {
+        res.writeHead(403, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
+        res.end("Forbidden");
+        return;
+      }
+
       let filePath = path.resolve(realRoot, safeRel);
 
       if (!isPathInsideOrEqual(filePath, realRoot)) {
-        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.writeHead(403, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
         res.end("Forbidden");
         return;
       }
@@ -346,7 +400,10 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
           filePath = path.join(filePath, "index.html");
         }
       } catch {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.writeHead(404, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
         res.end("Not Found");
         return;
       }
@@ -356,7 +413,10 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
         if (fs.existsSync(spaFallback)) {
           filePath = spaFallback;
         } else {
-          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(404, {
+            ...STATIC_SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("Not Found");
           return;
         }
@@ -366,17 +426,35 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       try {
         realFile = fs.realpathSync(filePath);
         if (!isPathInsideOrEqual(realFile, realRoot)) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(403, {
+            ...STATIC_SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
+          res.end("Forbidden");
+          return;
+        }
+        const resolvedRel = path.relative(realRoot, realFile);
+        if (hasDotPathSegment(resolvedRel)) {
+          res.writeHead(403, {
+            ...STATIC_SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("Forbidden");
           return;
         }
         if (!fs.statSync(realFile).isFile()) {
-          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(404, {
+            ...STATIC_SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("Not Found");
           return;
         }
       } catch {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.writeHead(404, {
+          ...STATIC_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        });
         res.end("Not Found");
         return;
       }
@@ -389,6 +467,7 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
           return;
         }
         res.writeHead(200, {
+          ...STATIC_SECURITY_HEADERS,
           "Content-Type": STATIC_MIME_TYPES[ext] ?? "application/octet-stream",
         });
         if (req.method === "HEAD") {
@@ -400,7 +479,10 @@ function startStaticHttpServer(rootDir: string): Promise<{ server: http.Server; 
       });
       stream.on("error", () => {
         if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(500, {
+            ...STATIC_SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
         }
         res.end();
       });

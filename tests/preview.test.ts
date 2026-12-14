@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -463,6 +464,79 @@ describe("PreviewService helpers", () => {
       expect(service.getState(root).detectedUrl).toBeNull();
     } finally {
       unsubscribe();
+      await service.stopWorkspace(root);
+      service.stopAll(true);
+    }
+  });
+
+  it("hardens builtin static preview against non-GET methods, non-loopback Host headers, and dotfile/symlink leaks", async () => {
+    const root = createTempDir("orchestrator-static-sec-");
+    fs.writeFileSync(path.join(root, "index.html"), "<h1>OK</h1>", "utf8");
+    fs.writeFileSync(path.join(root, ".env"), "SECRET=1\n", "utf8");
+    fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git", "config"), "[core]\n", "utf8");
+    fs.symlinkSync(path.join(root, ".env"), path.join(root, "public-env-alias.txt"));
+
+    const service = new PreviewService();
+    const requestRaw = (
+      urlStr: string,
+      method: string,
+      headers?: Record<string, string>,
+    ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+      new Promise((resolve, reject) => {
+        const parsed = new URL(urlStr);
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: parsed.pathname,
+            method,
+            headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    try {
+      const started = await service.startDevServer({
+        workspacePath: root,
+        command: "__builtin_static__",
+      });
+      expect(started.devStatus).toBe("running");
+      const baseUrl = started.detectedUrl!;
+
+      // Valid GET gets security headers
+      const okRes = await requestRaw(`${baseUrl}index.html`, "GET");
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers["cache-control"]).toBe("no-store");
+      expect(okRes.headers["x-content-type-options"]).toBe("nosniff");
+
+      // Non-GET/HEAD -> 405
+      const postRes = await requestRaw(`${baseUrl}index.html`, "POST");
+      expect(postRes.status).toBe(405);
+      expect(postRes.headers.allow).toBe("GET, HEAD");
+
+      // Non-loopback Host header -> 403 (DNS rebinding guard)
+      const rebindRes = await requestRaw(`${baseUrl}index.html`, "GET", { Host: "evil.example:80" });
+      expect(rebindRes.status).toBe(403);
+
+      // Dotfiles & dot-directories & symlinks to dotfiles -> 403 (never SPA fallback 200)
+      expect((await requestRaw(`${baseUrl}.env`, "GET")).status).toBe(403);
+      expect((await requestRaw(`${baseUrl}.git/config`, "GET")).status).toBe(403);
+      expect((await requestRaw(`${baseUrl}public-env-alias.txt`, "GET")).status).toBe(403);
+    } finally {
       await service.stopWorkspace(root);
       service.stopAll(true);
     }

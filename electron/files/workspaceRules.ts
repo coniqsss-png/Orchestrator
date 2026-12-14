@@ -96,6 +96,19 @@ export function readWorkspaceRulesFile(workspacePath: string): {
 }
 
 export function writeWorkspaceAgentsMd(workspacePath: string, rules: string): void {
+  if (typeof rules !== "string") {
+    throw new Error("工作区规则内容必须是字符串。");
+  }
+  if (rules.includes("\0")) {
+    throw new Error("工作区规则内容包含二进制空字节 (NUL)，已拒绝写入。");
+  }
+  const payload = `${rules.trim()}\n`;
+  if (Buffer.byteLength(payload, "utf8") > MAX_WORKSPACE_RULES_BYTES) {
+    throw new Error(
+      `工作区规则内容超过大小上限（最大 ${Math.round(MAX_WORKSPACE_RULES_BYTES / 1024)} KB），已拒绝写入。`,
+    );
+  }
+
   const resolvedRoot = path.resolve(workspacePath);
   const realRoot = fs.realpathSync(resolvedRoot);
   if (!fs.statSync(realRoot).isDirectory()) return;
@@ -127,7 +140,7 @@ export function writeWorkspaceAgentsMd(workspacePath: string, rules: string): vo
 
   const tmpPath = `${writeDest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, `${rules.trim()}\n`, "utf8");
+    fs.writeFileSync(tmpPath, payload, "utf8");
     fs.renameSync(tmpPath, writeDest);
   } catch (error) {
     try {
