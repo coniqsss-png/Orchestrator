@@ -1,5 +1,7 @@
 # Orchestrator
 
+参与开发或接手任务的 Agent 请先查看[开发要求与限制](docs/agent-requirements.md)，按任务核对权限、验收方法和交接基线。
+
 > 纯本地 macOS 桌面多智能体工程工作台 —— 主打 **「一个模型规划 → 另一个模型在隔离分支实现与测试 → 人工审阅 Diff 决定是否合并」** 的多模型协同闭环，融合 **并行只读对比 / 每模型独立 Worktree 改代码**、**AI 群聊与可视画布**、**内置文件编辑与实时预览** 以及 **Git Checkpoint 回滚与估算用量熔断**。
 
 ![Platform](https://img.shields.io/badge/platform-macOS-1c1b19?style=flat-square)
