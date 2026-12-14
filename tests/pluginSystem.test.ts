@@ -20,7 +20,11 @@ import {
 import type { AgentId } from "../shared/types";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
-import { PluginService } from "../electron/plugins/PluginService";
+import {
+  MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
+  PluginService,
+} from "../electron/plugins/PluginService";
+import { extractMarketplacePreview } from "../src/lib/pluginUi";
 import { isAuthorizedWorkspaceDirectory } from "../electron/security/workspaceAccess";
 import { LocalStore } from "../electron/store/LocalStore";
 
@@ -3346,5 +3350,205 @@ describe("PluginService scan, security containment, local import, marketplace & 
     });
     expect(badPluginId.ok).toBe(false);
     expect(badPluginId.reachable).toBe(false);
+  });
+
+  it("slims marketplace file previews in IPC snapshots while preserving complete installs and caches plugin root scans with instant invalidation on mutations/rescan/external edits (B16)", async () => {
+    const root = makeTempDir("orch-plugin-b16-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const longRemoteMarkdown = [
+      "# 远程超长规则包",
+      "",
+      "- 第一条：所有 API 变更必须附带契约测试与回滚预案。",
+      "- 第二条：所有异步任务必须设置超时与幂等键。",
+      "",
+      "## 详细规范正文",
+      "段落内容：".repeat(300),
+      "REMOTE_TAIL_SENTINEL_9999",
+    ].join("\n");
+
+    const mockRemoteFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          sdkVersion: PLUGIN_SDK_VERSION,
+          name: "B16 Remote Registry",
+          plugins: [
+            {
+              manifest: {
+                sdkVersion: PLUGIN_SDK_VERSION,
+                id: "b16-remote-long-pack",
+                name: "B16 远程长规则包",
+                version: "1.0.0",
+                description: "验证快照裁剪与完整安装解耦",
+                category: "review",
+                contributes: {
+                  skills: [
+                    {
+                      id: "remote-guide",
+                      name: "远程长规则",
+                      file: "rules/remote-guide.md",
+                      activation: "always",
+                    },
+                  ],
+                  slashCommands: [
+                    {
+                      trigger: "b16-remote",
+                      label: "远程规则",
+                      description: "触发远程规则",
+                      template: "请遵循远程长规则执行。",
+                    },
+                  ],
+                },
+              },
+              files: [
+                {
+                  relativePath: "rules/remote-guide.md",
+                  content: longRemoteMarkdown,
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const service = new PluginService(store, {
+      globalPluginsDir,
+      fetchImpl: mockRemoteFetch,
+    });
+
+    const addRegRes = await service.addPluginRegistry({
+      url: "https://plugins.example.com/b16-registry.json",
+      workspacePath: workspaceDir,
+    });
+    expect(addRegRes.ok).toBe(true);
+
+    // 1. Verify IPC snapshot slims built-in & remote `files[].content` by >70% while keeping extractMarketplacePreview identical
+    const snapshot = service.getSnapshot(workspaceDir);
+    const fullBuiltins = getBuiltinMarketplaceEntries();
+    const fullBuiltinMap = new Map(fullBuiltins.map((e) => [e.id, e]));
+
+    let fullBuiltinFilesChars = 0;
+    let slimBuiltinFilesChars = 0;
+    for (const fullEntry of fullBuiltins) {
+      for (const file of fullEntry.files ?? []) {
+        fullBuiltinFilesChars += file.content.length;
+      }
+      const snapEntry = snapshot.marketplace.find((m) => m.id === fullEntry.id);
+      expect(snapEntry, `missing builtin "${fullEntry.id}" in snapshot`).toBeDefined();
+      for (const file of snapEntry?.files ?? []) {
+        expect(file.content.length).toBeLessThanOrEqual(
+          MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
+        );
+        slimBuiltinFilesChars += file.content.length;
+      }
+      // Renderer pre-install 220-char preview snippet must remain identical!
+      expect(extractMarketplacePreview(snapEntry!, 220)).toEqual(
+        extractMarketplacePreview(fullEntry, 220),
+      );
+    }
+    expect(fullBuiltinFilesChars).toBeGreaterThan(50_000);
+    expect(slimBuiltinFilesChars).toBeLessThan(fullBuiltinFilesChars * 0.5);
+
+    const slimRemoteEntry = snapshot.marketplace.find((m) => m.id === "b16-remote-long-pack");
+    expect(slimRemoteEntry?.files?.[0]?.content.length).toBeLessThanOrEqual(
+      MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
+    );
+    expect(slimRemoteEntry?.files?.[0]?.content).not.toContain("REMOTE_TAIL_SENTINEL_9999");
+
+    // 2. Installing built-in AND remote plugins still materializes COMPLETE un-slimmed files on disk
+    const builtinTarget = fullBuiltins.find(
+      (e) => (e.files?.[0]?.content.length ?? 0) > MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS * 2,
+    )!;
+    expect(builtinTarget).toBeDefined();
+    const installBuiltinRes = service.installMarketplacePlugin(
+      builtinTarget.id,
+      "global",
+      workspaceDir,
+    );
+    expect(installBuiltinRes.ok).toBe(true);
+    const builtinDiskContent = fs.readFileSync(
+      path.join(globalPluginsDir, builtinTarget.id, builtinTarget.files![0]!.relativePath),
+      "utf8",
+    );
+    expect(builtinDiskContent).toBe(fullBuiltinMap.get(builtinTarget.id)!.files![0]!.content);
+    expect(builtinDiskContent.length).toBeGreaterThan(MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS);
+
+    const installRemoteRes = service.installMarketplacePlugin(
+      "b16-remote-long-pack",
+      "workspace",
+      workspaceDir,
+    );
+    expect(installRemoteRes.ok).toBe(true);
+    const remoteSkillDiskPath = path.join(
+      workspaceDir,
+      ".orchestrator",
+      "plugins",
+      "b16-remote-long-pack",
+      "rules",
+      "remote-guide.md",
+    );
+    expect(fs.readFileSync(remoteSkillDiskPath, "utf8")).toBe(longRemoteMarkdown);
+
+    // 3. Root scan cache eliminates repeated sync file reads across resolveActiveRules / getActiveSlashCommands / getSnapshot
+    const openSyncSpy = vi.spyOn(fs, "openSync");
+    try {
+      // Cache is already warm from installRemoteRes's post-install getSnapshot
+      openSyncSpy.mockClear();
+      const firstRules = service.resolveActiveRules({ workspacePath: workspaceDir });
+      expect(firstRules.text).toContain("REMOTE_TAIL_SENTINEL_9999");
+      const firstCmds = service.getActiveSlashCommands(workspaceDir);
+      expect(firstCmds.some((c) => c.trigger === "b16-remote")).toBe(true);
+      const secondRules = service.resolveActiveRules({ workspacePath: workspaceDir });
+      expect(secondRules.text).toBe(firstRules.text);
+      const cachedSnap = service.getSnapshot(workspaceDir);
+      expect(cachedSnap.installed).toHaveLength(2);
+      // Zero plugin manifest/rule file openSync calls on warm cache hits!
+      expect(openSyncSpy).not.toHaveBeenCalled();
+
+      // 4. Explicit rescan() invalidates cache and performs a fresh disk read
+      openSyncSpy.mockClear();
+      const rescanned = service.rescan(workspaceDir);
+      expect(rescanned.installed).toHaveLength(2);
+      expect(openSyncSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+
+      // Immediately warm again after rescan()
+      openSyncSpy.mockClear();
+      expect(service.resolveActiveRules({ workspacePath: workspaceDir }).text).toContain(
+        "REMOTE_TAIL_SENTINEL_9999",
+      );
+      expect(openSyncSpy).not.toHaveBeenCalled();
+
+      // 5. External direct disk edit to a skill file is detected automatically via mtime/size stamp without rescan()
+      const editedRemoteMarkdown = `${longRemoteMarkdown}\nEXTERNAL_DISK_EDIT_SENTINEL_777`;
+      fs.writeFileSync(remoteSkillDiskPath, editedRemoteMarkdown, "utf8");
+      const futureTime = new Date(Date.now() + 2_000);
+      fs.utimesSync(remoteSkillDiskPath, futureTime, futureTime);
+
+      openSyncSpy.mockClear();
+      const afterExternalEdit = service.resolveActiveRules({ workspacePath: workspaceDir });
+      expect(afterExternalEdit.text).toContain("EXTERNAL_DISK_EDIT_SENTINEL_777");
+      expect(openSyncSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+      // 6. Mutations (togglePlugin / uninstallPlugin) invalidate cache cleanly
+      const toggleOff = service.togglePlugin("b16-remote-long-pack", false, workspaceDir);
+      expect(toggleOff.ok).toBe(true);
+      const afterToggleOff = service.resolveActiveRules({ workspacePath: workspaceDir });
+      expect(afterToggleOff.text).not.toContain("EXTERNAL_DISK_EDIT_SENTINEL_777");
+
+      const uninstallRes = service.uninstallPlugin("b16-remote-long-pack", "workspace", workspaceDir);
+      expect(uninstallRes.ok).toBe(true);
+      expect(uninstallRes.snapshot.installed.some((p) => p.id === "b16-remote-long-pack")).toBe(
+        false,
+      );
+      expect(service.getActiveSlashCommands(workspaceDir).some((c) => c.trigger === "b16-remote")).toBe(
+        false,
+      );
+    } finally {
+      openSyncSpy.mockRestore();
+    }
   });
 });

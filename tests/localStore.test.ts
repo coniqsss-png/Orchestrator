@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { AttachmentStore } from "../electron/attachments/AttachmentStore";
-import { LocalStore, LocalStoreConflictError, sanitizeTurnForStorage } from "../electron/store/LocalStore";
+import {
+  LocalStore,
+  LocalStoreConflictError,
+  MAX_SLASH_COMMANDS,
+  sanitizeTurnForStorage,
+} from "../electron/store/LocalStore";
 import { AGENT_DESCRIPTORS, type ActivatedSkillRecord, type AgentDetection, type AgentId, type Turn } from "../shared/types";
 
 const tempDirs: string[] = [];
@@ -984,5 +989,106 @@ describe("LocalStore", () => {
     expect(fs.existsSync(nonManagedFile)).toBe(true);
     expect(fs.lstatSync(managedSymlink).isSymbolicLink()).toBe(true);
     expect(fs.existsSync(outsideTarget)).toBe(true);
+  });
+
+  it("hardens updatePreferences and saveSlashCommands against prototype pollution, unknown keys, NaN, and unbounded payloads (B17)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-store-b17-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+    const store = new LocalStore(filePath);
+    const initialPrefs = store.getData().preferences;
+
+    // 1. updatePreferences ignores non-plain objects, strips unknown/prototype keys, ignores NaN, and clamps numeric ranges
+    store.updatePreferences(null as unknown as Record<string, unknown>);
+    store.updatePreferences([] as unknown as Record<string, unknown>);
+
+    const maliciousPatch = JSON.parse(
+      '{"__proto__":{"polluted":true},"constructor":"bad","extraKey":"drop","costGuardVersion":1,"desktopNotifications":false,"maxStepsPerTurn":999999,"autoCompactWindowPercent":-15,"maxTurnDurationMinutes":5000,"staleCacheMinutes":45.6,"maxCumulativeTokensPerTurn":250000000,"autoCompactThresholdTokens":-100}',
+    );
+    maliciousPatch.maxTurnDurationMinutes = Number.NaN; // verify NaN is ignored rather than persisted
+    store.updatePreferences(maliciousPatch);
+
+    const updated = store.getData().preferences;
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(updated, "extraKey")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(updated, "constructor")).toBe(false);
+    expect(updated.costGuardVersion).toBe(initialPrefs.costGuardVersion);
+    expect(updated.desktopNotifications).toBe(false);
+    expect(updated.maxStepsPerTurn).toBe(10_000);
+    expect(updated.autoCompactWindowPercent).toBe(0);
+    expect(updated.maxTurnDurationMinutes).toBe(initialPrefs.maxTurnDurationMinutes);
+    expect(updated.staleCacheMinutes).toBe(46);
+    expect(updated.maxCumulativeTokensPerTurn).toBe(100_000_000);
+    expect(updated.autoCompactThresholdTokens).toBe(0);
+
+    // Clamp upper bound for autoCompactWindowPercent and maxTurnDurationMinutes
+    store.updatePreferences({
+      autoCompactWindowPercent: 180,
+      maxTurnDurationMinutes: 9_999,
+      staleCacheMinutes: 9_999,
+    });
+    const upperClamped = store.getData().preferences;
+    expect(upperClamped.autoCompactWindowPercent).toBe(100);
+    expect(upperClamped.maxTurnDurationMinutes).toBe(1_440);
+    expect(upperClamped.staleCacheMinutes).toBe(1_440);
+
+    // Verify clean persistence on disk
+    const persistedRaw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      preferences: Record<string, unknown>;
+    };
+    expect(persistedRaw.preferences.extraKey).toBeUndefined();
+    expect(persistedRaw.preferences.maxStepsPerTurn).toBe(10_000);
+
+    // 2. saveSlashCommands strips unknown/prototype keys, sanitizes IDs/control chars, bounds lengths, and caps at MAX_SLASH_COMMANDS
+    const pollutedCmd = JSON.parse(
+      '{"id":"__proto__","trigger":"///deploy\\u0000\\u0007","label":"  发布\\u0007 ","description":"说明","template":"运行发布\\u0000流程","extraProp":"evil","__proto__":{"cmdPolluted":true}}',
+    );
+    const oversizedList: unknown[] = [
+      pollutedCmd,
+      {
+        id: "dup-id",
+        trigger: "dup-1",
+        label: "A",
+        description: "d",
+        template: "x".repeat(20_000),
+        builtin: true,
+      },
+      {
+        id: "dup-id",
+        trigger: "dup-2",
+        label: "B",
+        description: "d",
+        template: "valid template",
+        builtin: "yes" as unknown as boolean,
+      },
+    ];
+    for (let i = 0; i < MAX_SLASH_COMMANDS + 25; i += 1) {
+      oversizedList.push({
+        id: `bulk-${i}`,
+        trigger: `bulk-${i}`,
+        label: `Bulk ${i}`,
+        description: "",
+        template: `template ${i}`,
+      });
+    }
+
+    store.saveSlashCommands(oversizedList as never);
+    const savedCmds = store.getData().slashCommands;
+    expect((Object.prototype as Record<string, unknown>).cmdPolluted).toBeUndefined();
+    expect(savedCmds).toHaveLength(MAX_SLASH_COMMANDS);
+
+    const firstCmd = savedCmds[0] as unknown as Record<string, unknown>;
+    expect(firstCmd.id).not.toBe("__proto__");
+    expect(firstCmd.trigger).toBe("deploy");
+    expect(firstCmd.label).toBe("发布");
+    expect(firstCmd.template).toBe("运行发布流程");
+    expect(Object.prototype.hasOwnProperty.call(firstCmd, "extraProp")).toBe(false);
+
+    expect(savedCmds[1].id).toBe("dup-id");
+    expect(savedCmds[1].builtin).toBe(true);
+    expect(savedCmds[1].template.length).toBe(16_000);
+
+    expect(savedCmds[2].id).not.toBe("dup-id");
+    expect(savedCmds[2].builtin).toBeUndefined();
   });
 });

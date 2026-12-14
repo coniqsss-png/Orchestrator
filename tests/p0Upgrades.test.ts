@@ -6,6 +6,7 @@ import {
   AttachmentPreviewCache,
   AttachmentStore,
   detectImageMimeFromMagicBytes,
+  MAX_ATTACHMENT_IMPORT_BATCH,
 } from "../electron/attachments/AttachmentStore";
 import { readLocalTarget, searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
 import {
@@ -597,6 +598,38 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
 
     // Zero stray files created by any rejected saveDataUrl call
     expect(fs.readdirSync(attRoot)).toHaveLength(countBeforeRejects);
+  });
+
+  it("caps importFiles batch size, blocks symlinks via lstat, and rejects relative or NUL-byte paths (B17)", async () => {
+    const dir = makeTempDir("orch-att-b17-");
+    const attRoot = path.join(dir, "attachments");
+    const attStore = new AttachmentStore(attRoot);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x05, 0x06]);
+
+    // 1. Rejects relative paths, NUL-byte paths, and symlinks without creating attachments dir or files
+    const targetPng = path.join(dir, "real-target.png");
+    fs.writeFileSync(targetPng, pngBytes);
+    const symlinkPng = path.join(dir, "symlinked.png");
+    fs.symlinkSync(targetPng, symlinkPng);
+
+    const rejected = await attStore.importFiles([
+      "relative-image.png",
+      `${targetPng}\0.png`,
+      symlinkPng,
+    ]);
+    expect(rejected).toEqual([]);
+    expect(fs.existsSync(attRoot)).toBe(false);
+
+    // 2. Caps batch size strictly at MAX_ATTACHMENT_IMPORT_BATCH (12)
+    const manyPaths: string[] = [];
+    for (let i = 0; i < MAX_ATTACHMENT_IMPORT_BATCH + 4; i += 1) {
+      const p = path.join(dir, `batch-${i}.png`);
+      fs.writeFileSync(p, pngBytes);
+      manyPaths.push(p);
+    }
+    const importedBatch = await attStore.importFiles(manyPaths);
+    expect(importedBatch).toHaveLength(MAX_ATTACHMENT_IMPORT_BATCH);
+    expect(fs.readdirSync(attRoot)).toHaveLength(MAX_ATTACHMENT_IMPORT_BATCH);
   });
 
   it("isolates AttachmentStore under ORCHESTRATOR_DATA_DIR and bounds AttachmentPreviewCache LRU eviction", async () => {

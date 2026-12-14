@@ -6,6 +6,7 @@ import path from "node:path";
 import type { ImageAttachment } from "../../shared/types";
 
 export const MAX_ATTACHMENT_IMAGE_BYTES = 15 * 1024 * 1024;
+export const MAX_ATTACHMENT_IMPORT_BATCH = 12;
 export const DEFAULT_ATTACHMENT_PRUNE_MIN_AGE_MS = 5 * 60_000;
 const MAX_IMAGE_BYTES = MAX_ATTACHMENT_IMAGE_BYTES;
 // Base64 expands raw bytes by 4/3; cap input length upfront before regex/decoding to prevent OOM
@@ -395,25 +396,59 @@ export class AttachmentStore {
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
       return [];
     }
+    const candidates = filePaths.slice(0, MAX_ATTACHMENT_IMPORT_BATCH);
+    const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
     let dirEnsured = false;
     const results: ImageAttachment[] = [];
 
-    for (const sourcePath of filePaths) {
-      if (typeof sourcePath !== "string" || !sourcePath.trim()) continue;
+    for (const rawPath of candidates) {
+      if (typeof rawPath !== "string") continue;
+      const sourcePath = rawPath.trim();
+      if (!sourcePath || sourcePath.includes("\0") || !path.isAbsolute(sourcePath)) continue;
+
       const ext = path.extname(sourcePath).toLowerCase();
       const mimeType = EXT_TO_MIME[ext];
       if (!mimeType) continue;
 
-      const stat = await fs.stat(sourcePath).catch(() => null);
-      if (!stat?.isFile() || stat.size === 0 || stat.size > MAX_IMAGE_BYTES) continue;
-
-      let buffer: Buffer;
-      try {
-        buffer = await fs.readFile(sourcePath);
-      } catch {
+      // Fail-closed: reject symlinks and non-regular files via lstat before opening.
+      const lstat = await fs.lstat(sourcePath).catch(() => null);
+      if (
+        !lstat ||
+        lstat.isSymbolicLink() ||
+        !lstat.isFile() ||
+        lstat.size === 0 ||
+        lstat.size > MAX_IMAGE_BYTES
+      ) {
         continue;
       }
-      if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) continue;
+
+      let buffer: Buffer;
+      let fh: fs.FileHandle | undefined;
+      try {
+        fh = await fs.open(sourcePath, openFlags);
+        const fstat = await fh.stat();
+        if (!fstat.isFile() || fstat.size <= 0 || fstat.size > MAX_IMAGE_BYTES) {
+          continue;
+        }
+        const readCap = Math.min(fstat.size + 1, MAX_IMAGE_BYTES + 1);
+        const alloc = Buffer.alloc(readCap);
+        let totalRead = 0;
+        while (totalRead < readCap) {
+          const { bytesRead } = await fh.read(alloc, totalRead, readCap - totalRead, totalRead);
+          if (bytesRead <= 0) break;
+          totalRead += bytesRead;
+        }
+        if (totalRead <= 0 || totalRead > MAX_IMAGE_BYTES) {
+          continue;
+        }
+        buffer = alloc.subarray(0, totalRead);
+      } catch {
+        continue;
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => undefined);
+        }
+      }
 
       const detectedMime = detectImageMimeFromMagicBytes(buffer);
       if (!detectedMime || detectedMime !== mimeType) {

@@ -58,7 +58,9 @@ import { getBuiltinMarketplaceEntries } from "./builtinMarketplace";
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
 const MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS = DEFAULT_MAX_PLUGIN_RULE_CHARS;
-const MAX_SCAN_DIRS_PER_ROOT = 100;
+const MAX_SCAN_DIRS_PER_ROOT = 200;
+const MAX_SCAN_CACHE_ROOTS = 32;
+export const MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS = 360;
 const MAX_IMPORT_DEPTH = 6;
 const MAX_IMPORT_FILES = 200;
 const MAX_IMPORT_SINGLE_FILE_BYTES = 1024 * 1024;
@@ -125,6 +127,106 @@ interface ScanAllResult {
   alwaysRuleBlocksByKey: Map<string, string[]>;
   skillMetricsByKey: Map<string, ScannedPluginSkillMetrics>;
   skillFileContentsByKey: Map<string, string>;
+}
+
+interface TrackedPathStamp {
+  path: string;
+  exists: boolean;
+  isSymlink: boolean;
+  isFile: boolean;
+  isDirectory: boolean;
+  size: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  targetSize?: bigint;
+  targetIno?: bigint;
+  targetMtimeNs?: bigint;
+  targetCtimeNs?: bigint;
+}
+
+interface CachedRootScan {
+  rootRealDir: string;
+  scope: PluginScope;
+  storePluginStateVersion: number;
+  rootMtimeNs: bigint;
+  rootCtimeNs: bigint;
+  entryNames: string[];
+  trackedPaths: TrackedPathStamp[];
+  result: ScannedRootResult;
+}
+
+function slimMarketplaceFilesForSnapshot(
+  files: readonly PluginMarketplaceFile[] | undefined,
+): PluginMarketplaceFile[] | undefined {
+  if (!files) return undefined;
+  return files.map((file) => {
+    if (file.content.length <= MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS) {
+      return { relativePath: file.relativePath, content: file.content };
+    }
+    return {
+      relativePath: file.relativePath,
+      content: file.content.slice(0, MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS).trimEnd(),
+    };
+  });
+}
+
+function snapshotPathStamp(targetPath: string): TrackedPathStamp {
+  try {
+    const lstat = fs.lstatSync(targetPath, { bigint: true });
+    const stamp: TrackedPathStamp = {
+      path: targetPath,
+      exists: true,
+      isSymlink: lstat.isSymbolicLink(),
+      isFile: lstat.isFile(),
+      isDirectory: lstat.isDirectory(),
+      size: lstat.size,
+      ino: lstat.ino,
+      mtimeNs: lstat.mtimeNs,
+      ctimeNs: lstat.ctimeNs,
+    };
+    if (stamp.isSymlink) {
+      try {
+        const targetStat = fs.statSync(targetPath, { bigint: true });
+        stamp.targetSize = targetStat.size;
+        stamp.targetIno = targetStat.ino;
+        stamp.targetMtimeNs = targetStat.mtimeNs;
+        stamp.targetCtimeNs = targetStat.ctimeNs;
+      } catch {
+        // broken symlink target
+      }
+    }
+    return stamp;
+  } catch {
+    return {
+      path: targetPath,
+      exists: false,
+      isSymlink: false,
+      isFile: false,
+      isDirectory: false,
+      size: 0n,
+      ino: 0n,
+      mtimeNs: 0n,
+      ctimeNs: 0n,
+    };
+  }
+}
+
+function arePathStampsEqual(a: TrackedPathStamp, b: TrackedPathStamp): boolean {
+  return (
+    a.exists === b.exists &&
+    a.isSymlink === b.isSymlink &&
+    a.isFile === b.isFile &&
+    a.isDirectory === b.isDirectory &&
+    a.size === b.size &&
+    a.ino === b.ino &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs &&
+    a.targetSize === b.targetSize &&
+    a.targetIno === b.targetIno &&
+    a.targetMtimeNs === b.targetMtimeNs &&
+    a.targetCtimeNs === b.targetCtimeNs
+  );
 }
 
 function hasOwn(obj: Record<string, unknown>, key: string): boolean {
@@ -750,7 +852,9 @@ export class PluginService {
   private readonly remoteEntriesByRegistryId = new Map<string, PluginMarketplaceEntry[]>();
   private readonly externalAdapterFactories = new Map<string, ExternalPluginAdapterFactory>();
   private readonly listeners = new Set<(workspacePath: string | null) => void>();
+  private readonly rootScanCache = new Map<string, CachedRootScan>();
   private cachedBuiltinEntries: readonly PluginMarketplaceEntry[] | null = null;
+  private cachedSlimBuiltinEntries: readonly PluginMarketplaceEntry[] | null = null;
   private readonly cachedManifestTemplate = createPluginManifestTemplate();
 
   constructor(store: LocalStore, options?: PluginServiceOptions) {
@@ -892,10 +996,83 @@ export class PluginService {
     return { ok: true, dir: this.globalPluginsDir, realDir };
   }
 
+  invalidateScanCache(scope?: PluginScope): void {
+    if (!scope) {
+      this.rootScanCache.clear();
+      return;
+    }
+    const prefix = `${scope}:`;
+    for (const key of Array.from(this.rootScanCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.rootScanCache.delete(key);
+      }
+    }
+  }
+
+  private getStorePluginStateVersion(): number | null {
+    return typeof this.store.getPluginStateVersion === "function"
+      ? this.store.getPluginStateVersion()
+      : null;
+  }
+
+  private isCachedRootScanFresh(
+    cached: CachedRootScan,
+    currentStoreVersion: number | null,
+  ): boolean {
+    if (currentStoreVersion === null || cached.storePluginStateVersion !== currentStoreVersion) {
+      return false;
+    }
+    let rootStat: fs.BigIntStats;
+    try {
+      rootStat = fs.lstatSync(cached.rootRealDir, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return false;
+    }
+    if (rootStat.mtimeNs !== cached.rootMtimeNs || rootStat.ctimeNs !== cached.rootCtimeNs) {
+      return false;
+    }
+    let currentNames: string[];
+    try {
+      currentNames = fs
+        .readdirSync(cached.rootRealDir, { withFileTypes: true })
+        .map((e) => e.name)
+        .filter((name) => !name.startsWith("."))
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, MAX_SCAN_DIRS_PER_ROOT);
+    } catch {
+      return false;
+    }
+    if (currentNames.length !== cached.entryNames.length) {
+      return false;
+    }
+    for (let i = 0; i < currentNames.length; i += 1) {
+      if (currentNames[i] !== cached.entryNames[i]) {
+        return false;
+      }
+    }
+    for (const prevStamp of cached.trackedPaths) {
+      const nextStamp = snapshotPathStamp(prevStamp.path);
+      if (!arePathStampsEqual(prevStamp, nextStamp)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private scanPluginsRoot(
     rootRealDir: string,
     scope: PluginScope,
   ): ScannedRootResult {
+    const cacheKey = `${scope}:${rootRealDir}`;
+    const currentStoreVersion = this.getStorePluginStateVersion();
+    const cached = this.rootScanCache.get(cacheKey);
+    if (cached && this.isCachedRootScanFresh(cached, currentStoreVersion)) {
+      return cached.result;
+    }
+
     const plugins: InstalledPluginRecord[] = [];
     const errors: PluginLoadError[] = [];
     const alwaysRuleBlocksByKey = new Map<string, string[]>();
@@ -903,24 +1080,37 @@ export class PluginService {
     const skillFileContentsByKey = new Map<string, string>();
     const persistedStates = this.store.getPluginStates();
 
+    let rootStat: fs.BigIntStats | null = null;
+    try {
+      rootStat = fs.lstatSync(rootRealDir, { bigint: true });
+    } catch {
+      this.rootScanCache.delete(cacheKey);
+      return { plugins, errors, alwaysRuleBlocksByKey, skillMetricsByKey, skillFileContentsByKey };
+    }
+
     let entries: fs.Dirent[];
     try {
       entries = fs
         .readdirSync(rootRealDir, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
     } catch {
+      this.rootScanCache.delete(cacheKey);
       return { plugins, errors, alwaysRuleBlocksByKey, skillMetricsByKey, skillFileContentsByKey };
     }
 
     let scannedCount = 0;
     const seenIdsInScope = new Set<string>();
+    const entryNames: string[] = [];
+    const trackedPathSet = new Set<string>();
 
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       if (scannedCount >= MAX_SCAN_DIRS_PER_ROOT) break;
       scannedCount += 1;
+      entryNames.push(entry.name);
 
       const candidateDir = path.join(rootRealDir, entry.name);
+      trackedPathSet.add(candidateDir);
       let lstat: fs.Stats;
       try {
         lstat = fs.lstatSync(candidateDir);
@@ -947,6 +1137,8 @@ export class PluginService {
       } catch {
         continue;
       }
+      trackedPathSet.add(realPluginDir);
+      trackedPathSet.add(path.join(realPluginDir, PLUGIN_MANIFEST_FILENAME));
 
       const manifestRead = readContainedRegularFileUtf8(
         realPluginDir,
@@ -1023,6 +1215,23 @@ export class PluginService {
           parts.push(skill.content.trim());
         }
         if (skill.file) {
+          const resolvedSkillFile = path.resolve(realPluginDir, skill.file);
+          if (
+            isPathInsideOrEqual(resolvedSkillFile, realPluginDir) &&
+            resolvedSkillFile !== realPluginDir
+          ) {
+            trackedPathSet.add(resolvedSkillFile);
+            let parentDir = path.dirname(resolvedSkillFile);
+            while (
+              parentDir !== realPluginDir &&
+              isPathInsideOrEqual(parentDir, realPluginDir)
+            ) {
+              trackedPathSet.add(parentDir);
+              const nextParent = path.dirname(parentDir);
+              if (nextParent === parentDir) break;
+              parentDir = nextParent;
+            }
+          }
           const check = readContainedRegularFileUtf8(
             realPluginDir,
             skill.file,
@@ -1113,7 +1322,37 @@ export class PluginService {
     }
 
     plugins.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name, "zh-CN"));
-    return { plugins, errors, alwaysRuleBlocksByKey, skillMetricsByKey, skillFileContentsByKey };
+    const result: ScannedRootResult = {
+      plugins,
+      errors,
+      alwaysRuleBlocksByKey,
+      skillMetricsByKey,
+      skillFileContentsByKey,
+    };
+
+    if (currentStoreVersion !== null && rootStat && !rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+      const trackedPaths = Array.from(trackedPathSet, snapshotPathStamp);
+      if (this.rootScanCache.has(cacheKey)) {
+        this.rootScanCache.delete(cacheKey);
+      } else if (this.rootScanCache.size >= MAX_SCAN_CACHE_ROOTS) {
+        const oldestKey = this.rootScanCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.rootScanCache.delete(oldestKey);
+        }
+      }
+      this.rootScanCache.set(cacheKey, {
+        rootRealDir,
+        scope,
+        storePluginStateVersion: currentStoreVersion,
+        rootMtimeNs: rootStat.mtimeNs,
+        rootCtimeNs: rootStat.ctimeNs,
+        entryNames,
+        trackedPaths,
+        result,
+      });
+    }
+
+    return result;
   }
 
   /**
@@ -1565,6 +1804,16 @@ export class PluginService {
     return this.cachedBuiltinEntries;
   }
 
+  private getCachedSlimBuiltinMarketplaceEntries(): readonly PluginMarketplaceEntry[] {
+    if (!this.cachedSlimBuiltinEntries) {
+      this.cachedSlimBuiltinEntries = this.getCachedBuiltinMarketplaceEntries().map((entry) => ({
+        ...entry,
+        ...(entry.files ? { files: slimMarketplaceFilesForSnapshot(entry.files) } : {}),
+      }));
+    }
+    return this.cachedSlimBuiltinEntries;
+  }
+
   private findMarketplaceEntry(
     pluginId: string,
     registryId?: string,
@@ -1603,14 +1852,19 @@ export class PluginService {
       installedScopesById.set(item.id, set);
     }
 
-    const builtinEntries = this.getCachedBuiltinMarketplaceEntries();
+    const builtinEntries = this.getCachedSlimBuiltinMarketplaceEntries();
     const remoteEntries: PluginMarketplaceEntry[] = [];
     const registries = this.store.getPluginRegistries();
     for (const reg of registries) {
       if (!reg.enabled) continue;
       const cached = this.remoteEntriesByRegistryId.get(reg.id);
       if (cached) {
-        remoteEntries.push(...cached);
+        for (const entry of cached) {
+          remoteEntries.push({
+            ...entry,
+            ...(entry.files ? { files: slimMarketplaceFilesForSnapshot(entry.files) } : {}),
+          });
+        }
       }
     }
 
@@ -1618,6 +1872,9 @@ export class PluginService {
       const scopes = installedScopesById.get(entry.id);
       return {
         ...entry,
+        ...(entry.files
+          ? { files: entry.files.map((file) => ({ relativePath: file.relativePath, content: file.content })) }
+          : {}),
         tags: [...entry.tags],
         extensionPoints: [...entry.extensionPoints],
         installed: Boolean(scopes && scopes.size > 0),
@@ -1681,8 +1938,8 @@ export class PluginService {
       globalPluginsDir: this.globalPluginsDir,
       workspacePluginsDir: this.getWorkspacePluginsDir(normalizedWs),
       workspacePath: normalizedWs,
-      installed,
-      loadErrors,
+      installed: structuredClone(installed),
+      loadErrors: structuredClone(loadErrors),
       marketplace: this.buildMarketplaceList(installed),
       registries: this.store.getPluginRegistries(),
       activeSlashCommands,
@@ -1699,6 +1956,11 @@ export class PluginService {
     const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
     const scan = this.scanAll(normalizedWs);
     return this.buildSnapshotFromScan(normalizedWs, scan);
+  }
+
+  rescan(workspacePath?: string | null): PluginLibrarySnapshot {
+    this.invalidateScanCache();
+    return this.getSnapshot(workspacePath);
   }
 
   togglePlugin(
@@ -1728,6 +1990,7 @@ export class PluginService {
       ...(match.registryId ? { registryId: match.registryId } : {}),
       ...(match.installedAt ? { installedAt: match.installedAt } : {}),
     });
+    this.invalidateScanCache();
 
     const updatedInstalled = scan.installed.map((record) =>
       record.id === pluginId ? { ...record, enabled: nextEnabled } : record,
@@ -1773,6 +2036,7 @@ export class PluginService {
       ...(match.registryId ? { registryId: match.registryId } : {}),
       ...(match.installedAt ? { installedAt: match.installedAt } : {}),
     });
+    this.invalidateScanCache();
 
     const nextAlwaysRuleBlocksByKey = new Map(scan.alwaysRuleBlocksByKey);
     const updatedInstalled = scan.installed.map((record) => {
@@ -2009,6 +2273,7 @@ export class PluginService {
       installedAt: new Date().toISOString(),
       source: "local",
     });
+    this.invalidateScanCache();
 
     this.notifyUpdated(workspacePath);
     const snapshot = this.getSnapshot(workspacePath);
@@ -2151,6 +2416,7 @@ export class PluginService {
       installedAt: new Date().toISOString(),
       source: "local",
     });
+    this.invalidateScanCache();
 
     this.notifyUpdated(workspacePath);
     const snapshot = this.getSnapshot(workspacePath);
@@ -2279,6 +2545,7 @@ export class PluginService {
       source: entry.source === "builtin" ? "marketplace" : "remote",
       ...(entry.registryId ? { registryId: entry.registryId } : {}),
     });
+    this.invalidateScanCache();
 
     this.notifyUpdated(workspacePath);
     const snapshot = this.getSnapshot(workspacePath);
@@ -2404,6 +2671,7 @@ export class PluginService {
         snapshot: this.getSnapshot(workspacePath),
       };
     }
+    this.invalidateScanCache();
 
     // Remove persisted state (including secrets) once no copy remains in the global dir,
     // current workspace, or any other registered workspace, reusing this single
@@ -2415,6 +2683,7 @@ export class PluginService {
       this.isPluginInstalledInOtherWorkspaces(pluginId, normalizedWs);
     if (!remaining) {
       this.store.removePluginState(pluginId);
+      this.invalidateScanCache();
     }
 
     this.notifyUpdated(normalizedWs);

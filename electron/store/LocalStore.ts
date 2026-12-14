@@ -331,6 +331,123 @@ export function formatThreadAsMarkdown(thread: Thread, workspaceName?: string): 
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export const MAX_SLASH_COMMANDS = 200;
+const MAX_SLASH_COMMAND_ID_CHARS = 80;
+const MAX_SLASH_COMMAND_TRIGGER_CHARS = 64;
+const MAX_SLASH_COMMAND_LABEL_CHARS = 120;
+const MAX_SLASH_COMMAND_DESCRIPTION_CHARS = 400;
+const MAX_SLASH_COMMAND_TEMPLATE_CHARS = 16_000;
+
+function hasOwnProp(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function clampFiniteInt(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function stripControlChars(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\u0000-\u001f\u007f]/g, "");
+}
+
+function sanitizePreferencesPatch(raw: unknown): Partial<AppPreferences> {
+  if (!isPlainObject(raw)) return {};
+  const next: Partial<AppPreferences> = {};
+  if (hasOwnProp(raw, "desktopNotifications") && typeof raw.desktopNotifications === "boolean") {
+    next.desktopNotifications = raw.desktopNotifications;
+  }
+  if (
+    hasOwnProp(raw, "collapseIntermediateTurns") &&
+    typeof raw.collapseIntermediateTurns === "boolean"
+  ) {
+    next.collapseIntermediateTurns = raw.collapseIntermediateTurns;
+  }
+  if (hasOwnProp(raw, "costGuardEnabled") && typeof raw.costGuardEnabled === "boolean") {
+    next.costGuardEnabled = raw.costGuardEnabled;
+  }
+  if (hasOwnProp(raw, "maxStepsPerTurn")) {
+    const clamped = clampFiniteInt(raw.maxStepsPerTurn, 0, 10_000);
+    if (clamped !== undefined) next.maxStepsPerTurn = clamped;
+  }
+  if (hasOwnProp(raw, "maxCumulativeTokensPerTurn")) {
+    const clamped = clampFiniteInt(raw.maxCumulativeTokensPerTurn, 0, 100_000_000);
+    if (clamped !== undefined) next.maxCumulativeTokensPerTurn = clamped;
+  }
+  if (hasOwnProp(raw, "maxTurnDurationMinutes")) {
+    const clamped = clampFiniteInt(raw.maxTurnDurationMinutes, 0, 1_440);
+    if (clamped !== undefined) next.maxTurnDurationMinutes = clamped;
+  }
+  if (hasOwnProp(raw, "autoCompactWindowPercent")) {
+    const clamped = clampFiniteInt(raw.autoCompactWindowPercent, 0, 100);
+    if (clamped !== undefined) next.autoCompactWindowPercent = clamped;
+  }
+  if (hasOwnProp(raw, "autoCompactThresholdTokens")) {
+    const clamped = clampFiniteInt(raw.autoCompactThresholdTokens, 0, 10_000_000);
+    if (clamped !== undefined) next.autoCompactThresholdTokens = clamped;
+  }
+  if (hasOwnProp(raw, "staleCacheMinutes")) {
+    const clamped = clampFiniteInt(raw.staleCacheMinutes, 0, 1_440);
+    if (clamped !== undefined) next.staleCacheMinutes = clamped;
+  }
+  return next;
+}
+
+function sanitizeSlashCommandList(rawCommands: unknown): SlashCommand[] {
+  if (!Array.isArray(rawCommands)) return [];
+  const result: SlashCommand[] = [];
+  const seenIds = new Set<string>();
+  for (const rawCmd of rawCommands) {
+    if (result.length >= MAX_SLASH_COMMANDS) break;
+    if (!isPlainObject(rawCmd)) continue;
+
+    const rawTrigger =
+      hasOwnProp(rawCmd, "trigger") && typeof rawCmd.trigger === "string" ? rawCmd.trigger : "";
+    const trigger = stripControlChars(rawTrigger)
+      .replace(/^\/+/, "")
+      .trim()
+      .slice(0, MAX_SLASH_COMMAND_TRIGGER_CHARS);
+    if (!trigger) continue;
+
+    const rawTemplate =
+      hasOwnProp(rawCmd, "template") && typeof rawCmd.template === "string" ? rawCmd.template : "";
+    const template = rawTemplate.replace(/\0/g, "").slice(0, MAX_SLASH_COMMAND_TEMPLATE_CHARS);
+    if (!template.trim()) continue;
+
+    const rawId = hasOwnProp(rawCmd, "id") && typeof rawCmd.id === "string" ? rawCmd.id : "";
+    let id = stripControlChars(rawId).trim().slice(0, MAX_SLASH_COMMAND_ID_CHARS);
+    if (!id || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(id) || seenIds.has(id)) {
+      id = `cmd_${randomUUID().slice(0, 8)}`;
+    }
+    seenIds.add(id);
+
+    const rawLabel =
+      hasOwnProp(rawCmd, "label") && typeof rawCmd.label === "string" ? rawCmd.label : "";
+    const label =
+      stripControlChars(rawLabel).trim().slice(0, MAX_SLASH_COMMAND_LABEL_CHARS) || trigger;
+
+    const rawDescription =
+      hasOwnProp(rawCmd, "description") && typeof rawCmd.description === "string"
+        ? rawCmd.description
+        : "";
+    const description = stripControlChars(rawDescription)
+      .trim()
+      .slice(0, MAX_SLASH_COMMAND_DESCRIPTION_CHARS);
+
+    const cleanCmd: SlashCommand = {
+      id,
+      trigger,
+      label,
+      description,
+      template,
+      ...(hasOwnProp(rawCmd, "builtin") && rawCmd.builtin === true ? { builtin: true } : {}),
+    };
+    result.push(cleanCmd);
+  }
+  return result;
+}
+
 export interface LocalStoreOptions {
   attachmentsDir?: string;
   attachmentStore?: AttachmentStore;
@@ -347,6 +464,7 @@ export class LocalStore {
   private readonly previewCache = new AttachmentPreviewCache();
   private pruneInFlight: Promise<{ deletedPaths: string[] }> | null = null;
   private pruneQueued = false;
+  private pluginStateVersion = 0;
   private data: PersistedData;
   private loadedNeedsCompactSave = false;
   private lastKnownDiskHash: string | null = null;
@@ -444,9 +562,16 @@ export class LocalStore {
       const rawPreferences = isPlainObject(parsed.preferences)
         ? (parsed.preferences as Partial<AppPreferences>)
         : {};
+      const rawCostGuardVersion =
+        hasOwnProp(rawPreferences as Record<string, unknown>, "costGuardVersion") &&
+        typeof rawPreferences.costGuardVersion === "number" &&
+        Number.isFinite(rawPreferences.costGuardVersion)
+          ? Math.floor(rawPreferences.costGuardVersion)
+          : undefined;
       const mergedPreferences: AppPreferences = {
         ...createDefaultPreferences(),
-        ...rawPreferences,
+        ...sanitizePreferencesPatch(rawPreferences),
+        ...(rawCostGuardVersion !== undefined ? { costGuardVersion: rawCostGuardVersion } : {}),
       };
       // Migrate overly aggressive v1 hard-breaker defaults (35 steps / 1.5M raw / 8 min)
       // to v2 non-disruptive safety net (100 steps / 3M billable-weighted / 20 min).
@@ -1056,33 +1181,22 @@ export class LocalStore {
 
   saveSlashCommands(commands: SlashCommand[]): void {
     if (!Array.isArray(commands)) return;
-    this.data.slashCommands = commands
-      .filter((cmd) => isPlainObject(cmd))
-      .map((cmd) => {
-        const trigger = (typeof cmd.trigger === "string" ? cmd.trigger : "")
-          .replace(/^\/+/, "")
-          .trim();
-        const label = (typeof cmd.label === "string" ? cmd.label : "").trim() || trigger;
-        const description = (typeof cmd.description === "string" ? cmd.description : "").trim();
-        const template = typeof cmd.template === "string" ? cmd.template : "";
-        return {
-          ...cmd,
-          trigger,
-          label,
-          description,
-          template,
-        };
-      })
-      .filter((cmd) => cmd.trigger.length > 0 && cmd.template.trim().length > 0);
+    this.data.slashCommands = sanitizeSlashCommandList(commands);
     this.save();
   }
 
   updatePreferences(patch: Partial<AppPreferences>): void {
+    const sanitized = sanitizePreferencesPatch(patch);
+    if (Object.keys(sanitized).length === 0) return;
     this.data.preferences = {
       ...this.data.preferences,
-      ...patch,
+      ...sanitized,
     };
     this.save();
+  }
+
+  getPluginStateVersion(): number {
+    return this.pluginStateVersion;
   }
 
   getPluginStates(): Record<string, PluginPersistedState> {
@@ -1144,6 +1258,7 @@ export class LocalStore {
           : {}),
     };
     this.data.pluginStates[pluginId] = next;
+    this.pluginStateVersion += 1;
     this.save();
     return structuredClone(next);
   }
@@ -1158,6 +1273,7 @@ export class LocalStore {
       return;
     }
     delete this.data.pluginStates[pluginId];
+    this.pluginStateVersion += 1;
     this.save();
   }
 

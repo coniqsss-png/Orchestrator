@@ -133,6 +133,8 @@ const PYTHON_PTY_BRIDGE = [
   "sys.exit(exit_code)",
 ].join("\n");
 
+export const MAX_TERMINAL_WRITE_BYTES = 256 * 1024;
+
 export type TerminalEvent =
   | { type: "terminal-output"; workspacePath: string; data: string }
   | { type: "terminal-exit"; workspacePath: string; code: number | null };
@@ -317,27 +319,41 @@ export class TerminalService {
   }
 
   start(workspacePath: string): { running: boolean; buffer: string } {
-    const session = this.getOrCreate(workspacePath);
-    if (isChildRunning(session.child)) {
-      return { running: true, buffer: session.buffer };
+    if (typeof workspacePath !== "string" || !workspacePath.trim() || workspacePath.includes("\0")) {
+      return { running: false, buffer: "" };
+    }
+    const key = path.resolve(workspacePath);
+    const existing = this.sessions.get(key);
+    if (existing && isChildRunning(existing.child)) {
+      return { running: true, buffer: existing.buffer };
     }
 
     let cwd: string;
     try {
-      if (!fs.existsSync(session.workspacePath) || !fs.statSync(session.workspacePath).isDirectory()) {
-        const errMsg = `[终端启动失败: 工作目录不存在 (${session.workspacePath})]\n`;
-        session.buffer = `${session.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
-        this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: errMsg });
-        return { running: false, buffer: session.buffer };
+      if (!fs.existsSync(key) || !fs.statSync(key).isDirectory()) {
+        const errMsg = `[终端启动失败: 工作目录不存在 (${key})]\n`;
+        if (existing) {
+          existing.buffer = `${existing.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
+          this.emit({ type: "terminal-output", workspacePath: existing.workspacePath, data: errMsg });
+          return { running: false, buffer: existing.buffer };
+        }
+        this.emit({ type: "terminal-output", workspacePath: key, data: errMsg });
+        return { running: false, buffer: errMsg };
       }
-      cwd = session.workspacePath;
+      cwd = key;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const errMsg = `[终端启动失败: 无法访问工作目录 (${detail})]\n`;
-      session.buffer = `${session.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
-      this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: errMsg });
-      return { running: false, buffer: session.buffer };
+      if (existing) {
+        existing.buffer = `${existing.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
+        this.emit({ type: "terminal-output", workspacePath: existing.workspacePath, data: errMsg });
+        return { running: false, buffer: existing.buffer };
+      }
+      this.emit({ type: "terminal-output", workspacePath: key, data: errMsg });
+      return { running: false, buffer: errMsg };
     }
+
+    const session = existing ?? this.getOrCreate(key);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: buildAugmentedPath(),
@@ -419,13 +435,29 @@ export class TerminalService {
     return { running: true, buffer: session.buffer };
   }
 
-  write(workspacePath: string, data: string): void {
-    if (typeof data !== "string" || data.length === 0) return;
-    const session = this.getOrCreate(workspacePath);
-    if (!isChildRunning(session.child)) {
-      this.start(workspacePath);
+  write(workspacePath: string, data: string): boolean {
+    if (typeof workspacePath !== "string" || !workspacePath.trim() || workspacePath.includes("\0")) {
+      return false;
     }
-    if (!isChildRunning(session.child)) return;
+    if (typeof data !== "string" || data.length === 0) return false;
+    const key = path.resolve(workspacePath);
+    if (Buffer.byteLength(data, "utf8") > MAX_TERMINAL_WRITE_BYTES) {
+      const existing = this.sessions.get(key);
+      if (existing) {
+        const errMsg = `\n[终端输入已拒绝: 单次写入超过上限（最大 ${Math.floor(MAX_TERMINAL_WRITE_BYTES / 1024)} KiB）]\n`;
+        existing.buffer = `${existing.buffer}${errMsg}`.slice(-MAX_BUFFER_CHARS);
+        this.emit({ type: "terminal-output", workspacePath: existing.workspacePath, data: errMsg });
+      }
+      return false;
+    }
+
+    let session = this.sessions.get(key);
+    if (!session || !isChildRunning(session.child)) {
+      const started = this.start(key);
+      if (!started.running) return false;
+      session = this.sessions.get(key);
+    }
+    if (!session || !isChildRunning(session.child)) return false;
 
     // In pipe-fallback mode (no PTY), translate Ctrl+C into SIGINT and echo commands cleanly
     if (!session.usesPty) {
@@ -440,7 +472,7 @@ export class TerminalService {
         const caret = "^C\n";
         session.buffer = `${session.buffer}${caret}`.slice(-MAX_BUFFER_CHARS);
         this.emit({ type: "terminal-output", workspacePath: session.workspacePath, data: caret });
-        return;
+        return true;
       }
       const echo = `$ ${data}`;
       session.buffer = `${session.buffer}${echo}`.slice(-MAX_BUFFER_CHARS);
@@ -449,7 +481,9 @@ export class TerminalService {
 
     if (session.child.stdin && !session.child.stdin.destroyed && session.child.stdin.writable) {
       session.child.stdin.write(data);
+      return true;
     }
+    return false;
   }
 
   stop(workspacePath: string): void {
@@ -459,18 +493,23 @@ export class TerminalService {
     const child = session.child;
     session.child = null;
     killProcessTree(child, this.pendingKillTimers);
+    this.emit({ type: "terminal-exit", workspacePath: session.workspacePath, code: null });
   }
 
   dispose(workspacePath: string): void {
     const key = path.resolve(workspacePath);
     const session = this.sessions.get(key);
     if (!session) return;
+    const hadChild = Boolean(session.child);
     if (session.child) {
       const child = session.child;
       session.child = null;
       killProcessTree(child, this.pendingKillTimers);
     }
     this.sessions.delete(key);
+    if (hadChild) {
+      this.emit({ type: "terminal-exit", workspacePath: session.workspacePath, code: null });
+    }
   }
 
   clear(workspacePath: string): void {
@@ -497,4 +536,33 @@ export class TerminalService {
       }
     }
   }
+}
+
+/**
+ * Enforces unconditional workspace authorization and payload bounds for terminal IPC writes.
+ * If a workspace/worktree is no longer authorized while a stale terminal process is still running,
+ * stops the stale terminal immediately and rejects the write.
+ */
+export function handleAuthorizedTerminalWrite(
+  service: TerminalService,
+  workspacePath: string,
+  data: string,
+  isAuthorizedDir: (dirPath: string) => boolean,
+): boolean {
+  if (typeof workspacePath !== "string" || !workspacePath.trim() || workspacePath.includes("\0")) {
+    return false;
+  }
+  if (typeof data !== "string" || data.length === 0) {
+    return false;
+  }
+  if (!isAuthorizedDir(workspacePath)) {
+    if (service.isRunning(workspacePath)) {
+      service.stop(workspacePath);
+    }
+    return false;
+  }
+  if (Buffer.byteLength(data, "utf8") > MAX_TERMINAL_WRITE_BYTES) {
+    return false;
+  }
+  return service.write(workspacePath, data);
 }

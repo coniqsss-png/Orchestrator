@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { TerminalService } from "../electron/terminal/TerminalService";
+import {
+  handleAuthorizedTerminalWrite,
+  MAX_TERMINAL_WRITE_BYTES,
+  TerminalService,
+  type TerminalEvent,
+} from "../electron/terminal/TerminalService";
 
 let activeService: TerminalService | null = null;
 
@@ -171,6 +176,92 @@ describe("TerminalService interactive shell", () => {
       expect(service.hasSession(validDir)).toBe(false);
     } finally {
       fs.rmSync(validDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents session leaks on invalid paths, emits terminal-exit on explicit stop/dispose, and enforces write bounds & unconditional authorization (B18)", async () => {
+    const service = new TerminalService();
+    activeService = service;
+    const events: TerminalEvent[] = [];
+    service.subscribe((event) => {
+      events.push(event);
+    });
+
+    // 1. start() and write() on missing paths or regular files must NOT insert dead sessions Map entries
+    const missingDir = path.join(os.tmpdir(), `orchestrator-b18-missing-${Date.now()}`);
+    const missingRes = service.start(missingDir);
+    expect(missingRes.running).toBe(false);
+    expect(service.hasSession(missingDir)).toBe(false);
+    expect(service.write(missingDir, "echo nope\n")).toBe(false);
+    expect(service.hasSession(missingDir)).toBe(false);
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-b18-term-"));
+    const regularFile = path.join(tempRoot, "not-a-dir.txt");
+    fs.writeFileSync(regularFile, "hello", "utf8");
+    try {
+      const fileStart = service.start(regularFile);
+      expect(fileStart.running).toBe(false);
+      expect(service.hasSession(regularFile)).toBe(false);
+
+      // 2. Explicit stop() emits terminal-exit synchronously with code: null and does not double-emit on child close
+      const started = service.start(tempRoot);
+      expect(started.running).toBe(true);
+      expect(service.hasSession(tempRoot)).toBe(true);
+
+      // Oversized write (> MAX_TERMINAL_WRITE_BYTES) is rejected cleanly while keeping shell healthy
+      const oversized = "x".repeat(MAX_TERMINAL_WRITE_BYTES + 64);
+      expect(service.write(tempRoot, oversized)).toBe(false);
+      expect(
+        handleAuthorizedTerminalWrite(service, tempRoot, oversized, () => true),
+      ).toBe(false);
+      expect(service.isRunning(tempRoot)).toBe(true);
+
+      // Normal authorized write still executes cleanly
+      let outputAfterOversized = "";
+      const unsub = service.subscribe((event) => {
+        if (event.type === "terminal-output") {
+          outputAfterOversized += event.data;
+        }
+      });
+      expect(
+        handleAuthorizedTerminalWrite(service, tempRoot, "echo B18_ALIVE_OK\n", () => true),
+      ).toBe(true);
+      await waitForOutput(
+        () => outputAfterOversized,
+        (text) => text.includes("B18_ALIVE_OK"),
+      );
+      unsub();
+
+      events.length = 0;
+      service.stop(tempRoot);
+      expect(service.isRunning(tempRoot)).toBe(false);
+      const exitEventsAfterStop = events.filter((e) => e.type === "terminal-exit");
+      expect(exitEventsAfterStop).toEqual([
+        { type: "terminal-exit", workspacePath: path.resolve(tempRoot), code: null },
+      ]);
+
+      // Wait briefly to ensure child close callback does not emit a duplicate terminal-exit
+      await new Promise((r) => setTimeout(r, 150));
+      expect(events.filter((e) => e.type === "terminal-exit")).toHaveLength(1);
+
+      // 3. Unauthorized write against a stale running terminal unconditionally stops it and emits terminal-exit
+      const restarted = service.start(tempRoot);
+      expect(restarted.running).toBe(true);
+      events.length = 0;
+      const unauthorizedRes = handleAuthorizedTerminalWrite(
+        service,
+        tempRoot,
+        "echo unauthorized\n",
+        () => false,
+      );
+      expect(unauthorizedRes).toBe(false);
+      expect(service.isRunning(tempRoot)).toBe(false);
+      expect(events.filter((e) => e.type === "terminal-exit")).toEqual([
+        { type: "terminal-exit", workspacePath: path.resolve(tempRoot), code: null },
+      ]);
+    } finally {
+      service.dispose(tempRoot);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });

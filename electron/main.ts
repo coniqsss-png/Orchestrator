@@ -32,7 +32,7 @@ import {
   type WorktreeSafetySummary,
 } from "../shared/types";
 import { AgentOrchestrator } from "./agents/registry";
-import { AttachmentStore } from "./attachments/AttachmentStore";
+import { AttachmentStore, MAX_ATTACHMENT_IMPORT_BATCH } from "./attachments/AttachmentStore";
 import {
   openResolvedLocalTarget,
   readAuthorizedLocalTarget,
@@ -51,7 +51,7 @@ import {
   UserAuthorizedPathSet,
 } from "./security/workspaceAccess";
 import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
-import { TerminalService } from "./terminal/TerminalService";
+import { handleAuthorizedTerminalWrite, TerminalService } from "./terminal/TerminalService";
 
 app.setName("Orchestrator");
 const customDataDir = process.env.ORCHESTRATOR_DATA_DIR?.trim();
@@ -454,7 +454,17 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("orchestrator:import-image-paths", async (_event, filePaths: string[]) => {
     if (!Array.isArray(filePaths)) return [];
-    return attachmentStore.importFiles(filePaths);
+    const safePaths = filePaths
+      .filter(
+        (p): p is string =>
+          typeof p === "string" &&
+          p.trim().length > 0 &&
+          !p.includes("\0") &&
+          path.isAbsolute(p.trim()),
+      )
+      .slice(0, MAX_ATTACHMENT_IMPORT_BATCH);
+    if (safePaths.length === 0) return [];
+    return attachmentStore.importFiles(safePaths);
   });
 
   ipcMain.handle("orchestrator:save-clipboard-image", async (_event, dataUrl: string, name?: string) => {
@@ -1160,10 +1170,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("orchestrator:terminal-write", async (_event, workspacePath: string, data: string) => {
     if (!isNonEmptyString(workspacePath) || typeof data !== "string") return;
-    if (!terminalService.isRunning(workspacePath) && !isAuthorizedWorkspaceDir(workspacePath)) {
-      return;
-    }
-    terminalService.write(workspacePath, data);
+    handleAuthorizedTerminalWrite(terminalService, workspacePath, data, isAuthorizedWorkspaceDir);
   });
   ipcMain.handle("orchestrator:terminal-stop", async (_event, workspacePath: string) => {
     if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) return;
@@ -1175,7 +1182,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:update-preferences", async (_event, patch: Partial<AppPreferences>) => {
-    store.updatePreferences(patch);
+    if (patch && typeof patch === "object" && !Array.isArray(patch)) {
+      store.updatePreferences(patch);
+    }
     return buildStateSnapshot();
   });
 
@@ -1369,7 +1378,7 @@ function registerIpcHandlers(): void {
     if (!wsCheck.ok) {
       throw new Error(wsCheck.error);
     }
-    return pluginService.getSnapshot(wsCheck.workspacePath);
+    return pluginService.rescan(wsCheck.workspacePath);
   });
 
   ipcMain.handle(
