@@ -177,11 +177,15 @@ export function buildOpenCodeArgs(options: {
     }
   }
 
-  if (options.extraArgs) {
-    args.push(...splitExtraArgs(options.extraArgs));
+  const extraTokens = options.extraArgs ? splitExtraArgs(options.extraArgs) : [];
+  if (extraTokens.length > 0) {
+    args.push(...extraTokens);
   }
 
-  args.push("--", options.prompt);
+  if (!extraTokens.includes("--")) {
+    args.push("--");
+  }
+  args.push(options.prompt);
   return args;
 }
 

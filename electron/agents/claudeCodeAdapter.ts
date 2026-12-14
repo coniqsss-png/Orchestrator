@@ -134,11 +134,15 @@ export function buildClaudeCodeArgs(options: {
     effectivePrompt = `${options.prompt}\n\n[用户附带了本地图片文件，请使用 Read 工具查看以下路径：]\n${imageList}`;
   }
 
-  if (options.extraArgs) {
-    args.push(...splitExtraArgs(options.extraArgs));
+  const extraTokens = options.extraArgs ? splitExtraArgs(options.extraArgs) : [];
+  if (extraTokens.length > 0) {
+    args.push(...extraTokens);
   }
 
-  args.push("--", effectivePrompt);
+  if (!extraTokens.includes("--")) {
+    args.push("--");
+  }
+  args.push(effectivePrompt);
   return args;
 }
 

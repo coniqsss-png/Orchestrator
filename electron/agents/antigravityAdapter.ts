@@ -446,6 +446,15 @@ function resolveAntigravityBinary(config: AgentConfig): string | null {
   return null;
 }
 
+function buildFallbackDefaultModelMap(): Record<string, string> {
+  const defaultModelMap: Record<string, string> = {};
+  for (const [familyId, variants] of Object.entries(FALLBACK_VARIANT_MAP)) {
+    const preferred = variants.high ?? variants.medium ?? variants.low;
+    if (preferred) defaultModelMap[familyId] = preferred;
+  }
+  return defaultModelMap;
+}
+
 async function discoverAntigravityModels(
   binaryPath: string,
   config: AgentConfig,
@@ -487,15 +496,10 @@ async function discoverAntigravityModels(
       badge: "custom",
     });
   }
-  const defaultModelMap: Record<string, string> = {};
-  for (const [familyId, variants] of Object.entries(FALLBACK_VARIANT_MAP)) {
-    const preferred = variants.high ?? variants.medium ?? variants.low;
-    if (preferred) defaultModelMap[familyId] = preferred;
-  }
   return {
     models: fallbackModels,
     variantMap: { ...FALLBACK_VARIANT_MAP },
-    defaultModelMap,
+    defaultModelMap: buildFallbackDefaultModelMap(),
   };
 }
 
@@ -503,7 +507,7 @@ export class AntigravityAdapter implements AgentAdapter {
   readonly id = "antigravity" as const;
   readonly readOnlyEnforcement = "cli-plan" as const;
   private cachedVariantMap: AntigravityVariantMap = { ...FALLBACK_VARIANT_MAP };
-  private cachedDefaultModelMap: Record<string, string> = {};
+  private cachedDefaultModelMap: Record<string, string> = buildFallbackDefaultModelMap();
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();

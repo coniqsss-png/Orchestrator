@@ -150,6 +150,40 @@ async function walkWorkspaceFallback(rootDir: string, limit = 1500): Promise<str
   return results.sort();
 }
 
+async function resolveSafeManagedWorktreeRemovalTarget(
+  resolvedWorktree: string,
+  worktreeBaseDir: string,
+): Promise<string | null> {
+  try {
+    const baseLstat = await fs.lstat(worktreeBaseDir);
+    if (baseLstat.isSymbolicLink() || !baseLstat.isDirectory()) {
+      return null;
+    }
+    const realBase = await fs.realpath(worktreeBaseDir);
+    const targetLstat = await fs.lstat(resolvedWorktree);
+    if (targetLstat.isSymbolicLink() || !targetLstat.isDirectory()) {
+      return null;
+    }
+    const realParent = await fs.realpath(path.dirname(resolvedWorktree));
+    if (realParent !== realBase && !isPathStrictlyInside(realParent, realBase)) {
+      return null;
+    }
+    const realTarget = await fs.realpath(resolvedWorktree);
+    if (!isPathStrictlyInside(realTarget, realBase)) {
+      return null;
+    }
+    if (
+      path.dirname(realTarget) !== realParent ||
+      path.basename(realTarget) !== path.basename(resolvedWorktree)
+    ) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
 export class GitService {
   private readonly worktreeBaseDir: string;
 
@@ -956,11 +990,16 @@ export class GitService {
           if (!force) {
             throw removeError;
           }
-          // Only force-delete directory directly if strictly inside managed worktrees root
-          if (!isPathStrictlyInside(resolvedWorktree, this.worktreeBaseDir)) {
+          // Only force-delete directory directly after verifying realpath + lstat containment
+          // inside the managed worktrees root (blocks symlink escapes while handling macOS /var -> /private/var).
+          const safeRealTarget = await resolveSafeManagedWorktreeRemovalTarget(
+            resolvedWorktree,
+            this.worktreeBaseDir,
+          );
+          if (!safeRealTarget) {
             throw removeError;
           }
-          await fs.rm(resolvedWorktree, { recursive: true, force: true });
+          await fs.rm(safeRealTarget, { recursive: true, force: true });
           await runGit(repoCwd, ["worktree", "prune"]).catch(() => undefined);
         });
       } else {

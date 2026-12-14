@@ -484,11 +484,17 @@ export function buildDevinArgs(options: {
     args.push("--export", options.exportPath);
   }
 
-  if (options.extraArgs) {
-    args.push(...splitExtraArgs(options.extraArgs));
+  args.push("--print");
+
+  const extraTokens = options.extraArgs ? splitExtraArgs(options.extraArgs) : [];
+  if (extraTokens.length > 0) {
+    args.push(...extraTokens);
   }
 
-  args.push("--print", "--", effectivePrompt);
+  if (!extraTokens.includes("--")) {
+    args.push("--");
+  }
+  args.push(effectivePrompt);
   return args;
 }
 

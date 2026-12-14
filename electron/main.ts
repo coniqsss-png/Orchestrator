@@ -114,8 +114,12 @@ function buildStateSnapshot(): AppStateSnapshot {
 
 function broadcastToRenderers(event: StreamEvent): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) {
-      win.webContents.send("orchestrator:stream-event", event);
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      try {
+        win.webContents.send("orchestrator:stream-event", event);
+      } catch {
+        // Ignore teardown race if renderer webContents closes mid-broadcast
+      }
     }
   }
 }
@@ -148,15 +152,23 @@ function showDesktopNotificationIfUnfocused(summary: {
   });
 
   notification.on("click", () => {
-    const win = BrowserWindow.getAllWindows().find((item) => !item.isDestroyed());
+    const win = BrowserWindow.getAllWindows().find(
+      (item) => !item.isDestroyed() && !item.webContents.isDestroyed(),
+    );
     if (win) {
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
-      win.webContents.send("orchestrator:stream-event", {
-        type: "focus-thread",
-        threadId: summary.threadId,
-      } satisfies StreamEvent);
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        try {
+          win.webContents.send("orchestrator:stream-event", {
+            type: "focus-thread",
+            threadId: summary.threadId,
+          } satisfies StreamEvent);
+        } catch {
+          // Ignore teardown race if renderer webContents closes mid-focus
+        }
+      }
     }
   });
 
@@ -1725,23 +1737,34 @@ if (hasSingleInstanceLock) {
     });
 }
 
-let quitCleanupTriggered = false;
+let quitCleanupCompleted = false;
 function cleanupChildProcesses(force: boolean): void {
   if (!hasSingleInstanceLock) return;
-  if (!force && quitCleanupTriggered) return;
-  quitCleanupTriggered = true;
-  orchestrator.abortAll();
+  if (quitCleanupCompleted) return;
+  quitCleanupCompleted = true;
+  orchestrator.abortAll(force);
   previewService.stopAll(force);
   terminalService.stopAll(force);
 }
 
-app.on("before-quit", () => {
-  cleanupChildProcesses(false);
-});
-
+// Defer process teardown until `will-quit` (after renderer `beforeunload` unsaved-file prompts
+// succeed) so cancelling Cmd+Q never kills active AI turns, preview servers, or terminals.
 app.on("will-quit", () => {
   cleanupChildProcesses(true);
 });
+
+let signalShutdownTriggered = false;
+function handleProcessSignal(signal: "SIGINT" | "SIGTERM"): void {
+  if (signalShutdownTriggered) return;
+  signalShutdownTriggered = true;
+  cleanupChildProcesses(true);
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+
+if (hasSingleInstanceLock) {
+  process.on("SIGINT", () => handleProcessSignal("SIGINT"));
+  process.on("SIGTERM", () => handleProcessSignal("SIGTERM"));
+}
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {

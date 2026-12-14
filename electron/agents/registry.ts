@@ -78,6 +78,7 @@ import { OpenCodeAdapter } from "./openCodeAdapter";
 import { QoderAdapter } from "./qoderAdapter";
 import {
   cleanupSpawnSpecFiles,
+  terminateActiveStreamingClis,
   type AgentAdapter,
   type NormalizedAgentEvent,
 } from "./types";
@@ -5128,7 +5129,7 @@ export class AgentOrchestrator {
     }
   }
 
-  abortAll(): void {
+  abortAll(force = false): void {
     this.pendingGroupSteers.clear();
     this.activeGroupLoopThreads.clear();
     this.compactingThreads.clear();
@@ -5140,5 +5141,8 @@ export class AgentOrchestrator {
       controller.abort();
     }
     this.activeControllers.clear();
+    if (force) {
+      terminateActiveStreamingClis(true);
+    }
   }
 }

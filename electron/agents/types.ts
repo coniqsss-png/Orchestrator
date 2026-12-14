@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -337,11 +337,48 @@ export function formatCommandPreview(command: string, args: string[]): string {
 }
 
 const MAX_CAPTURED_STDERR_LINES = 20;
+export const DEFAULT_EXIT_DRAIN_GRACE_MS = 1_500;
+const DEFAULT_ABORT_TERM_DELAY_MS = 1_500;
+const DEFAULT_ABORT_KILL_DELAY_MS = 4_000;
+const DEFAULT_CLOSE_FALLBACK_DELAY_MS = 1_000;
+
+export interface SpawnStreamingCliOptions {
+  /** Grace window after direct CLI `exit` to drain buffered stdio before destroying dangling pipes. */
+  exitDrainGraceMs?: number;
+  abortTermDelayMs?: number;
+  abortKillDelayMs?: number;
+  closeFallbackDelayMs?: number;
+}
+
+interface TrackedStreamingProcess {
+  terminate: (force: boolean) => void;
+}
+
+const activeStreamingProcesses = new Map<ChildProcess, TrackedStreamingProcess>();
+
+export function getActiveStreamingCliCount(): number {
+  return activeStreamingProcesses.size;
+}
+
+/**
+ * Terminates all currently tracked streaming CLI child process groups synchronously.
+ * When `force` is true (e.g. Electron `will-quit` or `SIGINT`/`SIGTERM`), escalates
+ * directly to `SIGTERM` + `SIGKILL` on every tracked process group so CLIs ignoring
+ * `SIGINT` are never orphaned on app exit. Idempotent across repeated calls.
+ */
+export function terminateActiveStreamingClis(force = false): number {
+  const entries = Array.from(activeStreamingProcesses.values());
+  for (const entry of entries) {
+    entry.terminate(force);
+  }
+  return entries.length;
+}
 
 export async function spawnStreamingCli(
   agentId: AgentId,
   spec: AgentSpawnSpec,
   input: Pick<AgentRunInput, "cwd" | "signal" | "emit">,
+  options?: SpawnStreamingCliOptions,
 ): Promise<AgentRunResult> {
   if (input.signal.aborted) {
     return {
@@ -350,6 +387,31 @@ export async function spawnStreamingCli(
       commandPreview: spec.preview,
     };
   }
+
+  const exitDrainGraceMs =
+    typeof options?.exitDrainGraceMs === "number" &&
+    Number.isFinite(options.exitDrainGraceMs) &&
+    options.exitDrainGraceMs >= 0
+      ? options.exitDrainGraceMs
+      : DEFAULT_EXIT_DRAIN_GRACE_MS;
+  const abortTermDelayMs =
+    typeof options?.abortTermDelayMs === "number" &&
+    Number.isFinite(options.abortTermDelayMs) &&
+    options.abortTermDelayMs >= 0
+      ? options.abortTermDelayMs
+      : DEFAULT_ABORT_TERM_DELAY_MS;
+  const abortKillDelayMs =
+    typeof options?.abortKillDelayMs === "number" &&
+    Number.isFinite(options.abortKillDelayMs) &&
+    options.abortKillDelayMs >= 0
+      ? options.abortKillDelayMs
+      : DEFAULT_ABORT_KILL_DELAY_MS;
+  const closeFallbackDelayMs =
+    typeof options?.closeFallbackDelayMs === "number" &&
+    Number.isFinite(options.closeFallbackDelayMs) &&
+    options.closeFallbackDelayMs >= 0
+      ? options.closeFallbackDelayMs
+      : DEFAULT_CLOSE_FALLBACK_DELAY_MS;
 
   return new Promise<AgentRunResult>((resolve) => {
     const hasStdin = spec.stdinText !== undefined;
@@ -364,6 +426,9 @@ export async function spawnStreamingCli(
 
     let aborted = false;
     let settled = false;
+    let observedExitCode: number | null = null;
+    let observedExitSignal: NodeJS.Signals | null = null;
+    let exitDrainTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
     let closeFallbackTimer: NodeJS.Timeout | undefined;
@@ -406,12 +471,30 @@ export async function spawnStreamingCli(
       }
     };
 
+    const clearAllTimers = () => {
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = undefined;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = undefined;
+      }
+      if (closeFallbackTimer) {
+        clearTimeout(closeFallbackTimer);
+        closeFallbackTimer = undefined;
+      }
+    };
+
     const finish = (exitCode: number | null, exitSignal: NodeJS.Signals | null = null) => {
       if (settled) return;
       settled = true;
-      if (killTimer) clearTimeout(killTimer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
-      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+      activeStreamingProcesses.delete(child);
+      clearAllTimers();
       input.signal.removeEventListener("abort", onAbort);
 
       const stdoutTail = stdoutDecoder.end();
@@ -438,24 +521,67 @@ export async function spawnStreamingCli(
     };
 
     const onAbort = () => {
-      if (aborted || settled || child.exitCode !== null || child.signalCode !== null) return;
+      // Never early-return on `child.exitCode !== null || child.signalCode !== null`:
+      // a grandchild holding inherited stdio pipes keeps the run unsettled even after
+      // the direct CLI has exited, and must still receive process-group termination.
+      if (aborted || settled) return;
       aborted = true;
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = undefined;
+      }
+
+      const directExited =
+        child.exitCode !== null ||
+        child.signalCode !== null ||
+        observedExitCode !== null ||
+        observedExitSignal !== null;
+
+      if (directExited) {
+        killProcessTree("SIGTERM");
+        closeFallbackTimer = setTimeout(() => {
+          killProcessTree("SIGKILL");
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+        }, Math.min(closeFallbackDelayMs, 500));
+        closeFallbackTimer.unref?.();
+        return;
+      }
+
       killProcessTree("SIGINT");
       killTimer = setTimeout(() => {
         killProcessTree("SIGTERM");
-      }, 1500);
+      }, abortTermDelayMs);
       killTimer.unref?.();
       forceKillTimer = setTimeout(() => {
         killProcessTree("SIGKILL");
         closeFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
-          finish(child.exitCode, child.signalCode);
-        }, 1000);
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+        }, closeFallbackDelayMs);
         closeFallbackTimer.unref?.();
-      }, 4000);
+      }, abortKillDelayMs);
       forceKillTimer.unref?.();
     };
+
+    activeStreamingProcesses.set(child, {
+      terminate: (force: boolean) => {
+        if (settled) return;
+        aborted = true;
+        clearAllTimers();
+        if (force) {
+          killProcessTree("SIGTERM");
+          killProcessTree("SIGKILL");
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+        } else {
+          killProcessTree("SIGTERM");
+        }
+      },
+    });
 
     if (input.signal.aborted) {
       onAbort();
@@ -483,6 +609,22 @@ export async function spawnStreamingCli(
         message: `启动进程失败 (${spec.command}): ${error.message}`,
       });
       finish(1);
+    });
+
+    child.on("exit", (code, signal) => {
+      observedExitCode = code;
+      observedExitSignal = signal;
+      if (settled || aborted || exitDrainTimer) return;
+      // If a background grandchild inherited stdout/stderr pipes, "close" may never fire
+      // after the direct CLI exits. Allow a brief grace window to drain buffered stdio,
+      // then destroy dangling pipes and settle cleanly.
+      exitDrainTimer = setTimeout(() => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, exitDrainGraceMs);
+      exitDrainTimer.unref?.();
     });
 
     child.on("close", (code, signal) => {

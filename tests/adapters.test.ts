@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AntigravityAdapter,
   buildAntigravityArgs,
   mapAntigravityPermissionArgs,
   parseAntigravityModelsOutput,
@@ -45,8 +46,10 @@ import {
   cleanupSpawnSpecFiles,
   ensurePrivateTempDir,
   expandHomePath,
+  getActiveStreamingCliCount,
   spawnStreamingCli,
   splitExtraArgs,
+  terminateActiveStreamingClis,
   type NormalizedAgentEvent,
 } from "../electron/agents/types";
 
@@ -1190,5 +1193,265 @@ describe("CLI argument builders", () => {
     expect(fs.existsSync(devinExportPath)).toBe(false);
     expect(devinEvents.some((e) => e.type === "session" && e.sessionId === "dv-priv-1")).toBe(true);
     expect(devinEvents.some((e) => e.type === "usage")).toBe(true);
+  });
+
+  it("settles cleanly on exit drain grace and unblocks post-exit AbortSignal when a grandchild inherits stdio pipes (B19)", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-b19-grandchild-"));
+    tempDirs.push(workDir);
+
+    const spawnSleeperScript = [
+      "const { spawn } = require('node:child_process');",
+      "const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'inherit' });",
+      "process.stdout.write('GRANDCHILD_PID=' + sleeper.pid + '\\n');",
+      "process.exit(0);",
+    ].join(" ");
+
+    const waitPidDead = async (pid: number, timeoutMs = 3_000): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. Normal exit drain grace: parent exits immediately while grandchild keeps stdout/stderr open
+    const graceRawLines: string[] = [];
+    let graceGrandchildPid: number | null = null;
+    try {
+      const startedAt = Date.now();
+      const graceResult = await spawnStreamingCli(
+        "codex",
+        {
+          command: process.execPath,
+          args: ["-e", spawnSleeperScript],
+          env: process.env,
+          preview: "node sleeper-grace",
+        },
+        {
+          cwd: workDir,
+          signal: new AbortController().signal,
+          emit: (ev) => {
+            if (ev.type === "raw") {
+              graceRawLines.push(ev.raw);
+              const match = /GRANDCHILD_PID=(\d+)/.exec(ev.raw);
+              if (match) graceGrandchildPid = Number(match[1]);
+            }
+          },
+        },
+        { exitDrainGraceMs: 200 },
+      );
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      expect(graceResult.exitCode).toBe(0);
+      expect(graceResult.aborted).toBe(false);
+      expect(graceGrandchildPid).toBeGreaterThan(0);
+      expect(graceRawLines.some((line) => line.includes("GRANDCHILD_PID="))).toBe(true);
+      expect(getActiveStreamingCliCount()).toBe(0);
+    } finally {
+      if (graceGrandchildPid) {
+        try {
+          process.kill(graceGrandchildPid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+
+    // 2. Post-exit AbortSignal: parent already exited (`exitCode = 0`) while grandchild holds pipe;
+    //    clicking Stop MUST signal the process group (-child.pid), kill the sleeper, and settle cleanly.
+    const abortCtrl = new AbortController();
+    let abortGrandchildPid: number | null = null;
+    try {
+      const runPromise = spawnStreamingCli(
+        "codex",
+        {
+          command: process.execPath,
+          args: ["-e", spawnSleeperScript],
+          env: process.env,
+          preview: "node sleeper-abort",
+        },
+        {
+          cwd: workDir,
+          signal: abortCtrl.signal,
+          emit: (ev) => {
+            if (ev.type === "raw") {
+              const match = /GRANDCHILD_PID=(\d+)/.exec(ev.raw);
+              if (match && !abortGrandchildPid) {
+                abortGrandchildPid = Number(match[1]);
+                // Give direct parent a moment to finish process.exit(0), then fire abort
+                setTimeout(() => abortCtrl.abort(), 80);
+              }
+            }
+          },
+        },
+        { exitDrainGraceMs: 10_000, closeFallbackDelayMs: 300 },
+      );
+
+      const abortResult = await runPromise;
+      expect(abortResult.aborted).toBe(true);
+      expect(abortGrandchildPid).toBeGreaterThan(0);
+      expect(getActiveStreamingCliCount()).toBe(0);
+      if (process.platform !== "win32" && abortGrandchildPid) {
+        expect(await waitPidDead(abortGrandchildPid)).toBe(true);
+      }
+    } finally {
+      if (abortGrandchildPid) {
+        try {
+          process.kill(abortGrandchildPid, "SIGKILL");
+        } catch {
+          // already dead
+        }
+      }
+    }
+  });
+
+  it("synchronously force-kills SIGINT-ignoring streaming CLIs via terminateActiveStreamingClis(true) idempotently (B20)", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-b20-forcekill-"));
+    tempDirs.push(workDir);
+
+    const trapSigintScript = [
+      "process.on('SIGINT', () => {});",
+      "process.stdout.write('TRAP_PID=' + process.pid + '\\n');",
+      "setTimeout(() => {}, 30000);",
+    ].join(" ");
+
+    let trappedPid: number | null = null;
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+
+    const controller = new AbortController();
+    const runPromise = spawnStreamingCli(
+      "codex",
+      {
+        command: process.execPath,
+        args: ["-e", trapSigintScript],
+        env: process.env,
+        preview: "node trap-sigint",
+      },
+      {
+        cwd: workDir,
+        signal: controller.signal,
+        emit: (ev) => {
+          if (ev.type === "raw") {
+            const match = /TRAP_PID=(\d+)/.exec(ev.raw);
+            if (match && !trappedPid) {
+              trappedPid = Number(match[1]);
+              resolveReady();
+            }
+          }
+        },
+      },
+    );
+
+    try {
+      await ready;
+      expect(trappedPid).toBeGreaterThan(0);
+      expect(getActiveStreamingCliCount()).toBeGreaterThanOrEqual(1);
+
+      // Force sweep kills SIGINT-ignoring process synchronously and is idempotent on repeat calls
+      const killedFirst = terminateActiveStreamingClis(true);
+      expect(killedFirst).toBeGreaterThanOrEqual(1);
+      expect(terminateActiveStreamingClis(true)).toBe(0);
+      expect(getActiveStreamingCliCount()).toBe(0);
+
+      const res = await runPromise;
+      expect(res.aborted).toBe(true);
+
+      let alive = true;
+      const deadline = Date.now() + 2_500;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(trappedPid!, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (trappedPid) {
+        try {
+          process.kill(trappedPid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+  });
+
+  it("deduplicates -- option terminators in Claude/OpenCode/Devin, places Devin --print before extraArgs, and seeds Antigravity default model map before detect() (B21)", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-b21-cli-"));
+    tempDirs.push(workDir);
+
+    // 1. ClaudeCode: never duplicates `--` when extraArgs already includes `--`
+    const claudeWithDash = buildClaudeCodeArgs({
+      prompt: "-dash-prompt",
+      permissionMode: "edit",
+      extraArgs: "--max-turns 3 --",
+    });
+    expect(claudeWithDash.filter((tok) => tok === "--")).toHaveLength(1);
+    expect(claudeWithDash.slice(-3)).toEqual(["--max-turns", "3", "--", "-dash-prompt"].slice(-3));
+
+    const claudePlain = buildClaudeCodeArgs({
+      prompt: "-dash-prompt",
+      permissionMode: "edit",
+      extraArgs: "--max-turns 3",
+    });
+    expect(claudePlain.filter((tok) => tok === "--")).toHaveLength(1);
+    expect(claudePlain.slice(-2)).toEqual(["--", "-dash-prompt"]);
+
+    // 2. OpenCode: never duplicates `--` when extraArgs already includes `--`
+    const openCodeWithDash = buildOpenCodeArgs({
+      cwd: workDir,
+      prompt: "--prompt-starts-with-dash",
+      permissionMode: "edit",
+      extraArgs: "--print-logs --",
+    });
+    expect(openCodeWithDash.filter((tok) => tok === "--")).toHaveLength(1);
+    expect(openCodeWithDash.slice(-3)).toEqual(["--print-logs", "--", "--prompt-starts-with-dash"]);
+
+    // 3. Devin: places `--print` BEFORE extraArgs and never duplicates `--`
+    const devinWithDash = buildDevinArgs({
+      prompt: "-fix-bug",
+      permissionMode: "edit",
+      extraArgs: "--timeout 120 --",
+    });
+    expect(devinWithDash.filter((tok) => tok === "--")).toHaveLength(1);
+    const printIdx = devinWithDash.indexOf("--print");
+    const extraIdx = devinWithDash.indexOf("--timeout");
+    const sepIdx = devinWithDash.indexOf("--");
+    expect(printIdx).toBeGreaterThan(-1);
+    expect(printIdx).toBeLessThan(extraIdx);
+    expect(extraIdx).toBeLessThan(sepIdx);
+    expect(devinWithDash.at(-1)).toBe("-fix-bug");
+
+    // 4. AntigravityAdapter: cachedDefaultModelMap is pre-seeded from FALLBACK_VARIANT_MAP before detect()
+    const fakeAgyBin = path.join(workDir, "fake-agy.sh");
+    fs.writeFileSync(fakeAgyBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const freshAgy = new AntigravityAdapter();
+    const agySpec = await freshAgy.buildSpawnSpec({
+      cwd: workDir,
+      prompt: "hello",
+      permissionMode: "edit",
+      model: "gemini-4-neon",
+      config: {
+        enabled: true,
+        binaryPath: fakeAgyBin,
+        defaultMode: "edit",
+        model: "gemini-4-neon",
+        extraArgs: "",
+        envVars: {},
+      },
+    });
+    const modelFlagIdx = agySpec.args.indexOf("--model");
+    expect(modelFlagIdx).toBeGreaterThan(-1);
+    expect(agySpec.args[modelFlagIdx + 1]).toBe("gemini-4-neon-high");
   });
 });

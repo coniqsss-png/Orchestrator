@@ -298,4 +298,62 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(unbornStatus.isGitRepo).toBe(true);
     expect(unbornStatus.headSummary).toBe("尚无提交记录");
   });
+
+  it("enforces realpath + lstat containment on removeWorktree force cleanup: blocks symlink escapes while allowing realpath-equivalent managed paths (B21)", async () => {
+    const repo = createTempGitRepo();
+    const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-wt-b21-"));
+    tempDirs.push(sandboxRoot);
+
+    const managedBase = path.join(sandboxRoot, "worktrees");
+    fs.mkdirSync(managedBase, { recursive: true });
+    const scopedGit = new GitService(managedBase);
+
+    // 1. Direct symlink inside managedBase pointing outside must NEVER be force-deleted
+    const outsideVictim = path.join(sandboxRoot, "outside-victim");
+    fs.mkdirSync(outsideVictim, { recursive: true });
+    const outsideSentinel = path.join(outsideVictim, "important.txt");
+    fs.writeFileSync(outsideSentinel, "do-not-delete", "utf8");
+
+    const directSymlink = path.join(managedBase, "evil-wt-link");
+    fs.symlinkSync(outsideVictim, directSymlink);
+
+    const directRes = await scopedGit.removeWorktree(repo, directSymlink, undefined, {
+      force: true,
+    });
+    expect(directRes.ok).toBe(false);
+    expect(fs.lstatSync(directSymlink).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(outsideSentinel)).toBe(true);
+
+    // 2. Intermediate symlink parent escaping managedBase must NEVER allow deleting nested outside targets
+    const outsideNested = path.join(outsideVictim, "nested-dir");
+    fs.mkdirSync(outsideNested, { recursive: true });
+    const nestedSentinel = path.join(outsideNested, "keep.txt");
+    fs.writeFileSync(nestedSentinel, "keep-me", "utf8");
+
+    const nestedViaSymlink = path.join(directSymlink, "nested-dir");
+    const nestedRes = await scopedGit.removeWorktree(repo, nestedViaSymlink, undefined, {
+      force: true,
+    });
+    expect(nestedRes.ok).toBe(false);
+    expect(fs.existsSync(nestedSentinel)).toBe(true);
+
+    // 3. Managed root directory itself can NEVER be deleted
+    const selfRes = await scopedGit.removeWorktree(repo, managedBase, undefined, { force: true });
+    expect(selfRes.ok).toBe(false);
+    expect(fs.existsSync(managedBase)).toBe(true);
+
+    // 4. Legitimate orphaned dir inside managedBase passed via realpath (e.g. /private/var vs /var on macOS) IS cleaned up
+    const orphanDir = path.join(managedBase, "orphan-wt-dir");
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, "stale.txt"), "stale", "utf8");
+    const realOrphanDir = fs.realpathSync(orphanDir);
+
+    const forceCleanRes = await scopedGit.removeWorktree(repo, realOrphanDir, undefined, {
+      force: true,
+    });
+    expect(forceCleanRes.ok, forceCleanRes.error).toBe(true);
+    expect(fs.existsSync(orphanDir)).toBe(false);
+    expect(fs.existsSync(outsideSentinel)).toBe(true);
+    expect(fs.existsSync(nestedSentinel)).toBe(true);
+  });
 });
