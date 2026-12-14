@@ -3,15 +3,20 @@ import { APPLE_AND_AI_ENGINEERING_SKILL_SEEDS } from "./appleAndAiEngineeringSki
 import { ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS } from "./archaeologyAndDocsSkills";
 import { BACKEND_AND_DATA_SKILL_SEEDS } from "./backendAndDataSkills";
 import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrategySkills";
+import { DESIGN_AND_TUTOR_SKILL_SEEDS } from "./designAndTutorSkills";
+import { E2E_AND_NEXTJS_SKILL_SEEDS } from "./e2eAndNextjsSkills";
 import { FRONTEND_AND_DESIGN_SKILL_SEEDS } from "./frontendAndDesignSkills";
 import { INFRA_AND_SECURITY_SKILL_SEEDS } from "./infraAndSecuritySkills";
 import { LANGUAGES_AND_RUNTIME_SKILL_SEEDS } from "./languagesAndRuntimeSkills";
+import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntimeSkills";
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefactoringSkills";
+import { SHELL_AND_PAYMENT_SKILL_SEEDS } from "./shellAndPaymentSkills";
 import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
 import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
 import type { BuiltinMarketplaceSeed } from "./types";
+import { VUE_AND_CLOUD_INFRA_SKILL_SEEDS } from "./vueAndCloudInfraSkills";
 import { WORKFLOW_AND_AUTHORING_SKILL_SEEDS } from "./workflowAndAuthoringSkills";
 
 export type { BuiltinMarketplaceSeed } from "./types";
@@ -21,14 +26,19 @@ export {
   ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS,
   BACKEND_AND_DATA_SKILL_SEEDS,
   COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
+  DESIGN_AND_TUTOR_SKILL_SEEDS,
+  E2E_AND_NEXTJS_SKILL_SEEDS,
   FRONTEND_AND_DESIGN_SKILL_SEEDS,
   INFRA_AND_SECURITY_SKILL_SEEDS,
   LANGUAGES_AND_RUNTIME_SKILL_SEEDS,
+  MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS,
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
   RELIABILITY_AND_REFACTORING_SKILL_SEEDS,
+  SHELL_AND_PAYMENT_SKILL_SEEDS,
   SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   SYSTEMS_LANGUAGES_SKILL_SEEDS,
+  VUE_AND_CLOUD_INFRA_SKILL_SEEDS,
   WORKFLOW_AND_AUTHORING_SKILL_SEEDS,
 };
 
@@ -55,4 +65,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   ...MOTION_AND_ANALYTICS_SKILL_SEEDS,
   ...API_GRAPH_AND_DATA_MCP_SKILL_SEEDS,
+  // Batch 4 (10 specialist E2E, Next.js RSC, Vue/Nuxt, K8s/Terraform, Shell/CLI, Payments, System Design, Tutor, Mobile & MV3/Wasm packs)
+  ...E2E_AND_NEXTJS_SKILL_SEEDS,
+  ...VUE_AND_CLOUD_INFRA_SKILL_SEEDS,
+  ...SHELL_AND_PAYMENT_SKILL_SEEDS,
+  ...DESIGN_AND_TUTOR_SKILL_SEEDS,
+  ...MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS,
 ];
