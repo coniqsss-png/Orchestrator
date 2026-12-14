@@ -1615,6 +1615,24 @@ export function App() {
     [api],
   );
 
+  const handleSubmitAskUserReply = useCallback(
+    async (formattedPrompt: string): Promise<boolean> => {
+      const trimmed = formattedPrompt.trim();
+      if (!trimmed) return false;
+      return handleSend(trimmed, [], "relay");
+    },
+    [handleSend],
+  );
+
+  const handleFillAskUserReply = useCallback(
+    (formattedPrompt: string) => {
+      const trimmed = formattedPrompt.trim();
+      if (!trimmed) return;
+      dispatchDraftReplace(trimmed);
+    },
+    [dispatchDraftReplace],
+  );
+
   const handleCreateGroupThread = useCallback(
     async (input: CreateGroupThreadInput) => {
       if (!api) return;
@@ -2736,6 +2754,7 @@ export function App() {
                           turns={block.turns}
                           defaultExpanded={preferences.collapseIntermediateTurns === false}
                           effectiveCwd={effectiveCwd}
+                          isGroupChat={isGroupChat}
                           disabledActions={isRunning}
                           onMentionHandle={dispatchMentionInsert}
                           onRollbackCheckpoint={handleRollbackCheckpoint}
@@ -2743,6 +2762,8 @@ export function App() {
                           onOpenFile={handleOpenFileLink}
                           onOpenVisualArtifact={handleOpenVisualArtifact}
                           onVisualPromptAction={handleVisualPromptAction}
+                          onSubmitAskUserReply={handleSubmitAskUserReply}
+                          onFillAskUserReply={handleFillAskUserReply}
                           onForkThread={handleForkThread}
                         />
                       ) : block.kind === "parallel-compare" ? (
@@ -2830,6 +2851,8 @@ export function App() {
                                       onOpenFile={handleOpenFileLink}
                                       onOpenVisualArtifact={handleOpenVisualArtifact}
                                       onVisualPromptAction={handleVisualPromptAction}
+                                      onSubmitAskUserReply={handleSubmitAskUserReply}
+                                      onFillAskUserReply={handleFillAskUserReply}
                                       onRetryTurn={handleRetryTurn}
                                       onForkThread={handleForkThread}
                                       onAdoptParallel={
@@ -2872,6 +2895,8 @@ export function App() {
                             onOpenFile={handleOpenFileLink}
                             onOpenVisualArtifact={handleOpenVisualArtifact}
                             onVisualPromptAction={handleVisualPromptAction}
+                            onSubmitAskUserReply={handleSubmitAskUserReply}
+                            onFillAskUserReply={handleFillAskUserReply}
                             onRetryTurn={handleRetryTurn}
                             onEditAndResend={handleEditAndResend}
                             onForkThread={handleForkThread}

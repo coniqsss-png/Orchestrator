@@ -185,6 +185,8 @@ interface MessageTurnProps {
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
+  onSubmitAskUserReply?: (formattedPrompt: string) => Promise<boolean>;
+  onFillAskUserReply?: (formattedPrompt: string) => void;
   onRetryTurn?: (turnId: string, options?: { rollbackCode?: boolean }) => Promise<void>;
   onEditAndResend?: (
     userTurnId: string,
@@ -215,6 +217,8 @@ function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps
     prev.onOpenFile === next.onOpenFile &&
     prev.onOpenVisualArtifact === next.onOpenVisualArtifact &&
     prev.onVisualPromptAction === next.onVisualPromptAction &&
+    prev.onSubmitAskUserReply === next.onSubmitAskUserReply &&
+    prev.onFillAskUserReply === next.onFillAskUserReply &&
     prev.onRetryTurn === next.onRetryTurn &&
     prev.onEditAndResend === next.onEditAndResend &&
     prev.onForkThread === next.onForkThread
@@ -240,6 +244,8 @@ export const MessageTurn = memo(function MessageTurn({
   onOpenFile,
   onOpenVisualArtifact,
   onVisualPromptAction,
+  onSubmitAskUserReply,
+  onFillAskUserReply,
   onRetryTurn,
   onEditAndResend,
   onForkThread,
@@ -1158,9 +1164,13 @@ export const MessageTurn = memo(function MessageTurn({
           cwd={effectiveCwd}
           turnId={turn.id}
           memberHandle={turn.memberHandle}
+          isGroupChat={isGroupChat}
+          disabledActions={disabledActions}
           onOpenFile={onOpenFile}
           onOpenVisualArtifact={onOpenVisualArtifact}
           onVisualPromptAction={onVisualPromptAction}
+          onSubmitAskUserReply={onSubmitAskUserReply}
+          onFillAskUserReply={onFillAskUserReply}
         />
       ) : isRunning ? (
         <div className="flex items-center gap-2 py-1 text-[13px] text-zinc-400">

@@ -1,6 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Check, Copy, CornerDownRight, ExternalLink } from "lucide-react";
 import {
+  splitMarkdownWithAskUserBlocks,
+  type AskUserBlock,
+} from "../../shared/askUserBlock";
+import {
   extractHintPathsFromMarkdown,
   formatFileLinkLabel,
   parseInlineCodeFilePath,
@@ -15,6 +19,7 @@ import {
 } from "../../shared/visualBlocks";
 import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
 import { copyToClipboard } from "../lib/utils";
+import { AskUserCard } from "./AskUserCard";
 import { VisualArtifactView } from "./VisualArtifactView";
 
 export interface FileLinkClickPayload {
@@ -798,26 +803,35 @@ function arraysShallowEqual(a: string[], b: string[]): boolean {
 type ResolvedBlock =
   | { type: "text"; content: string }
   | { type: "code"; lang?: string; content: string }
-  | { type: "visual"; artifact: VisualArtifact };
+  | { type: "visual"; artifact: VisualArtifact }
+  | { type: "ask-user"; key: string; block: AskUserBlock };
 
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   cwd,
   turnId,
   memberHandle,
+  isGroupChat = false,
+  disabledActions = false,
   onOpenFile,
   onOpenVisualArtifact,
   onVisualPromptAction,
+  onSubmitAskUserReply,
+  onFillAskUserReply,
 }: {
   content: string;
   cwd?: string;
   turnId?: string;
   memberHandle?: string;
+  isGroupChat?: boolean;
+  disabledActions?: boolean;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
+  onSubmitAskUserReply?: (formattedPrompt: string) => Promise<boolean>;
+  onFillAskUserReply?: (formattedPrompt: string) => void;
 }) {
-  const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
+  const askSegments = useMemo(() => splitMarkdownWithAskUserBlocks(content), [content]);
   const prevHintsRef = useRef<string[]>([]);
   const hintPaths = useMemo(() => {
     const next = extractHintPathsFromMarkdown(content);
@@ -834,53 +848,89 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
 
   const prevVisualMapRef = useRef<Map<string, VisualArtifact>>(new Map());
+  const prevAskMapRef = useRef<Map<string, AskUserBlock>>(new Map());
   const resolvedBlocks = useMemo<ResolvedBlock[]>(() => {
     const idPrefix = turnId ?? "doc";
     let visualIdx = 0;
+    let askIdx = 0;
     const nextVisualMap = new Map<string, VisualArtifact>();
+    const nextAskMap = new Map<string, AskUserBlock>();
     const result: ResolvedBlock[] = [];
 
-    for (const block of blocks) {
-      if (block.type === "text") {
-        result.push({ type: "text", content: block.content });
+    for (const segment of askSegments) {
+      if (segment.type === "ask-user") {
+        const askKey = `${idPrefix}::ask_${askIdx}`;
+        askIdx += 1;
+        const prev = prevAskMapRef.current.get(askKey);
+        const stableBlock =
+          prev &&
+          prev.raw === segment.block.raw &&
+          prev.closed === segment.block.closed &&
+          prev.id === segment.block.id
+            ? prev
+            : segment.block;
+        nextAskMap.set(askKey, stableBlock);
+        result.push({ type: "ask-user", key: askKey, block: stableBlock });
         continue;
       }
-      if (isVisualFenceLanguage(block.lang, block.content)) {
-        const artifactId = `${idPrefix}::vis_${visualIdx}`;
-        const parsed = parseVisualFenceBlock(block.lang, block.content, {
-          id: artifactId,
-          closed: block.closed ?? true,
-          meta: block.meta,
-          turnId,
-          memberHandle,
-        });
-        if (parsed) {
-          visualIdx += 1;
-          const prev = prevVisualMapRef.current.get(artifactId);
-          const stableArtifact =
-            prev &&
-            prev.raw === parsed.raw &&
-            prev.closed === parsed.closed &&
-            prev.lang === parsed.lang &&
-            prev.autoOpen === parsed.autoOpen &&
-            prev.memberHandle === parsed.memberHandle
-              ? prev
-              : parsed;
-          nextVisualMap.set(artifactId, stableArtifact);
-          result.push({ type: "visual", artifact: stableArtifact });
+
+      const blocks = splitMarkdownBlocks(segment.content);
+      for (const block of blocks) {
+        if (block.type === "text") {
+          result.push({ type: "text", content: block.content });
           continue;
         }
+        if (isVisualFenceLanguage(block.lang, block.content)) {
+          const artifactId = `${idPrefix}::vis_${visualIdx}`;
+          const parsed = parseVisualFenceBlock(block.lang, block.content, {
+            id: artifactId,
+            closed: block.closed ?? true,
+            meta: block.meta,
+            turnId,
+            memberHandle,
+          });
+          if (parsed) {
+            visualIdx += 1;
+            const prev = prevVisualMapRef.current.get(artifactId);
+            const stableArtifact =
+              prev &&
+              prev.raw === parsed.raw &&
+              prev.closed === parsed.closed &&
+              prev.lang === parsed.lang &&
+              prev.autoOpen === parsed.autoOpen &&
+              prev.memberHandle === parsed.memberHandle
+                ? prev
+                : parsed;
+            nextVisualMap.set(artifactId, stableArtifact);
+            result.push({ type: "visual", artifact: stableArtifact });
+            continue;
+          }
+        }
+        result.push({ type: "code", lang: block.lang, content: block.content });
       }
-      result.push({ type: "code", lang: block.lang, content: block.content });
     }
 
     prevVisualMapRef.current = nextVisualMap;
+    prevAskMapRef.current = nextAskMap;
     return result;
-  }, [blocks, turnId, memberHandle]);
+  }, [askSegments, turnId, memberHandle]);
 
   return (
     <div className="claude-prose space-y-2.5 text-[14.5px] leading-[1.75] text-zinc-800">
       {resolvedBlocks.map((block, index) => {
+        if (block.type === "ask-user") {
+          return (
+            <AskUserCard
+              key={block.key}
+              block={block.block}
+              isGroupChat={isGroupChat}
+              memberHandle={memberHandle}
+              disabledActions={disabledActions}
+              onSubmitReply={onSubmitAskUserReply}
+              onFillReply={onFillAskUserReply}
+            />
+          );
+        }
         if (block.type === "visual") {
           return (
             <div key={block.artifact.id} className="my-3 font-sans">

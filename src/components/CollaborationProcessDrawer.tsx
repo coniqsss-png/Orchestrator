@@ -12,6 +12,7 @@ interface CollaborationProcessDrawerProps {
   turns: Turn[];
   defaultExpanded?: boolean;
   effectiveCwd?: string;
+  isGroupChat?: boolean;
   disabledActions?: boolean;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string) => Promise<void>;
@@ -19,6 +20,8 @@ interface CollaborationProcessDrawerProps {
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
+  onSubmitAskUserReply?: (formattedPrompt: string) => Promise<boolean>;
+  onFillAskUserReply?: (formattedPrompt: string) => void;
   onForkThread?: (turnId: string) => Promise<void>;
 }
 
@@ -56,6 +59,7 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
   turns,
   defaultExpanded = false,
   effectiveCwd,
+  isGroupChat = false,
   disabledActions = false,
   onMentionHandle,
   onRollbackCheckpoint,
@@ -63,6 +67,8 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
   onOpenFile,
   onOpenVisualArtifact,
   onVisualPromptAction,
+  onSubmitAskUserReply,
+  onFillAskUserReply,
   onForkThread,
 }: CollaborationProcessDrawerProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -188,6 +194,7 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                     effectiveCwd={effectiveCwd}
                     compactParallel
                     suppressRelayBanner
+                    isGroupChat={isGroupChat}
                     disabledActions={disabledActions}
                     onMentionHandle={onMentionHandle}
                     onRollbackCheckpoint={onRollbackCheckpoint}
@@ -195,6 +202,8 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                     onOpenFile={onOpenFile}
                     onOpenVisualArtifact={onOpenVisualArtifact}
                     onVisualPromptAction={onVisualPromptAction}
+                    onSubmitAskUserReply={onSubmitAskUserReply}
+                    onFillAskUserReply={onFillAskUserReply}
                     onForkThread={onForkThread}
                   />
                 ))}
@@ -206,6 +215,7 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                 previousTurnRole={chunk.prevRole}
                 effectiveCwd={effectiveCwd}
                 suppressRelayBanner
+                isGroupChat={isGroupChat}
                 disabledActions={disabledActions}
                 onMentionHandle={onMentionHandle}
                 onRollbackCheckpoint={onRollbackCheckpoint}
@@ -213,6 +223,8 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                 onOpenFile={onOpenFile}
                 onOpenVisualArtifact={onOpenVisualArtifact}
                 onVisualPromptAction={onVisualPromptAction}
+                onSubmitAskUserReply={onSubmitAskUserReply}
+                onFillAskUserReply={onFillAskUserReply}
                 onForkThread={onForkThread}
               />
             ),
