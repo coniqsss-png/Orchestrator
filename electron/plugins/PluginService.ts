@@ -43,9 +43,14 @@ import {
   type PluginSkillContribution,
   type PluginSlashCommandItem,
   type PluginSourceKind,
+  type ProbeExternalAdapterInput,
+  type ProbeExternalAdapterResult,
+  type ReadPluginEditableSourceInput,
+  type ReadPluginEditableSourceResult,
   type ResolveActiveRulesResult,
 } from "../../shared/pluginSdk";
 import type { AgentId } from "../../shared/types";
+import { expandHomePath, findInPath, isExecutableFile } from "../agents/types";
 import { isPathInsideOrEqual, tryRealpath } from "../security/workspaceAccess";
 import type { LocalStore } from "../store/LocalStore";
 import { getBuiltinMarketplaceEntries } from "./builtinMarketplace";
@@ -59,6 +64,7 @@ const MAX_IMPORT_FILES = 200;
 const MAX_IMPORT_SINGLE_FILE_BYTES = 1024 * 1024;
 const MAX_IMPORT_TOTAL_BYTES = 5 * 1024 * 1024;
 const DEFAULT_REMOTE_FETCH_TIMEOUT_MS = 8_000;
+const ADAPTER_PROBE_TIMEOUT_MS = 5_000;
 const MAX_REMOTE_REDIRECTS = 3;
 const MAX_SETTING_STRING_CHARS = 4_096;
 
@@ -2416,18 +2422,18 @@ export class PluginService {
   }
 
   /**
-   * Exports an installed plugin as a portable, single-entry Registry/Shareable JSON bundle
-   * containing ONLY the validated manifest and bundled `.md`/`.txt` resource files.
-   * CRITICAL SECURITY INVARIANT: Persisted LocalStore `settings` and `secret` values are NEVER exported.
+   * Reads the validated manifest and bundled `.md`/`.txt` resource files of an installed plugin
+   * for safe in-app editing or portable export.
+   * CRITICAL SECURITY INVARIANT: Persisted LocalStore `settings` and `secret` values are NEVER returned.
    */
-  exportPluginBundle(input: ExportPluginBundleInput): ExportPluginBundleResult {
+  readPluginEditableSource(input: ReadPluginEditableSourceInput): ReadPluginEditableSourceResult {
     if (
       !input ||
       typeof input !== "object" ||
       !isValidPluginId(input.pluginId) ||
       (input.scope !== "global" && input.scope !== "workspace")
     ) {
-      return { ok: false, error: "无效的插件导出参数。" };
+      return { ok: false, error: "无效的插件源码读取参数。" };
     }
 
     const resolved = this.resolveManagedPluginDir({
@@ -2448,7 +2454,10 @@ export class PluginService {
       return { ok: false, error: `插件清单文件不存在：${PLUGIN_MANIFEST_FILENAME}` };
     }
     if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
-      return { ok: false, error: `安全限制：拒绝导出符号链接或非文件清单 ${PLUGIN_MANIFEST_FILENAME}。` };
+      return {
+        ok: false,
+        error: `安全限制：拒绝读取符号链接或非文件清单 ${PLUGIN_MANIFEST_FILENAME}。`,
+      };
     }
 
     const manifestRead = readContainedRegularFileUtf8(
@@ -2471,12 +2480,15 @@ export class PluginService {
     if (!validated.ok) {
       return {
         ok: false,
-        error: `插件清单校验失败，无法导出：${validated.errors.slice(0, 4).join("；")}`,
+        error: `插件清单校验失败：${validated.errors.slice(0, 4).join("；")}`,
       };
     }
     const { manifest } = validated;
     if (manifest.id !== input.pluginId) {
-      return { ok: false, error: `插件清单 ID 不匹配：期望 "${input.pluginId}"，实际 "${manifest.id}"。` };
+      return {
+        ok: false,
+        error: `插件清单 ID 不匹配：期望 "${input.pluginId}"，实际 "${manifest.id}"。`,
+      };
     }
 
     const requiredSkillFiles = new Map<string, string>();
@@ -2490,7 +2502,11 @@ export class PluginService {
     const seenLower = new Set<string>();
     let totalChars = 0;
 
-    const collectBundledFiles = (currentDir: string, relPrefix: string, depth: number): string | null => {
+    const collectBundledFiles = (
+      currentDir: string,
+      relPrefix: string,
+      depth: number,
+    ): string | null => {
       if (depth > MAX_IMPORT_DEPTH) {
         return `插件目录嵌套层级超过限制（最大 ${MAX_IMPORT_DEPTH} 层）。`;
       }
@@ -2521,7 +2537,7 @@ export class PluginService {
             requiredSkillFiles.has(relPath) ||
             Array.from(requiredSkillFiles.keys()).some((req) => req.startsWith(`${relPath}/`));
           if (blocksRequired) {
-            return `安全限制：插件规则路径包含符号链接（${relPath}），已拒绝导出。`;
+            return `安全限制：插件规则路径包含符号链接（${relPath}），已拒绝读取。`;
           }
           continue;
         }
@@ -2539,7 +2555,7 @@ export class PluginService {
         if (seenLower.has(relLower)) continue;
 
         if (files.length >= MAX_MARKETPLACE_FILES_PER_PLUGIN) {
-          return `插件资源文件数量超过导出上限（最多 ${MAX_MARKETPLACE_FILES_PER_PLUGIN} 个）。`;
+          return `插件资源文件数量超过上限（最多 ${MAX_MARKETPLACE_FILES_PER_PLUGIN} 个）。`;
         }
 
         const readRes = readContainedRegularFileUtf8(
@@ -2558,7 +2574,7 @@ export class PluginService {
         }
         totalChars += readRes.content.length;
         if (totalChars > MAX_MARKETPLACE_TOTAL_FILES_CHARS) {
-          return `插件资源文件总大小超过导出上限（${MAX_MARKETPLACE_TOTAL_FILES_CHARS} 字符）。`;
+          return `插件资源文件总大小超过上限（${MAX_MARKETPLACE_TOTAL_FILES_CHARS} 字符）。`;
         }
 
         seenLower.add(relLower);
@@ -2573,17 +2589,37 @@ export class PluginService {
     }
 
     // Verify all declared file-backed skills were safely collected
-    const exportedPaths = new Set(files.map((f) => f.relativePath));
+    const collectedPaths = new Set(files.map((f) => f.relativePath));
     for (const [reqFile, skillName] of requiredSkillFiles) {
-      if (!exportedPaths.has(reqFile)) {
+      if (!collectedPaths.has(reqFile)) {
         return {
           ok: false,
-          error: `技能「${skillName}」引用的规则文件缺失或不可导出：${reqFile}`,
+          error: `技能「${skillName}」引用的规则文件缺失或不可读取：${reqFile}`,
         };
       }
     }
 
     files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+      ok: true,
+      manifest,
+      files,
+    };
+  }
+
+  /**
+   * Exports an installed plugin as a portable, single-entry Registry/Shareable JSON bundle
+   * containing ONLY the validated manifest and bundled `.md`/`.txt` resource files.
+   * CRITICAL SECURITY INVARIANT: Persisted LocalStore `settings` and `secret` values are NEVER exported.
+   */
+  exportPluginBundle(input: ExportPluginBundleInput): ExportPluginBundleResult {
+    const source = this.readPluginEditableSource(input);
+    if (!source.ok || !source.manifest) {
+      return { ok: false, error: source.error ?? "无法导出插件。" };
+    }
+
+    const { manifest } = source;
+    const files = source.files ?? [];
 
     const exportPayload = {
       sdkVersion: PLUGIN_SDK_VERSION,
@@ -2610,6 +2646,523 @@ export class PluginService {
       ok: true,
       bundleJson,
       filename,
+    };
+  }
+
+  private formatSafeProbeUrlTarget(rawUrl: string): string {
+    try {
+      const parsed = new URL(rawUrl);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return rawUrl;
+    }
+  }
+
+  private resolveNonSecretAdapterEndpoint(
+    manifest: PluginManifest,
+    declarationEndpoint: string | undefined,
+    persistedSettings: PluginSettingsMap | undefined,
+  ): string | undefined {
+    const schema = manifest.settingsSchema ?? [];
+    const adapterCount = manifest.contributes.agentAdapters?.length ?? 0;
+    if (persistedSettings && schema.length > 0) {
+      for (const field of schema) {
+        // CRITICAL SECURITY INVARIANT: never read `type: "secret"` fields for endpoint probing.
+        if (field.type !== "string" || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(field.key)) continue;
+        const isEndpointField =
+          field.key === "CUSTOM_AGENT_ENDPOINT" ||
+          (adapterCount === 1 && /(?:^|_)ENDPOINT$/i.test(field.key));
+        if (!isEndpointField) continue;
+        const val = hasOwn(persistedSettings, field.key)
+          ? persistedSettings[field.key]
+          : undefined;
+        if (typeof val === "string" && val.trim()) {
+          return val.trim();
+        }
+      }
+    }
+    return declarationEndpoint?.trim() || undefined;
+  }
+
+  private async probeHttpAdapterEndpoint(
+    rawUrl: string,
+    protocol: PluginExternalAdapterProtocol,
+    startedAt: number,
+  ): Promise<ProbeExternalAdapterResult> {
+    if (!isSafePluginUrl(rawUrl, true)) {
+      const error = "安全限制：外接适配器端点必须为 https:// 或本地回环 http:// 地址。";
+      return {
+        ok: false,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        detail: error,
+        error,
+      };
+    }
+
+    const initialParsed = new URL(rawUrl);
+    const initialIsLoopback = isLoopbackPluginUrl(rawUrl);
+    const initialIsHttps = initialParsed.protocol === "https:";
+    let currentUrl = rawUrl;
+    const timeoutMs = Math.min(this.remoteFetchTimeoutMs, ADAPTER_PROBE_TIMEOUT_MS);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+
+    const doProbeRequest = async (url: string, method: "HEAD" | "GET") =>
+      this.fetchImpl(url, {
+        method,
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json, text/plain, */*",
+          "User-Agent": `Orchestrator-PluginSDK/${PLUGIN_SDK_VERSION}`,
+        },
+      });
+
+    try {
+      for (let hop = 0; hop <= MAX_REMOTE_REDIRECTS; hop += 1) {
+        if (!isSafePluginUrl(currentUrl, initialIsLoopback)) {
+          const error = "安全限制：外接适配器端点必须为 https:// 或本地回环 http:// 地址。";
+          return {
+            ok: false,
+            reachable: false,
+            protocol,
+            latencyMs: Date.now() - startedAt,
+            resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+            detail: error,
+            error,
+          };
+        }
+
+        let response = await doProbeRequest(currentUrl, "HEAD");
+        if (response.status === 405) {
+          await response.body?.cancel().catch(() => undefined);
+          response = await doProbeRequest(currentUrl, "GET");
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => undefined);
+          const location = response.headers.get("location");
+          if (!location || hop === MAX_REMOTE_REDIRECTS) {
+            const error = "适配器端点重定向无效或次数过多。";
+            return {
+              ok: false,
+              reachable: false,
+              protocol,
+              statusCode: response.status,
+              latencyMs: Date.now() - startedAt,
+              resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+              detail: error,
+              error,
+            };
+          }
+          let nextParsed: URL;
+          try {
+            nextParsed = new URL(location, currentUrl);
+          } catch {
+            const error = "适配器端点重定向目标 URL 无效。";
+            return {
+              ok: false,
+              reachable: false,
+              protocol,
+              statusCode: response.status,
+              latencyMs: Date.now() - startedAt,
+              resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+              detail: error,
+              error,
+            };
+          }
+          const nextUrl = nextParsed.toString();
+          if (initialIsHttps && nextParsed.protocol !== "https:") {
+            const error = "安全限制：禁止从 HTTPS 降级重定向到非 HTTPS 地址。";
+            return {
+              ok: false,
+              reachable: false,
+              protocol,
+              statusCode: response.status,
+              latencyMs: Date.now() - startedAt,
+              resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+              detail: error,
+              error,
+            };
+          }
+          if (!initialIsLoopback && isLoopbackPluginUrl(nextUrl)) {
+            const error = "安全限制：禁止外部端点重定向到本地回环地址。";
+            return {
+              ok: false,
+              reachable: false,
+              protocol,
+              statusCode: response.status,
+              latencyMs: Date.now() - startedAt,
+              resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+              detail: error,
+              error,
+            };
+          }
+          if (!isSafePluginUrl(nextUrl, initialIsLoopback)) {
+            const error = "安全限制：拒绝重定向到非 HTTPS / 非回环地址。";
+            return {
+              ok: false,
+              reachable: false,
+              protocol,
+              statusCode: response.status,
+              latencyMs: Date.now() - startedAt,
+              resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+              detail: error,
+              error,
+            };
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+
+        await response.body?.cancel().catch(() => undefined);
+        const latencyMs = Date.now() - startedAt;
+        const resolvedTarget = this.formatSafeProbeUrlTarget(currentUrl);
+        const status = response.status;
+
+        if (status >= 200 && status < 300) {
+          return {
+            ok: true,
+            reachable: true,
+            protocol,
+            statusCode: status,
+            latencyMs,
+            resolvedTarget,
+            detail: `端点已连通（HTTP ${status}，耗时 ${latencyMs} ms）。`,
+          };
+        }
+        if (status === 401 || status === 403) {
+          return {
+            ok: true,
+            reachable: true,
+            protocol,
+            statusCode: status,
+            latencyMs,
+            resolvedTarget,
+            detail: `端点已响应（HTTP ${status}，运行时将使用已配置的鉴权凭据）。`,
+          };
+        }
+        if (status === 400 || status === 405 || status === 415 || status === 422) {
+          return {
+            ok: true,
+            reachable: true,
+            protocol,
+            statusCode: status,
+            latencyMs,
+            resolvedTarget,
+            detail: `端点已连通（HTTP ${status}，接口仅接受运行时 POST 请求）。`,
+          };
+        }
+        return {
+          ok: true,
+          reachable: false,
+          protocol,
+          statusCode: status,
+          latencyMs,
+          resolvedTarget,
+          detail: `端点返回异常状态码（HTTP ${status}）。`,
+        };
+      }
+
+      const error = "适配器端点重定向次数过多。";
+      return {
+        ok: false,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+        detail: error,
+        error,
+      };
+    } catch (error) {
+      const isAbort = error instanceof Error && error.name === "AbortError";
+      const detail = isAbort
+        ? "端点探测超时（5 秒内未响应）。"
+        : "无法连接到目标端点（服务未启动或网络不可达）。";
+      return {
+        ok: true,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+        detail,
+        error: isAbort ? "timeout" : "unreachable",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private probeCliAdapterCommand(
+    rawCommand: string | undefined,
+    rawEntry: string | undefined,
+    pluginRealDir: string,
+    protocol: PluginExternalAdapterProtocol,
+    startedAt: number,
+  ): ProbeExternalAdapterResult {
+    const trimmed = rawCommand?.trim() ?? "";
+    if (!trimmed) {
+      return {
+        ok: true,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        detail: "适配器未声明可执行的 CLI 命令。",
+      };
+    }
+    if (/[\0\r\n]/.test(trimmed)) {
+      const error = "安全限制：CLI 命令路径包含非法控制字符。";
+      return {
+        ok: false,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        detail: error,
+        error,
+      };
+    }
+
+    const expanded = expandHomePath(trimmed);
+    let resolvedBin: string | null = null;
+    if (trimmed.includes("/") || trimmed.includes("\\")) {
+      if (path.isAbsolute(expanded)) {
+        resolvedBin = isExecutableFile(expanded) ? expanded : null;
+      } else {
+        const candidate = path.resolve(pluginRealDir, expanded);
+        if (!isPathInsideOrEqual(candidate, pluginRealDir)) {
+          const error = "安全限制：相对 CLI 路径越界，已拒绝探测。";
+          return {
+            ok: false,
+            reachable: false,
+            protocol,
+            latencyMs: Date.now() - startedAt,
+            detail: error,
+            error,
+          };
+        }
+        const realCandidate = tryRealpath(candidate);
+        if (realCandidate && !isPathInsideOrEqual(realCandidate, pluginRealDir)) {
+          const error = "安全限制：相对 CLI 路径通过软链接逃逸插件目录，已拒绝探测。";
+          return {
+            ok: false,
+            reachable: false,
+            protocol,
+            latencyMs: Date.now() - startedAt,
+            detail: error,
+            error,
+          };
+        }
+        resolvedBin = realCandidate && isExecutableFile(realCandidate) ? realCandidate : null;
+      }
+    } else {
+      resolvedBin = findInPath(trimmed);
+    }
+
+    if (!resolvedBin) {
+      return {
+        ok: true,
+        reachable: false,
+        protocol,
+        latencyMs: Date.now() - startedAt,
+        detail: `未找到可执行 CLI「${trimmed}」（请确认已安装且具备可执行权限）。`,
+      };
+    }
+
+    if (rawEntry?.trim()) {
+      const entryRel = rawEntry.trim();
+      const entryCandidate = path.resolve(pluginRealDir, entryRel);
+      if (!isPathInsideOrEqual(entryCandidate, pluginRealDir)) {
+        const error = `安全限制：入口脚本路径越界（${entryRel}）。`;
+        return {
+          ok: false,
+          reachable: false,
+          protocol,
+          latencyMs: Date.now() - startedAt,
+          resolvedTarget: resolvedBin,
+          detail: error,
+          error,
+        };
+      }
+      let entryStat: fs.Stats;
+      try {
+        entryStat = fs.lstatSync(entryCandidate);
+      } catch {
+        return {
+          ok: true,
+          reachable: false,
+          protocol,
+          latencyMs: Date.now() - startedAt,
+          resolvedTarget: resolvedBin,
+          detail: `CLI「${resolvedBin}」可用，但入口脚本不存在：${entryRel}`,
+        };
+      }
+      const realEntry = tryRealpath(entryCandidate);
+      if (
+        entryStat.isSymbolicLink() ||
+        !entryStat.isFile() ||
+        !realEntry ||
+        !isPathInsideOrEqual(realEntry, pluginRealDir)
+      ) {
+        const error = `安全限制：入口脚本为符号链接或不在插件目录内（${entryRel}）。`;
+        return {
+          ok: false,
+          reachable: false,
+          protocol,
+          latencyMs: Date.now() - startedAt,
+          resolvedTarget: resolvedBin,
+          detail: error,
+          error,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      reachable: true,
+      protocol,
+      latencyMs: Date.now() - startedAt,
+      resolvedTarget: resolvedBin,
+      detail: `已检测到可执行 CLI：${resolvedBin}`,
+    };
+  }
+
+  /**
+   * Probes connectivity or executable availability of a declared external agent adapter
+   * without spawning untrusted binaries or leaking secret settings.
+   */
+  async probeExternalAdapter(
+    input: ProbeExternalAdapterInput,
+  ): Promise<ProbeExternalAdapterResult> {
+    const startedAt = Date.now();
+    if (
+      !input ||
+      typeof input !== "object" ||
+      !isValidPluginId(input.pluginId) ||
+      typeof input.adapterId !== "string" ||
+      !input.adapterId.trim() ||
+      (input.scope !== "global" && input.scope !== "workspace")
+    ) {
+      const error = "无效的外接适配器探测参数。";
+      return { ok: false, reachable: false, latencyMs: 0, detail: error, error };
+    }
+
+    const resolved = this.resolveManagedPluginDir({
+      pluginId: input.pluginId,
+      scope: input.scope,
+      workspacePath: input.workspacePath,
+      createRootIfMissing: false,
+    });
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        reachable: false,
+        latencyMs: Date.now() - startedAt,
+        detail: resolved.error,
+        error: resolved.error,
+      };
+    }
+
+    const manifestPath = path.join(resolved.dir, PLUGIN_MANIFEST_FILENAME);
+    let manifestStat: fs.Stats;
+    try {
+      manifestStat = fs.lstatSync(manifestPath);
+    } catch {
+      const error = `插件清单文件不存在：${PLUGIN_MANIFEST_FILENAME}`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+      const error = `安全限制：拒绝读取符号链接或非文件清单 ${PLUGIN_MANIFEST_FILENAME}。`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+
+    const manifestRead = readContainedRegularFileUtf8(
+      resolved.dir,
+      PLUGIN_MANIFEST_FILENAME,
+      MAX_MANIFEST_BYTES,
+    );
+    if (!manifestRead.ok) {
+      const error = `无法读取插件清单：${manifestRead.error}`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(manifestRead.content);
+    } catch {
+      const error = `${PLUGIN_MANIFEST_FILENAME} 不是合法 JSON。`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+
+    const validated = validatePluginManifest(rawJson);
+    if (!validated.ok) {
+      const error = `插件清单校验失败：${validated.errors.slice(0, 4).join("；")}`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+    const { manifest } = validated;
+    if (manifest.id !== input.pluginId) {
+      const error = `插件清单 ID 不匹配：期望 "${input.pluginId}"，实际 "${manifest.id}"。`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+
+    const adapterId = input.adapterId.trim();
+    const declaration = manifest.contributes.agentAdapters?.find((a) => a.id === adapterId);
+    if (!declaration) {
+      const error = `未在插件 "${manifest.id}" 中找到外接适配器 "${adapterId}"。`;
+      return { ok: false, reachable: false, latencyMs: Date.now() - startedAt, detail: error, error };
+    }
+
+    const persistedSettings = this.store.getPluginState(manifest.id)?.settings;
+    const targetUrl = this.resolveNonSecretAdapterEndpoint(
+      manifest,
+      declaration.endpoint,
+      persistedSettings,
+    );
+
+    if (declaration.protocol === "http-bridge") {
+      if (!targetUrl) {
+        return {
+          ok: true,
+          reachable: false,
+          protocol: "http-bridge",
+          latencyMs: Date.now() - startedAt,
+          detail: "未声明或未配置 HTTP Bridge 端点 URL。",
+        };
+      }
+      return this.probeHttpAdapterEndpoint(targetUrl, "http-bridge", startedAt);
+    }
+
+    if (declaration.protocol === "cli-ndjson") {
+      return this.probeCliAdapterCommand(
+        declaration.command,
+        declaration.entry,
+        resolved.dir,
+        "cli-ndjson",
+        startedAt,
+      );
+    }
+
+    // mcp-agent: prefer HTTP endpoint probe when declared, otherwise non-executing CLI availability check
+    if (targetUrl) {
+      return this.probeHttpAdapterEndpoint(targetUrl, "mcp-agent", startedAt);
+    }
+    if (declaration.command?.trim()) {
+      return this.probeCliAdapterCommand(
+        declaration.command,
+        declaration.entry,
+        resolved.dir,
+        "mcp-agent",
+        startedAt,
+      );
+    }
+    return {
+      ok: true,
+      reachable: false,
+      protocol: "mcp-agent",
+      latencyMs: Date.now() - startedAt,
+      detail: "MCP Agent 适配器未声明可探测的 endpoint 或 command。",
     };
   }
 

@@ -2891,4 +2891,460 @@ describe("PluginService scan, security containment, local import, marketplace & 
     );
     expect(isAuthorizedWorkspaceDirectory(outsideDir, [workspaceDir])).toBe(false);
   });
+
+  it("reads editable plugin source safely for in-app round-trip editing while rejecting symlink escapes and never leaking settings or secrets (P2)", () => {
+    const root = makeTempDir("orch-plugin-read-source-p2-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const outsideDir = path.join(root, "outside");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // 1. Create a workspace skill plugin, persist secrets + custom settings, and verify round-trip edit
+    const initialManifest: PluginManifest = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "editable-team-skill",
+      name: "Editable Team Skill",
+      version: "1.0.0",
+      description: "Editable custom skill for P2 round-trip",
+      settingsSchema: [
+        { key: "TEAM_SECRET", label: "Team Secret", type: "secret" },
+        { key: "TEAM_LABEL", label: "Team Label", type: "string", defaultValue: "core" },
+      ],
+      contributes: {
+        skills: [
+          {
+            id: "editable-rule",
+            name: "Editable Rule",
+            activation: "on-demand",
+            keywords: ["p2-edit"],
+            file: "rules/editable.md",
+          },
+        ],
+      },
+    };
+    expect(
+      service.createLocalPlugin({
+        manifest: initialManifest,
+        files: [{ relativePath: "rules/editable.md", content: "ORIGINAL_RULE_V1" }],
+        scope: "workspace",
+        workspacePath: workspaceDir,
+      }).ok,
+    ).toBe(true);
+    expect(
+      service.updatePluginSettings(
+        "editable-team-skill",
+        { TEAM_SECRET: "sk_p2_secret_never_return", TEAM_LABEL: "user-persisted-value" },
+        workspaceDir,
+      ).ok,
+    ).toBe(true);
+    // Drop stray files inside plugin dir that MUST NOT be returned
+    const pluginDir = path.join(workspaceDir, ".orchestrator", "plugins", "editable-team-skill");
+    fs.writeFileSync(path.join(pluginDir, ".env"), "DOTENV_P2_LEAK=1", "utf8");
+    fs.writeFileSync(path.join(pluginDir, "local.json"), '{"secret":"JSON_P2_LEAK"}', "utf8");
+
+    const source = service.readPluginEditableSource({
+      pluginId: "editable-team-skill",
+      scope: "workspace",
+      workspacePath: workspaceDir,
+    });
+    expect(source.ok).toBe(true);
+    expect(source.manifest?.id).toBe("editable-team-skill");
+    expect(source.files).toEqual([
+      { relativePath: "rules/editable.md", content: "ORIGINAL_RULE_V1" },
+    ]);
+    const serialized = JSON.stringify(source);
+    expect(serialized).not.toContain("sk_p2_secret_never_return");
+    expect(serialized).not.toContain("user-persisted-value");
+    expect(serialized).not.toContain("DOTENV_P2_LEAK");
+    expect(serialized).not.toContain("JSON_P2_LEAK");
+
+    // Round-trip in-app edit via createLocalPlugin(overwrite: true) takes live effect immediately
+    const edited = service.createLocalPlugin({
+      manifest: { ...source.manifest!, version: "1.0.1" },
+      files: source.files!.map((f) => ({
+        ...f,
+        content: "UPDATED_IN_APP_RULE_V2",
+      })),
+      scope: "workspace",
+      workspacePath: workspaceDir,
+      overwrite: true,
+    });
+    expect(edited.ok).toBe(true);
+    expect(
+      service.getActiveRuleBlocks(workspaceDir, "codex", { promptText: "check p2-edit" }),
+    ).toContain("UPDATED_IN_APP_RULE_V2");
+
+    // 2. Symlink-escaping rule file is rejected fail-closed
+    const outsideSecret = path.join(outsideDir, "secret.md");
+    fs.writeFileSync(outsideSecret, "OUTSIDE_P2_SECRET", "utf8");
+    const escapeDir = writePluginDir(globalPluginsDir, "p2-symlink-escape", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "p2-symlink-escape",
+      name: "P2 Symlink Escape",
+      version: "1.0.0",
+      description: "Escaping symlink skill",
+      contributes: { skills: [{ id: "s", name: "S", file: "rules/escape.md" }] },
+    });
+    fs.mkdirSync(path.join(escapeDir, "rules"), { recursive: true });
+    fs.symlinkSync(outsideSecret, path.join(escapeDir, "rules", "escape.md"));
+
+    const blocked = service.readPluginEditableSource({
+      pluginId: "p2-symlink-escape",
+      scope: "global",
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain("符号链接");
+    expect(blocked.files).toBeUndefined();
+
+    // 3. Invalid IDs & missing plugins fail cleanly
+    expect(
+      service.readPluginEditableSource({ pluginId: "../escape", scope: "global" }).ok,
+    ).toBe(false);
+    expect(
+      service.readPluginEditableSource({ pluginId: "does-not-exist", scope: "global" }).ok,
+    ).toBe(false);
+  });
+
+  it("probes external agent adapters safely across http-bridge, cli-ndjson, and mcp-agent while blocking SSRF redirects and never executing untrusted binaries or leaking secrets (P4)", async () => {
+    const root = makeTempDir("orch-plugin-probe-p4-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const outsideDir = path.join(root, "outside");
+    fs.mkdirSync(globalPluginsDir, { recursive: true });
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // 1. Real loopback HTTP test server covering 200 HEAD, 405 HEAD -> 200 GET fallback, 405 POST-only, 401 auth, and 503 down
+    const observedMethods: Record<string, string[]> = {};
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      observedMethods[urlPath] = [...(observedMethods[urlPath] ?? []), req.method ?? "GET"];
+      if (urlPath === "/ok") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+        return;
+      }
+      if (urlPath === "/head-405-get-200") {
+        if (req.method === "HEAD") {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ready":true}');
+        return;
+      }
+      if (urlPath === "/post-only") {
+        res.writeHead(405);
+        res.end("POST only");
+        return;
+      }
+      if (urlPath === "/auth") {
+        res.writeHead(401);
+        res.end("Unauthorized");
+        return;
+      }
+      if (urlPath === "/down") {
+        res.writeHead(503);
+        res.end("Unavailable");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+    openServers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const service = new PluginService(store, { globalPluginsDir, remoteFetchTimeoutMs: 4000 });
+
+    // Install custom-agent-adapter-template and point CUSTOM_AGENT_ENDPOINT at our loopback endpoints
+    expect(service.installMarketplacePlugin("custom-agent-adapter-template", "global").ok).toBe(
+      true,
+    );
+    expect(
+      service.updatePluginSettings("custom-agent-adapter-template", {
+        CUSTOM_AGENT_ENDPOINT: `${baseUrl}/ok`,
+        CUSTOM_AGENT_API_KEY: "sk_probe_secret_never_leak_777",
+      }).ok,
+    ).toBe(true);
+
+    const okProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(okProbe.ok).toBe(true);
+    expect(okProbe.reachable).toBe(true);
+    expect(okProbe.protocol).toBe("http-bridge");
+    expect(okProbe.statusCode).toBe(200);
+    expect(okProbe.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(okProbe.resolvedTarget).toBe(`${baseUrl}/ok`);
+    expect(JSON.stringify(okProbe)).not.toContain("sk_probe_secret_never_leak_777");
+
+    // 405 on HEAD falls back to GET cleanly
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: `${baseUrl}/head-405-get-200`,
+    });
+    const fallbackProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(fallbackProbe.ok).toBe(true);
+    expect(fallbackProbe.reachable).toBe(true);
+    expect(fallbackProbe.statusCode).toBe(200);
+    expect(observedMethods["/head-405-get-200"]).toEqual(["HEAD", "GET"]);
+
+    // 405 on both HEAD and GET (POST-only /v1/turn) and 401 auth still report reachable without leaking secrets
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: `${baseUrl}/post-only`,
+    });
+    const postOnlyProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(postOnlyProbe.ok).toBe(true);
+    expect(postOnlyProbe.reachable).toBe(true);
+    expect(postOnlyProbe.statusCode).toBe(405);
+
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: `${baseUrl}/auth`,
+    });
+    const authProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(authProbe.ok).toBe(true);
+    expect(authProbe.reachable).toBe(true);
+    expect(authProbe.statusCode).toBe(401);
+    expect(JSON.stringify(authProbe)).not.toContain("sk_probe_secret_never_leak_777");
+
+    // 503 reports reachable: false
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: `${baseUrl}/down`,
+    });
+    const downProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(downProbe.ok).toBe(true);
+    expect(downProbe.reachable).toBe(false);
+    expect(downProbe.statusCode).toBe(503);
+
+    // Unsafe non-HTTPS non-loopback endpoint rejected before fetching
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: "http://evil-remote.example.com/v1/turn",
+    });
+    const unsafeProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(unsafeProbe.ok).toBe(false);
+    expect(unsafeProbe.reachable).toBe(false);
+    expect(unsafeProbe.error).toContain("安全限制");
+
+    // Unreachable closed loopback port returns reachable: false cleanly
+    const closedServer = http.createServer();
+    await new Promise<void>((resolve) => closedServer.listen(0, "127.0.0.1", () => resolve()));
+    const closedPort = (closedServer.address() as { port: number }).port;
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+    service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: `http://127.0.0.1:${closedPort}/v1/turn`,
+    });
+    const unreachableProbe = await service.probeExternalAdapter({
+      pluginId: "custom-agent-adapter-template",
+      adapterId: "local-http-agent",
+      scope: "global",
+    });
+    expect(unreachableProbe.ok).toBe(true);
+    expect(unreachableProbe.reachable).toBe(false);
+
+    // 2. SSRF external->loopback & HTTPS->HTTP downgrade redirect protection + response body cancellation
+    let cancelledBodies = 0;
+    const redirectLocations = [
+      "http://127.0.0.1:4310/internal",
+      "https://127.0.0.1:4310/internal",
+      "https://localhost/internal",
+      "http://downgrade.example.com/v1/turn",
+    ];
+    let redirectIdx = 0;
+    const ssrfDir = path.join(root, "ssrf-probe-plugins");
+    writePluginDir(ssrfDir, "ext-http-adapter", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "ext-http-adapter",
+      name: "External HTTP Adapter",
+      version: "1.0.0",
+      description: "External HTTPS adapter for SSRF probe checks",
+      contributes: {
+        agentAdapters: [
+          {
+            id: "ext-http",
+            name: "Ext HTTP",
+            protocol: "http-bridge",
+            endpoint: "https://bridge.example.com/v1/turn",
+          },
+        ],
+      },
+    });
+    const ssrfService = new PluginService(new LocalStore(path.join(root, "ssrf-probe-state.json")), {
+      globalPluginsDir: ssrfDir,
+      fetchImpl: (async () => {
+        const location = redirectLocations[redirectIdx++]!;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+          },
+          cancel() {
+            cancelledBodies += 1;
+          },
+        });
+        return new Response(body, { status: 302, headers: { location } });
+      }) as typeof fetch,
+    });
+    for (let i = 0; i < redirectLocations.length; i += 1) {
+      const blockedRedirect = await ssrfService.probeExternalAdapter({
+        pluginId: "ext-http-adapter",
+        adapterId: "ext-http",
+        scope: "global",
+      });
+      expect(blockedRedirect.ok).toBe(false);
+      expect(blockedRedirect.reachable).toBe(false);
+      expect(blockedRedirect.error).toContain("安全限制");
+    }
+    expect(cancelledBodies).toBe(redirectLocations.length);
+
+    // 3. cli-ndjson & mcp-agent probes check executable presence WITHOUT ever spawning/executing untrusted binaries
+    const markerFile = path.join(root, "must-never-be-executed.txt");
+    const fakeCliPath = path.join(root, "fake-agent-cli.sh");
+    fs.writeFileSync(
+      fakeCliPath,
+      `#!/bin/sh\necho EXECUTED > ${JSON.stringify(markerFile)}\n`,
+      "utf8",
+    );
+    fs.chmodSync(fakeCliPath, 0o755);
+
+    const nonExecPath = path.join(root, "non-exec-file.sh");
+    fs.writeFileSync(nonExecPath, "#!/bin/sh\nexit 0\n", "utf8");
+    fs.chmodSync(nonExecPath, 0o644);
+
+    writePluginDir(globalPluginsDir, "cli-and-mcp-adapters", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "cli-and-mcp-adapters",
+      name: "CLI & MCP Adapters",
+      version: "1.0.0",
+      description: "Tests non-executing CLI & MCP adapter probes",
+      contributes: {
+        agentAdapters: [
+          {
+            id: "cli-found",
+            name: "CLI Found",
+            protocol: "cli-ndjson",
+            command: fakeCliPath,
+          },
+          {
+            id: "cli-missing",
+            name: "CLI Missing",
+            protocol: "cli-ndjson",
+            command: "definitely-nonexistent-binary-orchestrator-p4",
+          },
+          {
+            id: "cli-non-exec",
+            name: "CLI Non-Exec",
+            protocol: "cli-ndjson",
+            command: nonExecPath,
+          },
+          {
+            id: "mcp-http",
+            name: "MCP HTTP",
+            protocol: "mcp-agent",
+            endpoint: `${baseUrl}/ok`,
+          },
+          {
+            id: "mcp-cli",
+            name: "MCP CLI",
+            protocol: "mcp-agent",
+            command: process.execPath,
+          },
+        ],
+      },
+    });
+
+    const cliFound = await service.probeExternalAdapter({
+      pluginId: "cli-and-mcp-adapters",
+      adapterId: "cli-found",
+      scope: "global",
+    });
+    expect(cliFound.ok).toBe(true);
+    expect(cliFound.reachable).toBe(true);
+    expect(cliFound.protocol).toBe("cli-ndjson");
+    expect(cliFound.resolvedTarget).toBe(fakeCliPath);
+    // CRITICAL SECURITY INVARIANT: binary was NEVER executed during probe
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    const cliMissing = await service.probeExternalAdapter({
+      pluginId: "cli-and-mcp-adapters",
+      adapterId: "cli-missing",
+      scope: "global",
+    });
+    expect(cliMissing.ok).toBe(true);
+    expect(cliMissing.reachable).toBe(false);
+    expect(cliMissing.protocol).toBe("cli-ndjson");
+
+    if (process.platform !== "win32") {
+      const cliNonExec = await service.probeExternalAdapter({
+        pluginId: "cli-and-mcp-adapters",
+        adapterId: "cli-non-exec",
+        scope: "global",
+      });
+      expect(cliNonExec.ok).toBe(true);
+      expect(cliNonExec.reachable).toBe(false);
+    }
+
+    const mcpHttp = await service.probeExternalAdapter({
+      pluginId: "cli-and-mcp-adapters",
+      adapterId: "mcp-http",
+      scope: "global",
+    });
+    expect(mcpHttp.ok).toBe(true);
+    expect(mcpHttp.reachable).toBe(true);
+    expect(mcpHttp.protocol).toBe("mcp-agent");
+    expect(mcpHttp.statusCode).toBe(200);
+
+    const mcpCli = await service.probeExternalAdapter({
+      pluginId: "cli-and-mcp-adapters",
+      adapterId: "mcp-cli",
+      scope: "global",
+    });
+    expect(mcpCli.ok).toBe(true);
+    expect(mcpCli.reachable).toBe(true);
+    expect(mcpCli.protocol).toBe("mcp-agent");
+    expect(mcpCli.resolvedTarget).toBe(process.execPath);
+
+    // 4. Unknown adapterId / invalid pluginId fail cleanly
+    const unknownAdapter = await service.probeExternalAdapter({
+      pluginId: "cli-and-mcp-adapters",
+      adapterId: "no-such-adapter",
+      scope: "global",
+    });
+    expect(unknownAdapter.ok).toBe(false);
+    expect(unknownAdapter.reachable).toBe(false);
+
+    const badPluginId = await service.probeExternalAdapter({
+      pluginId: "../escape",
+      adapterId: "cli-found",
+      scope: "global",
+    });
+    expect(badPluginId.ok).toBe(false);
+    expect(badPluginId.reachable).toBe(false);
+  });
 });

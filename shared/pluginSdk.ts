@@ -374,6 +374,37 @@ export interface ExportPluginBundleResult {
   error?: string;
 }
 
+export interface ReadPluginEditableSourceInput {
+  pluginId: string;
+  scope: PluginScope;
+  workspacePath?: string;
+}
+
+export interface ReadPluginEditableSourceResult {
+  ok: boolean;
+  manifest?: PluginManifest;
+  files?: PluginMarketplaceFile[];
+  error?: string;
+}
+
+export interface ProbeExternalAdapterInput {
+  pluginId: string;
+  adapterId: string;
+  scope: PluginScope;
+  workspacePath?: string;
+}
+
+export interface ProbeExternalAdapterResult {
+  ok: boolean;
+  reachable: boolean;
+  protocol?: PluginExternalAdapterProtocol;
+  statusCode?: number;
+  latencyMs: number;
+  resolvedTarget?: string;
+  detail: string;
+  error?: string;
+}
+
 export interface PluginRuleBudget {
   /** Uncapped total characters across all currently active always-on skill rule blocks (and their non-secret settings footers). */
   activeAlwaysChars: number;

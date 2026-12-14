@@ -8,6 +8,10 @@ import type {
   PluginRegistryConfig,
   PluginScope,
   PluginSettingsMap,
+  ProbeExternalAdapterInput,
+  ProbeExternalAdapterResult,
+  ReadPluginEditableSourceInput,
+  ReadPluginEditableSourceResult,
 } from "./pluginSdk";
 
 export * from "./askUserBlock";
@@ -967,6 +971,8 @@ export interface OrchestratorApi {
     workspacePath?: string;
   }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
   pluginsExport(input: ExportPluginBundleInput): Promise<ExportPluginBundleResult>;
+  pluginsReadSource(input: ReadPluginEditableSourceInput): Promise<ReadPluginEditableSourceResult>;
+  pluginsProbeExternalAdapter(input: ProbeExternalAdapterInput): Promise<ProbeExternalAdapterResult>;
   pluginsOpenDir(input: {
     pluginId?: string;
     scope: PluginScope;

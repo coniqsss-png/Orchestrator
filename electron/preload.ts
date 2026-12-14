@@ -114,6 +114,9 @@ const api: OrchestratorApi = {
   pluginsCreateLocal: (input) => ipcRenderer.invoke("orchestrator:plugins-create-local", input),
   pluginsUninstall: (input) => ipcRenderer.invoke("orchestrator:plugins-uninstall", input),
   pluginsExport: (input) => ipcRenderer.invoke("orchestrator:plugins-export", input),
+  pluginsReadSource: (input) => ipcRenderer.invoke("orchestrator:plugins-read-source", input),
+  pluginsProbeExternalAdapter: (input) =>
+    ipcRenderer.invoke("orchestrator:plugins-probe-adapter", input),
   pluginsOpenDir: (input) => ipcRenderer.invoke("orchestrator:plugins-open-dir", input),
   pluginsAddRegistry: (input) => ipcRenderer.invoke("orchestrator:plugins-add-registry", input),
   pluginsRemoveRegistry: (input) =>

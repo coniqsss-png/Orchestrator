@@ -19,6 +19,10 @@ import {
   type PermissionMode,
   type PluginScope,
   type PluginSettingsMap,
+  type ProbeExternalAdapterInput,
+  type ProbeExternalAdapterResult,
+  type ReadPluginEditableSourceInput,
+  type ReadPluginEditableSourceResult,
   type ReasoningEffort,
   type SendMessageInput,
   type SlashCommand,
@@ -1530,6 +1534,55 @@ function registerIpcHandlers(): void {
       }
       return pluginService.exportPluginBundle({
         pluginId: input.pluginId,
+        scope: input.scope,
+        workspacePath: wsCheck.workspacePath,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-read-source",
+    async (_event, input: ReadPluginEditableSourceInput): Promise<ReadPluginEditableSourceResult> => {
+      if (!input || !isNonEmptyString(input.pluginId) || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的插件源码读取参数。" };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error };
+      }
+      return pluginService.readPluginEditableSource({
+        pluginId: input.pluginId,
+        scope: input.scope,
+        workspacePath: wsCheck.workspacePath,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-probe-adapter",
+    async (_event, input: ProbeExternalAdapterInput): Promise<ProbeExternalAdapterResult> => {
+      if (
+        !input ||
+        !isNonEmptyString(input.pluginId) ||
+        !isNonEmptyString(input.adapterId) ||
+        !isValidPluginScope(input.scope)
+      ) {
+        const error = "无效的外接适配器探测参数。";
+        return { ok: false, reachable: false, latencyMs: 0, detail: error, error };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, reachable: false, latencyMs: 0, detail: wsCheck.error, error: wsCheck.error };
+      }
+      return pluginService.probeExternalAdapter({
+        pluginId: input.pluginId,
+        adapterId: input.adapterId,
         scope: input.scope,
         workspacePath: wsCheck.workspacePath,
       });
