@@ -387,10 +387,25 @@ export function slugifyCustomSkillId(raw: string): string {
     .toLowerCase()
     .trim()
     .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
     .replace(/-{2,}/g, "-")
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
     .slice(0, 64)
     .replace(/[^a-z0-9]+$/g, "");
+}
+
+function deriveSafeSkillIdSlug(pluginId: string): string {
+  const base = pluginId
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .slice(0, 58)
+    .replace(/[^a-z0-9]+$/g, "");
+  const candidate = base ? `${base}-rules` : "custom-rules";
+  return !FORBIDDEN_PLUGIN_OBJECT_KEYS.has(candidate) && PLUGIN_SLUG_REGEX.test(candidate)
+    ? candidate
+    : "custom-rules";
 }
 
 /**
@@ -442,8 +457,14 @@ export function buildCustomSkillPluginPayload(
   }
   if (!id) {
     fieldErrors.id = "请填写英文插件 ID（例如 my-team-skill）";
-  } else if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(id) || !PLUGIN_ID_REGEX.test(id)) {
-    fieldErrors.id = "ID 需为 2–64 位小写字母、数字、点、下划线或连字符，且以字母/数字开头";
+  } else if (
+    FORBIDDEN_PLUGIN_OBJECT_KEYS.has(id) ||
+    id.includes("..") ||
+    id.endsWith(".") ||
+    !PLUGIN_ID_REGEX.test(id)
+  ) {
+    fieldErrors.id =
+      "ID 需为 2–64 位小写字母、数字、单点、下划线或连字符，以字母/数字开头且不能包含 ..";
   }
   if (!ruleMarkdown) {
     fieldErrors.ruleMarkdown = "请填写至少一条可执行的 Markdown 规则内容";
@@ -471,6 +492,17 @@ export function buildCustomSkillPluginPayload(
 
   const ruleFilePath = `rules/${id}.md`;
   const effectiveDescription = description || `${name} 自定义工程技能与规则`;
+  const derivedTags: string[] = [];
+  const seenTags = new Set<string>();
+  for (const kw of keywords) {
+    if (derivedTags.length >= 6) break;
+    const tag = kw.slice(0, 32).trim();
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seenTags.has(key)) continue;
+    seenTags.add(key);
+    derivedTags.push(tag);
+  }
 
   const manifest: PluginManifest = {
     sdkVersion: PLUGIN_SDK_VERSION,
@@ -480,7 +512,7 @@ export function buildCustomSkillPluginPayload(
     description: effectiveDescription,
     author: "Local Custom",
     category: draft.category,
-    ...(keywords.length > 0 ? { tags: keywords.slice(0, 6) } : {}),
+    ...(derivedTags.length > 0 ? { tags: derivedTags } : {}),
     contributes: {
       ...(hasSlashInput && rawTrigger
         ? {
@@ -496,7 +528,7 @@ export function buildCustomSkillPluginPayload(
         : {}),
       skills: [
         {
-          id: `${id}-rules`,
+          id: deriveSafeSkillIdSlug(id),
           name,
           description: effectiveDescription,
           file: ruleFilePath,

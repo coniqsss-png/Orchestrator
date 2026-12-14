@@ -836,14 +836,11 @@ export const CustomSkillWizard = memo(function CustomSkillWizard({
   );
 
   const handleNameChange = (nextName: string) => {
-    setDraft((prev) => {
-      const autoSlug = !idTouched ? slugifyCustomSkillId(nextName) : prev.id;
-      return {
-        ...prev,
-        name: nextName,
-        ...(!idTouched && autoSlug ? { id: autoSlug } : {}),
-      };
-    });
+    setDraft((prev) => ({
+      ...prev,
+      name: nextName,
+      ...(!idTouched ? { id: slugifyCustomSkillId(nextName) } : {}),
+    }));
   };
 
   const handleReset = () => {

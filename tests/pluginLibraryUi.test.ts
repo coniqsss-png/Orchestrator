@@ -343,6 +343,7 @@ describe("Custom Skill wizard helpers & rule budget formatting (FS2)", () => {
   it("slugifies display names and parses bounded deduplicated Chinese/English keywords", () => {
     expect(slugifyCustomSkillId("My Team React Rules!!")).toBe("my-team-react-rules");
     expect(slugifyCustomSkillId("  ---SQL_Guard.v2--- ")).toBe("sql_guard.v2");
+    expect(slugifyCustomSkillId("a..b...c")).toBe("a-b-c");
     expect(slugifyCustomSkillId("纯中文名称")).toBe("");
 
     expect(parseSkillKeywordsInput("sql, 迁移、SQL，索引; migration  schema")).toEqual([
@@ -416,6 +417,60 @@ describe("Custom Skill wizard helpers & rule budget formatting (FS2)", () => {
           content: "# API 规范\n\n- 破坏性字段变更必须提供兼容层\n",
         },
       ]);
+    }
+
+    // Rejects plugin ID containing ".."
+    const dotDotRes = buildCustomSkillPluginPayload(
+      {
+        ...createInitialCustomSkillDraft(),
+        name: "Bad ID",
+        id: "team..guard",
+        activation: "always",
+        ruleMarkdown: "- 规则内容",
+      },
+      "global",
+    );
+    expect(dotDotRes.ok).toBe(false);
+    expect(dotDotRes.fieldErrors.id).toBeTruthy();
+
+    // Dotted ID (sql_guard.v2), 64-char ID, and 38-char keyword all pass validatePluginManifest cleanly
+    const dottedRes = buildCustomSkillPluginPayload(
+      {
+        ...createInitialCustomSkillDraft(),
+        name: "SQL Guard v2",
+        id: "sql_guard.v2",
+        activation: "on-demand",
+        keywordsText: "k".repeat(38),
+        ruleMarkdown: "- 检查慢查询与索引",
+      },
+      "global",
+    );
+    expect(dottedRes.ok).toBe(true);
+    if (dottedRes.ok) {
+      expect(dottedRes.input.manifest.id).toBe("sql_guard.v2");
+      expect(dottedRes.input.manifest.contributes.skills?.[0].id).toBe("sql_guard-v2-rules");
+      expect(dottedRes.input.manifest.contributes.skills?.[0].file).toBe("rules/sql_guard.v2.md");
+      expect(dottedRes.input.manifest.contributes.skills?.[0].keywords).toEqual(["k".repeat(38)]);
+      expect(dottedRes.input.manifest.tags).toEqual(["k".repeat(32)]);
+    }
+
+    const longId = "a".repeat(64);
+    const longIdRes = buildCustomSkillPluginPayload(
+      {
+        ...createInitialCustomSkillDraft(),
+        name: "Long ID Skill",
+        id: longId,
+        activation: "always",
+        ruleMarkdown: "- 长 ID 兼容校验",
+      },
+      "global",
+    );
+    expect(longIdRes.ok).toBe(true);
+    if (longIdRes.ok) {
+      expect(longIdRes.input.manifest.id).toBe(longId);
+      const skillId = longIdRes.input.manifest.contributes.skills?.[0].id ?? "";
+      expect(skillId.length).toBeLessThanOrEqual(64);
+      expect(skillId.endsWith("-rules")).toBe(true);
     }
   });
 
