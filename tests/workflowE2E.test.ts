@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { GitService } from "../electron/git/GitService";
@@ -231,6 +231,51 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(after.turns[2].content).toBe("An edit");
     expect(after.turns[3].providerSessionId).toBe("native-session-3");
     expect(lastSession).toBeUndefined();
+  });
+
+  it.each(["available", "unavailable"])("guards rollback when an adapter throws after writing (final Git snapshot %s)", async (snapshot) => {
+    const repo = createSampleBuggyRepo();
+    const filePath = path.join(makeTempDir("orch-crash-checkpoint-"), "state.json");
+    const store = new LocalStore(filePath);
+    const git = new GitService(makeTempDir("orch-crash-wt-"));
+    const captures = vi.spyOn(git, "captureCheckpointTree");
+    const orchestrator = new AgentOrchestrator(store, git);
+    const thread = store.createThread(store.addWorkspace(repo).id, "codex");
+    const file = path.join(repo, "src", "clamp.mjs");
+    const original = fs.readFileSync(file, "utf8");
+    installStubAdapters(orchestrator, (_agentId, input) => {
+      expect(input.cwd).toBe(repo);
+      fs.writeFileSync(file, original.replace("Math.max", "Math.min"));
+      if (snapshot === "unavailable") captures.mockRejectedValueOnce(new Error("fixture Git failure"));
+      throw new Error("fixture adapter failed after writing");
+    });
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    expect((await orchestrator.sendMessage({
+      threadId: thread.id, prompt: "Fix clamp.", permissionMode: "edit",
+    })).ok).toBe(true);
+    await done;
+
+    const reloaded = new LocalStore(filePath);
+    const failed = reloaded.getThread(thread.id)!.turns.at(-1)!;
+    expect(failed.status).toBe("error");
+    expect(failed.error).toBe("fixture adapter failed after writing");
+    expect(fs.readFileSync(file, "utf8")).toContain("Math.min");
+    expect(captures).toHaveBeenCalledTimes(2);
+    const resumed = new AgentOrchestrator(reloaded, git);
+    if (snapshot === "unavailable") {
+      expect(failed.checkpoint?.afterTree).toBeUndefined();
+      expect((await resumed.rollbackToCheckpoint(thread.id, failed.id)).ok).toBe(false);
+      expect(fs.readFileSync(file, "utf8")).toContain("Math.min");
+      return;
+    }
+    expect(failed.checkpoint).toMatchObject({
+      afterTree: expect.any(String), changedFiles: 1, insertions: 1, deletions: 1,
+      changedPaths: ["src/clamp.mjs (+1/-1)"],
+    });
+    const { beforeTree, afterTree } = failed.checkpoint!;
+    expect(await git.getCheckpointDiff(repo, beforeTree, afterTree)).toContain("+  return Math.min");
+    expect((await resumed.rollbackToCheckpoint(thread.id, failed.id)).ok).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
   });
 
   it("keeps isolated worktree checkpoint actions in their original thread", async () => {

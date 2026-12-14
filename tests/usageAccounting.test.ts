@@ -490,6 +490,16 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
             ],
             input.emit,
           );
+        } else if (scenario === 4) {
+          // The CLI only provided cache telemetry in its final turn summary.
+          pipeSimulatedCliLines(
+            "claude-code",
+            [
+              JSON.stringify({ type: "assistant", message: { id: "f1", usage: { input_tokens: 100, output_tokens: 10 }, content: [] } }),
+              JSON.stringify({ type: "result", subtype: "success", num_turns: 1, result: "Final cache", usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 10 } }),
+            ],
+            input.emit,
+          );
         } else {
           // Mixed turn: 2 requests omit cache, 1 request reports 80% cache hit -> hitRate MUST be 80% (1/3 coverage)
           pipeSimulatedCliLines(
@@ -507,7 +517,7 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
       },
     };
 
-    for (const prompt of ["missing", "explicit-zero", "mixed"]) {
+    for (const prompt of ["missing", "explicit-zero", "mixed", "final-only"]) {
       const done = waitForFinish(orchestrator, thread.id);
       await orchestrator.sendMessage({
         threadId: thread.id,
@@ -519,7 +529,7 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
     }
 
     const assistants = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant");
-    expect(assistants).toHaveLength(3);
+    expect(assistants).toHaveLength(4);
 
     // 1. Missing cache fields -> strictly null ("未知"), never zero-filled!
     expect(assistants[0].usage?.cumulativeCacheReadTokens).toBeUndefined();
@@ -541,6 +551,14 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
     expect(mixedStats!.totalCalls).toBe(3);
     expect(mixedStats!.isPartialCoverage).toBe(true);
     expect(mixedStats!.isLowCache).toBe(false);
+
+    const finalOnly = assistants[3];
+    expect(finalOnly.usage?.cacheReportedCalls).toBe(0);
+    expect(computeCacheHitStats(finalOnly.usage, "claude-code")?.hitRate).toBeCloseTo(0.9);
+    expect(computeThreadUsageSummary([finalOnly])).toMatchObject({
+      totalCumulativeTokens: 1010, totalPromptTokens: 1000, totalCacheReadTokens: 900,
+      totalOutputTokens: 10, overallCacheHitRate: 0.9,
+    });
 
     // Thread-level summary across a missing-cache turn + a 90%-cache turn annotates partial cache coverage
     const mixedThreadTurns: Turn[] = [

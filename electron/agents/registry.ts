@@ -1625,6 +1625,18 @@ export class AgentOrchestrator {
       }
     };
 
+    // An adapter can write files before throwing. Collect the final tree once,
+    // after its temporary files have been removed, even on that error path.
+    let checkpointPending = false;
+    const finishCheckpoint = async (): Promise<TurnCheckpoint | undefined> => {
+      checkpointPending = false;
+      if (!beforeTree || !this.gitService) return;
+      const afterTree = await this.gitService.captureCheckpointTree(cwd);
+      if (!afterTree) return;
+      const stats = await this.gitService.computeCheckpointStats(cwd, beforeTree, afterTree);
+      return { beforeTree, afterTree, origin, ...stats };
+    };
+
     let pendingSpec: AgentSpawnSpec | null = null;
     try {
       const spec = await adapter.buildSpawnSpec({
@@ -1658,6 +1670,7 @@ export class AgentOrchestrator {
         result = { exitCode: null, aborted: true, commandPreview: spec.preview };
       } else {
         try {
+          checkpointPending = true;
           result = await adapter.runTurn({
             cwd,
             prompt: effectivePrompt,
@@ -1837,22 +1850,7 @@ export class AgentOrchestrator {
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - startMs;
 
-      let checkpointPatch: Turn["checkpoint"];
-      if (beforeTree && this.gitService) {
-        const afterTree = await this.gitService.captureCheckpointTree(cwd);
-        if (afterTree) {
-          const stats = await this.gitService.computeCheckpointStats(cwd, beforeTree, afterTree);
-          checkpointPatch = {
-            beforeTree,
-            afterTree,
-            origin,
-            changedFiles: stats.changedFiles,
-            insertions: stats.insertions,
-            deletions: stats.deletions,
-            changedPaths: stats.changedPaths,
-          };
-        }
-      }
+      const checkpointPatch = await finishCheckpoint();
 
       const finalTurn = this.store.updateTurn(
         threadId,
@@ -1981,12 +1979,15 @@ export class AgentOrchestrator {
     } catch (error) {
       flushDeltaBroadcast();
       const message = error instanceof Error ? error.message : String(error);
+      // A secondary Git failure must not hide the adapter's original error.
+      const checkpointPatch = checkpointPending ? await finishCheckpoint().catch(() => undefined) : undefined;
       const finalTurn = this.store.updateTurn(
         threadId,
         assistantTurnId,
         (turn) => {
           turn.status = "error";
           turn.error = message;
+          if (checkpointPatch) turn.checkpoint = checkpointPatch;
           turn.finishedAt = new Date().toISOString();
           turn.durationMs = Date.now() - startMs;
           if (turn.toolCalls) {

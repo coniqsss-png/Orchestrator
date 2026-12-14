@@ -254,8 +254,13 @@ export function computeCacheHitStats(
     return null;
   }
 
-  // Preferred path: per-request mixed coverage tracked explicitly by registry / adapter
-  if (usage.cacheReportedCalls !== undefined) {
+  // Some CLIs only report cache reads in the final, authoritative turn summary.
+  // Use that pair only when no step reported cache data. Preserve partial coverage otherwise.
+  const summaryOnly =
+    usage.cacheReportedCalls === 0 &&
+    usage.cumulativeInputTokens !== undefined &&
+    usage.cumulativeCacheReadTokens !== undefined;
+  if (usage.cacheReportedCalls !== undefined && !summaryOnly) {
     if (
       usage.cacheReportedCalls <= 0 ||
       usage.cacheReportedPromptTokens === undefined ||
@@ -284,6 +289,7 @@ export function computeCacheHitStats(
   }
 
   const useCumulative =
+    summaryOnly ||
     usage.scope === "turn-cumulative" ||
     ((usage.apiCalls ?? 0) > 1 && usage.cumulativeTotalTokens !== undefined);
   const rawCacheRead = useCumulative
@@ -311,7 +317,7 @@ export function computeCacheHitStats(
 
   if (totalPromptTokens <= 0) return null;
   const hitRate = Math.max(0, Math.min(1, cacheRead / totalPromptTokens));
-  const observedCalls = usage.apiCalls;
+  const observedCalls = summaryOnly ? undefined : usage.apiCalls;
   const isLowCache =
     observedCalls !== undefined && observedCalls >= 3 && totalPromptTokens >= 15_000 && hitRate < 0.5;
 
