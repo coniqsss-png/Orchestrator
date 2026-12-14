@@ -545,6 +545,7 @@ export function App() {
 
   const handlePluginSnapshotChange = useCallback((next: PluginLibrarySnapshot) => {
     pluginSnapshotSeqRef.current += 1;
+    setPluginLoading(false);
     setPluginSnapshot(next);
   }, []);
 

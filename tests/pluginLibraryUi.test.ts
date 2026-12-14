@@ -15,7 +15,7 @@ import {
   type PluginSlashCommandItem,
   type SlashCommand,
 } from "../shared/types";
-import { PluginLibraryModal } from "../src/components/PluginLibraryModal";
+import { PluginLibraryModal, PluginSettingsForm } from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
 import {
   buildPluginSettingsPayload,
@@ -606,5 +606,65 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(quietHtml).toContain("插件库");
     expect(quietHtml).not.toContain("0 已启用");
     expect(quietHtml).not.toContain("bg-amber-500");
+  });
+
+  it("renders a disabled placeholder option for unset required select settings and omits it once selected", () => {
+    const pluginWithSelect = makeInstalledPlugin({
+      settings: {},
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        settingsSchema: [
+          {
+            key: "ENV",
+            label: "运行环境",
+            type: "select",
+            required: true,
+            options: [
+              { label: "Staging", value: "staging" },
+              { label: "Production", value: "prod" },
+            ],
+          },
+          {
+            key: "OPT_ENV",
+            label: "可选环境",
+            type: "select",
+            required: false,
+            options: [{ label: "Dev", value: "dev" }],
+          },
+          {
+            key: "API_SECRET",
+            label: "访问密钥",
+            type: "secret",
+            required: true,
+          },
+        ],
+      },
+    });
+
+    const unsetHtml = renderToStaticMarkup(
+      createElement(PluginSettingsForm, {
+        plugin: pluginWithSelect,
+        busy: false,
+        savedFlash: false,
+        onSave: async () => ({}),
+      }),
+    );
+    expect(unsetHtml).toContain('<option value="" disabled="" selected="">请选择…</option>');
+    expect(unsetHtml).toContain('<option value="staging">Staging</option>');
+    expect(unsetHtml).toContain('<option value="" selected="">（未设置）</option>');
+    expect(unsetHtml).toContain('type="password"');
+    expect(unsetHtml).toContain('autoComplete="off"');
+
+    const selectedHtml = renderToStaticMarkup(
+      createElement(PluginSettingsForm, {
+        plugin: { ...pluginWithSelect, settings: { ENV: "staging" } },
+        busy: false,
+        savedFlash: true,
+        onSave: async () => ({ ENV: "staging" }),
+      }),
+    );
+    expect(selectedHtml).not.toContain("请选择…");
+    expect(selectedHtml).toContain('<option value="staging" selected="">Staging</option>');
+    expect(selectedHtml).toContain("已保存");
   });
 });

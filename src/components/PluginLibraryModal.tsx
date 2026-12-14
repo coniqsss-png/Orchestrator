@@ -43,6 +43,7 @@ import {
   type PluginMarketplaceEntry,
   type PluginScope,
   type PluginSettingField,
+  type PluginSettingsMap,
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
@@ -150,14 +151,17 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim() ? error.message : fallback;
 }
 
-interface PluginSettingsFormProps {
+export interface PluginSettingsFormProps {
   plugin: InstalledPluginRecord;
   busy: boolean;
   savedFlash: boolean;
-  onSave: (plugin: InstalledPluginRecord, draft: PluginSettingsDraft) => Promise<boolean>;
+  onSave: (
+    plugin: InstalledPluginRecord,
+    draft: PluginSettingsDraft,
+  ) => Promise<PluginSettingsMap | null>;
 }
 
-const PluginSettingsForm = memo(function PluginSettingsForm({
+export const PluginSettingsForm = memo(function PluginSettingsForm({
   plugin,
   busy,
   savedFlash,
@@ -172,8 +176,15 @@ const PluginSettingsForm = memo(function PluginSettingsForm({
   const [draft, setDraft] = useState<PluginSettingsDraft>(persistedDraft);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
-
+  const formMountedRef = useRef(true);
   const prevPersistedSignatureRef = useRef(persistedSignature);
+
+  useEffect(() => {
+    formMountedRef.current = true;
+    return () => {
+      formMountedRef.current = false;
+    };
+  }, []);
 
   // Sync draft only when actual persisted values or schema change (preserves unsaved edits across unrelated rescans/toggles)
   useEffect(() => {
@@ -199,13 +210,20 @@ const PluginSettingsForm = memo(function PluginSettingsForm({
   };
 
   const handleSubmit = async () => {
+    if (busy) return;
     const errors = validatePluginSettingsDraft(schema, draft);
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       return;
     }
     setFieldErrors({});
-    await onSave(plugin, draft);
+    const savedSettings = await onSave(plugin, draft);
+    if (savedSettings !== null && formMountedRef.current) {
+      const nextDraft = createPluginSettingsDraft(schema, savedSettings);
+      prevPersistedSignatureRef.current = JSON.stringify(nextDraft);
+      setDraft(nextDraft);
+      setFieldErrors({});
+    }
   };
 
   const handleReset = () => {
@@ -270,25 +288,37 @@ const PluginSettingsForm = memo(function PluginSettingsForm({
                 <p className="text-[11px] leading-relaxed text-zinc-500">{field.description}</p>
               )}
 
-              {field.type === "select" && (
-                <select
-                  id={inputId}
-                  value={typeof val === "string" ? val : ""}
-                  disabled={busy}
-                  onChange={(event) => handleFieldChange(field, event.target.value)}
-                  className={cn(
-                    "field h-8.5 w-full bg-white px-2.5 text-[12.5px] text-zinc-800",
-                    errorMsg && "border-rose-300",
-                  )}
-                >
-                  {!field.required && <option value="">（未设置）</option>}
-                  {(field.options ?? []).map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              )}
+              {field.type === "select" &&
+                (() => {
+                  const currentVal = typeof val === "string" ? val : "";
+                  const options = field.options ?? [];
+                  const hasMatchingOption = options.some((opt) => opt.value === currentVal);
+                  return (
+                    <select
+                      id={inputId}
+                      value={hasMatchingOption ? currentVal : ""}
+                      disabled={busy}
+                      onChange={(event) => handleFieldChange(field, event.target.value)}
+                      className={cn(
+                        "field h-8.5 w-full bg-white px-2.5 text-[12.5px] text-zinc-800",
+                        errorMsg && "border-rose-300",
+                      )}
+                    >
+                      {!field.required ? (
+                        <option value="">（未设置）</option>
+                      ) : !hasMatchingOption ? (
+                        <option value="" disabled>
+                          请选择…
+                        </option>
+                      ) : null}
+                      {options.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
 
               {field.type === "secret" && (
                 <div className="relative">
@@ -452,6 +482,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   } | null>(null);
 
   const busy = rescanning || importingLocal || refreshingRegistries || mutatingKey !== null;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -478,7 +510,6 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       wasOpenRef.current = true;
       setConfirmUninstallKey(null);
       setBanner(null);
-      setTabPill(null);
       if (!workspacePath) {
         setInstalledScope("all");
         setInstallScope("global");
@@ -534,7 +565,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   }, [activeTab]);
 
   useLayoutEffect(() => {
-    if (!presence.mounted) return;
+    if (!presence.mounted) {
+      setTabPill(null);
+      return;
+    }
     measureTabPill();
   }, [presence.mounted, measureTabPill, activeInstalledCount]);
 
@@ -616,9 +650,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   };
 
   const handleSavePluginSettings = useCallback(
-    async (plugin: InstalledPluginRecord, draft: PluginSettingsDraft): Promise<boolean> => {
+    async (
+      plugin: InstalledPluginRecord,
+      draft: PluginSettingsDraft,
+    ): Promise<PluginSettingsMap | null> => {
       const api = window.orchestrator;
-      if (!api) return false;
+      if (!api || busyRef.current) return null;
       const schema = plugin.manifest.settingsSchema ?? [];
       const payload = buildPluginSettingsPayload(schema, draft);
       const recordKey = getPluginRecordKey(plugin);
@@ -630,11 +667,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
           settings: payload,
           workspacePath,
         });
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current) return null;
         onSnapshotChange(res.snapshot);
         if (!res.ok) {
           setBanner({ tone: "error", message: res.error ?? "保存插件配置失败。" });
-          return false;
+          return null;
         }
         setSavedPluginKey(recordKey);
         if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
@@ -642,11 +679,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
           if (mountedRef.current) setSavedPluginKey(null);
           savedTimerRef.current = null;
         }, 1800);
-        return true;
+        const updatedRecord =
+          res.snapshot.installed.find((p) => p.id === plugin.id && p.scope === plugin.scope) ??
+          res.snapshot.installed.find((p) => p.id === plugin.id);
+        return updatedRecord?.settings ?? {};
       } catch (error) {
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current) return null;
         setBanner({ tone: "error", message: getErrorMessage(error, "保存插件配置失败。") });
-        return false;
+        return null;
       } finally {
         if (mountedRef.current) setMutatingKey(null);
       }
