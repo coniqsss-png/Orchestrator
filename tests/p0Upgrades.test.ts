@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AttachmentPreviewCache, AttachmentStore } from "../electron/attachments/AttachmentStore";
+import {
+  AttachmentPreviewCache,
+  AttachmentStore,
+  detectImageMimeFromMagicBytes,
+} from "../electron/attachments/AttachmentStore";
 import { readLocalTarget, searchWorkspaceContent, writeLocalFile } from "../electron/files/localPathResolver";
 import {
   formatThreadAsMarkdown,
@@ -490,8 +494,9 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
     expect(imported[0].mimeType).toBe("image/png");
     expect(fs.existsSync(imported[0].path)).toBe(true);
 
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
     const saved = await attStore.saveDataUrl(
-      `data:image/jpg;base64,${pngBytes.toString("base64")}`,
+      `data:image/jpg;base64,${jpegBytes.toString("base64")}`,
       "../../evil/shot.jpg",
     );
     expect(saved.mimeType).toBe("image/jpeg");
@@ -499,6 +504,99 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
 
     await expect(attStore.saveDataUrl("data:image/png;base64,!!!invalid!!!")).rejects.toThrow();
     await expect(attStore.saveDataUrl("data:text/html;base64,PGgxPg==")).rejects.toThrow();
+  });
+
+  it("enforces binary magic-byte validation for PNG/JPEG/GIF/WebP in importFiles and saveDataUrl without writing invalid blobs to disk (B15)", async () => {
+    const dir = makeTempDir("orch-att-magic-b15-");
+    const attRoot = path.join(dir, "attachments");
+    const attStore = new AttachmentStore(attRoot);
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x18]);
+    const gif87Bytes = Buffer.from("GIF87a\x01\x00\x01\x00", "ascii");
+    const gif89Bytes = Buffer.from("GIF89a\x01\x00\x01\x00", "ascii");
+    const webpBytes = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "ascii");
+    const wavBytes = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "ascii");
+    const htmlDisguised = Buffer.from("<html><body>not a png</body></html>", "utf8");
+    const truncatedPng = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const truncatedJpeg = Buffer.from([0xff, 0xd8]);
+
+    // 1. Direct magic-byte detector accuracy
+    expect(detectImageMimeFromMagicBytes(pngBytes)).toBe("image/png");
+    expect(detectImageMimeFromMagicBytes(jpegBytes)).toBe("image/jpeg");
+    expect(detectImageMimeFromMagicBytes(gif87Bytes)).toBe("image/gif");
+    expect(detectImageMimeFromMagicBytes(gif89Bytes)).toBe("image/gif");
+    expect(detectImageMimeFromMagicBytes(webpBytes)).toBe("image/webp");
+    expect(detectImageMimeFromMagicBytes(wavBytes)).toBeNull();
+    expect(detectImageMimeFromMagicBytes(htmlDisguised)).toBeNull();
+    expect(detectImageMimeFromMagicBytes(truncatedPng)).toBeNull();
+    expect(detectImageMimeFromMagicBytes(truncatedJpeg)).toBeNull();
+
+    // 2. importFiles accepts all 4 real formats and silently rejects disguised HTML, truncated headers, WAV-as-webp, and mismatched extensions
+    const validPngPath = path.join(dir, "ok.png");
+    const validJpgPath = path.join(dir, "ok.jpeg");
+    const validGifPath = path.join(dir, "ok.gif");
+    const validWebpPath = path.join(dir, "ok.webp");
+    const disguisedPngPath = path.join(dir, "disguised.png");
+    const truncatedPngPath = path.join(dir, "truncated.png");
+    const wavAsWebpPath = path.join(dir, "fake.webp");
+    const pngAsJpgPath = path.join(dir, "wrong-ext.jpg");
+
+    fs.writeFileSync(validPngPath, pngBytes);
+    fs.writeFileSync(validJpgPath, jpegBytes);
+    fs.writeFileSync(validGifPath, gif89Bytes);
+    fs.writeFileSync(validWebpPath, webpBytes);
+    fs.writeFileSync(disguisedPngPath, htmlDisguised);
+    fs.writeFileSync(truncatedPngPath, truncatedPng);
+    fs.writeFileSync(wavAsWebpPath, wavBytes);
+    fs.writeFileSync(pngAsJpgPath, pngBytes);
+
+    const imported = await attStore.importFiles([
+      validPngPath,
+      validJpgPath,
+      validGifPath,
+      validWebpPath,
+      disguisedPngPath,
+      truncatedPngPath,
+      wavAsWebpPath,
+      pngAsJpgPath,
+    ]);
+    expect(imported.map((item) => item.mimeType)).toEqual([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+    ]);
+    expect(fs.readdirSync(attRoot)).toHaveLength(4);
+
+    // 3. saveDataUrl accepts all 4 real formats and rejects disguised/truncated/mismatched payloads without creating files on disk
+    const savedGif = await attStore.saveDataUrl(
+      `data:image/gif;base64,${gif87Bytes.toString("base64")}`,
+      "anim.gif",
+    );
+    expect(savedGif.mimeType).toBe("image/gif");
+    const savedWebp = await attStore.saveDataUrl(
+      `data:image/webp;base64,${webpBytes.toString("base64")}`,
+      "photo.webp",
+    );
+    expect(savedWebp.mimeType).toBe("image/webp");
+    const countBeforeRejects = fs.readdirSync(attRoot).length;
+
+    await expect(
+      attStore.saveDataUrl(`data:image/png;base64,${htmlDisguised.toString("base64")}`, "bad.png"),
+    ).rejects.toThrow("文件头");
+    await expect(
+      attStore.saveDataUrl(`data:image/png;base64,${truncatedPng.toString("base64")}`, "trunc.png"),
+    ).rejects.toThrow("文件头");
+    await expect(
+      attStore.saveDataUrl(`data:image/webp;base64,${wavBytes.toString("base64")}`, "wav.webp"),
+    ).rejects.toThrow("文件头");
+    await expect(
+      attStore.saveDataUrl(`data:image/jpeg;base64,${pngBytes.toString("base64")}`, "mismatch.jpg"),
+    ).rejects.toThrow("不匹配");
+
+    // Zero stray files created by any rejected saveDataUrl call
+    expect(fs.readdirSync(attRoot)).toHaveLength(countBeforeRejects);
   });
 
   it("isolates AttachmentStore under ORCHESTRATOR_DATA_DIR and bounds AttachmentPreviewCache LRU eviction", async () => {

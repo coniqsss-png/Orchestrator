@@ -87,11 +87,14 @@ if (hasSingleInstanceLock) {
   const customPluginsDir = customDataDir
     ? path.join(path.resolve(customDataDir), "plugins")
     : undefined;
-  store = new LocalStore(customStatePath, { attachmentsDir: customAttachmentsDir });
+  attachmentStore = new AttachmentStore(customAttachmentsDir);
+  store = new LocalStore(customStatePath, {
+    attachmentsDir: customAttachmentsDir,
+    attachmentStore,
+  });
   gitService = new GitService(customWorktreeDir);
   pluginService = new PluginService(store, { globalPluginsDir: customPluginsDir });
   orchestrator = new AgentOrchestrator(store, gitService, pluginService);
-  attachmentStore = new AttachmentStore(customAttachmentsDir);
   previewService = new PreviewService();
   terminalService = new TerminalService();
 }

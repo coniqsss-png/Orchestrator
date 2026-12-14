@@ -6,13 +6,21 @@ import path from "node:path";
 import type { ImageAttachment } from "../../shared/types";
 
 export const MAX_ATTACHMENT_IMAGE_BYTES = 15 * 1024 * 1024;
+export const DEFAULT_ATTACHMENT_PRUNE_MIN_AGE_MS = 5 * 60_000;
 const MAX_IMAGE_BYTES = MAX_ATTACHMENT_IMAGE_BYTES;
 // Base64 expands raw bytes by 4/3; cap input length upfront before regex/decoding to prevent OOM
 const MAX_DATA_URL_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 256;
 const DEFAULT_PREVIEW_CACHE_MAX_ENTRIES = 64;
 const DEFAULT_PREVIEW_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+const MANAGED_ATTACHMENT_FILENAME_REGEX = /^img_[a-f0-9-]+\.(?:png|jpg|jpeg|webp|gif)$/i;
 
-const EXT_TO_MIME: Record<string, string> = {
+export type SupportedAttachmentImageMime =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif";
+
+const EXT_TO_MIME: Record<string, SupportedAttachmentImageMime> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -20,12 +28,72 @@ const EXT_TO_MIME: Record<string, string> = {
   ".gif": "image/gif",
 };
 
-const MIME_TO_EXT: Record<string, string> = {
+const MIME_TO_EXT: Record<SupportedAttachmentImageMime, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
   "image/webp": ".webp",
   "image/gif": ".gif",
 };
+
+/**
+ * Inspects binary magic bytes to verify genuine PNG / JPEG / GIF / WebP payloads
+ * before accepting or persisting attachments to disk.
+ */
+export function detectImageMimeFromMagicBytes(
+  buf: Buffer,
+): SupportedAttachmentImageMime | null {
+  if (!Buffer.isBuffer(buf) || buf.length < 3) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+
+  return null;
+}
 
 function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
   const normTarget = path.resolve(targetPath);
@@ -220,6 +288,80 @@ export class AttachmentPreviewCache {
     return dataUrl;
   }
 
+  evictPaths(filePaths: Iterable<string>): number {
+    const keysToDelete = new Set<string>();
+    const targetPaths = new Set<string>();
+    for (const raw of filePaths) {
+      if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) continue;
+      const resolved = path.resolve(raw);
+      targetPaths.add(resolved);
+      const mapped = this.rawPathToKey.get(resolved);
+      if (mapped) keysToDelete.add(mapped);
+      try {
+        const real = fsSync.realpathSync(resolved);
+        targetPaths.add(real);
+        const mappedReal = this.rawPathToKey.get(real);
+        if (mappedReal) keysToDelete.add(mappedReal);
+      } catch {
+        // File may already be deleted on disk
+      }
+    }
+    for (const [key, entry] of this.entries) {
+      if (keysToDelete.has(key)) continue;
+      const sepIdx = key.indexOf("\0");
+      const realTarget = sepIdx >= 0 ? key.slice(sepIdx + 1) : key;
+      if (targetPaths.has(realTarget)) {
+        keysToDelete.add(key);
+        continue;
+      }
+      for (const rawPath of entry.rawPaths) {
+        if (targetPaths.has(rawPath)) {
+          keysToDelete.add(key);
+          break;
+        }
+      }
+    }
+    for (const key of keysToDelete) {
+      this.deleteKey(key);
+    }
+    return keysToDelete.size;
+  }
+
+  retainOnlyPaths(referencedPaths: Iterable<string>): number {
+    const keep = new Set<string>();
+    for (const raw of referencedPaths) {
+      if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) continue;
+      const resolved = path.resolve(raw);
+      keep.add(resolved);
+      try {
+        keep.add(fsSync.realpathSync(resolved));
+      } catch {
+        // Referenced path may be missing on disk
+      }
+    }
+    const keysToDelete: string[] = [];
+    for (const [key, entry] of this.entries) {
+      const sepIdx = key.indexOf("\0");
+      const realTarget = sepIdx >= 0 ? key.slice(sepIdx + 1) : key;
+      let isKept = keep.has(realTarget);
+      if (!isKept) {
+        for (const rawPath of entry.rawPaths) {
+          if (keep.has(rawPath)) {
+            isKept = true;
+            break;
+          }
+        }
+      }
+      if (!isKept) {
+        keysToDelete.push(key);
+      }
+    }
+    for (const key of keysToDelete) {
+      this.deleteKey(key);
+    }
+    return keysToDelete.length;
+  }
+
   clear(): void {
     this.entries.clear();
     this.rawPathToKey.clear();
@@ -253,7 +395,7 @@ export class AttachmentStore {
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
       return [];
     }
-    await this.ensureDir();
+    let dirEnsured = false;
     const results: ImageAttachment[] = [];
 
     for (const sourcePath of filePaths) {
@@ -272,6 +414,16 @@ export class AttachmentStore {
         continue;
       }
       if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) continue;
+
+      const detectedMime = detectImageMimeFromMagicBytes(buffer);
+      if (!detectedMime || detectedMime !== mimeType) {
+        continue;
+      }
+
+      if (!dirEnsured) {
+        await this.ensureDir();
+        dirEnsured = true;
+      }
 
       const id = `img_${randomUUID().slice(0, 10)}`;
       const baseName = sanitizeAttachmentName(sourcePath, `${id}${ext}`);
@@ -318,14 +470,27 @@ export class AttachmentStore {
       throw new Error("图片数据损坏或 Base64 编码无效。");
     }
 
-    const mimeType = headerMatch[1] === "image/jpg" ? "image/jpeg" : headerMatch[1];
+    const claimedMime: SupportedAttachmentImageMime =
+      headerMatch[1] === "image/jpg"
+        ? "image/jpeg"
+        : (headerMatch[1] as SupportedAttachmentImageMime);
     const buffer = Buffer.from(rawBase64, "base64");
     if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
       throw new Error("图片大小超出限制（最大 15MB）。");
     }
 
+    const detectedMime = detectImageMimeFromMagicBytes(buffer);
+    if (!detectedMime) {
+      throw new Error("图片文件内容无效或已损坏（未检测到合法的 PNG、JPEG、WebP 或 GIF 文件头）。");
+    }
+    if (detectedMime !== claimedMime) {
+      throw new Error(
+        `图片声明格式（${claimedMime}）与实际内容格式（${detectedMime}）不匹配，已拒绝保存。`,
+      );
+    }
+
     await this.ensureDir();
-    const ext = MIME_TO_EXT[mimeType] ?? ".png";
+    const ext = MIME_TO_EXT[detectedMime] ?? ".png";
     const id = `img_${randomUUID().slice(0, 10)}`;
     const name = sanitizeAttachmentName(preferredName, `clipboard-${id.slice(4, 10)}${ext}`);
     const targetPath = path.join(this.rootDir, `${id}${ext}`);
@@ -340,8 +505,104 @@ export class AttachmentStore {
       id,
       name,
       path: targetPath,
-      mimeType,
-      previewDataUrl: `data:${mimeType};base64,${buffer.toString("base64")}`,
+      mimeType: detectedMime,
+      previewDataUrl: `data:${detectedMime};base64,${buffer.toString("base64")}`,
     };
+  }
+
+  /**
+   * Garbage-collects orphaned managed `img_*` regular files directly inside `rootDir`
+   * that are no longer referenced by any persisted thread and are older than `minAgeMs`
+   * (default 5 minutes so unsent Composer draft attachments are never deleted).
+   * Strictly ignores symlinks, subdirectories, and unrelated filenames.
+   */
+  async pruneUnreferencedFiles(
+    referencedPaths: Iterable<string>,
+    options?: { minAgeMs?: number; nowMs?: number },
+  ): Promise<{ deletedPaths: string[] }> {
+    const deletedPaths: string[] = [];
+    let realRoot: string;
+    try {
+      const rootStat = await fs.lstat(this.rootDir);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        return { deletedPaths };
+      }
+      realRoot = await fs.realpath(this.rootDir);
+    } catch {
+      return { deletedPaths };
+    }
+
+    const retainedRealPaths = new Set<string>();
+    const retainedResolvedPaths = new Set<string>();
+    for (const rawPath of referencedPaths) {
+      if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) continue;
+      const resolved = path.resolve(rawPath);
+      retainedResolvedPaths.add(resolved);
+      try {
+        retainedRealPaths.add(await fs.realpath(resolved));
+      } catch {
+        // Referenced path may no longer exist on disk
+      }
+    }
+
+    const minAgeMs =
+      typeof options?.minAgeMs === "number" &&
+      Number.isFinite(options.minAgeMs) &&
+      options.minAgeMs >= 0
+        ? options.minAgeMs
+        : DEFAULT_ATTACHMENT_PRUNE_MIN_AGE_MS;
+    const nowMs =
+      typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+        ? options.nowMs
+        : Date.now();
+
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(realRoot, { withFileTypes: true });
+    } catch {
+      return { deletedPaths };
+    }
+
+    for (const entry of entries) {
+      if (!MANAGED_ATTACHMENT_FILENAME_REGEX.test(entry.name)) continue;
+      const candidatePath = path.join(realRoot, entry.name);
+      if (!isPathStrictlyInside(candidatePath, realRoot) || path.dirname(candidatePath) !== realRoot) {
+        continue;
+      }
+
+      let lstat: fsSync.Stats;
+      try {
+        lstat = await fs.lstat(candidatePath);
+      } catch {
+        continue;
+      }
+      // Strictly never follow or delete symlinks or non-regular files
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        continue;
+      }
+
+      const logicalPath = path.join(this.rootDir, entry.name);
+      if (
+        retainedRealPaths.has(candidatePath) ||
+        retainedResolvedPaths.has(candidatePath) ||
+        retainedResolvedPaths.has(logicalPath)
+      ) {
+        continue;
+      }
+
+      const ageMs = nowMs - lstat.mtimeMs;
+      if (minAgeMs > 0 && ageMs < minAgeMs) {
+        continue;
+      }
+
+      try {
+        await fs.unlink(candidatePath);
+        deletedPaths.push(candidatePath);
+      } catch {
+        // Ignore concurrent ENOENT or permission errors cleanly
+      }
+    }
+
+    return { deletedPaths };
   }
 }

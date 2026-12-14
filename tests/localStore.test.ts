@@ -824,4 +824,165 @@ describe("LocalStore", () => {
       cleanTurn.activatedSkills,
     );
   });
+
+  it("prunes orphaned managed attachments past grace period while protecting referenced, fresh draft, symlink, and non-managed files, and evicts previewCache on deleteThread/removeWorkspace/commitUserMessage (B14)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-att-prune-b14-"));
+    tempDirs.push(dir);
+    const dataDir = path.join(dir, "data");
+    const attDir = path.join(dataDir, "attachments");
+    const outsideDir = path.join(dir, "outside");
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const attStore = new AttachmentStore(attDir);
+    const makePng = (tag: number) =>
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, tag]);
+
+    const attKeep = await attStore.saveDataUrl(
+      `data:image/png;base64,${makePng(1).toString("base64")}`,
+      "keep.png",
+    );
+    const attThreadDel = await attStore.saveDataUrl(
+      `data:image/png;base64,${makePng(2).toString("base64")}`,
+      "thread-del.png",
+    );
+    const attEditTrunc = await attStore.saveDataUrl(
+      `data:image/png;base64,${makePng(3).toString("base64")}`,
+      "edit-trunc.png",
+    );
+    const attWsDel = await attStore.saveDataUrl(
+      `data:image/png;base64,${makePng(4).toString("base64")}`,
+      "ws-del.png",
+    );
+    const attFreshDraft = await attStore.saveDataUrl(
+      `data:image/png;base64,${makePng(5).toString("base64")}`,
+      "fresh-draft.png",
+    );
+
+    // Non-managed user file & symlink inside attachments dir MUST NEVER be deleted
+    const nonManagedFile = path.join(attDir, "user-note.png");
+    fs.writeFileSync(nonManagedFile, makePng(9));
+    const outsideTarget = path.join(outsideDir, "important.png");
+    fs.writeFileSync(outsideTarget, makePng(8));
+    const managedSymlink = path.join(attDir, "img_deadbeef-0.png");
+    fs.symlinkSync(outsideTarget, managedSymlink);
+
+    // Backdate everything except attFreshDraft by 10 minutes (> default 5 min grace period)
+    const oldDate = new Date(Date.now() - 10 * 60_000);
+    for (const filePath of [
+      attKeep.path,
+      attThreadDel.path,
+      attEditTrunc.path,
+      attWsDel.path,
+      nonManagedFile,
+    ]) {
+      fs.utimesSync(filePath, oldDate, oldDate);
+    }
+
+    const stateFile = path.join(dataDir, "state.json");
+    const store = new LocalStore(stateFile, {
+      attachmentsDir: attDir,
+      attachmentStore: attStore,
+    });
+    const ws1 = store.addWorkspace(path.join(dir, "repo-1"));
+    const ws2 = store.addWorkspace(path.join(dir, "repo-2"));
+
+    const tKeep = store.createThread(ws1.id, "codex");
+    const tDel = store.createThread(ws1.id, "codex");
+    const tWs2 = store.createThread(ws2.id, "codex");
+
+    const now = new Date().toISOString();
+    store.appendTurn(tKeep.id, {
+      id: "u_keep",
+      role: "user",
+      content: "keep this image",
+      attachments: [attKeep],
+      status: "completed",
+      startedAt: now,
+    });
+    store.appendTurn(tKeep.id, {
+      id: "u_edit",
+      role: "user",
+      content: "will be truncated",
+      attachments: [attEditTrunc],
+      status: "completed",
+      startedAt: now,
+    });
+    store.appendTurn(tDel.id, {
+      id: "u_del",
+      role: "user",
+      content: "thread to delete",
+      attachments: [attThreadDel],
+      status: "completed",
+      startedAt: now,
+    });
+    store.appendTurn(tWs2.id, {
+      id: "u_ws2",
+      role: "user",
+      content: "workspace to remove",
+      attachments: [attWsDel],
+      status: "completed",
+      startedAt: now,
+    });
+
+    // Hydrate all 4 referenced attachments into previewCache
+    store.getData();
+    expect(store.getPreviewCacheSize()).toBe(4);
+
+    // 1. deleteThread evicts attThreadDel from previewCache immediately and deletes orphaned file past grace period
+    store.deleteThread(tDel.id);
+    expect(store.getPreviewCacheSize()).toBe(3);
+    const afterThreadDel = await store.pruneUnreferencedAttachments();
+    expect(fs.existsSync(attThreadDel.path)).toBe(false);
+    expect(fs.existsSync(attKeep.path)).toBe(true);
+    expect(fs.existsSync(attFreshDraft.path)).toBe(true); // Protected by 5-min grace period!
+    expect(fs.existsSync(nonManagedFile)).toBe(true); // Non-img_* file protected!
+    expect(fs.lstatSync(managedSymlink).isSymbolicLink()).toBe(true); // Symlink never deleted!
+    expect(fs.existsSync(outsideTarget)).toBe(true); // Symlink target untouched!
+    expect(afterThreadDel.deletedPaths.length).toBeGreaterThanOrEqual(0);
+
+    // 2. commitUserMessage replacing/truncating turns evicts attEditTrunc from previewCache and prunes it on disk
+    const latestKeepThread = store.getThread(tKeep.id)!;
+    const committed = store.commitUserMessage(
+      tKeep.id,
+      {
+        id: "u_edit_v2",
+        role: "user",
+        content: "edited without attachment",
+        status: "completed",
+        startedAt: new Date().toISOString(),
+      },
+      {
+        expectedUpdatedAt: latestKeepThread.updatedAt,
+        replaceFromUserTurnId: "u_edit",
+        settings: {},
+      },
+    );
+    expect(committed).not.toBeNull();
+    expect(store.getPreviewCacheSize()).toBe(2);
+    await store.pruneUnreferencedAttachments();
+    expect(fs.existsSync(attEditTrunc.path)).toBe(false);
+    expect(fs.existsSync(attKeep.path)).toBe(true);
+
+    // 3. removeWorkspace evicts attWsDel from previewCache and prunes it on disk while keeping attKeep
+    store.removeWorkspace(ws2.id);
+    expect(store.getPreviewCacheSize()).toBe(1);
+    await store.pruneUnreferencedAttachments();
+    expect(fs.existsSync(attWsDel.path)).toBe(false);
+    expect(fs.existsSync(attKeep.path)).toBe(true);
+    expect(fs.existsSync(attFreshDraft.path)).toBe(true);
+
+    // 4. Once minAgeMs passes (simulated via nowMs), attFreshDraft is pruned cleanly while attKeep stays intact
+    const agedPrune = await attStore.pruneUnreferencedFiles(store.getReferencedAttachmentPaths(), {
+      minAgeMs: 5 * 60_000,
+      nowMs: Date.now() + 6 * 60_000,
+    });
+    expect(agedPrune.deletedPaths.some((p) => p.endsWith(path.basename(attFreshDraft.path)))).toBe(
+      true,
+    );
+    expect(fs.existsSync(attFreshDraft.path)).toBe(false);
+    expect(fs.existsSync(attKeep.path)).toBe(true);
+    expect(fs.existsSync(nonManagedFile)).toBe(true);
+    expect(fs.lstatSync(managedSymlink).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(outsideTarget)).toBe(true);
+  });
 });

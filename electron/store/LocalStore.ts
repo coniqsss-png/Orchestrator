@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   AttachmentPreviewCache,
+  AttachmentStore,
+  DEFAULT_ATTACHMENT_PRUNE_MIN_AGE_MS,
   MAX_ATTACHMENT_IMAGE_BYTES,
 } from "../attachments/AttachmentStore";
 import {
@@ -331,14 +333,20 @@ export function formatThreadAsMarkdown(thread: Thread, workspaceName?: string): 
 
 export interface LocalStoreOptions {
   attachmentsDir?: string;
+  attachmentStore?: AttachmentStore;
+  attachmentPruneMinAgeMs?: number;
   maxAttachmentPreviewBytes?: number;
 }
 
 export class LocalStore {
   private readonly filePath: string;
   private readonly attachmentsDir: string;
+  private readonly attachmentStore: AttachmentStore;
+  private readonly attachmentPruneMinAgeMs: number;
   private readonly maxAttachmentPreviewBytes: number;
   private readonly previewCache = new AttachmentPreviewCache();
+  private pruneInFlight: Promise<{ deletedPaths: string[] }> | null = null;
+  private pruneQueued = false;
   private data: PersistedData;
   private loadedNeedsCompactSave = false;
   private lastKnownDiskHash: string | null = null;
@@ -351,7 +359,16 @@ export class LocalStore {
     this.filePath = customFilePath ?? path.join(defaultDir, "state.json");
     this.attachmentsDir = options?.attachmentsDir
       ? path.resolve(options.attachmentsDir)
-      : path.join(path.dirname(path.resolve(this.filePath)), "attachments");
+      : options?.attachmentStore
+        ? options.attachmentStore.rootDir
+        : path.join(path.dirname(path.resolve(this.filePath)), "attachments");
+    this.attachmentStore = options?.attachmentStore ?? new AttachmentStore(this.attachmentsDir);
+    this.attachmentPruneMinAgeMs =
+      typeof options?.attachmentPruneMinAgeMs === "number" &&
+      Number.isFinite(options.attachmentPruneMinAgeMs) &&
+      options.attachmentPruneMinAgeMs >= 0
+        ? options.attachmentPruneMinAgeMs
+        : DEFAULT_ATTACHMENT_PRUNE_MIN_AGE_MS;
     this.maxAttachmentPreviewBytes =
       typeof options?.maxAttachmentPreviewBytes === "number" &&
       Number.isFinite(options.maxAttachmentPreviewBytes) &&
@@ -779,6 +796,81 @@ export class LocalStore {
     }
   }
 
+  getReferencedAttachmentPaths(): string[] {
+    const paths = new Set<string>();
+    for (const thread of this.data.threads) {
+      for (const turn of thread.turns) {
+        if (!Array.isArray(turn.attachments)) continue;
+        for (const att of turn.attachments) {
+          if (typeof att?.path === "string" && att.path.trim()) {
+            paths.add(att.path);
+          }
+        }
+      }
+    }
+    return Array.from(paths);
+  }
+
+  getPreviewCacheSize(): number {
+    return this.previewCache.size;
+  }
+
+  evictAttachmentPreviews(filePaths: Iterable<string>): number {
+    return this.previewCache.evictPaths(filePaths);
+  }
+
+  async pruneUnreferencedAttachments(options?: {
+    minAgeMs?: number;
+    nowMs?: number;
+  }): Promise<{ deletedPaths: string[] }> {
+    if (this.pruneInFlight) {
+      await this.pruneInFlight.catch(() => undefined);
+    }
+    const referenced = this.getReferencedAttachmentPaths();
+    this.previewCache.retainOnlyPaths(referenced);
+    const result = await this.attachmentStore.pruneUnreferencedFiles(referenced, {
+      minAgeMs: options?.minAgeMs ?? this.attachmentPruneMinAgeMs,
+      nowMs: options?.nowMs,
+    });
+    if (result.deletedPaths.length > 0) {
+      this.previewCache.evictPaths(result.deletedPaths);
+    }
+    return result;
+  }
+
+  private handleAttachmentReferencesChanged(): void {
+    const referenced = this.getReferencedAttachmentPaths();
+    this.previewCache.retainOnlyPaths(referenced);
+    this.scheduleAttachmentPrune();
+  }
+
+  private scheduleAttachmentPrune(): void {
+    if (this.pruneInFlight) {
+      this.pruneQueued = true;
+      return;
+    }
+    const runLoop = async (): Promise<{ deletedPaths: string[] }> => {
+      let lastResult: { deletedPaths: string[] } = { deletedPaths: [] };
+      try {
+        do {
+          this.pruneQueued = false;
+          const referenced = this.getReferencedAttachmentPaths();
+          lastResult = await this.attachmentStore
+            .pruneUnreferencedFiles(referenced, { minAgeMs: this.attachmentPruneMinAgeMs })
+            .catch(() => ({ deletedPaths: [] as string[] }));
+          if (lastResult.deletedPaths.length > 0) {
+            this.previewCache.evictPaths(lastResult.deletedPaths);
+          }
+        } while (this.pruneQueued);
+      } finally {
+        this.pruneInFlight = null;
+      }
+      return lastResult;
+    };
+    this.pruneInFlight = runLoop();
+    void this.pruneInFlight.catch(() => undefined);
+  }
+
   private rehydrateThreadAttachments(thread: Thread): void {
     if (!Array.isArray(thread.turns) || thread.turns.length === 0) return;
     for (const turn of thread.turns) {
@@ -843,6 +935,7 @@ export class LocalStore {
     this.data.workspaces = this.data.workspaces.filter((item) => item.id !== workspaceId);
     this.data.threads = this.data.threads.filter((item) => item.workspaceId !== workspaceId);
     this.save();
+    this.handleAttachmentReferencesChanged();
   }
 
   createThread(
@@ -1291,6 +1384,7 @@ export class LocalStore {
   deleteThread(threadId: string): void {
     this.data.threads = this.data.threads.filter((item) => item.id !== threadId);
     this.save();
+    this.handleAttachmentReferencesChanged();
   }
 
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): void {
@@ -1503,6 +1597,9 @@ export class LocalStore {
       this.data.threads[index] = original;
       throw error;
     }
+    if (from < original.turns.length) {
+      this.handleAttachmentReferencesChanged();
+    }
     const cloned = structuredClone(next);
     this.rehydrateThreadAttachments(cloned);
     return cloned;
@@ -1610,6 +1707,7 @@ export class LocalStore {
     this.resetThreadBindings(thread);
     thread.updatedAt = new Date().toISOString();
     this.save();
+    this.handleAttachmentReferencesChanged();
     const clonedThread = structuredClone(thread);
     this.rehydrateThreadAttachments(clonedThread);
     return {
