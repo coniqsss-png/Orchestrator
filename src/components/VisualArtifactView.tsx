@@ -44,6 +44,11 @@ import type {
   VisualArtifact,
   VisualNodeTone,
 } from "../../shared/visualBlocks";
+import {
+  buildStandaloneSvgMarkup,
+  sanitizeSvgFilename,
+  type SvgBounds,
+} from "../lib/svgExport";
 import { cn, copyToClipboard } from "../lib/utils";
 
 export interface VisualArtifactViewProps {
@@ -226,13 +231,6 @@ function wrapTextLines(
   return { lines: finalLines, maxLineWidth };
 }
 
-interface SvgBounds {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-}
-
 function downloadStandaloneSvg(
   svgContentGroup: SVGGElement | null,
   defsEl: SVGDefsElement | null,
@@ -241,32 +239,15 @@ function downloadStandaloneSvg(
 ): boolean {
   if (!svgContentGroup) return false;
   try {
-    const pad = 40;
-    const vx = Math.floor(bounds.minX - pad);
-    const vy = Math.floor(bounds.minY - pad);
-    const vw = Math.max(240, Math.ceil(bounds.maxX - bounds.minX + pad * 2));
-    const vh = Math.max(160, Math.ceil(bounds.maxY - bounds.minY + pad * 2));
-
-    const defsMarkup = defsEl ? `<defs>${defsEl.innerHTML}</defs>` : "";
-    const bodyMarkup = svgContentGroup.innerHTML;
-    const svgString = [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="${vx} ${vy} ${vw} ${vh}">`,
-      `<style>text { font-family: ${SVG_FONT_FAMILY}; }</style>`,
-      defsMarkup,
-      `<rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="#faf9f7" />`,
-      bodyMarkup,
-      "</svg>",
-    ].join("");
+    const svgString = buildStandaloneSvgMarkup(svgContentGroup, defsEl, bounds, {
+      fontFamily: SVG_FONT_FAMILY,
+      backgroundColor: "#faf9f7",
+      padding: 40,
+    });
 
     const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
-    const safeName =
-      filenameBase
-        .replace(/[\\/:*?"<>|]/g, "-")
-        .replace(/\s+/g, "-")
-        .trim()
-        .slice(0, 60) || "orchestrator-diagram";
+    const safeName = sanitizeSvgFilename(filenameBase);
 
     const link = document.createElement("a");
     link.href = url;
