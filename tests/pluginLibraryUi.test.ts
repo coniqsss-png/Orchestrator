@@ -8,6 +8,7 @@ import {
   createDefaultAgentConfigs,
   createDefaultPreferences,
   createPluginManifestTemplate,
+  type ActivatedSkillRecord,
   type AgentDetection,
   type AgentId,
   type AppStateSnapshot,
@@ -18,7 +19,9 @@ import {
   type PluginSlashCommandItem,
   type SlashCommand,
   type Thread,
+  type Turn,
 } from "../shared/types";
+import { MessageTurn, areMessageTurnPropsEqual } from "../src/components/MessageTurn";
 import {
   CustomSkillWizard,
   InstalledCapabilitiesPanel,
@@ -53,6 +56,7 @@ import {
   resolveCompactSessionOutcome,
   resolveStarterBundles,
   slugifyCustomSkillId,
+  summarizeActivatedSkills,
   validatePluginSettingsDraft,
   type ComposerSlashCommandItem,
 } from "../src/lib/pluginUi";
@@ -1634,5 +1638,213 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(wizardHtml).toContain("配套快捷斜杠指令（可选）");
     expect(wizardHtml).toContain("规则正文 Markdown");
     expect(wizardHtml).toContain("创建并启用");
+  });
+});
+
+describe("Activated skills telemetry & 1-click safe plugin export UI (FS-Telemetry+Export)", () => {
+  it("prioritizes slash > keyword > always, deduplicates skills, and formats pill labels and tooltips cleanly", () => {
+    expect(summarizeActivatedSkills(undefined)).toBeNull();
+    expect(summarizeActivatedSkills([])).toBeNull();
+
+    const mixed: ActivatedSkillRecord[] = [
+      {
+        pluginId: "interactive-clarifier",
+        pluginName: "AI 需求访谈助手",
+        skillId: "clarify-rules",
+        skillName: "需求澄清规则",
+        activation: "always",
+        matchedBy: "always",
+      },
+      {
+        pluginId: "sql-migration-guard",
+        pluginName: "数据库迁移护卫",
+        skillId: "sql-rules",
+        skillName: "SQL 变更审查",
+        activation: "on-demand",
+        matchedBy: "keyword",
+        matchedToken: "migration",
+      },
+      {
+        pluginId: "react-perf-specialist",
+        pluginName: "React 性能调优专家",
+        skillId: "react-perf",
+        skillName: "React 性能调优专家",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/perf-react",
+      },
+      // Duplicate of sql-migration-guard:sql-rules with higher priority ("slash") should win
+      {
+        pluginId: "sql-migration-guard",
+        pluginName: "数据库迁移护卫",
+        skillId: "sql-rules",
+        skillName: "SQL 变更审查",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "sql-audit",
+      },
+    ];
+
+    const summary = summarizeActivatedSkills(mixed);
+    expect(summary).not.toBeNull();
+    expect(summary?.totalCount).toBe(3);
+    expect(summary?.onDemandCount).toBe(2);
+    expect(summary?.alwaysCount).toBe(1);
+    expect(summary?.hasOnDemand).toBe(true);
+    // Slash items appear before always; sql-rules kept original order vs react-perf
+    expect(summary?.items.map((item) => item.key)).toEqual([
+      "sql-migration-guard:sql-rules",
+      "react-perf-specialist:react-perf",
+      "interactive-clarifier:clarify-rules",
+    ]);
+    expect(summary?.items.map((item) => item.reasonLabel)).toEqual([
+      "指令 /sql-audit",
+      "指令 /perf-react",
+      "常驻",
+    ]);
+    expect(summary?.pillLabel).toBe("技能 · 数据库迁移护卫 +2");
+    expect(summary?.tooltip).toContain("本轮已激活 3 项技能（含 2 项按需触发）");
+    expect(summary?.tooltip).toContain("数据库迁移护卫 / SQL 变更审查（指令 /sql-audit）");
+    expect(summary?.tooltip).toContain("React 性能调优专家（指令 /perf-react）");
+    expect(summary?.tooltip).toContain("AI 需求访谈助手 / 需求澄清规则（常驻）");
+
+    // Single keyword-triggered skill -> no "+0" suffix
+    const singleKeyword = summarizeActivatedSkills([
+      {
+        pluginId: "sql-migration-guard",
+        pluginName: "数据库迁移护卫",
+        skillId: "sql-rules",
+        skillName: "SQL 审查",
+        activation: "on-demand",
+        matchedBy: "keyword",
+        matchedToken: "索引",
+      },
+    ]);
+    expect(singleKeyword?.pillLabel).toBe("技能 · 数据库迁移护卫");
+    expect(singleKeyword?.items[0].reasonLabel).toBe("关键词「索引」");
+
+    // Always-only skills -> quiet "常驻技能 · N" label
+    const alwaysOnly = summarizeActivatedSkills([
+      {
+        pluginId: "p1",
+        pluginName: "核心规范 A",
+        skillId: "s1",
+        skillName: "规范 A",
+        activation: "always",
+        matchedBy: "always",
+      },
+      {
+        pluginId: "p2",
+        pluginName: "核心规范 B",
+        skillId: "s2",
+        skillName: "规范 B",
+        activation: "always",
+        matchedBy: "always",
+      },
+    ]);
+    expect(alwaysOnly?.hasOnDemand).toBe(false);
+    expect(alwaysOnly?.pillLabel).toBe("常驻技能 · 2");
+    expect(alwaysOnly?.tooltip).toContain("本轮已加载 2 项常驻技能");
+  });
+
+  it("renders activated skills indicator in MessageTurn SSR and safe Export button in PluginLibraryModal Tab 1", () => {
+    const baseTurn: Turn = {
+      id: "turn_telemetry_1",
+      role: "assistant",
+      agentId: "claude-code",
+      model: "claude-opus-4-6",
+      memberHandle: "claude/opus-4.6",
+      content: "已完成数据库迁移安全性审查。",
+      status: "completed",
+      startedAt: "2026-01-01T00:00:00Z",
+      finishedAt: "2026-01-01T00:00:03Z",
+      activatedSkills: [
+        {
+          pluginId: "sql-migration-guard",
+          pluginName: "数据库迁移护卫",
+          skillId: "sql-rules",
+          skillName: "SQL 审查",
+          activation: "on-demand",
+          matchedBy: "slash",
+          matchedToken: "sql-audit",
+        },
+        {
+          pluginId: "core-workflow",
+          pluginName: "核心工作流",
+          skillId: "core",
+          skillName: "核心规范",
+          activation: "always",
+          matchedBy: "always",
+        },
+      ],
+    };
+
+    const onDemandTurnHtml = renderToStaticMarkup(
+      createElement(MessageTurn, { turn: baseTurn }),
+    );
+    expect(onDemandTurnHtml).toContain("技能 · 数据库迁移护卫 +1");
+    expect(onDemandTurnHtml).toContain('aria-expanded="false"');
+    expect(onDemandTurnHtml).toContain("指令 /sql-audit");
+    expect(onDemandTurnHtml).toContain("常驻");
+
+    const alwaysOnlyTurnHtml = renderToStaticMarkup(
+      createElement(MessageTurn, {
+        turn: {
+          ...baseTurn,
+          id: "turn_telemetry_2",
+          activatedSkills: [baseTurn.activatedSkills![1]],
+        },
+      }),
+    );
+    expect(alwaysOnlyTurnHtml).toContain("常驻技能 · 1");
+    expect(alwaysOnlyTurnHtml).not.toContain("技能 · 数据库迁移护卫");
+
+    const plainTurnHtml = renderToStaticMarkup(
+      createElement(MessageTurn, {
+        turn: { ...baseTurn, id: "turn_telemetry_3", activatedSkills: undefined },
+      }),
+    );
+    expect(plainTurnHtml).not.toContain("常驻技能");
+    expect(plainTurnHtml).not.toContain("技能 ·");
+
+    // Memo comparator reflects updated turn with activatedSkills cleanly
+    expect(areMessageTurnPropsEqual({ turn: baseTurn }, { turn: baseTurn })).toBe(true);
+    expect(
+      areMessageTurnPropsEqual(
+        { turn: baseTurn },
+        { turn: { ...baseTurn, activatedSkills: [] } },
+      ),
+    ).toBe(false);
+
+    // PluginLibraryModal Tab 1 renders quiet 1-click Export button on installed plugin cards
+    const exportSnapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed: [makeInstalledPlugin({ id: "team-export-pack", scope: "global" })],
+      loadErrors: [],
+      marketplace: [],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+    const modalHtml = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "installed",
+        snapshot: exportSnapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => exportSnapshot,
+      }),
+    );
+    expect(modalHtml).toContain("导出");
+    expect(modalHtml).toContain("导出为可分享的插件 JSON（不含本地配置与密钥）");
   });
 });

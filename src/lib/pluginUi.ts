@@ -6,6 +6,8 @@ import {
   PLUGIN_SDK_VERSION,
   PLUGIN_SLUG_REGEX,
   validatePluginManifest,
+  type ActivatedSkillMatchKind,
+  type ActivatedSkillRecord,
   type AppStateSnapshot,
   type CompactThreadSessionResult,
   type CreateLocalPluginInput,
@@ -1420,4 +1422,161 @@ export function isPluginSettingsDirty(
     }
   }
   return false;
+}
+
+export interface ActivatedSkillDisplayItem {
+  key: string;
+  pluginId: string;
+  pluginName: string;
+  skillId: string;
+  skillName: string;
+  activation: PluginSkillActivation;
+  matchedBy: ActivatedSkillMatchKind;
+  matchedToken?: string;
+  reasonLabel: string;
+}
+
+export interface ActivatedSkillsSummary {
+  totalCount: number;
+  onDemandCount: number;
+  alwaysCount: number;
+  /** True when at least one on-demand skill matched by slash trigger or keyword. */
+  hasOnDemand: boolean;
+  /** Concise single-line label for the whisper-quiet assistant turn indicator pill. */
+  pillLabel: string;
+  /** Multi-line plain-text tooltip explaining every fired skill and why it matched. */
+  tooltip: string;
+  /** Sorted detail list prioritizing `slash` > `keyword` > `always`. */
+  items: ActivatedSkillDisplayItem[];
+}
+
+function getActivatedSkillMatchPriority(matchedBy: ActivatedSkillMatchKind): number {
+  if (matchedBy === "slash") return 0;
+  if (matchedBy === "keyword") return 1;
+  return 2;
+}
+
+function formatActivatedSkillReasonLabel(
+  matchedBy: ActivatedSkillMatchKind,
+  matchedToken?: string,
+): string {
+  const token = typeof matchedToken === "string" ? matchedToken.trim() : "";
+  if (matchedBy === "slash") {
+    const cleanTrigger = token.replace(/^\/+/, "");
+    return cleanTrigger ? `指令 /${cleanTrigger}` : "指令触发";
+  }
+  if (matchedBy === "keyword") {
+    return token ? `关键词「${token}」` : "关键词触发";
+  }
+  return "常驻";
+}
+
+/**
+ * Summarizes per-turn `ActivatedSkillRecord[]` telemetry for `MessageTurn`:
+ * prioritizes on-demand specialist matches (`slash` > `keyword`) ahead of `always`
+ * rules, builds a whisper-quiet pill label, and produces structured detail items + tooltip.
+ */
+export function summarizeActivatedSkills(
+  skills?: readonly ActivatedSkillRecord[] | null,
+): ActivatedSkillsSummary | null {
+  if (!Array.isArray(skills) || skills.length === 0) {
+    return null;
+  }
+
+  const deduped = new Map<string, { item: ActivatedSkillDisplayItem; order: number }>();
+  let order = 0;
+
+  for (const raw of skills) {
+    if (!raw || typeof raw !== "object") continue;
+    const pluginId = typeof raw.pluginId === "string" ? raw.pluginId.trim() : "";
+    const skillId = typeof raw.skillId === "string" ? raw.skillId.trim() : "";
+    const pluginName = typeof raw.pluginName === "string" ? raw.pluginName.trim() : "";
+    const skillName = typeof raw.skillName === "string" ? raw.skillName.trim() : "";
+    if (!pluginId && !skillId && !pluginName && !skillName) continue;
+
+    const matchedBy: ActivatedSkillMatchKind =
+      raw.matchedBy === "slash" || raw.matchedBy === "keyword" || raw.matchedBy === "always"
+        ? raw.matchedBy
+        : raw.activation === "on-demand"
+          ? "keyword"
+          : "always";
+    const activation: PluginSkillActivation =
+      raw.activation === "on-demand" || matchedBy !== "always" ? "on-demand" : "always";
+    const matchedToken =
+      typeof raw.matchedToken === "string" && raw.matchedToken.trim()
+        ? raw.matchedToken.trim()
+        : undefined;
+    const key = `${pluginId || pluginName}:${skillId || skillName}`;
+    const item: ActivatedSkillDisplayItem = {
+      key,
+      pluginId,
+      pluginName: pluginName || skillName || pluginId,
+      skillId,
+      skillName: skillName || pluginName || skillId,
+      activation,
+      matchedBy,
+      ...(matchedToken ? { matchedToken } : {}),
+      reasonLabel: formatActivatedSkillReasonLabel(matchedBy, matchedToken),
+    };
+
+    const existing = deduped.get(key);
+    if (
+      !existing ||
+      getActivatedSkillMatchPriority(item.matchedBy) <
+        getActivatedSkillMatchPriority(existing.item.matchedBy)
+    ) {
+      deduped.set(key, { item, order: existing ? existing.order : order++ });
+    }
+  }
+
+  if (deduped.size === 0) {
+    return null;
+  }
+
+  const items = Array.from(deduped.values())
+    .sort(
+      (a, b) =>
+        getActivatedSkillMatchPriority(a.item.matchedBy) -
+          getActivatedSkillMatchPriority(b.item.matchedBy) || a.order - b.order,
+    )
+    .map((entry) => entry.item);
+
+  const onDemandItems = items.filter((item) => item.matchedBy !== "always");
+  const totalCount = items.length;
+  const onDemandCount = onDemandItems.length;
+  const alwaysCount = totalCount - onDemandCount;
+  const hasOnDemand = onDemandCount > 0;
+
+  let pillLabel: string;
+  if (hasOnDemand) {
+    const primary = onDemandItems[0];
+    const displayName = primary.pluginName || primary.skillName;
+    pillLabel =
+      totalCount > 1
+        ? `技能 · ${displayName} +${totalCount - 1}`
+        : `技能 · ${displayName}`;
+  } else {
+    pillLabel = `常驻技能 · ${alwaysCount}`;
+  }
+
+  const tooltipHeader = hasOnDemand
+    ? `本轮已激活 ${totalCount} 项技能（含 ${onDemandCount} 项按需触发）`
+    : `本轮已加载 ${alwaysCount} 项常驻技能`;
+  const tooltipLines = items.map((item) => {
+    const label =
+      item.pluginName && item.skillName && item.pluginName !== item.skillName
+        ? `${item.pluginName} / ${item.skillName}`
+        : item.pluginName || item.skillName;
+    return `• ${label}（${item.reasonLabel}）`;
+  });
+
+  return {
+    totalCount,
+    onDemandCount,
+    alwaysCount,
+    hasOnDemand,
+    pillLabel,
+    tooltip: `${tooltipHeader}\n${tooltipLines.join("\n")}`,
+    items,
+  };
 }

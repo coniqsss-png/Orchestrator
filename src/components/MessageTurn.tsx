@@ -40,6 +40,7 @@ import type { VisualArtifact } from "../../shared/visualBlocks";
 import type { AskUserSessions } from "../lib/askUserSessions";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { summarizeActivatedSkills } from "../lib/pluginUi";
 import {
   cn,
   copyToClipboard,
@@ -272,6 +273,7 @@ export const MessageTurn = memo(function MessageTurn({
   const [showThinking, setShowThinking] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
+  const [showActivatedSkills, setShowActivatedSkills] = useState(false);
   const [copied, setCopied] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImageAttachment | null>(null);
   const lastPreviewImageRef = useRef<ImageAttachment | null>(null);
@@ -346,6 +348,10 @@ export const MessageTurn = memo(function MessageTurn({
   const checkpointDiffLines = useMemo(
     () => (checkpointDiffText ? checkpointDiffText.split(/\r?\n/) : []),
     [checkpointDiffText],
+  );
+  const activatedSkillsSummary = useMemo(
+    () => (turn.role === "assistant" ? summarizeActivatedSkills(turn.activatedSkills) : null),
+    [turn.role, turn.activatedSkills],
   );
 
   if (turn.role === "user") {
@@ -1166,6 +1172,67 @@ export const MessageTurn = memo(function MessageTurn({
                   )}
                 </>
               )}
+            </div>
+          </CollapsibleSection>
+        </div>
+      )}
+
+      {activatedSkillsSummary && (
+        <div className="mb-2">
+          <button
+            type="button"
+            aria-expanded={showActivatedSkills}
+            title={activatedSkillsSummary.tooltip}
+            onClick={() => setShowActivatedSkills((prev) => !prev)}
+            className={cn(
+              "inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors duration-150",
+              activatedSkillsSummary.hasOnDemand
+                ? "bg-brand-50/75 text-brand-700/90 ring-1 ring-brand-200/60 ring-inset hover:bg-brand-50 hover:text-brand-800"
+                : "bg-zinc-100/80 text-zinc-500 ring-1 ring-zinc-200/65 ring-inset hover:bg-zinc-100 hover:text-zinc-700",
+            )}
+          >
+            <Sparkles
+              className={cn(
+                "h-3 w-3 shrink-0",
+                activatedSkillsSummary.hasOnDemand ? "text-brand-500" : "text-zinc-400",
+              )}
+            />
+            <span className="truncate">{activatedSkillsSummary.pillLabel}</span>
+            <ChevronRight
+              className={cn(
+                "h-3 w-3 shrink-0 opacity-70 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                showActivatedSkills && "rotate-90",
+              )}
+            />
+          </button>
+
+          <CollapsibleSection open={showActivatedSkills} unmountOnExit>
+            <div className="mt-1.5 space-y-1 rounded-xl border border-zinc-200/70 bg-zinc-50/75 px-3 py-2 text-[11.5px]">
+              {activatedSkillsSummary.items.map((item) => (
+                <div
+                  key={item.key}
+                  className="flex flex-wrap items-center justify-between gap-2 leading-snug"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-medium text-zinc-800">{item.pluginName}</span>
+                    {item.skillName && item.skillName !== item.pluginName && (
+                      <span className="truncate text-[11px] text-zinc-400">· {item.skillName}</span>
+                    )}
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-1.5 py-0 text-[10px] font-medium ring-1 ring-inset",
+                      item.matchedBy === "slash"
+                        ? "bg-brand-50 text-brand-700 ring-brand-200/70"
+                        : item.matchedBy === "keyword"
+                          ? "bg-sky-50 text-sky-700 ring-sky-200/70"
+                          : "bg-white text-zinc-500 ring-zinc-200/80",
+                    )}
+                  >
+                    {item.reasonLabel}
+                  </span>
+                </div>
+              ))}
             </div>
           </CollapsibleSection>
         </div>

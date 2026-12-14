@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -106,6 +107,36 @@ interface InlineBanner {
   message: string;
   actionTab?: PluginLibraryTab;
   actionLabel?: string;
+  copyText?: string;
+  copyLabel?: string;
+}
+
+function triggerJsonFileDownload(filename: string, content: string): boolean {
+  if (
+    typeof document === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return false;
+  }
+  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    return true;
+  } finally {
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } else {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
 }
 
 const TABS: readonly PluginLibraryTab[] = ["installed", "marketplace", "external"] as const;
@@ -1263,10 +1294,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [importingLocal, setImportingLocal] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
+  const [copiedBannerJson, setCopiedBannerJson] = useState(false);
 
   const mountedRef = useRef(true);
   const wasOpenRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const copiedBannerTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
 
   // Sliding 3-tab pill measurement
@@ -1290,6 +1323,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
+      if (copiedBannerTimerRef.current !== null) {
+        window.clearTimeout(copiedBannerTimerRef.current);
+        copiedBannerTimerRef.current = null;
+      }
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
@@ -1307,6 +1344,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       wasOpenRef.current = true;
       setConfirmUninstallKey(null);
       setBanner(null);
+      setCopiedBannerJson(false);
       if (!workspacePath) {
         setInstalledScope("all");
         setInstallScope("global");
@@ -1572,6 +1610,55 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "打开插件目录失败。") });
     }
+  };
+
+  const handleExportPlugin = async (plugin: InstalledPluginRecord) => {
+    const api = window.orchestrator;
+    if (!api || busyRef.current) return;
+    const recordKey = getPluginRecordKey(plugin);
+    busyRef.current = true;
+    setMutatingKey(`export:${recordKey}`);
+    setBanner(null);
+    setCopiedBannerJson(false);
+    try {
+      const res = await api.pluginsExport({
+        pluginId: plugin.id,
+        scope: plugin.scope,
+        workspacePath,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.bundleJson) {
+        setBanner({ tone: "error", message: res.error ?? "导出插件失败。" });
+        return;
+      }
+      const safeFilename = res.filename || `${plugin.id}.orchestrator-plugin.json`;
+      triggerJsonFileDownload(safeFilename, res.bundleJson);
+      setBanner({
+        tone: "success",
+        message: `已导出 ${safeFilename}（不含本地配置与密钥）`,
+        copyText: res.bundleJson,
+        copyLabel: "复制 JSON",
+      });
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "导出插件失败。") });
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleCopyBannerText = async (text: string) => {
+    const ok = await copyToClipboard(text);
+    if (!ok || !mountedRef.current) return;
+    setCopiedBannerJson(true);
+    if (copiedBannerTimerRef.current !== null) {
+      window.clearTimeout(copiedBannerTimerRef.current);
+    }
+    copiedBannerTimerRef.current = window.setTimeout(() => {
+      copiedBannerTimerRef.current = null;
+      if (mountedRef.current) setCopiedBannerJson(false);
+    }, 1800);
   };
 
   const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
@@ -2005,6 +2092,20 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
               <span className="truncate">{banner.message}</span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              {banner.copyText && banner.copyLabel && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBannerText(banner.copyText!)}
+                  className="inline-flex items-center gap-1 rounded-md bg-white/85 px-2 py-0.5 text-[11.5px] font-medium text-zinc-800 ring-1 ring-zinc-200/80 transition-colors hover:bg-white"
+                >
+                  {copiedBannerJson ? (
+                    <Check className="h-3 w-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-zinc-500" />
+                  )}
+                  <span>{copiedBannerJson ? "已复制" : banner.copyLabel}</span>
+                </button>
+              )}
               {banner.actionTab && banner.actionLabel && (
                 <button
                   type="button"
@@ -2020,7 +2121,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
               <button
                 type="button"
                 aria-label="关闭提示"
-                onClick={() => setBanner(null)}
+                onClick={() => {
+                  setBanner(null);
+                  setCopiedBannerJson(false);
+                }}
                 className="rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
               >
                 <X className="h-3.5 w-3.5" />
@@ -2586,6 +2690,17 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                                 )}
                               </button>
                             )}
+
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title="导出为可分享的插件 JSON（不含本地配置与密钥）"
+                              onClick={() => void handleExportPlugin(plugin)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>{mutatingKey === `export:${recordKey}` ? "导出中…" : "导出"}</span>
+                            </button>
 
                             <button
                               type="button"
