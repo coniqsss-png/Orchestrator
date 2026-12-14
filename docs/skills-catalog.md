@@ -1,10 +1,10 @@
-# Orchestrator 内置技能包与插件目录（100 套件全览）
+# Orchestrator 内置技能包与插件目录（110 套件全览）
 
-本文档汇总 Orchestrator 内置市场全部 **100 个官方技能与插件套件**（共 **290 个无冲突斜杠指令**），按业务分类分组索引，方便团队快速检索、按需启用与排查触发边界。
+本文档汇总 Orchestrator 内置市场全部 **110 个官方技能与插件套件**（共 **320 个无冲突斜杠指令**），按业务分类分组索引，方便团队快速检索、按需启用与排查触发边界。
 
 > **智能按需激活机制**：
 > - **常驻核心（3 个）**：`interactive-clarifier`（默认首位）、`dev-plan-coach`、`code-review-toolkit`——每轮对话直接注入 `<project_rules>`，总常驻预算稳定控制在 `<= 4,000` 字符且 `0` 截断。
-> - **按需专项（95 个）**：默认在日常闲聊（如「你好」「帮我看下这个文件」）下 **零注入、零上下文开销**；仅当用户输入对应 `/斜杠指令` 或命中高精度中英双语领域关键词时即时激活。
+> - **按需专项（105 个）**：默认在日常闲聊（如「你好」「帮我看下这个文件」）下 **零注入、零上下文开销**；仅当用户输入对应 `/斜杠指令` 或命中高精度中英双语领域关键词时即时激活（全量关键词 0 重复、0 跨包重叠）。
 > - **纯配置/模板（2 个）**：仅提供 MCP 服务声明或外接适配器脚手架，不占用规则预算。
 > - **安全底线**：所有 MCP 套件均通过本地 `0600` 权限存储与 `envKeys` 注入凭据，**零硬编码密钥、永不向 Prompt 泄露 `secret` 字段**。自定义插件编写请参考 [Orchestrator Plugin SDK v1.0 开发指南](./plugin-sdk.md)。
 
@@ -14,18 +14,18 @@
 
 | 分类 | 套件数 | 定位说明 |
 | :--- | :---: | :--- |
-| [工作流与协作引导（Workflow）](#workflow) | 15 | 需求澄清、方案规划、RFC 对齐、故障应急与多智能体协同 |
-| [代码审查与质量安全（Review）](#review) | 16 | 代码评审、缺陷排查、测试工程、安全威胁建模、无障碍与合规审计 |
-| [架构设计与专项技术栈（Architecture）](#architecture) | 38 | 全栈语言框架、数据库/分布式系统、实时通信、离线同步与性能工程 |
+| [工作流与协作引导（Workflow）](#workflow) | 19 | 需求澄清、方案规划、选型/探索访谈、RFC 对齐、故障应急与多智能体协同 |
+| [代码审查与质量安全（Review）](#review) | 18 | 代码评审、缺陷排查、测试/压测与混沌演练、供应链与威胁建模、无障碍与合规审计 |
+| [架构设计与专项技术栈（Architecture）](#architecture) | 41 | 全栈语言框架、数据库/内存键值与审计台账、PWA、实时通信、离线同步与性能工程 |
 | [发布运维与基础设施（Release）](#release) | 11 | CI/CD、K8s/Terraform、云安全、可观测性、桌面签名更新与成本治理 |
-| [交互体验、工具与数据效率（Utility）](#utility) | 15 | UI/动效、富文本编辑、表单表格、SEO、命令行体验、数据分析与导出 |
+| [交互体验、工具与数据效率（Utility）](#utility) | 16 | UI/动效、跨浏览器兼容、富文本编辑、表单表格、SEO、命令行体验、数据分析与导出 |
 | [MCP 外部服务集成套件（MCP）](#mcp) | 4 | 严格仅通过 envKeys 绑定本地 0600 密钥（零硬编码凭据）的声明式 MCP 套件 |
 | [外接 Agent 适配器模板（Adapter）](#adapter) | 1 | 通过声明式清单与宿主桥接接入自定义外部智能体运行时 |
 
 ---
 
 <a id="workflow"></a>
-## 工作流与协作引导（Workflow）（15 个）
+## 工作流与协作引导（Workflow）（19 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -44,11 +44,15 @@
 | `incident-warroom-commander` | 线上故障应急指挥与止血官 | 按需 | `/triage-now` `/mitigate-plan` `/status-update` | 线上告警响应期优先用 ask-user 快速定级与划定爆炸半径，坚持“先回滚止血、后深挖根因”，同步产出清晰对外状态通报与时间线 flowchart。 |
 | `interview-career-tech-coach` | 技术面试演练与 RFC 答辩教练 | 按需 | `/mock-interview` `/resume-tech` `/rfc-defend` | 通过 ask-user 交互定级与压力追问开展高仿真工程模拟面试、以可量化影响打磨工程师简历，并用 compare 矩阵预演高阶 RFC 架构答辩。 |
 | `tech-spec-rfc-facilitator` | 技术方案 RFC 引导与跨团队共识教练 | 按需 | `/rfc-draft` `/stakeholder-align` `/decision-log` | 端到端推进高质量技术方案 RFC：先用 ask-user 锁定业务约束与非目标，再用 compare 矩阵量化备选方案，补齐风险、回滚签收与 ADR 决策归档。 |
+| `tech-stack-selector` | 技术选型访谈与自研采购权衡顾问 | 按需 | `/stack-interview` `/build-vs-buy` `/vendor-eval` | 面对框架、数据库、ORM、云服务与自研/采购抉择时，先用结构化 ask-user 卡片锁定团队背景、锁定容忍度与迁移退出成本，再产出量化 compare 矩阵与落地建议。 |
+| `product-discovery-coach` | 产品探索与用户旅程异常场景教练 | 按需 | `/user-journey` `/jtbd-interview` `/edge-scenarios` | 写原型或拆任务前通过渐进式 ask-user 卡片深挖 JTBD 真实动机、端到端用户旅程与容易遗漏的异常/多角色边界，配合 mindmap / flowchart 一次对齐产品体验。 |
+| `code-migration-scoper` | 框架大版本升级与绞杀者迁移定界官 | 按需 | `/upgrade-scope` `/breaking-audit` `/strangler-plan` | 针对跨大版本框架/运行时升级与模块现代化（如 CJS→ESM、Webpack→Vite、单体渐进拆分），先用 ask-user 卡片锁定停机容忍度与节奏，再产出可回滚的绞杀者（Strangler Fig）路线图。 |
+| `ai-workflow-architect` | AI 特性与 Agent 工作流编排架构师 | 按需 | `/agent-workflow` `/eval-rubric` `/human-loop` | 从 0 到 1 共创生产级 AI 特性与 Agent 编排架构：先用 ask-user 锁定延迟/成本/幻觉爆炸半径与人工审批门禁，再用 compare 对比确定性代码 vs 单次调用 vs 多步编排，并附 flowchart 执行流。 |
 
 ---
 
 <a id="review"></a>
-## 代码审查与质量安全（Review）（16 个）
+## 代码审查与质量安全（Review）（18 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -68,11 +72,13 @@
 | `storybook-design-qa` | Storybook 组件文档与视觉走查 QA 专家 | 按需 | `/story-craft` `/visual-diff` `/token-audit` | 以全状态组件矩阵（空态/加载/报错/超长中英文本/窄屏/深浅色）、Storybook 交互 play 测试与低噪视觉回归规范保障 UI 组件库零走样。 |
 | `datetime-timezone-i18n` | 日期时间、时区与日历边界审查专家 | 按需 | `/tz-audit` `/dst-check` `/calendar-logic` | 系统消灭时区与日历暗坑：UTC 瞬时 vs IANA 本地墙上时间、夏令时（DST）跳变与重叠、月末/闰年重复日程及多语言本地化格式化规范。 |
 | `rate-limit-abuse-defense` | 限流策略与反滥用防刷专家 | 按需 | `/ratelimit-design` `/bot-defense` `/quota-guard` | 设计高精度分布式限流与反滥用防线：Token Bucket / 滑动窗口 / GCRA 原子实现、多维可信 Key、防爆破防抓取及优雅 429 Retry-After 体验。 |
+| `supply-chain-sbom-guardian` | 软件供应链安全、锁文件与 SBOM 护卫 | 按需 | `/dep-audit` `/sbom-check` `/lockfile-sec` | 守护开源依赖供应链防线：锁文件篡改与投毒（Typosquatting / postinstall 脚本）审查、可达性 CVE 精准分诊、CycloneDX/SPDX SBOM 生成及安全自动升级护栏。 |
+| `chaos-load-perf-testing` | 压测建模、长稳测试与混沌演练专家 | 按需 | `/load-plan` `/k6-script` `/chaos-drill` | 用真实流量模型验证系统极限与韧性：k6 / Locust 开放到达率建模（消除协调遗漏失真）、长稳浸泡测泄漏、以及带爆炸半径护栏与自动中止闸门的安全混沌演练。 |
 
 ---
 
 <a id="architecture"></a>
-## 架构设计与专项技术栈（Architecture）（38 个）
+## 架构设计与专项技术栈（Architecture）（41 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -114,6 +120,9 @@
 | `ai-agent-tool-designer` | AI Agent 工具与 MCP 契约安全设计师 | 按需 | `/tool-schema` `/mcp-design` `/agent-guard` | 专攻 LLM Tool Calling 与 MCP Server 工具 Schema 设计：最小高信噪比参数、Fail-Closed 校验、输出裁剪分页、高危审批门禁与间接提示词注入防御。 |
 | `data-migration-etl-pro` | 大规模零停机数据迁移与 ETL 专家 | 按需 | `/etl-plan` `/data-verify` `/cutover-runbook` | 驾驭千万级/跨库零停机数据迁移与 ETL：Expand-Contract 双写、断点续传回填、影子读与校验和对账、可逆切换演练手册及 flowchart 阶段演进图。 |
 | `wasm-rust-webworker-perf` | Web Worker / SharedArrayBuffer 与帧预算专家 | 按需 | `/worker-offload` `/sab-audit` `/perf-budget` | 解放浏览器主线程卡顿：Web Worker 任务卸载、Transferable 零拷贝传输、SharedArrayBuffer/Atomics 与 COOP/COEP 降级、Wasm 边界拷贝优化与 16.6ms 帧预算。 |
+| `browser-pwa-serviceworker` | PWA 与 Service Worker 缓存更新专家 | 按需 | `/pwa-audit` `/sw-cache` `/web-push` | 专攻渐进式 Web 应用（PWA）与 Service Worker 生命周期：破解 skipWaiting/clients.claim 导致的资源错配白屏、Workbox 缓存策略、Manifest 安装体验与克制 Web Push 权限引导。 |
+| `redis-caching-patterns-pro` | 内存键值数据建模、分布式锁与热键专家 | 按需 | `/redis-design` `/lock-audit` `/hotkey-fix` | 深耕 Redis / Valkey 高并发数据建模与分布式原语：精细数据结构选型（Hash/ZSet/Streams/Bitmap）、Lua 原子脚本、带 Fencing Token 的分布式锁及热键/大键治理。 |
+| `audit-log-compliance-ledger` | 企业级防篡改审计日志与权限台账专家 | 按需 | `/audit-trail` `/tamper-check` `/rbac-matrix` | 构筑经得起 SOC2 / ISO27001 核验的企业级审计日志体系：不可变追加台账、哈希链防篡改、代操作（Impersonation）双主体归因、RBAC 变更留痕与冷热分层归档。 |
 
 ---
 
@@ -137,7 +146,7 @@
 ---
 
 <a id="utility"></a>
-## 交互体验、工具与数据效率（Utility）（15 个）
+## 交互体验、工具与数据效率（Utility）（16 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -156,6 +165,7 @@
 | `nextjs-seo-web-vitals` | 技术 SEO、OpenGraph 与元数据专家 | 按需 | `/seo-audit` `/og-meta` `/sitemap-check` | 系统治理技术 SEO 可抓取性、规范 Canonical 与多语 hreflang、OpenGraph 社交分享卡片、JSON-LD 结构化数据与 Sitemap/Robots 索引卫生。 |
 | `pdf-excel-doc-exporter` | PDF / Excel / CSV 安全文档导出专家 | 按需 | `/pdf-layout` `/csv-safe` `/export-stream` | 严防 CSV/Excel 公式注入（=+-@ 开头恶意单元格）、解决中文 Excel 打开乱码（UTF-8 BOM）、攻克打印/PDF 分页断行并落地低内存流式大文件导出。 |
 | `markdown-richtext-editor` | Markdown 与富文本编辑器工程专家 | 按需 | `/editor-ux` `/md-parser` `/paste-clean` | 专注 ProseMirror / TipTap / CodeMirror 与 Markdown 渲染器实战：XSS 净化、剪贴板粘贴清洗、中文 IME 选区保护、撤销重做事务及大文档流畅编辑。 |
+| `chrome-safari-crossbrowser-fix` | 跨浏览器与 Safari / 移动 WebKit 排雷专家 | 按需 | `/safari-fix` `/compat-audit` `/viewport-ux` | 专治跨浏览器与 iOS Safari / WebKit 疑难杂症：100vh/dvh 动态地址栏跳动、软键盘遮挡（visualViewport）、层叠与毛玻璃渲染 Bug、ITP 隐私存储限制及 @supports 渐进增强。 |
 
 ---
 
