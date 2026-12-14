@@ -423,104 +423,109 @@ function formatNonSecretPluginSettingsLines(
   return lines;
 }
 
+// Use the same formatting for the budget preview and the actual prompt. A
+// single-skill plugin often repeats its name in the manifest and file heading.
+function formatSkillBlock(pluginName: string, skillName: string, body: string) {
+  const title = pluginName === skillName ? pluginName : `${pluginName} · ${skillName}`;
+  const heading = `# ${skillName}\n\n`;
+  return {
+    header: `[Plugin: ${title}]`,
+    body: body.startsWith(heading) ? body.slice(heading.length) : body,
+  };
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function promptMatchesSlashTrigger(promptLower: string, triggerLower: string): boolean {
-  if (!triggerLower) return false;
-  // Require non-path/non-identifier boundary before `/` (avoid matching URLs or file paths)
-  // and non-slug/non-path boundary after trigger (avoid `/perf` matching `/perf-react` or `/perf/a`).
-  const pattern = new RegExp(
-    `(?:^|[^a-z0-9_./:-])\\/${escapeRegExp(triggerLower)}(?=$|[^a-z0-9_/-])`,
-    "i",
-  );
-  return pattern.test(promptLower);
+// Composer inserts a single template at the start of the prompt. Compare the
+// complete text, including repeated @model placeholders, never just its title.
+function expandedTemplateLength(prompt: string, rawTemplate: string): number {
+  const template = rawTemplate.trim().toLowerCase().replace(/\s+/g, " ");
+  if (prompt.startsWith(template)) {
+    // A short custom template such as "test" must not match "testing".
+    if (/[a-z0-9_]$/.test(template) && /[a-z0-9_]/.test(prompt[template.length] ?? "")) return 0;
+    return template.length;
+  }
+  if (!template.includes("{{") || !prompt.includes("@")) return 0;
+
+  // Use literal delimiters, avoiding a backtracking regex built from plugin data.
+  const parts = template.split(/(\{\{(?:first|second)\}\})/);
+  if (!prompt.startsWith(parts[0]) || parts.length === 1) return 0;
+  // An arbitrary @mention is insufficient evidence for a placeholder-only template.
+  if (!parts.some((part, index) => index % 2 === 0 && part.trim())) return 0;
+  const handles = new Map<string, string>();
+  let offset = parts[0].length;
+  for (let i = 1; i < parts.length; i += 2) {
+    if (prompt[offset] !== "@") return 0;
+    const next = parts[i + 1];
+    const delimiter = next || (i + 2 < parts.length ? "@" : " ");
+    let end = prompt.indexOf(delimiter, offset + 1);
+    if (end < 0) {
+      if (next || i + 2 < parts.length) return 0;
+      end = prompt.length;
+    }
+    const handle = prompt.slice(offset + 1, end);
+    if (!handle || /[\s@]/.test(handle)) return 0;
+    const previous = handles.get(parts[i]);
+    if (previous && previous !== handle) return 0;
+    handles.set(parts[i], handle);
+    offset = end + next.length;
+  }
+  return offset;
 }
 
-function extractSlashTemplateHeaderAnchors(template: string): {
-  includesAnchors: string[];
-  prefixAnchor?: string;
-} {
-  const firstLine = template
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return { includesAnchors: [] };
+function parseSkillPrompt(active: InstalledPluginRecord[], promptText?: string) {
+  const commands = new Map<string, { order: number; owner?: string }>();
+  const prompt = promptText?.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!prompt) return { commands, keywordText: "" };
 
-  const normalizedFirstLine = firstLine.replace(/\s+/g, " ").toLowerCase();
-  const hasPlaceholder = /\{\{(?:first|second)\}\}/i.test(firstLine);
-  const prefixAnchor =
-    !hasPlaceholder && normalizedFirstLine.length >= 6 ? normalizedFirstLine : undefined;
+  const known = new Set<string>();
+  let expanded: { trigger: string; owner: string } | undefined;
+  let prefixLength = 0;
+  for (const { manifest } of active) {
+    for (const { trigger, template } of manifest.contributes.slashCommands ?? []) {
+      known.add(trigger);
+      const length = expandedTemplateLength(prompt, template);
+      if (length > prefixLength) {
+        expanded = { trigger, owner: manifest.id };
+        prefixLength = length;
+      }
+    }
+    // Older plugins may bind /aliases without contributing a menu command.
+    for (const skill of manifest.contributes.skills ?? []) {
+      for (const trigger of skill.slashTriggers ?? []) known.add(trigger);
+    }
+  }
 
-  const includesAnchors = firstLine
-    .split(/\{\{(?:first|second)\}\}/gi)
-    .map((seg) => seg.replace(/\s+/g, " ").trim().toLowerCase())
-    .filter((seg) => seg.length >= 8);
-
-  return { includesAnchors, prefixAnchor };
+  // Only the plugin that contributed this template owns its expansion.
+  // Typed slash aliases can still intentionally bind more than one plugin.
+  if (expanded) commands.set(expanded.trigger, { order: 0, owner: expanded.owner });
+  // Keep typed commands in request order. Paths, URLs and unknown commands
+  // remain user input; neither template prose nor command slugs are keywords.
+  const keywordText = prompt.slice(prefixLength).replace(
+    /(^|[^a-z0-9_./:-])\/([a-z0-9][a-z0-9_-]{0,63})(?=$|[^a-z0-9_/-])/g,
+    (match, before: string, trigger: string) => {
+      if (!known.has(trigger)) return match;
+      commands.set(trigger, { order: commands.get(trigger)?.order ?? commands.size });
+      return before + " ";
+    },
+  );
+  return { commands, keywordText };
 }
 
 function promptMatchesKeyword(promptLower: string, rawKeyword: string): boolean {
   const kw = rawKeyword.trim().toLowerCase();
-  if (!kw) return false;
+  if (!kw || !promptLower.includes(kw)) return false;
   const startsAsciiAlnum = /^[a-z0-9]/.test(kw);
   const endsAsciiAlnum = /[a-z0-9]$/.test(kw);
   if (!startsAsciiAlnum && !endsAsciiAlnum) {
-    return promptLower.includes(kw);
+    return true;
   }
   const left = startsAsciiAlnum ? "(?:^|[^a-z0-9_])" : "";
   const right = endsAsciiAlnum ? "(?=$|[^a-z0-9_])" : "";
   const pattern = new RegExp(`${left}${escapeRegExp(kw)}${right}`, "i");
   return pattern.test(promptLower);
-}
-
-function matchOnDemandSkill(
-  plugin: InstalledPluginRecord,
-  skill: PluginSkillContribution,
-  promptText: string | undefined,
-): { matchedBy: "slash" | "keyword"; matchedToken: string } | null {
-  if (!promptText || !promptText.trim()) return null;
-  const promptLower = promptText.toLowerCase();
-  const promptNormalizedWs = promptLower.replace(/\s+/g, " ").trim();
-
-  const pluginCommands = plugin.manifest.contributes.slashCommands ?? [];
-  const explicitTriggers = (skill.slashTriggers ?? []).map((t) => t.toLowerCase());
-  const boundTriggers =
-    explicitTriggers.length > 0
-      ? explicitTriggers
-      : pluginCommands.map((cmd) => cmd.trigger.toLowerCase());
-
-  // 1. Explicit `/trigger` reference in prompt
-  for (const trigger of boundTriggers) {
-    if (promptMatchesSlashTrigger(promptLower, trigger)) {
-      return { matchedBy: "slash", matchedToken: `/${trigger}` };
-    }
-  }
-
-  // 2. Expanded slash command template header (Composer replaces `/trigger` with `cmd.template`)
-  const boundTriggerSet = new Set(boundTriggers);
-  for (const cmd of pluginCommands) {
-    if (!boundTriggerSet.has(cmd.trigger.toLowerCase())) continue;
-    const { includesAnchors, prefixAnchor } = extractSlashTemplateHeaderAnchors(cmd.template);
-    if (prefixAnchor && promptNormalizedWs.startsWith(prefixAnchor)) {
-      return { matchedBy: "slash", matchedToken: `/${cmd.trigger.toLowerCase()}` };
-    }
-    for (const anchor of includesAnchors) {
-      if (promptNormalizedWs.includes(anchor)) {
-        return { matchedBy: "slash", matchedToken: `/${cmd.trigger.toLowerCase()}` };
-      }
-    }
-  }
-
-  // 3. Case-insensitive keywords match
-  for (const keyword of skill.keywords ?? []) {
-    if (promptMatchesKeyword(promptLower, keyword)) {
-      return { matchedBy: "keyword", matchedToken: keyword.trim() };
-    }
-  }
-
-  return null;
 }
 
 function computeActiveRuleBudget(
@@ -1277,7 +1282,8 @@ export class PluginService {
 
         if (parts.length > 0) {
           anyPopulatedSkillCount += 1;
-          const block = `[Plugin: ${manifest.name} · ${skill.name}]\n${parts.join("\n\n")}`;
+          const { header, body } = formatSkillBlock(manifest.name, skill.name, parts.join("\n\n"));
+          const block = `${header}\n${body}`;
           allSkillChars += (allSkillBlockCount > 0 ? 2 : 0) + block.length;
           allSkillBlockCount += 1;
           if (!isOnDemand) {
@@ -1557,133 +1563,80 @@ export class PluginService {
       );
     };
 
-    interface MatchedOnDemandBlock {
-      skill: PluginSkillContribution;
-      body: string;
-      matchedBy: "slash" | "keyword";
-      matchedToken: string;
-    }
-
-    interface PreparedPluginBlocks {
+    const { commands, keywordText } = parseSkillPrompt(active, promptText);
+    const prepared: Array<{
       plugin: InstalledPluginRecord;
-      declaredSkillCount: number;
-      matchedOnDemand: MatchedOnDemandBlock[];
-      alwaysSkills: Array<{ skill: PluginSkillContribution; body: string }>;
-    }
+      body: string;
+      priority: number;
+      record: ActivatedSkillRecord;
+    }> = [];
 
-    const prepared: PreparedPluginBlocks[] = [];
     for (const plugin of active) {
-      const skills = plugin.manifest.contributes.skills ?? [];
-      const matchedOnDemand: MatchedOnDemandBlock[] = [];
-      const alwaysSkills: Array<{ skill: PluginSkillContribution; body: string }> = [];
-
+      const { slashCommands = [], skills = [] } = plugin.manifest.contributes;
+      const defaultTriggers = slashCommands.map((cmd) => cmd.trigger);
       for (const skill of skills) {
         if (skill.agents && skill.agents.length > 0 && agentId && !skill.agents.includes(agentId)) {
           continue;
         }
-        const isOnDemand = skill.activation === "on-demand";
-        if (isOnDemand) {
-          const match = matchOnDemandSkill(plugin, skill, promptText);
-          if (!match) continue;
-          const body = loadSkillBody(plugin, skill);
-          if (body) {
-            matchedOnDemand.push({
-              skill,
-              body,
-              matchedBy: match.matchedBy,
-              matchedToken: match.matchedToken,
-            });
+        const activation = skill.activation ?? "always";
+        if (activation === "always" && onDemandOnly) continue;
+
+        const triggers = skill.slashTriggers?.length ? skill.slashTriggers : defaultTriggers;
+        let command: string | undefined;
+        let priority = commands.size;
+        for (const trigger of triggers) {
+          const selection = commands.get(trigger);
+          if (!selection || (selection.owner && selection.owner !== plugin.id)) continue;
+          if (selection.order < priority) {
+            command = trigger;
+            priority = selection.order;
           }
-        } else if (!onDemandOnly) {
-          const body = loadSkillBody(plugin, skill);
-          if (body) alwaysSkills.push({ skill, body });
         }
-      }
 
-      prepared.push({
-        plugin,
-        declaredSkillCount: skills.length,
-        matchedOnDemand,
-        alwaysSkills,
-      });
+        const record: ActivatedSkillRecord = {
+          pluginId: plugin.id,
+          pluginName: plugin.manifest.name,
+          skillId: skill.id,
+          skillName: skill.name,
+          activation,
+          matchedBy: "always",
+        };
+        if (activation === "on-demand") {
+          if (command) {
+            record.matchedBy = "slash";
+            record.matchedToken = `/${command}`;
+          } else {
+            const keyword = skill.keywords?.find((kw) => promptMatchesKeyword(keywordText, kw));
+            if (!keyword) continue;
+            record.matchedBy = "keyword";
+            record.matchedToken = keyword.trim();
+          }
+        } else if (!command) {
+          priority++;
+        }
+        const body = loadSkillBody(plugin, skill);
+        if (body) prepared.push({ plugin, body, priority, record });
+      }
     }
 
+    // Explicit commands (including an always-on owner) win the budget in
+    // prompt order, then user keywords, then the remaining always-on skills.
+    prepared.sort((a, b) =>
+      a.priority - b.priority ||
+      Number(a.record.activation === "always") - Number(b.record.activation === "always"),
+    );
     const settingsEmitted = new Set<string>();
+    for (const [index, { plugin, body, record }] of prepared.entries()) {
+      const block = formatSkillBlock(record.pluginName, record.skillName, body);
+      const outcome = tryPushBlock(block.header, block.body);
+      if (outcome !== "full") markTruncated(plugin.id);
+      if (outcome === "omitted") continue;
+      activatedSkills.push(record);
 
-    // Pass 1: Prioritize prompt-matched "on-demand" skills FIRST under the character budget,
-    // immediately followed by that triggered plugin's non-secret preferences.
-    for (const entry of prepared) {
-      if (entry.matchedOnDemand.length === 0) continue;
-      let anySkillEmitted = false;
-      for (const { skill, body, matchedBy, matchedToken } of entry.matchedOnDemand) {
-        const header = `[Plugin: ${entry.plugin.manifest.name} · ${skill.name}]`;
-        const outcome = tryPushBlock(header, body);
-        if (outcome === "full" || outcome === "partial") {
-          anySkillEmitted = true;
-          activatedSkills.push({
-            pluginId: entry.plugin.id,
-            pluginName: entry.plugin.manifest.name,
-            skillId: skill.id,
-            skillName: skill.name,
-            activation: "on-demand",
-            matchedBy,
-            matchedToken,
-          });
-        }
-        if (outcome !== "full") {
-          markTruncated(entry.plugin.id);
-        }
-      }
-      if (anySkillEmitted) {
-        settingsEmitted.add(entry.plugin.id);
-        const settingsOutcome = pushPluginSettings(entry.plugin);
-        if (settingsOutcome !== "full") {
-          markTruncated(entry.plugin.id);
-        }
-      }
-    }
-
-    if (onDemandOnly) {
-      return {
-        text: blocks.join("\n\n"),
-        activatedSkills,
-        truncatedPluginIds,
-      };
-    }
-
-    // Pass 2: Append "always" skills and non-secret settings for active always-on skill plugins.
-    // Untriggered on-demand plugins and skill-less plugins (declaredSkillCount === 0, e.g. MCP/adapter packs)
-    // emit NEITHER skill blocks NOR `[Plugin: ... · 偏好设置]`.
-    for (const entry of prepared) {
-      let anyAlwaysEmitted = false;
-      for (const { skill, body } of entry.alwaysSkills) {
-        const header = `[Plugin: ${entry.plugin.manifest.name} · ${skill.name}]`;
-        const outcome = tryPushBlock(header, body);
-        if (outcome === "full" || outcome === "partial") {
-          anyAlwaysEmitted = true;
-          activatedSkills.push({
-            pluginId: entry.plugin.id,
-            pluginName: entry.plugin.manifest.name,
-            skillId: skill.id,
-            skillName: skill.name,
-            activation: "always",
-            matchedBy: "always",
-          });
-        }
-        if (outcome !== "full") {
-          markTruncated(entry.plugin.id);
-        }
-      }
-      if (
-        !settingsEmitted.has(entry.plugin.id) &&
-        entry.declaredSkillCount > 0 &&
-        entry.alwaysSkills.length > 0 &&
-        anyAlwaysEmitted
-      ) {
-        const settingsOutcome = pushPluginSettings(entry.plugin);
-        if (settingsOutcome !== "full") {
-          markTruncated(entry.plugin.id);
-        }
+      // Emit preferences once, only for plugins with a rule in this prompt.
+      if (prepared[index + 1]?.plugin !== plugin && !settingsEmitted.has(plugin.id)) {
+        settingsEmitted.add(plugin.id);
+        if (pushPluginSettings(plugin) !== "full") markTruncated(plugin.id);
       }
     }
 

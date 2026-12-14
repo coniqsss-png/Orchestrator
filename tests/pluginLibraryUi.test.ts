@@ -929,7 +929,7 @@ describe("marketplace & installed filtering and scope mapping", () => {
   it("resolves starter bundles dynamically against live catalog and computes per-scope missing diffs", () => {
     const marketplace = [
       makeMarketplaceEntry({ id: "interactive-clarifier", name: "AI 需求访谈助手" }),
-      makeMarketplaceEntry({ id: "dev-plan-coach", name: "实施规划教练" }),
+      makeMarketplaceEntry({ id: "safe-refactoring-coach", name: "安全渐进重构教练" }),
       makeMarketplaceEntry({ id: "react-perf-specialist", name: "React 性能专家", category: "review" }),
       // Remote duplicate of interactive-clarifier should yield to builtin
       makeMarketplaceEntry({
@@ -950,21 +950,21 @@ describe("marketplace & installed filtering and scope mapping", () => {
       installed,
       "global",
     );
-    const fullstack = globalBundles.find((b) => b.id === "fullstack-core");
-    expect(fullstack).toBeDefined();
-    expect(fullstack?.availableEntries.map((e) => e.name)).toEqual([
+    // Omit both bundles with no matches while keeping the other two in display order.
+    expect(globalBundles.map((b) => b.id)).toEqual(["code-changes", "desktop-frontend"]);
+    const [codeChanges, frontendGlobal] = globalBundles;
+    expect(codeChanges.availableEntries.map((e) => e.name)).toEqual([
       "AI 需求访谈助手",
-      "实施规划教练",
+      "安全渐进重构教练",
     ]);
-    expect(fullstack?.installedIds).toEqual(["interactive-clarifier"]);
-    expect(fullstack?.missingEntries.map((e) => e.id)).toEqual(["dev-plan-coach"]);
-    expect(fullstack?.missingCount).toBe(1);
-    expect(fullstack?.allInstalled).toBe(false);
+    expect(codeChanges.installedIds).toEqual(["interactive-clarifier"]);
+    expect(codeChanges.missingEntries.map((e) => e.id)).toEqual(["safe-refactoring-coach"]);
+    expect(codeChanges.missingCount).toBe(1);
+    expect(codeChanges.allInstalled).toBe(false);
 
     // Frontend bundle is fully installed in workspace scope, missing 1 in global scope
-    const frontendGlobal = globalBundles.find((b) => b.id === "frontend-craft");
-    expect(frontendGlobal?.missingCount).toBe(1);
-    expect(frontendGlobal?.allInstalled).toBe(false);
+    expect(frontendGlobal.missingCount).toBe(1);
+    expect(frontendGlobal.allInstalled).toBe(false);
 
     const workspaceBundles = resolveStarterBundles(
       PLUGIN_STARTER_BUNDLES,
@@ -972,54 +972,37 @@ describe("marketplace & installed filtering and scope mapping", () => {
       installed,
       "workspace",
     );
-    const frontendWorkspace = workspaceBundles.find((b) => b.id === "frontend-craft");
+    const frontendWorkspace = workspaceBundles.find((b) => b.id === "desktop-frontend");
     expect(frontendWorkspace?.missingCount).toBe(0);
     expect(frontendWorkspace?.allInstalled).toBe(true);
+    expect(workspaceBundles[0].missingCount).toBe(2);
+  });
 
-    // Bundles with zero matching entries in catalog are omitted cleanly
-    expect(globalBundles.some((b) => b.id === "architecture-security")).toBe(false);
-    expect(globalBundles.some((b) => b.id === "backend-systems")).toBe(false);
+  it("offers the first 16 built-in skills in four non-overlapping starter bundles", () => {
+    const marketplace = getBuiltinMarketplaceEntries();
+    const bundles = resolveStarterBundles(PLUGIN_STARTER_BUNDLES, marketplace, [], "global");
+    expect(bundles.map((bundle) => bundle.id)).toEqual([
+      "code-changes",
+      "debug-testing",
+      "desktop-frontend",
+      "plugin-development",
+    ]);
+    expect(bundles).toHaveLength(PLUGIN_STARTER_BUNDLES.length);
+    for (const [index, bundle] of bundles.entries()) {
+      const ids = bundle.availableEntries.map((entry) => entry.id);
+      expect(ids).toEqual(PLUGIN_STARTER_BUNDLES[index].pluginIds);
+      expect(ids).toHaveLength(4);
+      expect(bundle.missingCount).toBe(4);
+      expect(bundle.availableEntries.every((entry) => entry.manifest.contributes.skills?.length)).toBe(true);
+    }
 
-    // Expanded 10 starter bundles (including interactive-cocreation) resolve dynamically
-    expect(PLUGIN_STARTER_BUNDLES.map((b) => b.id)).toEqual([
-      "fullstack-core",
-      "frontend-craft",
-      "backend-systems",
-      "architecture-security",
-      "product-indie",
-      "ai-orchestration",
-      "high-concurrency-ops",
-      "data-search-rag",
-      "security-compliance-guard",
-      "interactive-cocreation",
-    ]);
-    const expandedCatalog = [
-      ...marketplace,
-      makeMarketplaceEntry({ id: "go-systems-engineer", name: "Go 系统工程师", category: "architecture" }),
-      makeMarketplaceEntry({ id: "security-threat-modeler", name: "威胁建模专家", category: "review" }),
-      makeMarketplaceEntry({ id: "indie-mvp-strategist", name: "独立开发 MVP 策略", category: "workflow" }),
-      makeMarketplaceEntry({ id: "multi-agent-orchestrator", name: "多模型辩论统筹官", category: "workflow" }),
-      makeMarketplaceEntry({ id: "k8s-terraform-iac", name: "K8s 与 Terraform 运维", category: "release" }),
-      makeMarketplaceEntry({ id: "search-rag-vector-engineer", name: "混合搜索与 RAG 工程师", category: "architecture" }),
-    ];
-    const expandedResolved = resolveStarterBundles(
-      PLUGIN_STARTER_BUNDLES,
-      expandedCatalog,
-      installed,
-      "global",
-    );
-    expect(expandedResolved.map((b) => b.id)).toEqual([
-      "fullstack-core",
-      "frontend-craft",
-      "backend-systems",
-      "architecture-security",
-      "product-indie",
-      "ai-orchestration",
-      "high-concurrency-ops",
-      "data-search-rag",
-      "security-compliance-guard",
-      "interactive-cocreation",
-    ]);
+    const featured = new Set(PLUGIN_STARTER_BUNDLES.flatMap((bundle) => bundle.pluginIds));
+    expect(featured.size).toBe(16);
+    const unfiltered = filterMarketplaceEntries(marketplace, { query: "", extensionPoint: "all" });
+    const firstPage = sliceMarketplaceEntries(unfiltered, MARKETPLACE_PAGE_SIZE);
+    expect(firstPage.visibleItems[0].id).toBe("interactive-clarifier");
+    expect(new Set(firstPage.visibleItems.slice(0, 16).map((entry) => entry.id))).toEqual(featured);
+    expect(unfiltered).toHaveLength(marketplace.length);
   });
 
   it("formats quick-try slash triggers and extracts installed plugin capabilities accurately", () => {
@@ -2531,32 +2514,7 @@ describe("In-app Skill Editor & External Adapter Probe UI (P2+P4)", () => {
     expect(workspaceOnly.every((p) => p.scope === "workspace")).toBe(true);
   });
 
-  it("verifies all 10 Starter Bundles (including interactive-cocreation) reference real built-in marketplace IDs and renders Sidebar/ModelPicker cleanly (F28)", () => {
-    const builtinIds = new Set(getBuiltinMarketplaceEntries().map((entry) => entry.id));
-    expect(PLUGIN_STARTER_BUNDLES).toHaveLength(10);
-
-    for (const bundle of PLUGIN_STARTER_BUNDLES) {
-      expect(bundle.pluginIds.length).toBeGreaterThan(0);
-      for (const pluginId of bundle.pluginIds) {
-        expect(
-          builtinIds.has(pluginId),
-          `starter bundle ${bundle.id} references missing built-in pluginId ${pluginId}`,
-        ).toBe(true);
-      }
-    }
-
-    const cocreation = PLUGIN_STARTER_BUNDLES.find((b) => b.id === "interactive-cocreation");
-    expect(cocreation).toBeDefined();
-    expect(cocreation!.name).toBe("AI 主动提问与共创");
-    expect(cocreation!.pluginIds).toEqual([
-      "interactive-clarifier",
-      "product-discovery-coach",
-      "tech-stack-selector",
-      "tech-spec-rfc-facilitator",
-      "code-migration-scoper",
-      "ai-workflow-architect",
-    ]);
-
+  it("renders Sidebar and ModelPicker cleanly and finds thread search snippets", () => {
     // Sidebar rescan button disables cleanly with aria-busy when scanning=true
     const detections = Object.fromEntries(
       AGENT_ORDER.map((id) => [

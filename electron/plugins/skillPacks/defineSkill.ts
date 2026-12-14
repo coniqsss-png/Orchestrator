@@ -1,0 +1,54 @@
+import {
+  PLUGIN_SDK_VERSION,
+  type PluginManifest,
+  type PluginMarketplaceFile,
+} from "../../../shared/pluginSdk";
+
+export interface BuiltinMarketplaceSeed {
+  manifest: PluginManifest;
+  files?: PluginMarketplaceFile[];
+}
+
+type SkillDefinition = Pick<
+  PluginManifest,
+  "id" | "name" | "description" | "category" | "tags" | "settingsSchema"
+> & {
+  skillId?: string;
+  file?: string;
+  rules: string[];
+  commands: [trigger: string, label: string, instruction: string][];
+} & ({ always: true; keywords?: never } | { always?: false; keywords: string[] });
+
+// One source for menu commands, their activation bindings and the installed file.
+export function defineSkill(definition: SkillDefinition): BuiltinMarketplaceSeed {
+  const { rules, commands, always, keywords, skillId, file, ...info } = definition;
+  const relativePath = file ?? `rules/${info.id}.md`;
+  const slashCommands = commands.map(([trigger, label, instruction]) => ({
+    trigger,
+    label,
+    description: instruction,
+    template: instruction + "。\n",
+  }));
+  return {
+    manifest: {
+      ...info,
+      sdkVersion: PLUGIN_SDK_VERSION,
+      author: "Orchestrator Built-in",
+      version: "1.1.0",
+      contributes: {
+        slashCommands,
+        skills: [
+          {
+            id: skillId ?? `${info.id}-rules`,
+            name: info.name,
+            file: relativePath,
+            ...(always
+              ? { activation: "always" }
+              : { activation: "on-demand", keywords, slashTriggers: slashCommands.map((cmd) => cmd.trigger) }),
+          },
+        ],
+      },
+    },
+    files: [{ relativePath, content: [`# ${info.name}`, "", ...rules].join("\n") }],
+  };
+}

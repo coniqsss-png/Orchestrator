@@ -3,7 +3,7 @@
 Orchestrator 提供声明式、默认安全（fail-closed）的插件体系，支持通过标准清单文件 `orchestrator.plugin.json` 扩展以下四大能力：
 
 1. **`slashCommands`（斜杠指令）**：启用后实时出现在输入框 `/` 菜单中，与用户自定义指令隔离，停用/卸载即自动移除。
-2. **`skills`（规则 / 技能包）**：支持内联文本或插件目录内的相对 `.md` / `.txt` 文件，启用后实时注入 `AgentOrchestrator` 的 `<project_rules>`（带 `[Plugin: <名称> · <技能名>]` 标注及安全长度上限）。
+2. **`skills`（规则 / 技能包）**：支持内联文本或插件目录内的相对 `.md` / `.txt` 文件，启用后实时注入 `AgentOrchestrator` 的 `<project_rules>`（带 `[Plugin: <名称> · <技能名>]` 标注及长度上限，同名时仅保留一个名称）。
 3. **`mcpServers`（MCP 服务声明）**：声明 `stdio` / `http` / `sse` 类型的 MCP 服务，仅声明所需 `envKeys`，严禁在清单中硬编码密钥（真实密钥通过 `settingsSchema` 表单保存在本地 `0600` 权限的 `state.json` 中）。
 4. **`agentAdapters`（外接 Agent 适配器预留接口）**：声明外部自定义智能体运行器（`cli-ndjson` / `http-bridge` / `mcp-agent`），并配套宿主编程接口 `ExternalPluginAdapterBridge` / `registerExternalAdapterFactory`，无需修改核心即可扩展外部运行器。
 
@@ -115,7 +115,7 @@ my-team-toolkit/
 | `contributes.skills[].file` | 仅允许插件目录内的安全相对 `.md` / `.txt` 路径；拒绝 `..`、绝对路径及指向外部的软链接 |
 | `contributes.skills[].activation` | 可选，`"always"`（默认，常驻注入）或 `"on-demand"`（按需激活，仅命中当前提示词时优先注入且不占用常驻预算） |
 | `contributes.skills[].keywords` | 可选，按需激活关键词数组（最多 16 项、每项 ≤ 40 字符，大小写不敏感匹配） |
-| `contributes.skills[].slashTriggers` | 可选，按需激活斜杠触发词数组（最多 16 项合法 slug；未填时自动绑定本插件声明的 `slashCommands` 触发词与展开模板头） |
+| `contributes.skills[].slashTriggers` | 可选，按需激活斜杠触发词数组（最多 16 项合法 slug；未填时自动绑定本插件声明的 `slashCommands` 触发词与完整展开模板） |
 | `contributes.mcpServers[]` | 禁止出现 `env` 硬编码对象；仅通过 `envKeys` 声明所需键名，值由用户在插件设置中配置 |
 | `contributes.agentAdapters[]` | `protocol` 为 `"cli-ndjson" \| "http-bridge" \| "mcp-agent"`；`http-bridge` 需提供 `https://` 或回环 `http://` 端点 |
 
@@ -218,6 +218,7 @@ my-team-toolkit/
 - **常驻 vs 按需激活**：
   - `activation: "always"`（或省略）：在每个新会话首轮注入 `<project_rules>`，受单轮 6,000 字符总预算限制；插件库快照会通过 `ruleBudget`（`activeAlwaysChars` / `activeOnDemandCount` / `maxTotalChars` / `truncatedPluginIds`）与每项插件的 `ruleCharCount` / `hasOnDemandSkills` 实时展示预算占用。
   - `activation: "on-demand"`：**平时零常驻消耗**；当用户消息命中 `keywords`（大小写不敏感）、显式 `/trigger`（`slashTriggers`）或点击 `/` 菜单展开本插件斜杠指令模板时，优先于常驻规则进入本轮提示词（已恢复的原生会话也会通过 `<active_skills>` 按需补充）。未触发的按需插件不会泄露任何规则文本或偏好设置页脚。
+- **匹配与预算顺序**：先按输入顺序加载显式指令绑定的规则，再加载关键词命中的规则，最后补充其他常驻规则。输入框展开指令后，宿主匹配消息开头最长的完整模板，支持 `{{first}}` 和 `{{second}}` 替换后的模型名。模板正文和已识别的斜杠指令不参与关键词匹配，用户追加的文字仍可命中其他技能。编辑模板正文可能使它退回普通文本匹配。
 - **非敏感偏好注入**：当启用插件在 `settingsSchema` 中定义了 **非敏感配置项**（`type` 为 `boolean` / `select` / `string` / `number`）时，`PluginService.getActiveRuleBlocks` 会自动把当前生效的配置（含 `defaultValue` 或用户保存值，`boolean` 格式化为 `开启`/`关闭`，`select` 附带选项标签）附加到对应规则之后，用户在插件库修改配置后立即对下一轮对话生效。
 
 > **安全红线**：`type: "secret"` 字段**永远不会**被注入到任何规则块或模型提示词中，仅保存在 `0600` 权限的本地 `state.json` 供主进程 MCP/外部桥接器按需读取。

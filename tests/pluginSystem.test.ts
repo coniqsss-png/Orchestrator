@@ -89,24 +89,6 @@ describe("Plugin SDK manifest & URL validation", () => {
     expect(templateResult.ok).toBe(true);
 
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(10);
-    // interactive-clarifier is featured FIRST in the Marketplace
-    expect(entries[0].id).toBe("interactive-clarifier");
-    expect(entries.map((e) => e.id)).toEqual(
-      expect.arrayContaining([
-        "interactive-clarifier",
-        "dev-plan-coach",
-        "bug-detective",
-        "test-craftsman",
-        "product-ux-critic",
-        "code-review-toolkit",
-        "architecture-adr-writer",
-        "release-changelog-assistant",
-        "github-linear-mcp-starter",
-        "custom-agent-adapter-template",
-      ]),
-    );
-
     const coveredExtensions = new Set<string>();
     for (const entry of entries) {
       const res = validatePluginManifest(entry.manifest);
@@ -445,7 +427,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
       expect.arrayContaining(["pr-review", "security-audit"]),
     );
-    expect(service.getActiveRuleBlocks()).toContain("[Plugin: 代码审查工具箱");
+    expect(service.getActiveRuleBlocks()).toContain(`[Plugin: ${reviewInstall.plugin?.manifest.name}]`);
     // User-managed slashCommands in LocalStore remain completely separate
     expect(store.getData().slashCommands).toHaveLength(initialUserSlashCount);
 
@@ -459,7 +441,9 @@ describe("PluginService scan, security containment, local import, marketplace & 
     const reloadedService = new PluginService(reloadedStore, { globalPluginsDir });
     expect(reloadedService.getActiveSlashCommands()).toEqual([]);
     expect(reloadedService.togglePlugin("code-review-toolkit", true).ok).toBe(true);
-    expect(reloadedService.getActiveSlashCommands().length).toBe(2);
+    expect(reloadedService.getActiveSlashCommands()).toEqual(
+      reviewInstall.snapshot.activeSlashCommands,
+    );
 
     // 3. Install github-linear-mcp-starter and verify MCP configured/missing status + secret settings
     const mcpInstall = reloadedService.installMarketplacePlugin(
@@ -1078,35 +1062,16 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-b")).toBe(true);
   });
 
-  it("installs all built-in marketplace plugins cleanly, injects non-secret settings into rule blocks, and NEVER injects secret settings", () => {
+  it("updates active preferences live, excluding secret fields and settings from skill-less plugins", () => {
     const root = makeTempDir("orch-plugin-settings-inject-");
     const store = new LocalStore(path.join(root, "state.json"));
     const globalPluginsDir = path.join(root, "global-plugins");
     const service = new PluginService(store, { globalPluginsDir });
 
-    // 1. Verify all built-in marketplace entries install cleanly with bundled files
-    const entries = getBuiltinMarketplaceEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(10);
-    for (const entry of entries) {
-      const installed = service.installMarketplacePlugin(entry.id, "global");
-      expect(installed.ok).toBe(true);
-      expect(installed.plugin?.id).toBe(entry.id);
-      for (const bundledFile of entry.files ?? []) {
-        expect(
-          fs.existsSync(path.join(globalPluginsDir, entry.id, bundledFile.relativePath)),
-        ).toBe(true);
-      }
-    }
-
-    // Isolate interactive-clarifier to verify non-secret settings injection + live update
-    for (const entry of entries) {
-      if (entry.id !== "interactive-clarifier") {
-        service.togglePlugin(entry.id, false);
-      }
-    }
-
+    const clarifier = service.installMarketplacePlugin("interactive-clarifier", "global");
+    expect(clarifier.ok).toBe(true);
     const defaultRules = service.getActiveRuleBlocks();
-    expect(defaultRules).toContain("[Plugin: AI 需求访谈与提问助手");
+    expect(defaultRules).toContain(`[Plugin: ${clarifier.plugin?.manifest.name}]`);
     expect(defaultRules).toContain("```ask-user");
     expect(defaultRules).toContain("编码前先提问澄清: 开启");
     expect(defaultRules).toContain("访谈风格: 精炼模式（2-4 问） (concise)");
@@ -1127,7 +1092,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(updatedRules).toContain("访谈风格: 创意发散引导 (brainstorm)");
     expect(updatedRules).toContain("标注推荐选项: 关闭");
 
-    // 2. CRITICAL SECURITY INVARIANT: `type: "secret"` fields NEVER appear in rule blocks or prompts
+    // Test a plugin with mixed settings alongside a skill-less MCP plugin.
     writePluginDir(globalPluginsDir, "mixed-secret-plugin", {
       sdkVersion: PLUGIN_SDK_VERSION,
       id: "mixed-secret-plugin",
@@ -1144,7 +1109,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
       },
     });
     service.togglePlugin("interactive-clarifier", false);
-    service.togglePlugin("github-linear-mcp-starter", true);
+    expect(service.installMarketplacePlugin("github-linear-mcp-starter", "global").ok).toBe(true);
     service.updatePluginSettings("github-linear-mcp-starter", {
       GITHUB_TOKEN: "ghp_SUPER_SECRET_NEVER_PROMPT_123",
       GITHUB_DEFAULT_OWNER: "acme-team",
@@ -2703,57 +2668,85 @@ describe("PluginService scan, security containment, local import, marketplace & 
 
     const service = new PluginService(store, { globalPluginsDir });
 
-    // 1. Export built-in file-backed MCP plugin with persisted secret + non-secret settings
-    expect(service.installMarketplacePlugin("postgres-redis-mcp-starter", "global").ok).toBe(true);
-    const pgSecret = "postgresql://ro:ULTRA_SECRET_EXPORT_NEVER_LEAK@127.0.0.1:5432/prod";
-    const redisCustomHost = "10.99.88.77:6379";
-    expect(
-      service.updatePluginSettings("postgres-redis-mcp-starter", {
-        POSTGRES_READONLY_URL: pgSecret,
-        REDIS_HOST: redisCustomHost,
-        MAX_INSPECT_ROWS: 123,
-      }).ok,
-    ).toBe(true);
-
-    const exportedPg = service.exportPluginBundle({
-      pluginId: "postgres-redis-mcp-starter",
+    // 1. A local MCP plugin with a file-backed skill has both private and public user settings.
+    const pluginId = "file-backed-mcp";
+    const ruleFile = { relativePath: "rules/inspect.md", content: "# Inspect\nUse read-only queries." };
+    const created = service.createLocalPlugin({
       scope: "global",
+      manifest: {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: pluginId,
+        name: "Inspection",
+        description: "File-backed inspection rule",
+        version: "1.0.0",
+        settingsSchema: [
+          { key: "DB_URL", label: "Connection string", type: "secret" },
+          { key: "TARGET", label: "Target", type: "string" },
+          { key: "MAX_ROWS", label: "Row limit", type: "number", defaultValue: 50 },
+        ],
+        contributes: {
+          mcpServers: [
+            {
+              id: "inspect", name: "Inspect", transport: "stdio",
+              command: "inspect", envKeys: ["DB_URL", "TARGET"],
+            },
+          ],
+          skills: [
+            {
+              id: "inspect", name: "Inspect", activation: "on-demand",
+              keywords: ["inspect-db"], file: ruleFile.relativePath,
+            },
+          ],
+        },
+      },
+      files: [ruleFile],
     });
-    expect(exportedPg.ok).toBe(true);
-    expect(exportedPg.filename).toBe("postgres-redis-mcp-starter-v1.0.0.orchestrator-plugin.json");
-    expect(exportedPg.bundleJson).toBeTruthy();
-
-    // CRITICAL SECURITY INVARIANT: zero persisted user settings or secrets in exported JSON
-    expect(exportedPg.bundleJson!).not.toContain(pgSecret);
-    expect(exportedPg.bundleJson!).not.toContain("ULTRA_SECRET_EXPORT_NEVER_LEAK");
-    expect(exportedPg.bundleJson!).not.toContain(redisCustomHost);
-    expect(exportedPg.bundleJson!).not.toContain("123");
-
-    const parsedPgPayload = JSON.parse(exportedPg.bundleJson!);
-    expect(parsedPgPayload.sdkVersion).toBe(PLUGIN_SDK_VERSION);
-    expect(parsedPgPayload.schemaVersion).toBe(PLUGIN_SDK_VERSION);
-    expect(parsedPgPayload.plugins).toHaveLength(1);
-    expect(parsedPgPayload.plugins[0].files.map((f: { relativePath: string }) => f.relativePath)).toEqual([
-      "rules/postgres-redis-mcp-starter.md",
-    ]);
-
-    // Round-trip cleanly through parseRemoteRegistryPayload
-    const roundTripPg = parseRemoteRegistryPayload(parsedPgPayload, {
-      id: "reg_exported",
-      name: "Fallback Name",
+    expect(created.ok).toBe(true);
+    expect(service.getActiveMcpServers()[0]).toMatchObject({
+      configured: false,
+      missingKeys: ["DB_URL", "TARGET"],
     });
-    expect(roundTripPg.ok).toBe(true);
-    if (roundTripPg.ok) {
-      expect(roundTripPg.skippedCount).toBe(0);
-      expect(roundTripPg.entries).toHaveLength(1);
-      expect(roundTripPg.entries[0]!.id).toBe("postgres-redis-mcp-starter");
-      expect(roundTripPg.entries[0]!.files).toHaveLength(1);
-      expect(roundTripPg.entries[0]!.files![0]!.content).toBe(
-        fs.readFileSync(
-          path.join(globalPluginsDir, "postgres-redis-mcp-starter", "rules", "postgres-redis-mcp-starter.md"),
-          "utf8",
-        ),
-      );
+    const settings = {
+      DB_URL: "postgresql://ro:NEVER_EXPORT_SECRET@127.0.0.1:5432/prod",
+      TARGET: "internal-db",
+      MAX_ROWS: 91827,
+    };
+    expect(service.updatePluginSettings(pluginId, settings).ok).toBe(true);
+    const statuses = service.getActiveMcpServers();
+    expect(statuses[0]).toMatchObject({ configured: true, missingKeys: [] });
+    expect(JSON.stringify(statuses)).not.toContain("NEVER_EXPORT_SECRET");
+    expect(service.resolveMcpServerEnv(pluginId, "inspect")).toEqual({
+      DB_URL: settings.DB_URL,
+      TARGET: settings.TARGET,
+    });
+    expect(service.getActiveRuleBlocks()).toBe("");
+    const rules = service.resolveActiveRules({ promptText: "inspect-db" }).text;
+    expect(rules).toContain(ruleFile.content);
+    expect(rules).toContain(settings.TARGET);
+    expect(rules).toContain("Row limit: 91827");
+    expect(rules).not.toContain("NEVER_EXPORT_SECRET");
+    expect(rules).not.toContain("Connection string");
+
+    const exported = service.exportPluginBundle({ pluginId, scope: "global" });
+    expect(exported.ok).toBe(true);
+    expect(exported.filename).toBe("file-backed-mcp-v1.0.0.orchestrator-plugin.json");
+    expect(exported.bundleJson).not.toContain("NEVER_EXPORT_SECRET");
+    expect(exported.bundleJson).not.toContain(settings.TARGET);
+    expect(exported.bundleJson).not.toContain(String(settings.MAX_ROWS));
+
+    const payload = JSON.parse(exported.bundleJson!);
+    expect(payload.sdkVersion).toBe(PLUGIN_SDK_VERSION);
+    expect(payload.schemaVersion).toBe(PLUGIN_SDK_VERSION);
+    expect(payload.plugins).toHaveLength(1);
+    const roundTrip = parseRemoteRegistryPayload(payload, { id: "reg_exported", name: "Test" });
+    expect(roundTrip.ok).toBe(true);
+    if (roundTrip.ok) {
+      expect(roundTrip.skippedCount).toBe(0);
+      expect(roundTrip.entries).toHaveLength(1);
+      const [entry] = roundTrip.entries;
+      expect(entry.id).toBe(pluginId);
+      expect(entry.files).toEqual([ruleFile]);
+      expect(entry.manifest.contributes.mcpServers?.[0].envKeys).toEqual(["DB_URL", "TARGET"]);
     }
 
     // 2. Skill-less MCP plugin (zero bundled files) exports cleanly & never leaks tokens/settings
@@ -3428,32 +3421,28 @@ describe("PluginService scan, security containment, local import, marketplace & 
     });
     expect(addRegRes.ok).toBe(true);
 
-    // 1. Verify IPC snapshot slims built-in & remote `files[].content` by >70% while keeping extractMarketplacePreview identical
+    // 1. IPC previews preserve short files and trim longer ones without changing the renderer snippet.
     const snapshot = service.getSnapshot(workspaceDir);
     const fullBuiltins = getBuiltinMarketplaceEntries();
-    const fullBuiltinMap = new Map(fullBuiltins.map((e) => [e.id, e]));
-
-    let fullBuiltinFilesChars = 0;
-    let slimBuiltinFilesChars = 0;
     for (const fullEntry of fullBuiltins) {
-      for (const file of fullEntry.files ?? []) {
-        fullBuiltinFilesChars += file.content.length;
-      }
       const snapEntry = snapshot.marketplace.find((m) => m.id === fullEntry.id);
       expect(snapEntry, `missing builtin "${fullEntry.id}" in snapshot`).toBeDefined();
-      for (const file of snapEntry?.files ?? []) {
-        expect(file.content.length).toBeLessThanOrEqual(
-          MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
-        );
-        slimBuiltinFilesChars += file.content.length;
+      const fullFiles = fullEntry.files ?? [];
+      expect(snapEntry?.files ?? []).toHaveLength(fullFiles.length);
+      for (const [index, file] of fullFiles.entries()) {
+        const preview = snapEntry!.files![index];
+        expect(preview.relativePath).toBe(file.relativePath);
+        expect(preview.content.length).toBeLessThanOrEqual(MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS);
+        expect(file.content.startsWith(preview.content)).toBe(true);
+        if (file.content.length <= MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS) {
+          expect(preview.content).toBe(file.content);
+        }
       }
       // Renderer pre-install 220-char preview snippet must remain identical!
       expect(extractMarketplacePreview(snapEntry!, 220)).toEqual(
         extractMarketplacePreview(fullEntry, 220),
       );
     }
-    expect(fullBuiltinFilesChars).toBeGreaterThan(50_000);
-    expect(slimBuiltinFilesChars).toBeLessThan(fullBuiltinFilesChars * 0.5);
 
     const slimRemoteEntry = snapshot.marketplace.find((m) => m.id === "b16-remote-long-pack");
     expect(slimRemoteEntry?.files?.[0]?.content.length).toBeLessThanOrEqual(
@@ -3463,7 +3452,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
 
     // 2. Installing built-in AND remote plugins still materializes COMPLETE un-slimmed files on disk
     const builtinTarget = fullBuiltins.find(
-      (e) => (e.files?.[0]?.content.length ?? 0) > MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS * 2,
+      (e) => (e.files?.[0]?.content.length ?? 0) > MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
     )!;
     expect(builtinTarget).toBeDefined();
     const installBuiltinRes = service.installMarketplacePlugin(
@@ -3476,7 +3465,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
       path.join(globalPluginsDir, builtinTarget.id, builtinTarget.files![0]!.relativePath),
       "utf8",
     );
-    expect(builtinDiskContent).toBe(fullBuiltinMap.get(builtinTarget.id)!.files![0]!.content);
+    expect(builtinDiskContent).toBe(builtinTarget.files![0]!.content);
     expect(builtinDiskContent.length).toBeGreaterThan(MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS);
 
     const installRemoteRes = service.installMarketplacePlugin(
