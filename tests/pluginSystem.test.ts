@@ -75,13 +75,13 @@ afterEach(async () => {
 });
 
 describe("Plugin SDK manifest & URL validation", () => {
-  it("validates the built-in manifest template and all 10 curated marketplace entries across all 4 extension points", () => {
+  it("validates the built-in manifest template and all curated marketplace entries across all 4 extension points", () => {
     const templateParsed = JSON.parse(createPluginManifestTemplate());
     const templateResult = validatePluginManifest(templateParsed);
     expect(templateResult.ok).toBe(true);
 
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries.length).toBe(10);
+    expect(entries.length).toBeGreaterThanOrEqual(10);
     // interactive-clarifier is featured FIRST in the Marketplace
     expect(entries[0].id).toBe("interactive-clarifier");
     expect(entries.map((e) => e.id)).toEqual(
@@ -1070,15 +1070,15 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-b")).toBe(true);
   });
 
-  it("installs all 10 built-in marketplace plugins cleanly, injects non-secret settings into rule blocks, and NEVER injects secret settings", () => {
+  it("installs all built-in marketplace plugins cleanly, injects non-secret settings into rule blocks, and NEVER injects secret settings", () => {
     const root = makeTempDir("orch-plugin-settings-inject-");
     const store = new LocalStore(path.join(root, "state.json"));
     const globalPluginsDir = path.join(root, "global-plugins");
     const service = new PluginService(store, { globalPluginsDir });
 
-    // 1. Verify all 10 built-in marketplace entries install cleanly with bundled files
+    // 1. Verify all built-in marketplace entries install cleanly with bundled files
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(10);
+    expect(entries.length).toBeGreaterThanOrEqual(10);
     for (const entry of entries) {
       const installed = service.installMarketplacePlugin(entry.id, "global");
       expect(installed.ok).toBe(true);

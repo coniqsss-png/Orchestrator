@@ -2,17 +2,14 @@ import {
   getPluginExtensionPoints,
   inferPluginCategory,
   PLUGIN_SDK_VERSION,
-  type PluginManifest,
   type PluginMarketplaceEntry,
-  type PluginMarketplaceFile,
 } from "../../shared/pluginSdk";
+import {
+  ENGINEERING_SKILL_PACK_SEEDS,
+  type BuiltinMarketplaceSeed,
+} from "./skillPacks";
 
-interface BuiltinMarketplaceSeed {
-  manifest: PluginManifest;
-  files?: PluginMarketplaceFile[];
-}
-
-const BUILTIN_SEEDS: BuiltinMarketplaceSeed[] = [
+const CORE_BUILTIN_SEEDS: BuiltinMarketplaceSeed[] = [
   {
     manifest: {
       sdkVersion: PLUGIN_SDK_VERSION,
@@ -702,6 +699,11 @@ const BUILTIN_SEEDS: BuiltinMarketplaceSeed[] = [
       },
     },
   },
+];
+
+const BUILTIN_SEEDS: BuiltinMarketplaceSeed[] = [
+  ...CORE_BUILTIN_SEEDS,
+  ...ENGINEERING_SKILL_PACK_SEEDS,
 ];
 
 export function getBuiltinMarketplaceEntries(): PluginMarketplaceEntry[] {
