@@ -147,6 +147,36 @@ const EXPECTED_ROUND6_CATEGORIES: Record<string, string> = {
   "code-onboarding-mentor": "workflow",
 };
 
+const EXPECTED_ROUND7_SKILL_PACKS: Record<string, readonly string[]> = {
+  "error-handling-resilience": ["error-audit", "retry-design", "fallback-plan"],
+  "caching-cdn-edge-architect": ["cache-design", "cdn-headers", "etag-audit"],
+  "form-validation-ux-pro": ["form-audit", "schema-form", "wizard-flow"],
+  "table-virtualization-grid": ["table-perf", "virtual-list", "filter-ux"],
+  "file-upload-media-pipeline": ["upload-audit", "media-opt", "storage-sec"],
+  "cron-scheduler-batch-pro": ["cron-audit", "batch-design", "backfill-plan"],
+  "electron-packaging-updater": ["mac-sign", "auto-update", "app-size"],
+  "storybook-design-qa": ["story-craft", "visual-diff", "token-audit"],
+  "cli-dx-ergonomics-pro": ["cli-ux", "cli-flags", "tui-polish"],
+  "api-sdk-client-designer": ["sdk-design", "typed-client", "pagination-api"],
+  "incident-warroom-commander": ["triage-now", "mitigate-plan", "status-update"],
+  "slack-notion-mcp-starter": ["standup-sync", "spec-to-tasks"],
+};
+
+const EXPECTED_ROUND7_CATEGORIES: Record<string, string> = {
+  "error-handling-resilience": "review",
+  "caching-cdn-edge-architect": "architecture",
+  "form-validation-ux-pro": "utility",
+  "table-virtualization-grid": "utility",
+  "file-upload-media-pipeline": "architecture",
+  "cron-scheduler-batch-pro": "architecture",
+  "electron-packaging-updater": "release",
+  "storybook-design-qa": "review",
+  "cli-dx-ergonomics-pro": "utility",
+  "api-sdk-client-designer": "architecture",
+  "incident-warroom-commander": "workflow",
+  "slack-notion-mcp-starter": "mcp",
+};
+
 const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND1_SKILL_PACKS,
   ...EXPECTED_ROUND2_SKILL_PACKS,
@@ -154,6 +184,7 @@ const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND4_SKILL_PACKS,
   ...EXPECTED_ROUND5_SKILL_PACKS,
   ...EXPECTED_ROUND6_SKILL_PACKS,
+  ...EXPECTED_ROUND7_SKILL_PACKS,
 };
 
 const ALWAYS_ON_CORE_PACK_IDS = new Set<string>([
@@ -187,10 +218,10 @@ afterEach(() => {
   }
 });
 
-describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
-  it("contains all 68 curated entries with interactive-clarifier first and all 58 engineering/specialist packs registered", () => {
+describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
+  it("contains all 80 curated entries with interactive-clarifier first and all 70 engineering/specialist packs registered", () => {
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(68);
+    expect(entries).toHaveLength(80);
     expect(entries[0]?.id).toBe("interactive-clarifier");
 
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -208,6 +239,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
       ...EXPECTED_ROUND4_CATEGORIES,
       ...EXPECTED_ROUND5_CATEGORIES,
       ...EXPECTED_ROUND6_CATEGORIES,
+      ...EXPECTED_ROUND7_CATEGORIES,
     })) {
       const entry = byId.get(packId);
       expect(entry?.category, `unexpected category for "${packId}"`).toBe(expectedCategory);
@@ -215,7 +247,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
     }
   });
 
-  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 68 packs and core defaults", () => {
+  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 80 packs and core defaults", () => {
     const entries = getBuiltinMarketplaceEntries();
     const seenIds = new Set<string>();
     const seenTriggers = new Map<string, string>();
@@ -262,8 +294,8 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
       }
     }
 
-    // 23 core marketplace triggers + 24 Round 1 + 30 Round 2 + 29 Round 3 + 30 Round 4 + 30 Round 5 + 30 Round 6 = 196 unique triggers
-    expect(seenTriggers.size).toBe(196);
+    // 23 core marketplace triggers + 24 R1 + 30 R2 + 29 R3 + 30 R4 + 30 R5 + 30 R6 + 35 R7 = 231 unique triggers
+    expect(seenTriggers.size).toBe(231);
   });
 
   it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds and includes native Orchestrator guidance", () => {
@@ -406,9 +438,20 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
     const onboardingGuide = byId.get("code-onboarding-mentor")?.files?.[0]?.content ?? "";
     expect(onboardingGuide).toContain("mindmap");
     expect(onboardingGuide).toContain("flowchart");
+
+    // Round 7 native Orchestrator block/domain guidance checks
+    const formGuide = byId.get("form-validation-ux-pro")?.files?.[0]?.content ?? "";
+    expect(formGuide).toContain("ask-user");
+
+    const warroomGuide = byId.get("incident-warroom-commander")?.files?.[0]?.content ?? "";
+    expect(warroomGuide).toContain("ask-user");
+    expect(warroomGuide).toContain("flowchart");
+
+    const slackNotionGuide = byId.get("slack-notion-mcp-starter")?.files?.[0]?.content ?? "";
+    expect(slackNotionGuide).toContain("ask-user");
   });
 
-  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 68 packs", () => {
+  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 80 packs", () => {
     const entries = getBuiltinMarketplaceEntries();
     const validTypes = new Set(["string", "secret", "boolean", "number", "select"]);
 
@@ -501,9 +544,34 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
       "postgres-readonly-mcp",
       "redis-inspect-mcp",
     ]);
+
+    // Explicit schema & declarative envKeys checks for slack-notion-mcp-starter
+    const slackNotionEntry = entries.find((e) => e.id === "slack-notion-mcp-starter")!;
+    expect(slackNotionEntry).toBeDefined();
+    expect(slackNotionEntry.extensionPoints).toEqual(
+      expect.arrayContaining(["slashCommands", "skills", "mcpServers"]),
+    );
+    const slackTokenField = slackNotionEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "SLACK_BOT_TOKEN",
+    );
+    expect(slackTokenField?.type).toBe("secret");
+    expect(slackTokenField?.defaultValue).toBeUndefined();
+    const notionKeyField = slackNotionEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "NOTION_API_KEY",
+    );
+    expect(notionKeyField?.type).toBe("secret");
+    expect(notionKeyField?.defaultValue).toBeUndefined();
+    const slackChannelField = slackNotionEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "SLACK_DEFAULT_CHANNEL",
+    );
+    expect(slackChannelField?.type).toBe("string");
+    expect(slackNotionEntry.manifest.contributes.mcpServers?.map((s) => s.id)).toEqual([
+      "slack-mcp",
+      "notion-mcp",
+    ]);
   });
 
-  it("enforces smart on-demand activation tiering across all 68 packs (3 always-on core, 63 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
+  it("enforces smart on-demand activation tiering across all 80 packs (3 always-on core, 75 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
     const entries = getBuiltinMarketplaceEntries();
     let alwaysPackCount = 0;
     let onDemandPackCount = 0;
@@ -570,11 +638,11 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
     }
 
     expect(alwaysPackCount).toBe(3);
-    expect(onDemandPackCount).toBe(63);
+    expect(onDemandPackCount).toBe(75);
     expect(skillLessPackCount).toBe(2);
   });
 
-  describe("PluginService live lifecycle (all 68 built-in packs)", () => {
+  describe("PluginService live lifecycle (all 80 built-in packs)", () => {
     let suiteRoot = "";
     let globalPluginsDir = "";
     let service: PluginService;
@@ -588,7 +656,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
     }> = [];
 
     beforeAll(() => {
-      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all68-"));
+      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all80-"));
       globalPluginsDir = path.join(suiteRoot, "global-plugins");
       const store = new LocalStore(path.join(suiteRoot, "state.json"));
       service = new PluginService(store, { globalPluginsDir });
@@ -598,7 +666,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
           result: service.installMarketplacePlugin(entry.id, "global"),
         });
       }
-    }, 30_000);
+    }, 35_000);
 
     afterAll(() => {
       if (suiteRoot && fs.existsSync(suiteRoot)) {
@@ -607,7 +675,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
     });
 
     it(
-      "installs all 68 built-in plugins cleanly with materialized files, all 196 triggers, and always-on budget <= 4000 with 0 truncation",
+      "installs all 80 built-in plugins cleanly with materialized files, all 231 triggers, and always-on budget <= 4000 with 0 truncation",
       () => {
         for (const { entry, result: installRes } of installResults) {
           expect(installRes.ok, `install failed for "${entry.id}": ${installRes.error ?? ""}`).toBe(
@@ -629,18 +697,18 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
         }
 
         const allEnabledSnapshot = service.getSnapshot();
-        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(196);
+        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(231);
         expect(allEnabledSnapshot.ruleBudget).toBeDefined();
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeGreaterThan(0);
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeLessThanOrEqual(4_000);
-        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(63);
+        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(75);
         expect(allEnabledSnapshot.ruleBudget!.truncatedPluginIds).toEqual([]);
       },
-      25_000,
+      30_000,
     );
 
     it(
-      "injects only the 3 always-on core packs on casual prompt and activates all 63 on-demand packs via slashTriggers with non-secret defaults",
+      "injects only the 3 always-on core packs on casual prompt and activates all 75 on-demand packs via slashTriggers with non-secret defaults",
       () => {
         const casualRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
           promptText: "你好",
@@ -653,7 +721,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
           ).toContain(`[Plugin: ${coreEntry.name}`);
         }
 
-        expect(onDemandEntries).toHaveLength(63);
+        expect(onDemandEntries).toHaveLength(75);
         for (const entry of onDemandEntries) {
           expect(
             casualRuleBlock,
@@ -685,11 +753,11 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
           }
         }
       },
-      30_000,
+      35_000,
     );
 
     it(
-      "activates all 63 on-demand packs via both English and Chinese keywords",
+      "activates all 75 on-demand packs via both English and Chinese keywords",
       () => {
         for (const entry of onDemandEntries) {
           const skill = entry.manifest.contributes.skills![0];
@@ -713,11 +781,11 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
           ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
         }
       },
-      30_000,
+      35_000,
     );
 
     it(
-      "uninstalls all 68 built-in plugins cleanly",
+      "uninstalls all 80 built-in plugins cleanly",
       () => {
         for (const entry of entries) {
           const uninstallRes = service.uninstallPlugin(entry.id, "global");
@@ -726,12 +794,12 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
         }
         expect(service.getSnapshot().installed).toEqual([]);
       },
-      30_000,
+      35_000,
     );
   });
 
   it(
-    "isolates individual on-demand packs on casual prompts and enforces declarative MCP envKeys & secret isolation for postgres-redis-mcp-starter",
+    "isolates individual on-demand packs on casual prompts and enforces declarative MCP envKeys & secret isolation for postgres-redis-mcp-starter and slack-notion-mcp-starter",
     () => {
       const root = makeTempDir("orch-builtin-mcp-isolated-");
       const store = new LocalStore(path.join(root, "state.json"));
@@ -739,7 +807,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
       const service = new PluginService(store, { globalPluginsDir });
       const entries = getBuiltinMarketplaceEntries();
 
-      // Verify representative on-demand packs across Round 1–6 emit empty rules on "你好" and exact triggers when isolated
+      // Verify representative on-demand packs across Round 1–7 emit empty rules on "你好" and exact triggers when isolated
       const isolatedSampleIds = [
         "react-perf-specialist",
         "security-threat-modeler",
@@ -747,6 +815,7 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
         "playwright-e2e-tester",
         "devils-advocate-challenger",
         "auth-oauth-jwt-guardian",
+        "incident-warroom-commander",
       ] as const;
 
       for (const packId of isolatedSampleIds) {
@@ -818,6 +887,56 @@ describe("Built-in Marketplace Skills Catalog (all 68 packs)", () => {
       expect(pgRedisRuleBlock).not.toContain(secretPgUrl);
       expect(pgRedisRuleBlock).not.toContain("PostgreSQL 只读连接串");
       expect(service.uninstallPlugin("postgres-redis-mcp-starter", "global").ok).toBe(true);
+
+      // Verify slack-notion-mcp-starter declarative MCP status, envKeys resolution, and strict secret isolation
+      expect(service.installMarketplacePlugin("slack-notion-mcp-starter", "global").ok).toBe(true);
+      expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual([
+        "standup-sync",
+        "spec-to-tasks",
+      ]);
+
+      const beforeSlackNotion = service.getActiveMcpServers();
+      expect(beforeSlackNotion.find((s) => s.server.id === "slack-mcp")?.configured).toBe(false);
+      expect(beforeSlackNotion.find((s) => s.server.id === "slack-mcp")?.missingKeys).toEqual([
+        "SLACK_BOT_TOKEN",
+      ]);
+      expect(beforeSlackNotion.find((s) => s.server.id === "notion-mcp")?.configured).toBe(false);
+      expect(beforeSlackNotion.find((s) => s.server.id === "notion-mcp")?.missingKeys).toEqual([
+        "NOTION_API_KEY",
+      ]);
+
+      const secretSlackToken = "xoxb-SUPER-SECRET-SLACK-TOKEN-8842";
+      const secretNotionKey = "ntn_SUPER_SECRET_NOTION_KEY_7721";
+      expect(
+        service.updatePluginSettings("slack-notion-mcp-starter", {
+          SLACK_BOT_TOKEN: secretSlackToken,
+          NOTION_API_KEY: secretNotionKey,
+          SLACK_DEFAULT_CHANNEL: "#eng-core",
+        }).ok,
+      ).toBe(true);
+
+      const afterSlackNotion = service.getActiveMcpServers();
+      expect(afterSlackNotion.find((s) => s.server.id === "slack-mcp")?.configured).toBe(true);
+      expect(afterSlackNotion.find((s) => s.server.id === "notion-mcp")?.configured).toBe(true);
+      expect(service.resolveMcpServerEnv("slack-notion-mcp-starter", "slack-mcp")).toEqual({
+        SLACK_BOT_TOKEN: secretSlackToken,
+      });
+      expect(service.resolveMcpServerEnv("slack-notion-mcp-starter", "notion-mcp")).toEqual({
+        NOTION_API_KEY: secretNotionKey,
+      });
+
+      expect(service.getActiveRuleBlocks(undefined, undefined, { promptText: "你好" })).toBe("");
+      const slackNotionRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
+        promptText: "/standup-sync 整理今日研发进展",
+      });
+      expect(slackNotionRuleBlock).toContain("#eng-core");
+      expect(slackNotionRuleBlock).not.toContain("SUPER-SECRET-SLACK-TOKEN-8842");
+      expect(slackNotionRuleBlock).not.toContain("SUPER_SECRET_NOTION_KEY_7721");
+      expect(slackNotionRuleBlock).not.toContain(secretSlackToken);
+      expect(slackNotionRuleBlock).not.toContain(secretNotionKey);
+      expect(slackNotionRuleBlock).not.toContain("Slack Bot Token");
+      expect(slackNotionRuleBlock).not.toContain("Notion API Key");
+      expect(service.uninstallPlugin("slack-notion-mcp-starter", "global").ok).toBe(true);
       expect(service.getSnapshot().installed).toEqual([]);
     },
     15_000,
