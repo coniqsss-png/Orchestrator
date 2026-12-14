@@ -207,6 +207,10 @@ export function buildCodexArgs(input: {
     args.push(...extraTokens);
   }
 
+  if (!extraTokens.includes("--")) {
+    args.push("--");
+  }
+
   if (isResume && input.sessionId) {
     args.push(input.sessionId.trim());
   }

@@ -751,10 +751,21 @@ export class PreviewService {
     const url = extractLocalPreviewUrl(rawLine);
     if (!url) return false;
     const prev = managed.state.detectedUrl;
+    const isLoopback = (candidate: string): boolean => {
+      try {
+        const host = new URL(candidate).hostname.toLowerCase();
+        return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+      } catch {
+        return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(candidate);
+      }
+    };
+    const prevIsLoopback = Boolean(prev && isLoopback(prev));
+    const nextIsLoopback = isLoopback(url);
+    const isPrefixRefinement = Boolean(prev && url.startsWith(prev) && url.length > prev.length);
     const shouldUpdate =
       !prev ||
-      /localhost|127\.0\.0\.1/i.test(url) ||
-      (url.startsWith(prev) && url.length > prev.length);
+      isPrefixRefinement ||
+      (!prevIsLoopback && nextIsLoopback);
     if (shouldUpdate) {
       const changed = prev !== url || managed.state.devStatus === "starting";
       managed.state.detectedUrl = url;
@@ -979,9 +990,16 @@ export class PreviewService {
       return this.createEmptyState(key);
     }
     const epoch = ++managed.devEpoch;
+    managed.state.detectedUrl = null;
     await this.detachDevHandles(managed);
-    if (emitUpdate && this.isCurrentDevAttempt(key, managed, epoch)) {
-      this.appendLogs(managed, "dev", "system", "已手动停止预览服务。");
+    if (this.isCurrentDevAttempt(key, managed, epoch)) {
+      managed.state.detectedUrl = null;
+      if (managed.state.devStatus === "running" || managed.state.devStatus === "starting") {
+        managed.state.devStatus = "stopped";
+      }
+      if (emitUpdate) {
+        this.appendLogs(managed, "dev", "system", "已手动停止预览服务。");
+      }
     }
     return this.getSnapshotOrDetached(key, managed);
   }

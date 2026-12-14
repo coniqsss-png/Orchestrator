@@ -412,4 +412,59 @@ describe("PreviewService helpers", () => {
       service.stopAll(true);
     }
   });
+
+  it("upgrades LAN URL to loopback, blocks hijack by unrelated loopback ports in runtime logs, and clears detectedUrl on stopDevServer (B12)", async () => {
+    const root = createTempDir("orchestrator-preview-b12-");
+    const script = path.join(root, "dev-b12.cjs");
+    fs.writeFileSync(
+      script,
+      [
+        'console.log("  Network: http://192.168.1.9:5173/");',
+        'setTimeout(() => console.log("  Local:   http://localhost:5173/"), 30);',
+        'setTimeout(() => console.log("Proxying /api -> http://localhost:3001/health"), 80);',
+        'setTimeout(() => console.error("ECONNREFUSED http://127.0.0.1:8080/graphql"), 120);',
+        'setTimeout(() => console.log("READY_ALL_LOGS_EMITTED"), 160);',
+        "setTimeout(() => {}, 30000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const service = new PreviewService();
+    const observedUrls: Array<string | null> = [];
+    const unsubscribe = service.subscribe((s) => observedUrls.push(s.detectedUrl));
+    try {
+      await service.startDevServer({
+        workspacePath: root,
+        cwd: root,
+        command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`,
+      });
+
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (service.getState(root).logs.some((l) => l.text.includes("READY_ALL_LOGS_EMITTED"))) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const runningState = service.getState(root);
+      expect(runningState.logs.some((l) => l.text.includes("READY_ALL_LOGS_EMITTED"))).toBe(true);
+      // Upgraded cleanly from LAN IP to loopback, and NEVER hijacked to :3001 or :8080
+      expect(runningState.detectedUrl).toBe("http://localhost:5173/");
+      expect(observedUrls).toContain("http://192.168.1.9:5173/");
+      expect(observedUrls).toContain("http://localhost:5173/");
+      expect(observedUrls).not.toContain("http://localhost:3001/health");
+      expect(observedUrls).not.toContain("http://127.0.0.1:8080/graphql");
+
+      // stopDevServer MUST reset detectedUrl to null and mark status stopped
+      const stopped = await service.stopDevServer(root);
+      expect(stopped.devStatus).toBe("stopped");
+      expect(stopped.detectedUrl).toBeNull();
+      expect(service.getState(root).detectedUrl).toBeNull();
+    } finally {
+      unsubscribe();
+      await service.stopWorkspace(root);
+      service.stopAll(true);
+    }
+  });
 });

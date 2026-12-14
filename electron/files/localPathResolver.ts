@@ -961,14 +961,22 @@ function byteOffsetToUtf16Column(lineText: string, byteOffset: number): number {
   return lineBuf.subarray(0, byteOffset).toString("utf8").length + 1;
 }
 
-async function searchWithRipgrep(
+export interface RipgrepSearchOptions {
+  candidates?: string[];
+  timeoutMs?: number;
+  killGraceMs?: number;
+}
+
+export async function searchWithRipgrep(
   cwd: string,
   query: string,
   caseSensitive: boolean,
   maxResults: number,
+  options?: RipgrepSearchOptions,
 ): Promise<WorkspaceSearchResult | null> {
   const resolvedCwd = path.resolve(cwd);
-  const candidates = RG_CANDIDATES.filter((bin) => bin === "rg" || safeExists(bin));
+  const candidates =
+    options?.candidates ?? RG_CANDIDATES.filter((bin) => bin === "rg" || safeExists(bin));
   const args = [
     "--json",
     "--fixed-strings",
@@ -989,7 +997,8 @@ async function searchWithRipgrep(
   args.push("--", query, ".");
 
   const MAX_RG_STDOUT_BYTES = 12 * 1024 * 1024;
-  const RG_TIMEOUT_MS = 8_000;
+  const RG_TIMEOUT_MS = options?.timeoutMs ?? 8_000;
+  const RG_KILL_GRACE_MS = options?.killGraceMs ?? 250;
 
   for (const bin of candidates) {
     const result = await new Promise<{
@@ -1004,11 +1013,25 @@ async function searchWithRipgrep(
       let spawnFailedEnoent = false;
       let receivedBytes = 0;
       let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      let settleTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearAllTimers = () => {
+        clearTimeout(timer);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+      };
 
       const finish = (available: boolean) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearAllTimers();
         resolve({ available, matches, truncated });
       };
 
@@ -1018,12 +1041,37 @@ async function searchWithRipgrep(
       });
 
       const stopChild = () => {
+        if (earlyStopped) return;
         earlyStopped = true;
+        try {
+          child.stdout?.destroy();
+        } catch {
+          // ignore
+        }
         try {
           child.kill("SIGTERM");
         } catch {
           // ignore
         }
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (settled) return;
+          try {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+            }
+          } catch {
+            // ignore
+          }
+          settleTimer = setTimeout(() => {
+            settleTimer = null;
+            if (!settled) {
+              finish(true);
+            }
+          }, RG_KILL_GRACE_MS);
+          settleTimer.unref();
+        }, RG_KILL_GRACE_MS);
+        killTimer.unref();
       };
 
       const timer = setTimeout(() => {
@@ -1131,7 +1179,7 @@ async function searchWithRipgrep(
   return null;
 }
 
-async function searchWithNodeFallback(
+export async function searchWithNodeFallback(
   cwd: string,
   query: string,
   caseSensitive: boolean,
@@ -1140,23 +1188,27 @@ async function searchWithNodeFallback(
   const root = path.resolve(cwd);
   const needle = caseSensitive ? query : query.toLowerCase();
   const matches: WorkspaceSearchMatch[] = [];
-  let truncated = false;
+  let reachedMaxResults = false;
+  let perFileTruncated = false;
   const queue: string[] = [root];
   let queueIdx = 0;
   let visitedFiles = 0;
   const MAX_VISITED_FILES = 4000;
+  const MAX_MATCHES_PER_FILE = 20;
 
-  while (queueIdx < queue.length && !truncated && visitedFiles < MAX_VISITED_FILES) {
+  while (queueIdx < queue.length && !reachedMaxResults && visitedFiles < MAX_VISITED_FILES) {
     const dir = queue[queueIdx++]!;
     let dirents: fs.Dirent[];
     try {
-      dirents = await fsp.readdir(dir, { withFileTypes: true });
+      dirents = (await fsp.readdir(dir, { withFileTypes: true })).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
     } catch {
       continue;
     }
 
     for (const dirent of dirents) {
-      if (truncated || visitedFiles >= MAX_VISITED_FILES) break;
+      if (reachedMaxResults || visitedFiles >= MAX_VISITED_FILES) break;
       const fullPath = path.join(dir, dirent.name);
       if (dirent.isDirectory()) {
         if (!IGNORED_DIRS.has(dirent.name) && dirent.name !== ".DS_Store") {
@@ -1194,8 +1246,12 @@ async function searchWithNodeFallback(
         const haystack = caseSensitive ? lineText : lineText.toLowerCase();
         const colIdx = haystack.indexOf(needle);
         if (colIdx >= 0) {
-          if (fileMatches >= 20) {
-            truncated = true;
+          if (fileMatches >= MAX_MATCHES_PER_FILE) {
+            perFileTruncated = true;
+            break;
+          }
+          if (matches.length >= maxResults) {
+            reachedMaxResults = true;
             break;
           }
           matches.push({
@@ -1206,10 +1262,6 @@ async function searchWithNodeFallback(
             preview: lineText.slice(0, 240),
           });
           fileMatches += 1;
-          if (matches.length >= maxResults) {
-            truncated = true;
-            break;
-          }
         }
       }
     }
@@ -1218,7 +1270,7 @@ async function searchWithNodeFallback(
   return {
     ok: true,
     matches,
-    truncated: truncated || visitedFiles >= MAX_VISITED_FILES,
+    truncated: reachedMaxResults || perFileTruncated || visitedFiles >= MAX_VISITED_FILES,
     engine: "node",
   };
 }

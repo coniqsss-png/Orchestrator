@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { readLocalTarget, resolveLocalTargetPath } from "../electron/files/localPathResolver";
+import {
+  readLocalTarget,
+  resolveLocalTargetPath,
+  searchWithNodeFallback,
+  searchWithRipgrep,
+} from "../electron/files/localPathResolver";
 import {
   extractHintPathsFromMarkdown,
   formatFileLinkLabel,
@@ -229,6 +234,70 @@ describe("localPathResolver monorepo resolution & preview", () => {
     expect(bigPreview.truncated).toBe(true);
     expect(bigPreview.binary).toBe(false);
     expect(bigPreview.content?.endsWith("\uFFFD")).toBe(false);
+  });
+
+  it("keeps searching remaining workspace files after a single file hits the 20-match cap in searchWithNodeFallback and escalates SIGKILL in searchWithRipgrep (B11)", async () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "orch-search-b11-"));
+    tempDirs.push(workspace);
+    fs.mkdirSync(path.join(workspace, "sub"), { recursive: true });
+
+    // File 1 has 25 matching lines (exceeds per-file cap of 20)
+    fs.writeFileSync(
+      path.join(workspace, "a-noisy.log"),
+      Array.from({ length: 25 }, (_, i) => `line ${i + 1}: TARGET_TOKEN_B11`).join("\n"),
+      "utf8",
+    );
+    // Subsequent files in root and nested directory MUST still be searched
+    fs.writeFileSync(
+      path.join(workspace, "z-important.ts"),
+      "const first = 'TARGET_TOKEN_B11';\nconst second = 'TARGET_TOKEN_B11';\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(workspace, "sub", "nested.ts"),
+      "export const nested = 'TARGET_TOKEN_B11';\n",
+      "utf8",
+    );
+    // Exact-match-count boundary check (2 matches with maxResults=2 must NOT falsely report truncated)
+    fs.writeFileSync(
+      path.join(workspace, "exact.ts"),
+      "EXACT_TWO_B11\nEXACT_TWO_B11\n",
+      "utf8",
+    );
+
+    const fallbackRes = await searchWithNodeFallback(workspace, "TARGET_TOKEN_B11", true, 100);
+    expect(fallbackRes.ok).toBe(true);
+    expect(fallbackRes.engine).toBe("node");
+    expect(fallbackRes.truncated).toBe(true);
+    expect(fallbackRes.matches.filter((m) => m.relativePath === "a-noisy.log")).toHaveLength(20);
+    expect(fallbackRes.matches.filter((m) => m.relativePath === "z-important.ts")).toHaveLength(2);
+    expect(fallbackRes.matches.filter((m) => m.relativePath === "sub/nested.ts")).toHaveLength(1);
+    expect(fallbackRes.matches).toHaveLength(23);
+
+    const exactRes = await searchWithNodeFallback(workspace, "EXACT_TWO_B11", true, 2);
+    expect(exactRes.ok).toBe(true);
+    expect(exactRes.matches).toHaveLength(2);
+    expect(exactRes.truncated).toBe(false);
+
+    // Stub ripgrep binary that traps & ignores SIGTERM must still settle quickly via SIGKILL escalation
+    if (process.platform !== "win32") {
+      const stubBin = path.join(workspace, "stub-rg.sh");
+      fs.writeFileSync(stubBin, "#!/bin/sh\ntrap '' TERM\nsleep 30\n", "utf8");
+      fs.chmodSync(stubBin, 0o755);
+
+      const startedAt = Date.now();
+      const rgRes = await searchWithRipgrep(workspace, "TARGET_TOKEN_B11", true, 10, {
+        candidates: [stubBin],
+        timeoutMs: 120,
+        killGraceMs: 80,
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(rgRes).not.toBeNull();
+      expect(rgRes?.ok).toBe(true);
+      expect(rgRes?.truncated).toBe(true);
+      expect(rgRes?.engine).toBe("rg");
+      expect(elapsedMs).toBeLessThan(3_000);
+    }
   });
 });
 

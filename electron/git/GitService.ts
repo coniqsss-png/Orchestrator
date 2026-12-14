@@ -187,23 +187,21 @@ export class GitService {
 
   async getStatus(cwd: string): Promise<GitStatusSnapshot> {
     try {
-      const { stdout } = await runGit(cwd, [
-        "-c",
-        "core.quotepath=false",
-        "status",
-        "--porcelain=v1",
-        "-b",
-        "-z",
-        "--untracked-files=all",
+      const [statusRes, headSummary] = await Promise.all([
+        runGit(cwd, [
+          "-c",
+          "core.quotepath=false",
+          "status",
+          "--porcelain=v1",
+          "-b",
+          "-z",
+          "--untracked-files=all",
+        ]),
+        runGit(cwd, ["log", "-1", "--oneline"])
+          .then((log) => log.stdout.trim())
+          .catch(() => "尚无提交记录"),
       ]);
-      const parsed = parsePorcelainStatusZ(stdout);
-      let headSummary = "";
-      try {
-        const log = await runGit(cwd, ["log", "-1", "--oneline"]);
-        headSummary = log.stdout.trim();
-      } catch {
-        headSummary = "尚无提交记录";
-      }
+      const parsed = parsePorcelainStatusZ(statusRes.stdout);
       return {
         isGitRepo: true,
         ...parsed,
@@ -246,36 +244,69 @@ export class GitService {
       }
 
       if (filePath && !staged) {
-        const resolvedRoot = path.resolve(cwd);
-        const absolute = path.resolve(resolvedRoot, filePath);
-        if (isPathStrictlyInside(absolute, resolvedRoot)) {
-          const [realRoot, realTarget] = await Promise.all([
-            fs.realpath(resolvedRoot).catch(() => null),
-            fs.realpath(absolute).catch(() => null),
-          ]);
-          if (realRoot && realTarget && isPathStrictlyInside(realTarget, realRoot)) {
-            const stat = await fs.stat(realTarget).catch(() => null);
-            if (stat?.isFile() && stat.size <= 256 * 1024) {
-              const rawBuf = await fs.readFile(realTarget);
-              const sampleLen = Math.min(rawBuf.length, 8192);
-              let isBinary = false;
-              for (let i = 0; i < sampleLen; i += 1) {
-                if (rawBuf[i] === 0) {
-                  isBinary = true;
-                  break;
+        const isTracked = await runGit(cwd, ["ls-files", "--error-unmatch", "--", filePath])
+          .then(() => true)
+          .catch(() => false);
+        if (!isTracked) {
+          const resolvedRoot = path.resolve(cwd);
+          const absolute = path.resolve(resolvedRoot, filePath);
+          if (isPathStrictlyInside(absolute, resolvedRoot)) {
+            const [realRoot, realTarget] = await Promise.all([
+              fs.realpath(resolvedRoot).catch(() => null),
+              fs.realpath(absolute).catch(() => null),
+            ]);
+            if (realRoot && realTarget && isPathStrictlyInside(realTarget, realRoot)) {
+              const stat = await fs.stat(realTarget).catch(() => null);
+              if (stat?.isFile()) {
+                const MAX_UNTRACKED_DIFF_BYTES = 256 * 1024;
+                if (stat.size > MAX_UNTRACKED_DIFF_BYTES) {
+                  let isBinary = false;
+                  let fh: fs.FileHandle | null = null;
+                  try {
+                    fh = await fs.open(realTarget, "r");
+                    const sampleBuf = Buffer.alloc(Math.min(stat.size, 8192));
+                    const { bytesRead } = await fh.read(sampleBuf, 0, sampleBuf.length, 0);
+                    for (let i = 0; i < bytesRead; i += 1) {
+                      if (sampleBuf[i] === 0) {
+                        isBinary = true;
+                        break;
+                      }
+                    }
+                  } finally {
+                    await fh?.close().catch(() => undefined);
+                  }
+                  if (isBinary) {
+                    return `Binary files /dev/null and b/${filePath} differ`;
+                  }
+                  const sizeKb = Math.ceil(stat.size / 1024);
+                  return [
+                    `--- /dev/null`,
+                    `+++ b/${filePath}`,
+                    `@@ -0,0 +1,1 @@`,
+                    `+[未跟踪文件体积 ${sizeKb} KB，超过 256 KB 预览上限，已截断省略全文 Diff]`,
+                  ].join("\n");
                 }
+                const rawBuf = await fs.readFile(realTarget);
+                const sampleLen = Math.min(rawBuf.length, 8192);
+                let isBinary = false;
+                for (let i = 0; i < sampleLen; i += 1) {
+                  if (rawBuf[i] === 0) {
+                    isBinary = true;
+                    break;
+                  }
+                }
+                if (isBinary) {
+                  return `Binary files /dev/null and b/${filePath} differ`;
+                }
+                const content = rawBuf.toString("utf8");
+                const previewLines = content.split(/\r?\n/).slice(0, 200);
+                return [
+                  `--- /dev/null`,
+                  `+++ b/${filePath}`,
+                  `@@ -0,0 +1,${previewLines.length} @@`,
+                  ...previewLines.map((line) => `+${line}`),
+                ].join("\n");
               }
-              if (isBinary) {
-                return `Binary files /dev/null and b/${filePath} differ`;
-              }
-              const content = rawBuf.toString("utf8");
-              const previewLines = content.split(/\r?\n/).slice(0, 200);
-              return [
-                `--- /dev/null`,
-                `+++ b/${filePath}`,
-                `@@ -0,0 +1,${previewLines.length} @@`,
-                ...previewLines.map((line) => `+${line}`),
-              ].join("\n");
             }
           }
         }

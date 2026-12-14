@@ -97,6 +97,7 @@ describe("CLI argument builders", () => {
       'model_reasoning_effort="xhigh"',
       "-i",
       "/tmp/orchestrator-att/shot.png",
+      "--",
       "fix tests",
     ]);
 
@@ -121,9 +122,36 @@ describe("CLI argument builders", () => {
       'model_reasoning_effort="high"',
       "-i",
       "/tmp/orchestrator-att/shot.png",
+      "--",
       "thr_abc",
       "continue",
     ]);
+
+    // Leading-dash prompts (`- 修复...`, `---`) are safely isolated behind `--` without duplicating user `--`
+    const codexDashPrompt = buildCodexArgs({
+      cwd: "/tmp/repo",
+      prompt: "- 修复登录边界\n---\n不要误解析为参数",
+      permissionMode: "plan",
+    });
+    expect(codexDashPrompt.slice(-2)).toEqual([
+      "--",
+      "- 修复登录边界\n---\n不要误解析为参数",
+    ]);
+    const codexResumeDash = buildCodexArgs({
+      cwd: "/tmp/repo",
+      prompt: "---\n继续修复",
+      permissionMode: "plan",
+      sessionId: "thr_plan",
+    });
+    expect(codexResumeDash.slice(-3)).toEqual(["--", "thr_plan", "---\n继续修复"]);
+    expect(
+      buildCodexArgs({
+        cwd: "/tmp/repo",
+        prompt: "- item",
+        permissionMode: "plan",
+        extraArgs: "--",
+      }).filter((tok) => tok === "--"),
+    ).toHaveLength(1);
 
     // Resuming in plan mode preserves read-only sandbox_mode so prompt prefix cache stays warm
     expect(
@@ -169,10 +197,25 @@ describe("CLI argument builders", () => {
       "never",
       "--add-dir",
       "/tmp/orchestrator-att",
+      "--",
     ]);
     expect(args[args.length - 1]).toContain("read_image");
     expect(args[args.length - 1]).toContain("/tmp/orchestrator-att/shot.png");
     expect(args[args.length - 1]).toContain("describe screenshot");
+
+    // Leading-dash prompts (`- 修复...`, `---`) stay strictly behind `--` in DeepSeek Harness args
+    const dshDash = buildDeepSeekHarnessArgs({
+      prompt: "- 修复登录接口\n---\n检查错误码",
+      permissionMode: "plan",
+    });
+    expect(dshDash.slice(-2)).toEqual(["--", "- 修复登录接口\n---\n检查错误码"]);
+    expect(
+      buildDeepSeekHarnessArgs({
+        prompt: "- item",
+        permissionMode: "plan",
+        extraArgs: "--",
+      }).filter((tok) => tok === "--"),
+    ).toHaveLength(1);
   });
 
   it("builds ZCode headless JSON arguments including --attach for images", () => {

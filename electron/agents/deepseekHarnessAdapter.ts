@@ -507,8 +507,9 @@ export function buildDeepSeekHarnessArgs(input: {
     args.push("--add-dir", dir);
   }
 
-  if (input.extraArgs?.trim()) {
-    args.push(...splitExtraArgs(input.extraArgs));
+  const extraTokens = input.extraArgs?.trim() ? splitExtraArgs(input.extraArgs) : [];
+  if (extraTokens.length > 0) {
+    args.push(...extraTokens);
   }
 
   const finalPrompt =
@@ -521,6 +522,9 @@ export function buildDeepSeekHarnessArgs(input: {
         ].join("\n")
       : input.prompt;
 
+  if (!extraTokens.includes("--")) {
+    args.push("--");
+  }
   args.push(finalPrompt);
   return args;
 }

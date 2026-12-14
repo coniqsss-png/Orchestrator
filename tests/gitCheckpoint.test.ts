@@ -259,4 +259,43 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(cleaned.ok).toBe(true);
     expect(fs.existsSync(wt.worktreePath!)).toBe(false);
   });
+
+  it("returns explicit truncation diff notice for >256KB untracked text files, detects large untracked binaries, and resolves parallel getStatus cleanly (B13)", async () => {
+    const repo = createTempGitRepo();
+
+    // 1. >256KB untracked text file returns a clear truncation notice instead of silent ""
+    const largeText = `${"export const line = 'hello-world';\n".repeat(9_000)}`;
+    expect(Buffer.byteLength(largeText, "utf8")).toBeGreaterThan(256 * 1024);
+    fs.writeFileSync(path.join(repo, "huge-untracked.ts"), largeText, "utf8");
+
+    const largeTextDiff = await git.getDiff(repo, "huge-untracked.ts", false);
+    expect(largeTextDiff).toContain("--- /dev/null");
+    expect(largeTextDiff).toContain("+++ b/huge-untracked.ts");
+    expect(largeTextDiff).toContain("超过 256 KB");
+    expect(largeTextDiff).toContain("截断");
+
+    // 2. >256KB untracked binary file reports binary diff without reading full file into memory
+    const largeBin = Buffer.alloc(300 * 1024, 0x41);
+    largeBin[128] = 0x00;
+    fs.writeFileSync(path.join(repo, "huge-untracked.bin"), largeBin);
+    const largeBinDiff = await git.getDiff(repo, "huge-untracked.bin", false);
+    expect(largeBinDiff).toBe("Binary files /dev/null and b/huge-untracked.bin differ");
+
+    // 3. Clean tracked file still returns empty diff ""
+    expect(await git.getDiff(repo, "README.md", false)).toBe("");
+
+    // 4. Parallel getStatus returns branch, files, and headSummary cleanly (and handles unborn HEAD)
+    const status = await git.getStatus(repo);
+    expect(status.isGitRepo).toBe(true);
+    expect(status.branch).toBe("main");
+    expect(status.headSummary).toContain("initial commit");
+    expect(status.files.some((f) => f.path === "huge-untracked.ts" && f.untracked)).toBe(true);
+
+    const unbornRepo = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-git-unborn-b13-"));
+    tempDirs.push(unbornRepo);
+    execFileSync("git", ["init", "-b", "main"], { cwd: unbornRepo, stdio: "ignore" });
+    const unbornStatus = await git.getStatus(unbornRepo);
+    expect(unbornStatus.isGitRepo).toBe(true);
+    expect(unbornStatus.headSummary).toBe("尚无提交记录");
+  });
 });
