@@ -21,6 +21,20 @@ export type AgentId =
 
 export type PermissionMode = "default" | "edit" | "full-auto" | "plan";
 
+export const PERMISSION_MODES: readonly PermissionMode[] = [
+  "default",
+  "edit",
+  "full-auto",
+  "plan",
+];
+
+export function isValidPermissionMode(value: unknown): value is PermissionMode {
+  return (
+    typeof value === "string" &&
+    (PERMISSION_MODES as readonly string[]).includes(value)
+  );
+}
+
 export type ReasoningEffort = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface ReasoningEffortMeta {
@@ -506,6 +520,13 @@ export interface AppStateSnapshot {
   activeRunThreadIds: string[];
   slashCommands: SlashCommand[];
   preferences: AppPreferences;
+}
+
+export interface CompactThreadSessionResult {
+  ok: boolean;
+  compacted: boolean;
+  error?: string;
+  state?: AppStateSnapshot;
 }
 
 export interface GitFileChange {

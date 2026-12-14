@@ -910,9 +910,17 @@ function registerIpcHandlers(): void {
     "orchestrator:compact-thread-session",
     async (_event, threadId: string, agentId: AgentId, memberId?: string, focusNote?: string) => {
       if (!isNonEmptyString(threadId) || !isValidAgentId(agentId)) {
-        return buildStateSnapshot();
+        throw new Error("无效的会话或智能体参数，无法压缩上下文。");
       }
-      await orchestrator.compactThreadParticipant(threadId, agentId, memberId, focusNote);
+      const result = await orchestrator.compactThreadParticipant(
+        threadId,
+        agentId,
+        typeof memberId === "string" && memberId.trim() ? memberId : undefined,
+        typeof focusNote === "string" ? focusNote : undefined,
+      );
+      if (!result.ok || !result.compacted) {
+        throw new Error(result.error ?? "智能上下文压缩未完成，请稍后重试。");
+      }
       return buildStateSnapshot();
     },
   );
@@ -1016,7 +1024,12 @@ function registerIpcHandlers(): void {
         overrideEffort?: ReasoningEffort;
         overridePermissionMode?: PermissionMode;
       },
-    ) => orchestrator.confirmPendingRelay(input),
+    ) => {
+      if (!input || typeof input !== "object" || !isNonEmptyString(input.threadId)) {
+        return { ok: false, error: "交接确认参数无效。" };
+      }
+      return orchestrator.confirmPendingRelay(input);
+    },
   );
 
   ipcMain.handle("orchestrator:cancel-pending-relay", async (_event, threadId: string) => {

@@ -1955,4 +1955,172 @@ describe("End-to-end Orchestrator workflows", () => {
     orchestrator.updateThreadSettings(wtThread.id, { workspaceId: ws2.id });
     expect(store.getThread(wtThread.id)?.workspaceId).toBe(ws2.id);
   });
+
+  it("validates permissionMode, enabled config, and catalog readiness in confirmPendingRelay without clearing pendingRelay on error (B8)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-e2e-relay-guard-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const orchestrator = new AgentOrchestrator(store);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "plan",
+      relayMode: "confirm",
+    });
+    store.appendTurn(thread.id, {
+      id: "turn_user_1",
+      role: "user",
+      content: "请分析问题并交接实现",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:00.000Z",
+    });
+
+    const pendingRelay = {
+      fromHandle: "GPT-6.1-Sol",
+      fromPermissionMode: "plan" as const,
+      toParticipantKey: "deepseek-harness::deepseek-v4.1-flash",
+      toHandle: "DeepSeek-V4.1-Flash",
+      toAgentId: "deepseek-harness" as const,
+      toModel: "deepseek-v4.1-flash",
+      toEffort: "high" as const,
+      suggestedPermissionMode: "edit" as const,
+      supportedEfforts: ["off", "low", "high", "max"] as Array<"off" | "low" | "high" | "max">,
+      note: "请按计划实现修复",
+      createdAt: "2026-12-14T10:00:05.000Z",
+    };
+    store.setPendingRelay(thread.id, pendingRelay);
+
+    const detections = makeReadyDetections();
+    const codexCalls: Array<{ permissionMode: PermissionMode; prompt: string }> = [];
+    const deepseekCalls: Array<{ permissionMode: PermissionMode; prompt: string }> = [];
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        codexCalls.push({ permissionMode: input.permissionMode, prompt: input.prompt });
+        input.emit({ type: "text_replace", text: "Codex 已接棒并完成处理。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections["deepseek-harness"],
+      buildSpawnSpec: async () => ({ command: "dsh", args: [], env: {}, preview: "dsh" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        deepseekCalls.push({ permissionMode: input.permissionMode, prompt: input.prompt });
+        input.emit({ type: "text_replace", text: "DeepSeek should not have run" });
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+
+    // 1. Invalid overridePermissionMode is rejected BEFORE clearing pendingRelay
+    const badPerm = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "yolo" as PermissionMode,
+    });
+    expect(badPerm.ok).toBe(false);
+    expect(badPerm.error).toContain("无效的权限模式");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(store.getThread(thread.id)?.permissionMode).toBe("plan");
+    expect(deepseekCalls).toHaveLength(0);
+    expect(codexCalls).toHaveLength(0);
+
+    // 2. Disabled agent in store config (even before detection rescan) is rejected & preserves pendingRelay
+    store.updateAgentConfig("deepseek-harness", { enabled: false });
+    const disabledBeforeRescan = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(disabledBeforeRescan.ok).toBe(false);
+    expect(disabledBeforeRescan.error).toContain("停用");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(store.getThread(thread.id)?.permissionMode).toBe("plan");
+    expect(deepseekCalls).toHaveLength(0);
+
+    // 3. Disabled agent after detections rescan (removed from catalog) is still rejected & preserves pendingRelay
+    internals.detections["deepseek-harness"] = {
+      ...internals.detections["deepseek-harness"],
+      status: "disabled",
+      models: [],
+    };
+    const disabledAfterRescan = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(disabledAfterRescan.ok).toBe(false);
+    expect(disabledAfterRescan.error).toContain("停用");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(deepseekCalls).toHaveLength(0);
+
+    // 4. Missing/unready CLI (enabled in config, missing in detections) is rejected without synthesizing ready: true
+    store.updateAgentConfig("deepseek-harness", { enabled: true });
+    internals.detections["deepseek-harness"] = {
+      ...internals.detections["deepseek-harness"],
+      status: "missing",
+      binaryPath: null,
+      runnerCommand: null,
+      models: [],
+    };
+    const missingTarget = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(missingTarget.ok).toBe(false);
+    expect(missingTarget.error).toContain("未就绪");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(deepseekCalls).toHaveLength(0);
+
+    // 5. Overriding to an unknown/missing participant key is rejected & preserves pendingRelay
+    const unknownOverride = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overrideParticipantKey: "claude-code::missing-model",
+      overridePermissionMode: "edit",
+    });
+    expect(unknownOverride.ok).toBe(false);
+    expect(unknownOverride.error).toContain("未就绪");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+
+    // 6. Overriding to another disabled agent is rejected & preserves pendingRelay
+    store.updateAgentConfig("codex", { enabled: false });
+    const disabledOverride = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overrideParticipantKey: "codex::gpt-6.1-sol",
+      overridePermissionMode: "edit",
+    });
+    expect(disabledOverride.ok).toBe(false);
+    expect(disabledOverride.error).toContain("停用");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(codexCalls).toHaveLength(0);
+
+    // 7. Switching to a ready, enabled override participant succeeds cleanly and clears pendingRelay
+    store.updateAgentConfig("codex", { enabled: true });
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const recovered = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overrideParticipantKey: "codex::gpt-6.1-sol",
+      overridePermissionMode: "edit",
+      extraNote: "原目标已不可用，改由 Codex 接棒",
+    });
+    expect(recovered.ok).toBe(true);
+    await done;
+
+    expect(store.getThread(thread.id)?.pendingRelay).toBeNull();
+    expect(store.getThread(thread.id)?.permissionMode).toBe("edit");
+    expect(deepseekCalls).toHaveLength(0);
+    expect(codexCalls).toHaveLength(1);
+    expect(codexCalls[0].permissionMode).toBe("edit");
+    expect(codexCalls[0].prompt).toContain("改由 Codex 接棒");
+  });
 });

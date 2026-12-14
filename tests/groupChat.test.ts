@@ -875,4 +875,257 @@ describe("AI group chat protocol & turn routing", () => {
     });
     expect(topicDrivenPrompt).toContain("<visual_canvas_hint>");
   });
+
+  it("rejects Group Chat messages cleanly during manual /compact instead of stranding them in pendingGroupSteers (B7)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-group-compact-"));
+    tempDirs.push(tmpDir);
+    const store = new LocalStore(path.join(tmpDir, "state.json"));
+    const ws = store.addWorkspace(tmpDir);
+    const groupThread = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "压缩并发隔离测试群",
+      groupMode: "free",
+      groupMaxRounds: 2,
+      members: [
+        {
+          id: ds.participantKey,
+          handle: ds.handle,
+          role: "架构师",
+          agentId: ds.agentId,
+          model: ds.model,
+        },
+        {
+          id: gpt.participantKey,
+          handle: gpt.handle,
+          role: "后端",
+          agentId: gpt.agentId,
+          model: gpt.model,
+        },
+      ],
+    });
+    store.appendTurn(groupThread.id, {
+      id: "turn_seed_u1",
+      role: "user",
+      content: "先讨论一下缓存和会话隔离策略",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:00.000Z",
+    });
+    store.setProviderSessionId(groupThread.id, ds.agentId, "sess_ds_warm", ds.participantKey, tmpDir);
+
+    const orchestrator = new AgentOrchestrator(store);
+    const receivedPrompts: string[] = [];
+    let compactStartedResolve!: () => void;
+    const compactStarted = new Promise<void>((r) => {
+      compactStartedResolve = r;
+    });
+    let releaseCompact!: () => void;
+    const compactGate = new Promise<void>((r) => {
+      releaseCompact = r;
+    });
+    let dshCalls = 0;
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+      pendingGroupSteers: Map<string, unknown>;
+    };
+    internals.detections = structuredClone(MOCK_DETECTIONS);
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => MOCK_DETECTIONS["deepseek-harness"],
+      buildSpawnSpec: async () => ({ command: "mock", args: [], env: {}, preview: "mock dsh" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        dshCalls += 1;
+        if (dshCalls === 1) {
+          compactStartedResolve();
+          await compactGate;
+          input.emit({
+            type: "text_replace",
+            text: "核心结论：已明确缓存隔离方案、接口契约、会话游标边界与关键风险点，后续按模块逐步验证并保持零回归；同时记录了关键文件路径、已完成的改动列表与下一步待验证清单，确保上下文窗口重置后能够无缝续接执行。",
+          });
+          return { exitCode: 0, aborted: false, commandPreview: "mock compact" };
+        }
+        receivedPrompts.push(input.prompt);
+        input.emit({ type: "session", sessionId: "sess_ds_fresh" });
+        input.emit({ type: "text_replace", text: "压缩后正常收到新消息。\n@用户" });
+        return { exitCode: 0, aborted: false, commandPreview: "mock dsh" };
+      },
+    };
+
+    const compactPromise = orchestrator.compactThreadParticipant(
+      groupThread.id,
+      ds.agentId,
+      ds.participantKey,
+    );
+    await compactStarted;
+
+    // 1. Both normal and interrupt group messages during compaction MUST be rejected without appending a turn or queuing a steer
+    const rejectedNormal = await orchestrator.sendMessage({
+      threadId: groupThread.id,
+      prompt: "压缩期间误发的消息 A",
+    });
+    expect(rejectedNormal).toEqual({
+      ok: false,
+      error: "当前会话正在压缩上下文，请稍候再发送。",
+    });
+
+    const rejectedInterrupt = await orchestrator.sendMessage({
+      threadId: groupThread.id,
+      prompt: "压缩期间误发的插话 B",
+      interrupt: true,
+    });
+    expect(rejectedInterrupt).toEqual({
+      ok: false,
+      error: "当前会话正在压缩上下文，请稍候再发送。",
+    });
+
+    const rejectedContinue = await orchestrator.continueGroupChat(groupThread.id);
+    expect(rejectedContinue.ok).toBe(false);
+    expect(rejectedContinue.error).toContain("正在压缩上下文");
+
+    const rejectedDuplicateCompact = await orchestrator.compactThreadParticipant(
+      groupThread.id,
+      ds.agentId,
+      ds.participantKey,
+    );
+    expect(rejectedDuplicateCompact.ok).toBe(false);
+    expect(rejectedDuplicateCompact.compacted).toBe(false);
+
+    // No stranded user turn and no leaked pendingGroupSteers entry
+    expect(store.getThread(groupThread.id)?.turns).toHaveLength(1);
+    expect(internals.pendingGroupSteers.has(groupThread.id)).toBe(false);
+
+    releaseCompact();
+    const compactRes = await compactPromise;
+    expect(compactRes).toEqual({ ok: true, compacted: true });
+    expect(orchestrator.isThreadActive(groupThread.id)).toBe(false);
+
+    const afterCompact = store.getThread(groupThread.id)!;
+    expect(afterCompact.memberSessionIds?.[ds.participantKey]).toBeUndefined();
+    expect(afterCompact.memberPendingCompaction?.[ds.participantKey]).toBe(true);
+    expect(afterCompact.memberCompactedSummaries?.[ds.participantKey]).toContain("缓存隔离方案");
+
+    // 2. Subsequent group chat message runs cleanly with zero stale steer contamination
+    const finished = new Promise<void>((resolve) => {
+      const unsub = orchestrator.subscribe((ev) => {
+        if (ev.type === "turn-finished" && ev.threadId === groupThread.id) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const nextRes = await orchestrator.sendMessage({
+      threadId: groupThread.id,
+      prompt: `@${ds.handle} 压缩完成后的正式消息`,
+    });
+    expect(nextRes.ok).toBe(true);
+    await finished;
+
+    expect(receivedPrompts).toHaveLength(1);
+    expect(receivedPrompts[0]).toContain("压缩完成后的正式消息");
+    expect(receivedPrompts[0]).not.toContain("压缩期间误发的消息 A");
+    expect(receivedPrompts[0]).not.toContain("压缩期间误发的插话 B");
+  });
+
+  it("returns structured non-compacted results on abort, missing thread, or thread deletion mid-compact (B7)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-compact-edge-"));
+    tempDirs.push(tmpDir);
+    const store = new LocalStore(path.join(tmpDir, "state.json"));
+    const ws = store.addWorkspace(tmpDir);
+    const orchestrator = new AgentOrchestrator(store);
+
+    // 1. Non-existent thread
+    const missingRes = await orchestrator.compactThreadParticipant("thread_missing", "codex");
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.compacted).toBe(false);
+    expect(missingRes.error).toContain("不存在");
+
+    // 2. Aborted compaction leaves session intact and reports compacted: false
+    const abortThread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(abortThread.id, { model: gpt.model });
+    store.setProviderSessionId(abortThread.id, "codex", "sess_keep_me", gpt.participantKey, tmpDir);
+
+    let abortStartedResolve!: () => void;
+    const abortStarted = new Promise<void>((r) => {
+      abortStartedResolve = r;
+    });
+    let deleteStartedResolve!: () => void;
+    const deleteStarted = new Promise<void>((r) => {
+      deleteStartedResolve = r;
+    });
+    let releaseDeleteCompact!: () => void;
+    const deleteCompactGate = new Promise<void>((r) => {
+      releaseDeleteCompact = r;
+    });
+    let codexCalls = 0;
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(MOCK_DETECTIONS);
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => MOCK_DETECTIONS.codex,
+      buildSpawnSpec: async () => ({ command: "mock", args: [], env: {}, preview: "mock codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        codexCalls += 1;
+        if (codexCalls === 1) {
+          abortStartedResolve();
+          await new Promise<void>((resolve) => {
+            if (input.signal.aborted) resolve();
+            else input.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { exitCode: null, aborted: true, commandPreview: "mock codex" };
+        }
+        deleteStartedResolve();
+        await deleteCompactGate;
+        input.emit({
+          type: "text_replace",
+          text: "这段摘要在会话被删除后不应被落盘保存，也不应返回 compacted=true 的假成功状态，确保一致性。",
+        });
+        return { exitCode: 0, aborted: false, commandPreview: "mock codex" };
+      },
+    };
+
+    const abortPromise = orchestrator.compactThreadParticipant(
+      abortThread.id,
+      "codex",
+      gpt.participantKey,
+    );
+    await abortStarted;
+    orchestrator.abortThread(abortThread.id);
+    const abortRes = await abortPromise;
+    expect(abortRes).toEqual({
+      ok: false,
+      compacted: false,
+      error: "上下文压缩已取消。",
+    });
+    expect(store.getThread(abortThread.id)?.memberSessionIds?.[gpt.participantKey]).toBe("sess_keep_me");
+    expect(orchestrator.isThreadActive(abortThread.id)).toBe(false);
+
+    // 3. Thread deleted in store while model summarization is in flight -> re-check skips persistence
+    const doomedThread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(doomedThread.id, { model: gpt.model });
+    store.setProviderSessionId(doomedThread.id, "codex", "sess_doomed", gpt.participantKey, tmpDir);
+
+    const deletePromise = orchestrator.compactThreadParticipant(
+      doomedThread.id,
+      "codex",
+      gpt.participantKey,
+    );
+    await deleteStarted;
+    store.deleteThread(doomedThread.id);
+    releaseDeleteCompact();
+
+    const deleteRes = await deletePromise;
+    expect(deleteRes.ok).toBe(false);
+    expect(deleteRes.compacted).toBe(false);
+    expect(deleteRes.error).toContain("已被删除");
+    expect(store.getThread(doomedThread.id)).toBeUndefined();
+    expect(orchestrator.isThreadActive(doomedThread.id)).toBe(false);
+  });
 });

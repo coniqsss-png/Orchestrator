@@ -10,10 +10,13 @@ import { detectDesignatedReporter } from "../../shared/dispatch";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
+  isValidPermissionMode,
+  REASONING_EFFORT_LABELS,
   type AgentDetection,
   type AgentId,
   type AppPreferences,
   type CheckpointOrigin,
+  type CompactThreadSessionResult,
   type DeclaredExternalAdapterRecord,
   type DispatchMode,
   type ExternalPluginAdapterBridge,
@@ -648,6 +651,8 @@ export class AgentOrchestrator {
   >();
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeStepControllers = new Map<string, AbortController>();
+  private readonly activeGroupLoopThreads = new Set<string>();
+  private readonly compactingThreads = new Set<string>();
   private readonly pendingGroupSteers = new Map<string, PendingGroupSteer>();
   private readonly pendingMutatingThreads = new Set<string>();
   private readonly listeners = new Set<(event: StreamEvent) => void>();
@@ -3151,9 +3156,16 @@ export class AgentOrchestrator {
     if (this.pendingMutatingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在回滚或整理状态，请稍候再试。" };
     }
+    if (this.compactingThreads.has(input.threadId)) {
+      return { ok: false, error: "当前会话正在压缩上下文，请稍候再发送。" };
+    }
     if (this.activeControllers.has(input.threadId)) {
       const activeThread = this.store.getThread(input.threadId);
-      if (!rerun && activeThread?.mode === "group") {
+      if (
+        !rerun &&
+        activeThread?.mode === "group" &&
+        this.activeGroupLoopThreads.has(input.threadId)
+      ) {
         // Live user steering inside an active Group Chat: append immediately to timeline
         // and queue (or immediately interrupt current speaker) so AIs react to the user right away!
         const steerPermissionMode = input.permissionMode ?? activeThread.permissionMode;
@@ -3551,6 +3563,9 @@ export class AgentOrchestrator {
     overrideEffort?: ReasoningEffort;
     overridePermissionMode?: PermissionMode;
   }): Promise<{ ok: boolean; error?: string }> {
+    if (this.compactingThreads.has(input.threadId)) {
+      return { ok: false, error: "当前会话正在压缩上下文，请稍候。" };
+    }
     if (this.activeControllers.has(input.threadId) || this.pendingMutatingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在执行中，请稍候。" };
     }
@@ -3568,30 +3583,53 @@ export class AgentOrchestrator {
     }
     const effectiveCwd = resolvedCwd.cwd;
 
-    const pending = thread.pendingRelay;
-    const cleared = this.store.setPendingRelay(thread.id, null);
-    if (cleared) {
-      this.broadcast({ type: "thread-updated", thread: cleared });
+    if (
+      input.overridePermissionMode !== undefined &&
+      !isValidPermissionMode(input.overridePermissionMode)
+    ) {
+      return { ok: false, error: "无效的权限模式，请重新选择后再放行。" };
     }
 
+    const pending = thread.pendingRelay;
     const catalog = buildMentionCatalog(this.detections);
-    const targetKey = input.overrideParticipantKey || pending.toParticipantKey;
-    const matched = catalog.find((item) => item.participantKey === targetKey);
-    const baseParticipant: MentionableModel = matched ?? {
-      participantKey: pending.toParticipantKey,
-      handle: pending.toHandle,
-      aliases: [],
-      agentId: pending.toAgentId,
-      model: pending.toModel,
-      modelName: pending.toModel,
-      reasoningEffort: pending.toEffort,
-      supportedEfforts: pending.supportedEfforts,
-      ready: true,
-    };
-
+    const trimmedOverrideKey = input.overrideParticipantKey?.trim() || undefined;
+    const targetKey = trimmedOverrideKey || pending.toParticipantKey;
     const isOverriddenParticipant =
-      Boolean(input.overrideParticipantKey) &&
-      input.overrideParticipantKey !== pending.toParticipantKey;
+      Boolean(trimmedOverrideKey) && trimmedOverrideKey !== pending.toParticipantKey;
+    const matched = catalog.find((item) => item.participantKey === targetKey);
+
+    const parsedOverrideAgentId = trimmedOverrideKey
+      ? (trimmedOverrideKey.split("::", 1)[0] as AgentId)
+      : undefined;
+    const candidateAgentId: AgentId | undefined =
+      matched?.agentId ??
+      (isOverriddenParticipant
+        ? AGENT_ORDER.includes(parsedOverrideAgentId as AgentId)
+          ? parsedOverrideAgentId
+          : undefined
+        : pending.toAgentId);
+    const targetDisplayLabel = matched
+      ? `@${matched.handle}`
+      : isOverriddenParticipant
+        ? targetKey
+        : `@${pending.toHandle}`;
+
+    if (candidateAgentId && this.store.getAgentConfig(candidateAgentId).enabled === false) {
+      return {
+        ok: false,
+        error: `${targetDisplayLabel} 所属智能体已在设置中停用，请在交接卡片中切换为其他已就绪模型或前往设置重新启用。`,
+      };
+    }
+
+    if (!matched || !matched.ready) {
+      return {
+        ok: false,
+        error: `${targetDisplayLabel} 当前未就绪或不可用，请在交接卡片中切换为其他已就绪模型，或检查 CLI 安装后重新检测。`,
+      };
+    }
+
+    const baseParticipant: MentionableModel = matched;
+
     const rawEffort =
       input.overrideEffort ??
       (isOverriddenParticipant
@@ -3599,10 +3637,24 @@ export class AgentOrchestrator {
         : (pending.toEffort ?? baseParticipant.reasoningEffort));
     const chosenEffort =
       rawEffort &&
+      rawEffort in REASONING_EFFORT_LABELS &&
       (baseParticipant.supportedEfforts.length === 0 ||
         baseParticipant.supportedEfforts.includes(rawEffort))
         ? rawEffort
         : baseParticipant.reasoningEffort;
+
+    const nextPermissionMode: PermissionMode =
+      input.overridePermissionMode ??
+      (isValidPermissionMode(pending.suggestedPermissionMode)
+        ? pending.suggestedPermissionMode
+        : thread.permissionMode);
+
+    // Clear pendingRelay ONLY after all validations succeed so errors preserve the relay card.
+    const cleared = this.store.setPendingRelay(thread.id, null);
+    if (cleared) {
+      this.broadcast({ type: "thread-updated", thread: cleared });
+    }
+
     if (chosenEffort) {
       this.store.setMemberEffort(thread.id, baseParticipant.participantKey, chosenEffort);
     }
@@ -3621,8 +3673,6 @@ export class AgentOrchestrator {
     );
     const peers = this.buildPeers(catalog, thread, [effectiveParticipant]);
 
-    const nextPermissionMode: PermissionMode =
-      input.overridePermissionMode ?? pending.suggestedPermissionMode ?? thread.permissionMode;
     if (nextPermissionMode !== thread.permissionMode) {
       this.store.updateThreadSettings(thread.id, { permissionMode: nextPermissionMode });
       const refreshedForMode = this.store.getThread(thread.id);
@@ -3662,20 +3712,35 @@ export class AgentOrchestrator {
     agentId: AgentId,
     memberId?: string,
     focusNote?: string,
-  ): Promise<void> {
+  ): Promise<CompactThreadSessionResult> {
+    if (this.compactingThreads.has(threadId)) {
+      return { ok: false, compacted: false, error: "当前会话正在压缩上下文，请稍候。" };
+    }
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
-      return;
+      return {
+        ok: false,
+        compacted: false,
+        error: "当前会话正在执行或整理状态，请等待完成或停止后再压缩上下文。",
+      };
     }
     const thread = this.store.getThread(threadId);
-    if (!thread) return;
+    if (!thread) {
+      return { ok: false, compacted: false, error: "会话不存在。" };
+    }
     const workspace = this.store.getWorkspace(thread.workspaceId);
     let effectiveCwd: string | undefined;
     if (workspace?.path) {
       const resolvedCwd = resolveThreadExecutionCwd(thread, workspace.path);
-      if (!resolvedCwd.ok) return;
+      if (!resolvedCwd.ok) {
+        return { ok: false, compacted: false, error: resolvedCwd.error };
+      }
       effectiveCwd = resolvedCwd.cwd;
     } else if (thread.worktreePath || thread.worktreeBranch) {
-      return;
+      return {
+        ok: false,
+        compacted: false,
+        error: "当前 Worktree 会话关联的工作区不存在，无法压缩上下文。",
+      };
     }
 
     const catalog = buildMentionCatalog(this.detections);
@@ -3707,9 +3772,13 @@ export class AgentOrchestrator {
 
     const controller = new AbortController();
     this.activeControllers.set(threadId, controller);
+    this.compactingThreads.add(threadId);
     try {
       let summary = "";
-      if (effectiveCwd && existingSessionId) {
+      const canUseModelSummary =
+        Boolean(effectiveCwd && existingSessionId) &&
+        this.store.getAgentConfig(participant.agentId).enabled !== false;
+      if (canUseModelSummary && effectiveCwd && existingSessionId) {
         const res = await this.summarizeSessionViaModel({
           cwd: effectiveCwd,
           participant,
@@ -3721,11 +3790,18 @@ export class AgentOrchestrator {
           signal: controller.signal,
         });
         if (controller.signal.aborted) {
-          return;
+          return { ok: false, compacted: false, error: "上下文压缩已取消。" };
         }
         summary = res.summary;
       } else {
         summary = buildCompactContextDigest(thread.turns, 10_000, focusNote);
+      }
+
+      if (controller.signal.aborted) {
+        return { ok: false, compacted: false, error: "上下文压缩已取消。" };
+      }
+      if (!this.store.getThread(threadId)) {
+        return { ok: false, compacted: false, error: "会话已被删除，未保存上下文压缩结果。" };
       }
 
       this.store.compactThreadSession(threadId, agentId, key, summary);
@@ -3733,9 +3809,11 @@ export class AgentOrchestrator {
       if (updated) {
         this.broadcast({ type: "thread-updated", thread: updated });
       }
+      return { ok: true, compacted: true };
     } finally {
       if (this.activeControllers.get(threadId) === controller) {
         this.activeControllers.delete(threadId);
+        this.compactingThreads.delete(threadId);
       }
     }
   }
@@ -4051,6 +4129,9 @@ export class AgentOrchestrator {
     threadId: string,
     extraRounds?: number,
   ): Promise<{ ok: boolean; error?: string }> {
+    if (this.compactingThreads.has(threadId)) {
+      return { ok: false, error: "当前会话正在压缩上下文，请稍候再继续群聊。" };
+    }
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "群聊正在对话中。" };
     }
@@ -4139,6 +4220,7 @@ export class AgentOrchestrator {
 
     const controller = new AbortController();
     this.activeControllers.set(threadId, controller);
+    this.activeGroupLoopThreads.add(threadId);
 
     const makeStepController = (): { stepController: AbortController; dispose: () => void } => {
       const stepController = new AbortController();
@@ -4665,6 +4747,7 @@ export class AgentOrchestrator {
       } finally {
         if (this.activeControllers.get(threadId) === controller) {
           this.activeControllers.delete(threadId);
+          this.activeGroupLoopThreads.delete(threadId);
           this.activeStepControllers.delete(threadId);
           this.pendingGroupSteers.delete(threadId);
         }
@@ -4932,6 +5015,8 @@ export class AgentOrchestrator {
 
   abortAll(): void {
     this.pendingGroupSteers.clear();
+    this.activeGroupLoopThreads.clear();
+    this.compactingThreads.clear();
     for (const stepCtrl of this.activeStepControllers.values()) {
       stepCtrl.abort();
     }
