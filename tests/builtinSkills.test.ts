@@ -203,6 +203,32 @@ const EXPECTED_ROUND8_CATEGORIES: Record<string, string> = {
   "interview-career-tech-coach": "workflow",
 };
 
+const EXPECTED_ROUND9_SKILL_PACKS: Record<string, readonly string[]> = {
+  "local-first-offline-sync": ["offline-design", "indexeddb-audit", "sync-queue"],
+  "ai-agent-tool-designer": ["tool-schema", "mcp-design", "agent-guard"],
+  "markdown-richtext-editor": ["editor-ux", "md-parser", "paste-clean"],
+  "datetime-timezone-i18n": ["tz-audit", "dst-check", "calendar-logic"],
+  "email-deliverability-transactional": ["email-audit", "spf-dkim", "template-check"],
+  "rate-limit-abuse-defense": ["ratelimit-design", "bot-defense", "quota-guard"],
+  "data-migration-etl-pro": ["etl-plan", "data-verify", "cutover-runbook"],
+  "wasm-rust-webworker-perf": ["worker-offload", "sab-audit", "perf-budget"],
+  "tech-spec-rfc-facilitator": ["rfc-draft", "stakeholder-align", "decision-log"],
+  "sentry-figma-mcp-starter": ["sentry-triage", "figma-handoff"],
+};
+
+const EXPECTED_ROUND9_CATEGORIES: Record<string, string> = {
+  "local-first-offline-sync": "architecture",
+  "ai-agent-tool-designer": "architecture",
+  "markdown-richtext-editor": "utility",
+  "datetime-timezone-i18n": "review",
+  "email-deliverability-transactional": "release",
+  "rate-limit-abuse-defense": "review",
+  "data-migration-etl-pro": "architecture",
+  "wasm-rust-webworker-perf": "architecture",
+  "tech-spec-rfc-facilitator": "workflow",
+  "sentry-figma-mcp-starter": "mcp",
+};
+
 const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND1_SKILL_PACKS,
   ...EXPECTED_ROUND2_SKILL_PACKS,
@@ -212,6 +238,7 @@ const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND6_SKILL_PACKS,
   ...EXPECTED_ROUND7_SKILL_PACKS,
   ...EXPECTED_ROUND8_SKILL_PACKS,
+  ...EXPECTED_ROUND9_SKILL_PACKS,
 };
 
 const ALWAYS_ON_CORE_PACK_IDS = new Set<string>([
@@ -245,10 +272,10 @@ afterEach(() => {
   }
 });
 
-describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
-  it("contains all 90 curated entries with interactive-clarifier first and all 80 engineering/specialist packs registered", () => {
+describe("Built-in Marketplace Skills Catalog (all 100 packs)", () => {
+  it("contains all 100 curated entries with interactive-clarifier first and all 90 engineering/specialist packs registered", () => {
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(90);
+    expect(entries).toHaveLength(100);
     expect(entries[0]?.id).toBe("interactive-clarifier");
 
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -268,6 +295,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
       ...EXPECTED_ROUND6_CATEGORIES,
       ...EXPECTED_ROUND7_CATEGORIES,
       ...EXPECTED_ROUND8_CATEGORIES,
+      ...EXPECTED_ROUND9_CATEGORIES,
     })) {
       const entry = byId.get(packId);
       expect(entry?.category, `unexpected category for "${packId}"`).toBe(expectedCategory);
@@ -275,7 +303,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
     }
   });
 
-  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 90 packs and core defaults", () => {
+  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 100 packs and core defaults", () => {
     const entries = getBuiltinMarketplaceEntries();
     const seenIds = new Set<string>();
     const seenTriggers = new Map<string, string>();
@@ -322,8 +350,8 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
       }
     }
 
-    // 23 core marketplace triggers + 24 R1 + 30 R2 + 29 R3 + 30 R4 + 30 R5 + 30 R6 + 35 R7 + 30 R8 = 261 unique triggers
-    expect(seenTriggers.size).toBe(261);
+    // 23 core marketplace triggers + 24 R1 + 30 R2 + 29 R3 + 30 R4 + 30 R5 + 30 R6 + 35 R7 + 30 R8 + 29 R9 = 290 unique triggers
+    expect(seenTriggers.size).toBe(290);
   });
 
   it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds and includes native Orchestrator guidance", () => {
@@ -369,7 +397,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
         expect(bundledContent!.trim().length).toBeGreaterThan(80);
       }
 
-      // Deep quality checks for all 80 curated engineering/specialist skill packs (Rounds 1–8)
+      // Deep quality checks for all 90 curated engineering/specialist skill packs (Rounds 1–9)
       if (entry.id in ALL_CURATED_SKILL_PACKS) {
         const skills = entry.manifest.contributes.skills ?? [];
         expect(skills.length).toBeGreaterThanOrEqual(1);
@@ -485,9 +513,20 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
     const interviewCoachGuide = byId.get("interview-career-tech-coach")?.files?.[0]?.content ?? "";
     expect(interviewCoachGuide).toContain("ask-user");
     expect(interviewCoachGuide).toContain("compare");
+
+    // Round 9 native Orchestrator block/domain guidance checks
+    const etlGuide = byId.get("data-migration-etl-pro")?.files?.[0]?.content ?? "";
+    expect(etlGuide).toContain("flowchart");
+
+    const rfcGuide = byId.get("tech-spec-rfc-facilitator")?.files?.[0]?.content ?? "";
+    expect(rfcGuide).toContain("ask-user");
+    expect(rfcGuide).toContain("compare");
+
+    const sentryFigmaGuide = byId.get("sentry-figma-mcp-starter")?.files?.[0]?.content ?? "";
+    expect(sentryFigmaGuide).toContain("ask-user");
   });
 
-  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 90 packs", () => {
+  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 100 packs", () => {
     const entries = getBuiltinMarketplaceEntries();
     const validTypes = new Set(["string", "secret", "boolean", "number", "select"]);
 
@@ -605,9 +644,34 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
       "slack-mcp",
       "notion-mcp",
     ]);
+
+    // Explicit schema & declarative envKeys checks for sentry-figma-mcp-starter
+    const sentryFigmaEntry = entries.find((e) => e.id === "sentry-figma-mcp-starter")!;
+    expect(sentryFigmaEntry).toBeDefined();
+    expect(sentryFigmaEntry.extensionPoints).toEqual(
+      expect.arrayContaining(["slashCommands", "skills", "mcpServers"]),
+    );
+    const sentryTokenField = sentryFigmaEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "SENTRY_AUTH_TOKEN",
+    );
+    expect(sentryTokenField?.type).toBe("secret");
+    expect(sentryTokenField?.defaultValue).toBeUndefined();
+    const figmaTokenField = sentryFigmaEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "FIGMA_ACCESS_TOKEN",
+    );
+    expect(figmaTokenField?.type).toBe("secret");
+    expect(figmaTokenField?.defaultValue).toBeUndefined();
+    const sentryOrgField = sentryFigmaEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "SENTRY_ORG",
+    );
+    expect(sentryOrgField?.type).toBe("string");
+    expect(sentryFigmaEntry.manifest.contributes.mcpServers?.map((s) => s.id)).toEqual([
+      "sentry-mcp",
+      "figma-mcp",
+    ]);
   });
 
-  it("enforces smart on-demand activation tiering across all 90 packs (3 always-on core, 85 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
+  it("enforces smart on-demand activation tiering across all 100 packs (3 always-on core, 95 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
     const entries = getBuiltinMarketplaceEntries();
     let alwaysPackCount = 0;
     let onDemandPackCount = 0;
@@ -674,11 +738,11 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
     }
 
     expect(alwaysPackCount).toBe(3);
-    expect(onDemandPackCount).toBe(85);
+    expect(onDemandPackCount).toBe(95);
     expect(skillLessPackCount).toBe(2);
   });
 
-  describe("PluginService live lifecycle (all 90 built-in packs)", () => {
+  describe("PluginService live lifecycle (all 100 built-in packs)", () => {
     let suiteRoot = "";
     let globalPluginsDir = "";
     let service: PluginService;
@@ -692,7 +756,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
     }> = [];
 
     beforeAll(() => {
-      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all90-"));
+      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all100-"));
       globalPluginsDir = path.join(suiteRoot, "global-plugins");
       const store = new LocalStore(path.join(suiteRoot, "state.json"));
       service = new PluginService(store, { globalPluginsDir });
@@ -702,7 +766,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
           result: service.installMarketplacePlugin(entry.id, "global"),
         });
       }
-    }, 40_000);
+    }, 45_000);
 
     afterAll(() => {
       if (suiteRoot && fs.existsSync(suiteRoot)) {
@@ -711,7 +775,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
     });
 
     it(
-      "installs all 90 built-in plugins cleanly with materialized files, all 261 triggers, and always-on budget <= 4000 with 0 truncation",
+      "installs all 100 built-in plugins cleanly with materialized files, all 290 triggers, and always-on budget <= 4000 with 0 truncation",
       () => {
         for (const { entry, result: installRes } of installResults) {
           expect(installRes.ok, `install failed for "${entry.id}": ${installRes.error ?? ""}`).toBe(
@@ -733,18 +797,18 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
         }
 
         const allEnabledSnapshot = service.getSnapshot();
-        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(261);
+        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(290);
         expect(allEnabledSnapshot.ruleBudget).toBeDefined();
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeGreaterThan(0);
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeLessThanOrEqual(4_000);
-        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(85);
+        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(95);
         expect(allEnabledSnapshot.ruleBudget!.truncatedPluginIds).toEqual([]);
       },
-      35_000,
+      40_000,
     );
 
     it(
-      "injects only the 3 always-on core packs on casual prompt and activates all 85 on-demand packs via slashTriggers with non-secret defaults",
+      "injects only the 3 always-on core packs on casual prompt and activates all 95 on-demand packs via slashTriggers with non-secret defaults",
       () => {
         const casualRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
           promptText: "你好",
@@ -757,7 +821,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
           ).toContain(`[Plugin: ${coreEntry.name}`);
         }
 
-        expect(onDemandEntries).toHaveLength(85);
+        expect(onDemandEntries).toHaveLength(95);
         for (const entry of onDemandEntries) {
           expect(
             casualRuleBlock,
@@ -789,11 +853,11 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
           }
         }
       },
-      40_000,
+      45_000,
     );
 
     it(
-      "activates all 85 on-demand packs via both English and Chinese keywords",
+      "activates all 95 on-demand packs via both English and Chinese keywords",
       () => {
         for (const entry of onDemandEntries) {
           const skill = entry.manifest.contributes.skills![0];
@@ -817,11 +881,11 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
           ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
         }
       },
-      40_000,
+      45_000,
     );
 
     it(
-      "uninstalls all 90 built-in plugins cleanly",
+      "uninstalls all 100 built-in plugins cleanly",
       () => {
         for (const entry of entries) {
           const uninstallRes = service.uninstallPlugin(entry.id, "global");
@@ -830,12 +894,12 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
         }
         expect(service.getSnapshot().installed).toEqual([]);
       },
-      40_000,
+      45_000,
     );
   });
 
   it(
-    "isolates individual on-demand packs on casual prompts and enforces declarative MCP envKeys & secret isolation for postgres-redis-mcp-starter and slack-notion-mcp-starter",
+    "isolates individual on-demand packs on casual prompts and enforces declarative MCP envKeys & secret isolation for postgres-redis, slack-notion, and sentry-figma starters",
     () => {
       const root = makeTempDir("orch-builtin-mcp-isolated-");
       const store = new LocalStore(path.join(root, "state.json"));
@@ -843,7 +907,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
       const service = new PluginService(store, { globalPluginsDir });
       const entries = getBuiltinMarketplaceEntries();
 
-      // Verify representative on-demand packs across Round 1–8 emit empty rules on "你好" and exact triggers when isolated
+      // Verify representative on-demand packs across Round 1–9 emit empty rules on "你好" and exact triggers when isolated
       const isolatedSampleIds = [
         "react-perf-specialist",
         "security-threat-modeler",
@@ -853,6 +917,7 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
         "auth-oauth-jwt-guardian",
         "incident-warroom-commander",
         "saas-multitenant-architect",
+        "tech-spec-rfc-facilitator",
       ] as const;
 
       for (const packId of isolatedSampleIds) {
@@ -974,8 +1039,60 @@ describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
       expect(slackNotionRuleBlock).not.toContain("Slack Bot Token");
       expect(slackNotionRuleBlock).not.toContain("Notion API Key");
       expect(service.uninstallPlugin("slack-notion-mcp-starter", "global").ok).toBe(true);
+
+      // Verify sentry-figma-mcp-starter declarative MCP status, envKeys resolution, and strict secret isolation
+      expect(service.installMarketplacePlugin("sentry-figma-mcp-starter", "global").ok).toBe(true);
+      expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual([
+        "sentry-triage",
+        "figma-handoff",
+      ]);
+
+      const beforeSentryFigma = service.getActiveMcpServers();
+      expect(beforeSentryFigma.find((s) => s.server.id === "sentry-mcp")?.configured).toBe(false);
+      expect(beforeSentryFigma.find((s) => s.server.id === "sentry-mcp")?.missingKeys).toEqual([
+        "SENTRY_AUTH_TOKEN",
+        "SENTRY_ORG",
+      ]);
+      expect(beforeSentryFigma.find((s) => s.server.id === "figma-mcp")?.configured).toBe(false);
+      expect(beforeSentryFigma.find((s) => s.server.id === "figma-mcp")?.missingKeys).toEqual([
+        "FIGMA_ACCESS_TOKEN",
+      ]);
+
+      const secretSentryToken = "sntrys_SUPER_SECRET_SENTRY_TOKEN_6109";
+      const secretFigmaToken = "figd_SUPER_SECRET_FIGMA_TOKEN_3392";
+      expect(
+        service.updatePluginSettings("sentry-figma-mcp-starter", {
+          SENTRY_AUTH_TOKEN: secretSentryToken,
+          FIGMA_ACCESS_TOKEN: secretFigmaToken,
+          SENTRY_ORG: "acme-core",
+        }).ok,
+      ).toBe(true);
+
+      const afterSentryFigma = service.getActiveMcpServers();
+      expect(afterSentryFigma.find((s) => s.server.id === "sentry-mcp")?.configured).toBe(true);
+      expect(afterSentryFigma.find((s) => s.server.id === "figma-mcp")?.configured).toBe(true);
+      expect(service.resolveMcpServerEnv("sentry-figma-mcp-starter", "sentry-mcp")).toEqual({
+        SENTRY_AUTH_TOKEN: secretSentryToken,
+        SENTRY_ORG: "acme-core",
+      });
+      expect(service.resolveMcpServerEnv("sentry-figma-mcp-starter", "figma-mcp")).toEqual({
+        FIGMA_ACCESS_TOKEN: secretFigmaToken,
+      });
+
+      expect(service.getActiveRuleBlocks(undefined, undefined, { promptText: "你好" })).toBe("");
+      const sentryFigmaRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
+        promptText: "/sentry-triage 分析线上崩溃堆栈",
+      });
+      expect(sentryFigmaRuleBlock).toContain("acme-core");
+      expect(sentryFigmaRuleBlock).not.toContain("SUPER_SECRET_SENTRY_TOKEN_6109");
+      expect(sentryFigmaRuleBlock).not.toContain("SUPER_SECRET_FIGMA_TOKEN_3392");
+      expect(sentryFigmaRuleBlock).not.toContain(secretSentryToken);
+      expect(sentryFigmaRuleBlock).not.toContain(secretFigmaToken);
+      expect(sentryFigmaRuleBlock).not.toContain("Sentry Auth Token");
+      expect(sentryFigmaRuleBlock).not.toContain("Figma Personal Access Token");
+      expect(service.uninstallPlugin("sentry-figma-mcp-starter", "global").ok).toBe(true);
       expect(service.getSnapshot().installed).toEqual([]);
     },
-    15_000,
+    20_000,
   );
 });

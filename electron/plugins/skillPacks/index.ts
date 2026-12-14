@@ -7,11 +7,14 @@ import { BACKEND_AND_DATA_SKILL_SEEDS } from "./backendAndDataSkills";
 import { BUILD_AND_STATE_MODELING_SKILL_SEEDS } from "./buildAndStateModelingSkills";
 import { CLI_DX_AND_SDK_CLIENT_SKILL_SEEDS } from "./cliDxAndSdkClientSkills";
 import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrategySkills";
+import { DATA_MIGRATION_AND_WORKER_SKILL_SEEDS } from "./dataMigrationAndWorkerSkills";
 import { DATA_ML_AND_NETWORK_SKILL_SEEDS } from "./dataMlAndNetworkSkills";
 import { DESIGN_AND_TUTOR_SKILL_SEEDS } from "./designAndTutorSkills";
 import { DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS } from "./desktopReleaseAndStorybookSkills";
 import { DOTNET_AND_ANDROID_SKILL_SEEDS } from "./dotnetAndAndroidSkills";
 import { E2E_AND_NEXTJS_SKILL_SEEDS } from "./e2eAndNextjsSkills";
+import { EDITOR_AND_DATETIME_SKILL_SEEDS } from "./editorAndDatetimeSkills";
+import { EMAIL_AND_RATE_LIMIT_SKILL_SEEDS } from "./emailAndRateLimitSkills";
 import { ENTERPRISE_RUNTIME_SKILL_SEEDS } from "./enterpriseRuntimeSkills";
 import { FORMS_AND_DATA_GRID_SKILL_SEEDS } from "./formsAndDataGridSkills";
 import { FRONTEND_AND_DESIGN_SKILL_SEEDS } from "./frontendAndDesignSkills";
@@ -19,6 +22,7 @@ import { GRPC_AND_AWS_SECURITY_SKILL_SEEDS } from "./grpcAndAwsSecuritySkills";
 import { INCIDENT_AND_TEAM_MCP_SKILL_SEEDS } from "./incidentAndTeamMcpSkills";
 import { INFRA_AND_SECURITY_SKILL_SEEDS } from "./infraAndSecuritySkills";
 import { LANGUAGES_AND_RUNTIME_SKILL_SEEDS } from "./languagesAndRuntimeSkills";
+import { LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS } from "./localFirstAndAgentToolSkills";
 import { MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS } from "./mediaAndBatchSchedulerSkills";
 import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntimeSkills";
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
@@ -28,6 +32,7 @@ import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS } from "./productCopyAndFinopsSkills";
 import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefactoringSkills";
 import { RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS } from "./resilienceAndEdgeCacheSkills";
+import { RFC_AND_SENTRY_FIGMA_MCP_SKILL_SEEDS } from "./rfcAndSentryFigmaMcpSkills";
 import { ROLLOUT_AND_ONBOARDING_SKILL_SEEDS } from "./rolloutAndOnboardingSkills";
 import { SEARCH_AND_GRAPHICS_SKILL_SEEDS } from "./searchAndGraphicsSkills";
 import { SEO_AND_REACTIVE_UI_SKILL_SEEDS } from "./seoAndReactiveUiSkills";
@@ -51,11 +56,14 @@ export {
   BUILD_AND_STATE_MODELING_SKILL_SEEDS,
   CLI_DX_AND_SDK_CLIENT_SKILL_SEEDS,
   COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
+  DATA_MIGRATION_AND_WORKER_SKILL_SEEDS,
   DATA_ML_AND_NETWORK_SKILL_SEEDS,
   DESIGN_AND_TUTOR_SKILL_SEEDS,
   DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS,
   DOTNET_AND_ANDROID_SKILL_SEEDS,
   E2E_AND_NEXTJS_SKILL_SEEDS,
+  EDITOR_AND_DATETIME_SKILL_SEEDS,
+  EMAIL_AND_RATE_LIMIT_SKILL_SEEDS,
   ENTERPRISE_RUNTIME_SKILL_SEEDS,
   FORMS_AND_DATA_GRID_SKILL_SEEDS,
   FRONTEND_AND_DESIGN_SKILL_SEEDS,
@@ -63,6 +71,7 @@ export {
   INCIDENT_AND_TEAM_MCP_SKILL_SEEDS,
   INFRA_AND_SECURITY_SKILL_SEEDS,
   LANGUAGES_AND_RUNTIME_SKILL_SEEDS,
+  LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS,
   MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS,
   MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS,
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
@@ -72,6 +81,7 @@ export {
   PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
   RELIABILITY_AND_REFACTORING_SKILL_SEEDS,
   RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS,
+  RFC_AND_SENTRY_FIGMA_MCP_SKILL_SEEDS,
   ROLLOUT_AND_ONBOARDING_SKILL_SEEDS,
   SEARCH_AND_GRAPHICS_SKILL_SEEDS,
   SEO_AND_REACTIVE_UI_SKILL_SEEDS,
@@ -138,4 +148,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...GRPC_AND_AWS_SECURITY_SKILL_SEEDS,
   ...WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS,
   ...MULTITENANT_AND_CAREER_SKILL_SEEDS,
+  // Batch 9 (10 specialist Local-First, AI Agent Tool, Markdown/RichText, Datetime/TZ, Email, Rate-Limit, ETL Migration, WebWorker/SAB, RFC Facilitator & Sentry/Figma MCP packs — 100-pack milestone)
+  ...LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS,
+  ...EDITOR_AND_DATETIME_SKILL_SEEDS,
+  ...EMAIL_AND_RATE_LIMIT_SKILL_SEEDS,
+  ...DATA_MIGRATION_AND_WORKER_SKILL_SEEDS,
+  ...RFC_AND_SENTRY_FIGMA_MCP_SKILL_SEEDS,
 ];
