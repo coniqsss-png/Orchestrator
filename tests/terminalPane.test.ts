@@ -11,7 +11,9 @@ import {
   appendCommandHistoryEntry,
   areTerminalPanePropsEqual,
   buildTerminalOutputChunks,
+  resolvePostSendTerminalInputState,
   sanitizeDisplayOutput,
+  shouldClearTerminalInputAfterSend,
   updateWorkspaceCommandHistory,
   type TerminalPaneProps,
 } from "../src/components/TerminalPane";
@@ -164,5 +166,49 @@ describe("TerminalPane hidden-tab gating (F19)", () => {
     invalidateSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
     expect(lifecycleBusyRef.current).toBe(false);
     expect(finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq1!)).toBe(false);
+  });
+});
+
+describe("TerminalPane quick-command draft preservation & lifecycle controls (F40)", () => {
+  it("preserves user input draft and history state when clearInput is false, and clears on normal submit", () => {
+    expect(shouldClearTerminalInputAfterSend()).toBe(true);
+    expect(shouldClearTerminalInputAfterSend({ clearInput: true })).toBe(true);
+    expect(shouldClearTerminalInputAfterSend({ clearInput: false })).toBe(false);
+
+    const draftState = {
+      commandInput: "git commit -m 'wip\nline 2'",
+      historyIndex: 1,
+      draftBeforeHistory: "npm run lint",
+    };
+
+    // Quick command chips pass { clearInput: false } so in-progress user draft stays intact
+    const afterQuickChip = resolvePostSendTerminalInputState(draftState, { clearInput: false });
+    expect(afterQuickChip).toBe(draftState);
+    expect(afterQuickChip.commandInput).toBe("git commit -m 'wip\nline 2'");
+    expect(afterQuickChip.draftBeforeHistory).toBe("npm run lint");
+
+    // Normal Enter / Execute submission clears input and resets history cursor
+    const afterNormalSubmit = resolvePostSendTerminalInputState(draftState);
+    expect(afterNormalSubmit).toEqual({
+      commandInput: "",
+      historyIndex: -1,
+      draftBeforeHistory: "",
+    });
+  });
+
+  it("renders toolbar lifecycle buttons cleanly for running and stopped states with disabled feedback styles", () => {
+    const runningHtml = renderToStaticMarkup(
+      createElement(TerminalPane, makeTerminalProps({ running: true })),
+    );
+    expect(runningHtml).toContain("^C");
+    expect(runningHtml).toContain("关闭终端进程");
+    expect(runningHtml).toContain("清空屏幕输出");
+    expect(runningHtml).toContain("disabled:opacity-40");
+
+    const stoppedHtml = renderToStaticMarkup(
+      createElement(TerminalPane, makeTerminalProps({ running: false })),
+    );
+    expect(stoppedHtml).toContain("启动终端");
+    expect(stoppedHtml).toContain("disabled:opacity-50");
   });
 });

@@ -14,9 +14,11 @@ import {
   isValidEnvVarKey,
   nextUniqueSlashTrigger,
   parseEnvVars,
+  resolveSettingsModalCloseAction,
   serializeEnvVars,
   shouldFlashSettingsSavedTip,
   validateAndNormalizeSlashCommands,
+  validateAndParseEnvVars,
 } from "../src/components/AgentSettingsModal";
 
 function makeDetections(): Record<AgentId, AgentDetection> {
@@ -198,5 +200,140 @@ describe("AgentSettingsModal memo & async tab race guards (F18)", () => {
       { id: "c6", trigger: "deploy", label: "b", description: "", template: "hi" },
     ]);
     expect(badDuplicate.ok).toBe(false);
+  });
+});
+
+describe("AgentSettingsModal strict env validation & unsaved close confirmation (F39)", () => {
+  it("parses valid env lines strictly into a prototype-free object while ignoring comments and blanks", () => {
+    const empty = validateAndParseEnvVars("   \n# comment\n\r\n");
+    expect(empty.ok).toBe(true);
+    if (empty.ok) {
+      expect(Object.getPrototypeOf(empty.envVars)).toBeNull();
+      expect(Object.keys(empty.envVars)).toEqual([]);
+    }
+
+    const valid = validateAndParseEnvVars(
+      [
+        "# API settings",
+        "",
+        "API_BASE=https://api.example.test",
+        " TOKEN = abc=def== ",
+        "EMPTY_VAL=",
+        "API_BASE=https://override.example.test",
+      ].join("\r\n"),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(Object.getPrototypeOf(valid.envVars)).toBeNull();
+      expect({ ...valid.envVars }).toEqual({
+        API_BASE: "https://override.example.test",
+        TOKEN: "abc=def==",
+        EMPTY_VAL: "",
+      });
+    }
+  });
+
+  it("rejects missing '=', empty key, reserved prototype keys, and invalid key syntax with exact 1-based line numbers", () => {
+    const missingEq = validateAndParseEnvVars("# header\nFOO=bar\n\nBROKEN_LINE");
+    expect(missingEq.ok).toBe(false);
+    if (!missingEq.ok) {
+      expect(missingEq.line).toBe(4);
+      expect(missingEq.error).toContain("第 4 行");
+      expect(missingEq.error).toContain("=");
+    }
+
+    const missingKey = validateAndParseEnvVars("VALID=1\n   =only_value");
+    expect(missingKey.ok).toBe(false);
+    if (!missingKey.ok) {
+      expect(missingKey.line).toBe(2);
+      expect(missingKey.error).toContain("第 2 行");
+    }
+
+    for (const reserved of ["__proto__", "constructor", "prototype"]) {
+      const res = validateAndParseEnvVars(`GOOD=1\n${reserved}=evil`);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.line).toBe(2);
+        expect(res.error).toContain("第 2 行");
+        expect(res.error).toContain(reserved);
+      }
+    }
+
+    for (const badLine of ["123KEY=1", "BAD-KEY=2", "export FOO=3", "A.B=4", "$VAR=5"]) {
+      const res = validateAndParseEnvVars(`# ok\nVALID_1=ok\n${badLine}`);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.line).toBe(3);
+        expect(res.error).toContain("第 3 行");
+      }
+    }
+  });
+
+  it("gates Escape, backdrop, and X close requests cleanly across busy, clean, dirty, and confirming states", () => {
+    for (const source of ["escape", "backdrop", "button"] as const) {
+      // Never interrupt in-flight save or agent toggle
+      expect(
+        resolveSettingsModalCloseAction({
+          busy: true,
+          hasDirtyDrafts: false,
+          confirmOpen: false,
+          source,
+        }),
+      ).toBe("ignore");
+      expect(
+        resolveSettingsModalCloseAction({
+          busy: true,
+          hasDirtyDrafts: true,
+          confirmOpen: true,
+          source,
+        }),
+      ).toBe("ignore");
+
+      // Clean modal closes immediately
+      expect(
+        resolveSettingsModalCloseAction({
+          busy: false,
+          hasDirtyDrafts: false,
+          confirmOpen: false,
+          source,
+        }),
+      ).toBe("close");
+
+      // Dirty modal opens inline non-blocking confirmation bar instead of silently discarding drafts
+      expect(
+        resolveSettingsModalCloseAction({
+          busy: false,
+          hasDirtyDrafts: true,
+          confirmOpen: false,
+          source,
+        }),
+      ).toBe("confirm");
+    }
+
+    // While confirmation bar is open, second Escape returns to editing; backdrop/X keep bar open
+    expect(
+      resolveSettingsModalCloseAction({
+        busy: false,
+        hasDirtyDrafts: true,
+        confirmOpen: true,
+        source: "escape",
+      }),
+    ).toBe("cancel-confirm");
+    expect(
+      resolveSettingsModalCloseAction({
+        busy: false,
+        hasDirtyDrafts: true,
+        confirmOpen: true,
+        source: "backdrop",
+      }),
+    ).toBe("ignore");
+    expect(
+      resolveSettingsModalCloseAction({
+        busy: false,
+        hasDirtyDrafts: true,
+        confirmOpen: true,
+        source: "button",
+      }),
+    ).toBe("ignore");
   });
 });

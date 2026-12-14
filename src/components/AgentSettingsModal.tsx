@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
   Check,
@@ -73,7 +73,69 @@ export function parseEnvVars(text: string): Record<string, string> {
   return result;
 }
 
+export function validateAndParseEnvVars(
+  text: string,
+): { ok: true; envVars: Record<string, string> } | { ok: false; error: string; line: number } {
+  const result: Record<string, string> = Object.create(null);
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const lineNumber = idx + 1;
+    const line = lines[idx].trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx === -1) {
+      return {
+        ok: false,
+        line: lineNumber,
+        error: `环境变量第 ${lineNumber} 行缺少 "="，请使用 KEY=VALUE 格式（或以 # 开头注释）。`,
+      };
+    }
+    const key = line.slice(0, eqIdx).trim();
+    if (!key) {
+      return {
+        ok: false,
+        line: lineNumber,
+        error: `环境变量第 ${lineNumber} 行缺少变量名，请使用 KEY=VALUE 格式。`,
+      };
+    }
+    if (FORBIDDEN_ENV_KEYS.has(key)) {
+      return {
+        ok: false,
+        line: lineNumber,
+        error: `环境变量第 ${lineNumber} 行的变量名 "${key}" 为保留键名，禁止使用。`,
+      };
+    }
+    if (!isValidEnvVarKey(key)) {
+      return {
+        ok: false,
+        line: lineNumber,
+        error: `环境变量第 ${lineNumber} 行的变量名 "${key}" 格式无效（仅允许字母、数字、下划线，且不能以数字开头）。`,
+      };
+    }
+    const value = line.slice(eqIdx + 1).trim();
+    result[key] = value;
+  }
+  return { ok: true, envVars: result };
+}
+
 export type SettingsSection = AgentId | "commands" | "general";
+
+export type SettingsModalCloseSource = "escape" | "backdrop" | "button";
+export type SettingsModalCloseAction = "ignore" | "close" | "confirm" | "cancel-confirm";
+
+export function resolveSettingsModalCloseAction(options: {
+  busy: boolean;
+  hasDirtyDrafts: boolean;
+  confirmOpen: boolean;
+  source: SettingsModalCloseSource;
+}): SettingsModalCloseAction {
+  if (options.busy) return "ignore";
+  if (!options.hasDirtyDrafts) return "close";
+  if (options.confirmOpen) {
+    return options.source === "escape" ? "cancel-confirm" : "ignore";
+  }
+  return "confirm";
+}
 
 export function shouldFlashSettingsSavedTip(
   mounted: boolean,
@@ -190,12 +252,15 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   const [togglingAgent, setTogglingAgent] = useState<AgentId | null>(null);
   const [savedTip, setSavedTip] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [hasDirtyDrafts, setHasDirtyDrafts] = useState(false);
+  const [confirmDiscardClose, setConfirmDiscardClose] = useState(false);
   const [showInactiveAgents, setShowInactiveAgents] = useState(false);
   const [showAllModels, setShowAllModels] = useState(false);
   const dirtyAgentsRef = useRef<Set<AgentId>>(new Set());
   const commandsDirtyRef = useRef(false);
   const draftRevisionRef = useRef<Partial<Record<AgentId, number>>>({});
   const commandsRevisionRef = useRef(0);
+  const confirmDiscardCloseRef = useRef(false);
   const savedTimerRef = useRef<number | null>(null);
   const wasOpenRef = useRef(open);
   const isOpenRef = useRef(open);
@@ -209,6 +274,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
 
   isOpenRef.current = open;
   activeSectionRef.current = section;
+  confirmDiscardCloseRef.current = confirmDiscardClose;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -225,6 +291,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      setConfirmDiscardClose(false);
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
@@ -235,6 +302,8 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
       wasOpenRef.current = true;
       dirtyAgentsRef.current.clear();
       commandsDirtyRef.current = false;
+      setHasDirtyDrafts(false);
+      setConfirmDiscardClose(false);
       setDrafts(buildAllDrafts(configs));
       setCommandsDraft(slashCommands.map((cmd) => ({ ...cmd })));
       setSection(
@@ -295,23 +364,37 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
     }
   }, [slashCommands]);
 
+  const handleRequestClose = useCallback(
+    (source: SettingsModalCloseSource) => {
+      const action = resolveSettingsModalCloseAction({
+        busy: saving || togglingAgent !== null || savingRef.current || togglingRef.current,
+        hasDirtyDrafts: dirtyAgentsRef.current.size > 0 || commandsDirtyRef.current,
+        confirmOpen: confirmDiscardCloseRef.current,
+        source,
+      });
+      if (action === "close") {
+        setConfirmDiscardClose(false);
+        onClose();
+      } else if (action === "confirm") {
+        setConfirmDiscardClose(true);
+      } else if (action === "cancel-confirm") {
+        setConfirmDiscardClose(false);
+      }
+    },
+    [onClose, saving, togglingAgent],
+  );
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" &&
-        !isImeComposing(event) &&
-        !saving &&
-        !togglingAgent &&
-        !savingRef.current &&
-        !togglingRef.current
-      ) {
-        onClose();
+      if (event.key === "Escape" && !isImeComposing(event)) {
+        event.stopPropagation();
+        handleRequestClose("escape");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, saving, togglingAgent]);
+  }, [open, handleRequestClose]);
 
   if (!presence.mounted) return null;
 
@@ -376,6 +459,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
     togglingRef.current = true;
     const targetSection = activeSectionRef.current;
     setErrorMessage(null);
+    setConfirmDiscardClose(false);
     setTogglingAgent(agentId);
     try {
       await onSaveConfig(agentId, { enabled: configs[agentId].enabled === false });
@@ -414,9 +498,35 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
     return run;
   };
 
+  const syncDirtyDraftsState = () => {
+    const dirty = dirtyAgentsRef.current.size > 0 || commandsDirtyRef.current;
+    setHasDirtyDrafts(dirty);
+    if (!dirty) {
+      setConfirmDiscardClose(false);
+    }
+  };
+
+  const markCommandsDirty = () => {
+    commandsDirtyRef.current = true;
+    commandsRevisionRef.current += 1;
+    setHasDirtyDrafts(true);
+    setConfirmDiscardClose(false);
+  };
+
+  const handleConfirmDiscardClose = () => {
+    if (saving || togglingAgent !== null || savingRef.current || togglingRef.current) return;
+    dirtyAgentsRef.current.clear();
+    commandsDirtyRef.current = false;
+    setHasDirtyDrafts(false);
+    setConfirmDiscardClose(false);
+    onClose();
+  };
+
   const updateDraft = (patch: Partial<AgentDraft>) => {
     dirtyAgentsRef.current.add(selectedAgent);
     draftRevisionRef.current[selectedAgent] = (draftRevisionRef.current[selectedAgent] ?? 0) + 1;
+    setHasDirtyDrafts(true);
+    setConfirmDiscardClose(false);
     setErrorMessage(null);
     setDrafts((prev) => ({
       ...prev,
@@ -426,13 +536,19 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
 
   const handleSaveAgent = async () => {
     if (savingRef.current || togglingRef.current) return;
-    savingRef.current = true;
     const targetAgent = selectedAgent;
     const targetSection: SettingsSection = targetAgent;
-    const saveRev = draftRevisionRef.current[targetAgent] ?? 0;
     setErrorMessage(null);
+    setConfirmDiscardClose(false);
+    const envValidation = validateAndParseEnvVars(draft.envText);
+    if (!envValidation.ok) {
+      setErrorMessage(envValidation.error);
+      return;
+    }
+    savingRef.current = true;
+    const saveRev = draftRevisionRef.current[targetAgent] ?? 0;
     setSaving(true);
-    const parsedEnv = parseEnvVars(draft.envText);
+    const parsedEnv = envValidation.envVars;
     const normalizedPatch: Partial<AgentConfig> = {
       binaryPath: draft.binaryPath.trim(),
       defaultMode: draft.defaultMode,
@@ -445,6 +561,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
       if (!mountedRef.current) return;
       if ((draftRevisionRef.current[targetAgent] ?? 0) === saveRev) {
         dirtyAgentsRef.current.delete(targetAgent);
+        syncDirtyDraftsState();
         setDrafts((prev) => ({
           ...prev,
           [targetAgent]: {
@@ -470,9 +587,10 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   };
 
   const handleSaveCommands = async () => {
-    if (savingRef.current) return;
+    if (savingRef.current || togglingRef.current) return;
     const targetSection: SettingsSection = "commands";
     setErrorMessage(null);
+    setConfirmDiscardClose(false);
     const validation = validateAndNormalizeSlashCommands(commandsDraft);
     if (!validation.ok) {
       setErrorMessage(validation.error);
@@ -488,6 +606,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
       if (!mountedRef.current) return;
       if (commandsRevisionRef.current === saveRev) {
         commandsDirtyRef.current = false;
+        syncDirtyDraftsState();
         setCommandsDraft(normalized);
       }
       flashSavedTip(targetSection);
@@ -505,9 +624,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
 
   return (
     <div
-      onClick={() => {
-        if (!saving && !togglingAgent && !savingRef.current && !togglingRef.current) onClose();
-      }}
+      onClick={() => handleRequestClose("backdrop")}
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]",
         presence.stage === "enter"
@@ -544,7 +661,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
             <button
               type="button"
               disabled={saving || togglingAgent !== null}
-              onClick={onClose}
+              onClick={() => handleRequestClose("button")}
               title="关闭 (Esc)"
               className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
             >
@@ -552,6 +669,32 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
             </button>
           </div>
         </div>
+
+        {confirmDiscardClose && hasDirtyDrafts && (
+          <div
+            role="alert"
+            className="animate-fade-in flex items-center justify-between gap-3 border-b border-amber-200/80 bg-amber-50/90 px-5 py-2.5 text-xs text-amber-900"
+          >
+            <span>当前有未保存的配置草稿，关闭弹窗将丢失这些更改。</span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDiscardClose(false)}
+                className="rounded-lg border border-amber-300/80 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 transition hover:bg-amber-100/60"
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                disabled={saving || togglingAgent !== null}
+                onClick={handleConfirmDiscardClose}
+                className="rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white shadow-card transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                放弃更改
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="grid min-h-0 flex-1 grid-cols-12">
           <div className="col-span-4 space-y-1 overflow-y-auto border-r border-zinc-100 bg-zinc-50/70 p-3">
@@ -936,8 +1079,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                   <button
                     type="button"
                     onClick={() => {
-                      commandsDirtyRef.current = true;
-                      commandsRevisionRef.current += 1;
+                      markCommandsDirty();
                       setErrorMessage(null);
                       setCommandsDraft((prev) => [
                         ...prev,
@@ -970,8 +1112,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                             type="text"
                             value={cmd.trigger}
                             onChange={(event) => {
-                              commandsDirtyRef.current = true;
-                              commandsRevisionRef.current += 1;
+                              markCommandsDirty();
                               setErrorMessage(null);
                               setCommandsDraft((prev) =>
                                 prev.map((item, i) =>
@@ -986,8 +1127,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                           type="text"
                           value={cmd.label}
                           onChange={(event) => {
-                            commandsDirtyRef.current = true;
-                            commandsRevisionRef.current += 1;
+                            markCommandsDirty();
                             setCommandsDraft((prev) =>
                               prev.map((item, i) =>
                                 i === idx ? { ...item, label: event.target.value } : item,
@@ -1000,8 +1140,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                         <button
                           type="button"
                           onClick={() => {
-                            commandsDirtyRef.current = true;
-                            commandsRevisionRef.current += 1;
+                            markCommandsDirty();
                             setErrorMessage(null);
                             setCommandsDraft((prev) => prev.filter((_, i) => i !== idx));
                           }}
@@ -1015,8 +1154,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                         type="text"
                         value={cmd.description}
                         onChange={(event) => {
-                          commandsDirtyRef.current = true;
-                          commandsRevisionRef.current += 1;
+                          markCommandsDirty();
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
                               i === idx ? { ...item, description: event.target.value } : item,
@@ -1030,8 +1168,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                         rows={3}
                         value={cmd.template}
                         onChange={(event) => {
-                          commandsDirtyRef.current = true;
-                          commandsRevisionRef.current += 1;
+                          markCommandsDirty();
                           setErrorMessage(null);
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
@@ -1054,7 +1191,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                   )}
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || togglingAgent !== null}
                     onClick={() => void handleSaveCommands()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                   >

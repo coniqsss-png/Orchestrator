@@ -91,6 +91,30 @@ export function buildTerminalOutputChunks(
   return { chunks: grouped, omittedLines: omitted };
 }
 
+export interface TerminalInputDraftState {
+  commandInput: string;
+  historyIndex: number;
+  draftBeforeHistory: string;
+}
+
+export function shouldClearTerminalInputAfterSend(options?: { clearInput?: boolean }): boolean {
+  return options?.clearInput !== false;
+}
+
+export function resolvePostSendTerminalInputState(
+  current: TerminalInputDraftState,
+  options?: { clearInput?: boolean },
+): TerminalInputDraftState {
+  if (!shouldClearTerminalInputAfterSend(options)) {
+    return current;
+  }
+  return {
+    commandInput: "",
+    historyIndex: -1,
+    draftBeforeHistory: "",
+  };
+}
+
 export function appendCommandHistoryEntry(
   prev: readonly string[],
   entry: string,
@@ -198,6 +222,7 @@ export const TerminalPane = memo(function TerminalPane({
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [isScrolledUp, setIsScrolledUp] = useState(false);
   const [terminalError, setTerminalError] = useState<string | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [frozenOutput, setFrozenOutput] = useState("");
   const [prevActive, setPrevActive] = useState(active);
   const [prevCwd, setPrevCwd] = useState(cwd);
@@ -269,6 +294,7 @@ export const TerminalPane = memo(function TerminalPane({
   useEffect(() => {
     cwdEpochRef.current += 1;
     invalidateSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    setLifecycleBusy(false);
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
@@ -386,6 +412,7 @@ export const TerminalPane = memo(function TerminalPane({
     const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
     if (seq === null) return;
     const epoch = cwdEpochRef.current;
+    setLifecycleBusy(true);
     setTerminalError(null);
     try {
       await onStart();
@@ -398,7 +425,9 @@ export const TerminalPane = memo(function TerminalPane({
         setTerminalError(formatTerminalError(error, "启动终端失败"));
       }
     } finally {
-      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
+      if (finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq) && mountedRef.current) {
+        setLifecycleBusy(false);
+      }
     }
   }, [onStart]);
 
@@ -406,6 +435,7 @@ export const TerminalPane = memo(function TerminalPane({
     const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
     if (seq === null) return;
     const epoch = cwdEpochRef.current;
+    setLifecycleBusy(true);
     setTerminalError(null);
     try {
       await onStop();
@@ -418,7 +448,9 @@ export const TerminalPane = memo(function TerminalPane({
         setTerminalError(formatTerminalError(error, "停止终端失败"));
       }
     } finally {
-      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
+      if (finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq) && mountedRef.current) {
+        setLifecycleBusy(false);
+      }
     }
   }, [onStop]);
 
@@ -426,6 +458,7 @@ export const TerminalPane = memo(function TerminalPane({
     const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
     if (seq === null) return;
     const epoch = cwdEpochRef.current;
+    setLifecycleBusy(true);
     setTerminalError(null);
     stickToBottomRef.current = true;
     setIsScrolledUp(false);
@@ -440,12 +473,14 @@ export const TerminalPane = memo(function TerminalPane({
         setTerminalError(formatTerminalError(error, "清空终端输出失败"));
       }
     } finally {
-      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
+      if (finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq) && mountedRef.current) {
+        setLifecycleBusy(false);
+      }
     }
   }, [onClear]);
 
   const sendCommand = useCallback(
-    async (raw: string) => {
+    async (raw: string, options?: { clearInput?: boolean }) => {
       const epoch = cwdEpochRef.current;
       const trimmed = raw.trim();
       stickToBottomRef.current = true;
@@ -458,9 +493,11 @@ export const TerminalPane = memo(function TerminalPane({
       const ok = await safeWrite(`${normalizedPayload}\n`);
       if (!ok || !mountedRef.current || cwdEpochRef.current !== epoch) return;
       recordHistory(trimmed);
-      setHistoryIndex(-1);
-      draftBeforeHistoryRef.current = "";
-      setCommandInput("");
+      if (shouldClearTerminalInputAfterSend(options)) {
+        setHistoryIndex(-1);
+        draftBeforeHistoryRef.current = "";
+        setCommandInput("");
+      }
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
       }
@@ -619,17 +656,22 @@ export const TerminalPane = memo(function TerminalPane({
             <>
               <button
                 type="button"
-                onClick={() => void safeWrite("\x03")}
+                disabled={lifecycleBusy}
+                onClick={() => {
+                  if (lifecycleBusyRef.current) return;
+                  void safeWrite("\x03");
+                }}
                 title="发送 Ctrl+C 中断当前前台命令"
-                className="rounded-lg border border-zinc-200 bg-white px-2 py-1 font-mono text-[10.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+                className="rounded-lg border border-zinc-200 bg-white px-2 py-1 font-mono text-[10.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-40"
               >
                 ^C
               </button>
               <button
                 type="button"
+                disabled={lifecycleBusy}
                 onClick={() => void handleStop()}
                 title="关闭终端进程"
-                className="rounded-lg p-1 text-zinc-500 transition hover:bg-rose-50 hover:text-rose-600"
+                className="rounded-lg p-1 text-zinc-500 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
               >
                 <Square className="h-3 w-3 fill-current" />
               </button>
@@ -637,8 +679,9 @@ export const TerminalPane = memo(function TerminalPane({
           ) : (
             <button
               type="button"
+              disabled={lifecycleBusy}
               onClick={() => void handleManualStart()}
-              className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700"
+              className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-50"
             >
               <Play className="h-3 w-3 fill-current" />
               <span>启动终端</span>
@@ -647,9 +690,10 @@ export const TerminalPane = memo(function TerminalPane({
 
           <button
             type="button"
+            disabled={lifecycleBusy}
             onClick={() => void handleClear()}
             title="清空屏幕输出 (Ctrl+L)"
-            className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -663,7 +707,7 @@ export const TerminalPane = memo(function TerminalPane({
             key={cmd}
             type="button"
             onClick={() => {
-              void sendCommand(cmd);
+              void sendCommand(cmd, { clearInput: false });
               inputRef.current?.focus();
             }}
             className="shrink-0 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 transition hover:bg-brand-50 hover:text-brand-700"

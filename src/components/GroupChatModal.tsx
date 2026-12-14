@@ -66,7 +66,7 @@ export interface GroupChatModalProps {
   ) => Promise<void>;
 }
 
-function buildInitialSelectedMembers(
+export function buildInitialSelectedMembers(
   catalog: MentionableModel[],
   editingThread?: Thread | null,
 ): ThreadMember[] {
@@ -157,6 +157,61 @@ export function toggleGroupChatMember(
   };
 }
 
+export function updateGroupChatMember(
+  prev: readonly ThreadMember[],
+  id: string,
+  patch: Partial<ThreadMember>,
+): ThreadMember[] {
+  let changed = false;
+  const next = prev.map((member) => {
+    if (member.id !== id) return member;
+    changed = true;
+    return { ...member, ...patch };
+  });
+  return changed ? next : (prev as ThreadMember[]);
+}
+
+export function moveGroupChatMember(
+  prev: readonly ThreadMember[],
+  index: number,
+  delta: -1 | 1,
+): ThreadMember[] {
+  const targetIdx = index + delta;
+  if (index < 0 || index >= prev.length || targetIdx < 0 || targetIdx >= prev.length) {
+    return prev as ThreadMember[];
+  }
+  const next = [...prev];
+  const [item] = next.splice(index, 1);
+  next.splice(targetIdx, 0, item);
+  return next;
+}
+
+export function removeGroupChatMember(
+  prev: readonly ThreadMember[],
+  id: string,
+): ThreadMember[] {
+  if (!prev.some((member) => member.id === id)) {
+    return prev as ThreadMember[];
+  }
+  return prev.filter((member) => member.id !== id);
+}
+
+export function shouldAutoSeedGroupMembers(options: {
+  open: boolean;
+  isCreateMode: boolean;
+  userEditedMembers: boolean;
+  currentMembersCount: number;
+  readyCatalogCount: number;
+}): boolean {
+  return (
+    options.open &&
+    options.isCreateMode &&
+    !options.userEditedMembers &&
+    options.currentMembersCount === 0 &&
+    options.readyCatalogCount > 0
+  );
+}
+
 export const GroupChatModal = memo(function GroupChatModal({
   open,
   workspaceId,
@@ -185,6 +240,7 @@ export const GroupChatModal = memo(function GroupChatModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const initializedTargetKeyRef = useRef<string | null>(null);
+  const userEditedMembersRef = useRef(false);
   const submittingRef = useRef(false);
   const pickingWorkspaceRef = useRef(false);
   const openRef = useRef(open);
@@ -214,25 +270,45 @@ export const GroupChatModal = memo(function GroupChatModal({
   useEffect(() => {
     if (!open) {
       initializedTargetKeyRef.current = null;
+      userEditedMembersRef.current = false;
       return;
     }
     const targetKey = editingThread?.id ? `edit:${editingThread.id}` : "__create__";
     if (initializedTargetKeyRef.current !== targetKey) {
       initializedTargetKeyRef.current = targetKey;
+      userEditedMembersRef.current = false;
       setSelectedWorkspaceId(editingThread?.workspaceId || workspaceId || workspaces[0]?.id || "");
       setTitle(editingThread?.title ?? "");
       setGroupMode(editingThread?.groupMode ?? "free");
       setGroupMaxRounds(editingThread?.groupMaxRounds ?? 6);
       setPermissionMode(editingThread?.permissionMode ?? "edit");
       setGroupTopic(editingThread?.groupTopic ?? "");
-      setMembers(buildInitialSelectedMembers(catalog, editingThread));
+      const initialMembers = buildInitialSelectedMembers(catalog, editingThread);
+      membersRef.current = initialMembers;
+      setMembers(initialMembers);
       setSearch("");
       setEditingRoleId(null);
       setShowAdvanced(false);
       setErrorMessage(null);
       setModePill(null);
+      return;
     }
-  }, [open, editingThread, workspaceId, workspaces, catalog]);
+    if (
+      shouldAutoSeedGroupMembers({
+        open,
+        isCreateMode: !editingThread,
+        userEditedMembers: userEditedMembersRef.current,
+        currentMembersCount: membersRef.current.length,
+        readyCatalogCount: readyCatalog.length,
+      })
+    ) {
+      const seeded = buildInitialSelectedMembers(catalog, null);
+      if (seeded.length > 0) {
+        membersRef.current = seeded;
+        setMembers(seeded);
+      }
+    }
+  }, [open, editingThread, workspaceId, workspaces, catalog, readyCatalog.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -305,30 +381,42 @@ export const GroupChatModal = memo(function GroupChatModal({
 
   if (!presence.mounted) return null;
 
+  const commitMembers = (next: ThreadMember[]) => {
+    userEditedMembersRef.current = true;
+    membersRef.current = next;
+    setMembers(next);
+  };
+
   const toggleMember = (item: MentionableModel) => {
     setErrorMessage(null);
     const { next, removedId } = toggleGroupChatMember(membersRef.current, item);
     if (next === membersRef.current) return;
-    membersRef.current = next;
-    setMembers(next);
+    commitMembers(next);
     if (removedId && editingRoleId === removedId) {
       setEditingRoleId(null);
     }
   };
 
   const updateMember = (id: string, patch: Partial<ThreadMember>) => {
-    setMembers((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+    const next = updateGroupChatMember(membersRef.current, id, patch);
+    if (next === membersRef.current) return;
+    commitMembers(next);
   };
 
   const moveMember = (index: number, delta: -1 | 1) => {
-    const targetIdx = index + delta;
-    if (targetIdx < 0 || targetIdx >= members.length) return;
-    setMembers((prev) => {
-      const next = [...prev];
-      const [item] = next.splice(index, 1);
-      next.splice(targetIdx, 0, item);
-      return next;
-    });
+    const next = moveGroupChatMember(membersRef.current, index, delta);
+    if (next === membersRef.current) return;
+    commitMembers(next);
+  };
+
+  const removeMember = (id: string) => {
+    setErrorMessage(null);
+    const next = removeGroupChatMember(membersRef.current, id);
+    if (next === membersRef.current) return;
+    commitMembers(next);
+    if (editingRoleId === id) {
+      setEditingRoleId(null);
+    }
   };
 
   const effectiveWorkspaceId = workspaces.some((ws) => ws.id === selectedWorkspaceId)
@@ -368,11 +456,12 @@ export const GroupChatModal = memo(function GroupChatModal({
       setErrorMessage("请先选择或添加一个本地工作区目录。");
       return;
     }
-    if (members.length === 0) {
+    const currentMembers = membersRef.current;
+    if (currentMembers.length === 0) {
       setErrorMessage("请至少选择 1 位 AI 成员加入群聊。");
       return;
     }
-    const sanitizedMembers: ThreadMember[] = members.map((m) => ({
+    const sanitizedMembers: ThreadMember[] = currentMembers.map((m) => ({
       ...m,
       role: m.role.trim(),
     }));
@@ -788,10 +877,7 @@ export const GroupChatModal = memo(function GroupChatModal({
 
                               <button
                                 type="button"
-                                onClick={() => {
-                                  if (editingRoleId === member.id) setEditingRoleId(null);
-                                  setMembers((prev) => prev.filter((m) => m.id !== member.id));
-                                }}
+                                onClick={() => removeMember(member.id)}
                                 title="移出群聊"
                                 className="rounded p-1 text-zinc-300 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
                               >

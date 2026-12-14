@@ -35,7 +35,13 @@ import {
   finishSingleFlightSeq,
   invalidateSingleFlightSeq,
 } from "../lib/asyncGuards";
-import { resolvePreviewAutoLoadTransition } from "../lib/previewAutoLoad";
+import {
+  isPreviewStateForWorkspace,
+  resolvePreviewAutoLoadTransition,
+  shouldApplyPreviewAsyncOutcome,
+  shouldAutoExpandPreviewLogs,
+  shouldAutoReloadStaticPreview,
+} from "../lib/previewAutoLoad";
 import { cn } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
 
@@ -81,10 +87,6 @@ const MAX_CONSOLE_LOGS = 200;
 const CONSOLE_FLUSH_MS = 80;
 const LOGS_STICK_BOTTOM_PX = 40;
 const EMPTY_SERVER_LOGS: PreviewLogEntry[] = [];
-
-function normalizePathKey(p?: string | null): string {
-  return (p ?? "").replace(/\/+$/, "");
-}
 
 function formatPreviewError(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
@@ -238,6 +240,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [capturing, setCapturing] = useState(false);
   const [captureFlash, setCaptureFlash] = useState(false);
   const [devActionBusy, setDevActionBusy] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
 
   const asideRef = useRef<HTMLElement>(null);
   const livePanelWidthRef = useRef(panelWidth);
@@ -255,6 +258,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   const buildSeqRef = useRef(0);
   const capturingRef = useRef(false);
   const captureSeqRef = useRef(0);
+  const clearingLogsRef = useRef(false);
+  const clearLogsSeqRef = useRef(0);
+  const workspaceEpochRef = useRef(0);
+  const navigationSeqRef = useRef(0);
   const workspacePathRef = useRef(workspace.path);
   const syncedTargetKeyRef = useRef<string>("");
   const pendingConsoleLogsRef = useRef<ConsoleEntry[]>([]);
@@ -269,7 +276,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   currentUrlRef.current = currentUrl;
   workspacePathRef.current = workspace.path;
 
-  const api = window.orchestrator;
+  const api = typeof window !== "undefined" ? window.orchestrator : undefined;
 
   const targets = previewState?.targets ?? [];
   const activeTarget = useMemo(
@@ -292,10 +299,13 @@ export const PreviewPanel = memo(function PreviewPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      workspaceEpochRef.current += 1;
+      navigationSeqRef.current += 1;
       devActionSeqRef.current += 1;
       devActionBusyRef.current = false;
       invalidateSingleFlightSeq(buildingRef, buildSeqRef);
       invalidateSingleFlightSeq(capturingRef, captureSeqRef);
+      invalidateSingleFlightSeq(clearingLogsRef, clearLogsSeqRef);
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
       if (consoleFlushTimerRef.current !== null) {
@@ -325,6 +335,9 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [embedded]);
 
   const navigateToValidatedUrl = useCallback((url: string) => {
+    const targetWorkspacePath = workspacePathRef.current;
+    const epoch = workspaceEpochRef.current;
+    const navSeq = ++navigationSeqRef.current;
     setLoadError(null);
     setAddressInput(url);
     setCurrentUrl(url);
@@ -357,7 +370,17 @@ export const PreviewPanel = memo(function PreviewPanel({
             const msg = error instanceof Error ? error.message : String(error ?? "");
             // Ignore ERR_ABORTED (-3) from superseded navigations
             if (/ERR_ABORTED|\(-3\)/i.test(msg)) return;
-            if (mountedRef.current) {
+            if (
+              shouldApplyPreviewAsyncOutcome({
+                mounted: mountedRef.current,
+                currentEpoch: workspaceEpochRef.current,
+                requestEpoch: epoch,
+                currentWorkspacePath: workspacePathRef.current,
+                targetWorkspacePath,
+                currentSeq: navigationSeqRef.current,
+                requestSeq: navSeq,
+              })
+            ) {
               setLoadError(formatPreviewError(error, "加载页面失败"));
             }
           });
@@ -377,6 +400,8 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Reset browser & target state cleanly when switching workspace
   useEffect(() => {
+    workspaceEpochRef.current += 1;
+    navigationSeqRef.current += 1;
     if (consoleFlushTimerRef.current !== null) {
       window.clearTimeout(consoleFlushTimerRef.current);
       consoleFlushTimerRef.current = null;
@@ -403,6 +428,8 @@ export const PreviewPanel = memo(function PreviewPanel({
     invalidateSingleFlightSeq(buildingRef, buildSeqRef);
     invalidateSingleFlightSeq(capturingRef, captureSeqRef);
     setCapturing(false);
+    invalidateSingleFlightSeq(clearingLogsRef, clearLogsSeqRef);
+    setClearingLogs(false);
     syncedTargetKeyRef.current = "";
     setSelectedTargetId("");
     setCustomCommand("");
@@ -413,11 +440,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Sync default command/cwd ONLY when workspace or active target changes (so users can freely clear inputs)
   useEffect(() => {
-    if (!previewState) return;
-    if (
-      previewState.workspacePath &&
-      normalizePathKey(previewState.workspacePath) !== normalizePathKey(workspace.path)
-    ) {
+    if (!isPreviewStateForWorkspace(previewState, workspace.path) || !previewState) {
       return;
     }
     if (!selectedTargetId && previewState.activeTargetId) {
@@ -435,10 +458,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Auto-load detected dev server URL when it starts up (and reset tracking on stop/idle/clear)
   useEffect(() => {
-    if (
-      previewState?.workspacePath &&
-      normalizePathKey(previewState.workspacePath) !== normalizePathKey(workspace.path)
-    ) {
+    if (previewState && !isPreviewStateForWorkspace(previewState, workspace.path)) {
       return;
     }
     const transition = resolvePreviewAutoLoadTransition(
@@ -462,22 +482,30 @@ export const PreviewPanel = memo(function PreviewPanel({
     navigateToValidatedUrl,
   ]);
 
-  // Open logs drawer automatically if dev server or build hits an error
+  // Open logs drawer automatically if dev server or build hits an error for the active workspace
   useEffect(() => {
-    if (previewState?.buildStatus === "error" || previewState?.devStatus === "error") {
+    if (shouldAutoExpandPreviewLogs(previewState, workspace.path)) {
       setShowLogs(true);
       setLogTab("server");
     }
-  }, [previewState?.buildStatus, previewState?.devStatus]);
+  }, [
+    workspace.path,
+    previewState?.workspacePath,
+    previewState?.buildStatus,
+    previewState?.devStatus,
+  ]);
 
-  // Auto-reload static preview after an agent turn finishes editing files
+  // Auto-reload static preview after an agent turn finishes editing files in the active workspace
   useEffect(() => {
     if (
-      refreshSignal > 0 &&
-      webviewSrc &&
-      previewState?.devCommand === "__builtin_static__" &&
       webviewRef.current &&
-      webviewReady
+      shouldAutoReloadStaticPreview({
+        refreshSignal,
+        webviewSrc,
+        webviewReady,
+        previewState,
+        workspacePath: workspace.path,
+      })
     ) {
       try {
         webviewRef.current.reload();
@@ -485,7 +513,14 @@ export const PreviewPanel = memo(function PreviewPanel({
         // ignore if webview not ready
       }
     }
-  }, [refreshSignal, webviewSrc, previewState?.devCommand, webviewReady]);
+  }, [
+    refreshSignal,
+    webviewSrc,
+    webviewReady,
+    workspace.path,
+    previewState?.workspacePath,
+    previewState?.devCommand,
+  ]);
 
   // Scroll logs to bottom only if user hasn't manually scrolled up
   const serverLogs = previewState?.logs ?? EMPTY_SERVER_LOGS;
@@ -753,6 +788,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   const handleRetryLoad = () => {
+    navigationSeqRef.current += 1;
     const target = currentUrlRef.current || webviewSrcRef.current;
     setLoadError(null);
     if (!target) return;
@@ -905,6 +941,46 @@ export const PreviewPanel = memo(function PreviewPanel({
       }
     }
   };
+
+  const handleClearLogs = useCallback(async () => {
+    logsStickBottomRef.current = true;
+    setLogsScrolledUp(false);
+    if (logTab !== "server") {
+      pendingConsoleLogsRef.current = [];
+      setConsoleLogs([]);
+      return;
+    }
+    if (!api) return;
+    const seq = beginSingleFlightSeq(clearingLogsRef, clearLogsSeqRef);
+    if (seq === null) return;
+    const targetWorkspacePath = workspace.path;
+    const epoch = workspaceEpochRef.current;
+    setClearingLogs(true);
+    try {
+      const next = await api.clearPreviewLogs(targetWorkspacePath);
+      if (mountedRef.current) {
+        onUpdateState(next);
+      }
+    } catch (error) {
+      if (
+        shouldApplyPreviewAsyncOutcome({
+          mounted: mountedRef.current,
+          currentEpoch: workspaceEpochRef.current,
+          requestEpoch: epoch,
+          currentWorkspacePath: workspacePathRef.current,
+          targetWorkspacePath,
+          currentSeq: clearLogsSeqRef.current,
+          requestSeq: seq,
+        })
+      ) {
+        setLoadError(formatPreviewError(error, "清空服务日志失败"));
+      }
+    } finally {
+      if (finishSingleFlightSeq(clearingLogsRef, clearLogsSeqRef, seq) && mountedRef.current) {
+        setClearingLogs(false);
+      }
+    }
+  }, [api, logTab, onUpdateState, workspace.path]);
 
   const handleToggleDevTools = () => {
     const el = webviewRef.current;
@@ -1544,25 +1620,10 @@ export const PreviewPanel = memo(function PreviewPanel({
               )}
               <button
                 type="button"
-                onClick={() => {
-                  logsStickBottomRef.current = true;
-                  setLogsScrolledUp(false);
-                  if (logTab === "server") {
-                    void api
-                      ?.clearPreviewLogs(workspace.path)
-                      .then(onUpdateState)
-                      .catch((error) => {
-                        if (mountedRef.current) {
-                          setLoadError(formatPreviewError(error, "清空服务日志失败"));
-                        }
-                      });
-                  } else {
-                    pendingConsoleLogsRef.current = [];
-                    setConsoleLogs([]);
-                  }
-                }}
+                disabled={logTab === "server" && clearingLogs}
+                onClick={() => void handleClearLogs()}
                 title="清空日志"
-                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                className="rounded-md p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
               >
                 <Trash2 className="h-3 w-3" />
               </button>
