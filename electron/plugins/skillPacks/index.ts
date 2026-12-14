@@ -6,6 +6,7 @@ import { AUTH_AND_REALTIME_SKILL_SEEDS } from "./authAndRealtimeSkills";
 import { BACKEND_AND_DATA_SKILL_SEEDS } from "./backendAndDataSkills";
 import { BUILD_AND_STATE_MODELING_SKILL_SEEDS } from "./buildAndStateModelingSkills";
 import { CHAOS_AND_CROSS_BROWSER_SKILL_SEEDS } from "./chaosAndCrossBrowserSkills";
+import { CI_RELEASE_AND_BILLING_METER_SKILL_SEEDS } from "./ciReleaseAndBillingMeterSkills";
 import { CLI_DX_AND_SDK_CLIENT_SKILL_SEEDS } from "./cliDxAndSdkClientSkills";
 import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrategySkills";
 import { DATA_MIGRATION_AND_WORKER_SKILL_SEEDS } from "./dataMigrationAndWorkerSkills";
@@ -29,6 +30,7 @@ import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntim
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
 import { MULTITENANT_AND_CAREER_SKILL_SEEDS } from "./multitenantAndCareerSkills";
 import { OSS_AND_CHALLENGER_SKILL_SEEDS } from "./ossAndChallengerSkills";
+import { OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS } from "./outboundHookAndCryptoSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS } from "./productCopyAndFinopsSkills";
 import { PWA_AND_SUPPLY_CHAIN_SKILL_SEEDS } from "./pwaAndSupplyChainSkills";
@@ -37,9 +39,11 @@ import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefacto
 import { RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS } from "./resilienceAndEdgeCacheSkills";
 import { RFC_AND_SENTRY_FIGMA_MCP_SKILL_SEEDS } from "./rfcAndSentryFigmaMcpSkills";
 import { ROLLOUT_AND_ONBOARDING_SKILL_SEEDS } from "./rolloutAndOnboardingSkills";
+import { SCHEMA_AND_RELEASE_QA_COACH_SKILL_SEEDS } from "./schemaAndReleaseQaCoachSkills";
 import { SEARCH_AND_GRAPHICS_SKILL_SEEDS } from "./searchAndGraphicsSkills";
 import { SEO_AND_REACTIVE_UI_SKILL_SEEDS } from "./seoAndReactiveUiSkills";
 import { SHELL_AND_PAYMENT_SKILL_SEEDS } from "./shellAndPaymentSkills";
+import { SQLITE_AND_DESIGN_SYSTEM_SKILL_SEEDS } from "./sqliteAndDesignSystemSkills";
 import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
 import { STACK_AND_DISCOVERY_COACH_SKILL_SEEDS } from "./stackAndDiscoveryCoachSkills";
 import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
@@ -48,6 +52,7 @@ import { UPGRADE_AND_AI_WORKFLOW_SKILL_SEEDS } from "./upgradeAndAiWorkflowSkill
 import { VUE_AND_CLOUD_INFRA_SKILL_SEEDS } from "./vueAndCloudInfraSkills";
 import { WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS } from "./webDebugAndCodemodSkills";
 import { WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS } from "./webrtcAndDocExportSkills";
+import { WIREFRAME_AND_PERF_DIAG_SKILL_SEEDS } from "./wireframeAndPerfDiagSkills";
 import { WORKFLOW_AND_AUTHORING_SKILL_SEEDS } from "./workflowAndAuthoringSkills";
 
 export type { BuiltinMarketplaceSeed } from "./types";
@@ -60,6 +65,7 @@ export {
   BACKEND_AND_DATA_SKILL_SEEDS,
   BUILD_AND_STATE_MODELING_SKILL_SEEDS,
   CHAOS_AND_CROSS_BROWSER_SKILL_SEEDS,
+  CI_RELEASE_AND_BILLING_METER_SKILL_SEEDS,
   CLI_DX_AND_SDK_CLIENT_SKILL_SEEDS,
   COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
   DATA_MIGRATION_AND_WORKER_SKILL_SEEDS,
@@ -83,6 +89,7 @@ export {
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
   MULTITENANT_AND_CAREER_SKILL_SEEDS,
   OSS_AND_CHALLENGER_SKILL_SEEDS,
+  OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
   PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
   PWA_AND_SUPPLY_CHAIN_SKILL_SEEDS,
@@ -91,9 +98,11 @@ export {
   RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS,
   RFC_AND_SENTRY_FIGMA_MCP_SKILL_SEEDS,
   ROLLOUT_AND_ONBOARDING_SKILL_SEEDS,
+  SCHEMA_AND_RELEASE_QA_COACH_SKILL_SEEDS,
   SEARCH_AND_GRAPHICS_SKILL_SEEDS,
   SEO_AND_REACTIVE_UI_SKILL_SEEDS,
   SHELL_AND_PAYMENT_SKILL_SEEDS,
+  SQLITE_AND_DESIGN_SYSTEM_SKILL_SEEDS,
   SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   STACK_AND_DISCOVERY_COACH_SKILL_SEEDS,
   SYSTEMS_LANGUAGES_SKILL_SEEDS,
@@ -101,6 +110,7 @@ export {
   VUE_AND_CLOUD_INFRA_SKILL_SEEDS,
   WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS,
   WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS,
+  WIREFRAME_AND_PERF_DIAG_SKILL_SEEDS,
   WORKFLOW_AND_AUTHORING_SKILL_SEEDS,
 };
 
@@ -170,4 +180,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...PWA_AND_SUPPLY_CHAIN_SKILL_SEEDS,
   ...REDIS_AND_AUDIT_LEDGER_SKILL_SEEDS,
   ...CHAOS_AND_CROSS_BROWSER_SKILL_SEEDS,
+  // Batch 11 (10 specialist Interactive ask-user Coaches for Schema/QA-Signoff/UI-Flow/Perf-Triage + Outbound Hooks, Applied Crypto, Embedded SQLite WAL/FTS5, Design System Tokens, CI Sharding/Release Train & SaaS Entitlements — 120 packs)
+  ...SCHEMA_AND_RELEASE_QA_COACH_SKILL_SEEDS,
+  ...WIREFRAME_AND_PERF_DIAG_SKILL_SEEDS,
+  ...OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS,
+  ...SQLITE_AND_DESIGN_SYSTEM_SKILL_SEEDS,
+  ...CI_RELEASE_AND_BILLING_METER_SKILL_SEEDS,
 ];
