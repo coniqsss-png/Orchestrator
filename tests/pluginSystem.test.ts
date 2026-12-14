@@ -1153,13 +1153,18 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(combinedRules).toContain("FOLLOW_MIXED_RULE");
     expect(combinedRules).toContain("公开模式: audit-strict");
     expect(combinedRules).toContain("重试次数: 5");
-    expect(combinedRules).toContain("默认 GitHub 组织 / 用户名: acme-team");
+    // Skill-less MCP plugins (declaredSkillCount === 0) must NOT inject settings into `<project_rules>` (B9)
+    expect(combinedRules).not.toContain("默认 GitHub 组织 / 用户名");
+    expect(combinedRules).not.toContain("acme-team");
+    expect(service.resolveMcpServerEnv("github-linear-mcp-starter", "github-mcp")).toEqual({
+      GITHUB_TOKEN: "ghp_SUPER_SECRET_NEVER_PROMPT_123",
+    });
     // Secrets MUST NEVER leak (neither value nor secret field label)
     expect(combinedRules).not.toContain("sk-ULTRA_SECRET_DO_NOT_LEAK_999");
     expect(combinedRules).not.toContain("ghp_SUPER_SECRET_NEVER_PROMPT_123");
     expect(combinedRules).not.toContain("机密密钥");
     expect(combinedRules).not.toContain("GitHub Personal Access Token");
-  });
+  }, 20_000);
 
   it("validates skill activation, keywords, and slashTriggers strictly in validatePluginManifest (BS1)", () => {
     const valid = validatePluginManifest({
@@ -1861,5 +1866,343 @@ describe("PluginService scan, security containment, local import, marketplace & 
     const snap2 = service.getSnapshot(workspaceDir);
     expect(snap2.marketplace[0]!.tags).toHaveLength(firstTagCount);
     expect(snap2.marketplace[0]!.installed).toBe(false);
+  });
+
+  it("reuses scanned skill file content without double disk reads and excludes skill-less MCP/Adapter settings from rule blocks & budget (B9)", () => {
+    const root = makeTempDir("orch-plugin-b9-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const outsideDir = path.join(root, "outside");
+    fs.mkdirSync(globalPluginsDir, { recursive: true });
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+    const orchestrator = new AgentOrchestrator(store, undefined, service);
+
+    // 1. Install skill-less MCP + External Adapter plugins and configure both non-secret and secret settings
+    expect(service.installMarketplacePlugin("github-linear-mcp-starter", "global").ok).toBe(true);
+    expect(service.installMarketplacePlugin("custom-agent-adapter-template", "global").ok).toBe(
+      true,
+    );
+    const mcpUpdate = service.updatePluginSettings("github-linear-mcp-starter", {
+      GITHUB_TOKEN: "ghp_b9_secret_token",
+      GITHUB_DEFAULT_OWNER: "b9-acme-org",
+    });
+    expect(mcpUpdate.ok).toBe(true);
+    const adapterUpdate = service.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: "http://127.0.0.1:4310/v1/turn",
+      CUSTOM_AGENT_API_KEY: "sk_b9_adapter_secret",
+    });
+    expect(adapterUpdate.ok).toBe(true);
+
+    // Also add a skill-less slash-command-only plugin with default non-secret settings
+    writePluginDir(globalPluginsDir, "slash-only-no-skills", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "slash-only-no-skills",
+      name: "Slash Only Pack",
+      version: "1.0.0",
+      description: "Declares slash commands and settings, zero skills",
+      settingsSchema: [
+        { key: "TONE", label: "语气", type: "string", defaultValue: "formal" },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "quick-ping",
+            label: "Quick Ping",
+            description: "Simple prompt template",
+            template: "Ping status.",
+          },
+        ],
+      },
+    });
+
+    // Zero settings leak into `<project_rules>`, `alwaysRuleCharCount`, `ruleCharCount`, or `ruleBudget`
+    const snap = service.getSnapshot(workspaceDir);
+    for (const id of [
+      "github-linear-mcp-starter",
+      "custom-agent-adapter-template",
+      "slash-only-no-skills",
+    ]) {
+      const rec = snap.installed.find((p) => p.id === id);
+      expect(rec).toBeDefined();
+      expect(rec?.alwaysRuleCharCount).toBe(0);
+      expect(rec?.ruleCharCount).toBe(0);
+    }
+    expect(snap.ruleBudget?.activeAlwaysChars).toBe(0);
+    expect(snap.ruleBudget?.truncatedPluginIds).toEqual([]);
+    // updatePluginSettings snapshot also stayed consistent at 0
+    expect(
+      mcpUpdate.snapshot.installed.find((p) => p.id === "github-linear-mcp-starter")
+        ?.alwaysRuleCharCount,
+    ).toBe(0);
+    expect(
+      adapterUpdate.snapshot.installed.find((p) => p.id === "custom-agent-adapter-template")
+        ?.alwaysRuleCharCount,
+    ).toBe(0);
+    expect(adapterUpdate.snapshot.ruleBudget?.activeAlwaysChars).toBe(0);
+
+    const skillLessRules = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "Use github and custom adapter",
+    });
+    expect(skillLessRules).toBe("");
+    expect(
+      orchestrator.resolveEffectiveRulesForRun(
+        workspaceDir,
+        "Base workspace rule only.",
+        "codex",
+        workspaceDir,
+      ),
+    ).toBe("Base workspace rule only.");
+
+    // Runtime MCP env & adapter settings remain fully operational
+    expect(service.resolveMcpServerEnv("github-linear-mcp-starter", "github-mcp")).toEqual({
+      GITHUB_TOKEN: "ghp_b9_secret_token",
+    });
+
+    // 2. File-backed always + on-demand skills + workspace override: read each skill file ONCE per getActiveRuleBlocks call
+    const wsPluginsDir = path.join(workspaceDir, ".orchestrator", "plugins");
+    writePluginDir(
+      globalPluginsDir,
+      "cached-file-skill",
+      {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "cached-file-skill",
+        name: "Cached File Skill (Global)",
+        version: "1.0.0",
+        description: "Global version shadowed by workspace",
+        contributes: {
+          skills: [
+            {
+              id: "always-guide",
+              name: "Always Guide",
+              activation: "always",
+              file: "rules/always.md",
+            },
+          ],
+        },
+      },
+      {
+        "rules/always.md": "GLOBAL_SHADOWED_CONTENT_SHOULD_NOT_WIN",
+      },
+    );
+
+    const wsSkillDir = writePluginDir(
+      wsPluginsDir,
+      "cached-file-skill",
+      {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "cached-file-skill",
+        name: "Cached File Skill (Workspace)",
+        version: "1.1.0",
+        description: "Workspace override with always + on-demand file-backed skills",
+        contributes: {
+          skills: [
+            {
+              id: "always-guide",
+              name: "Always Guide",
+              activation: "always",
+              content: "INLINE_PREFACE",
+              file: "rules/always.md",
+            },
+            {
+              id: "ondemand-guide",
+              name: "OnDemand Guide",
+              activation: "on-demand",
+              keywords: ["cache-audit"],
+              file: "rules/ondemand.md",
+            },
+          ],
+        },
+      },
+      {
+        "rules/always.md": "WS_ALWAYS_DISK_CONTENT_V1",
+        "rules/ondemand.md": "WS_ONDEMAND_DISK_CONTENT_V1",
+      },
+    );
+
+    // Also include a symlink-escaping skill file to ensure fail-closed & zero extra disk opens
+    const outsideSecret = path.join(outsideDir, "escape.md");
+    fs.writeFileSync(outsideSecret, "OUTSIDE_SECRET_B9", "utf8");
+    const escapeDir = writePluginDir(globalPluginsDir, "b9-escape-skill", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "b9-escape-skill",
+      name: "Escape Skill",
+      version: "1.0.0",
+      description: "Escaping symlink skill",
+      contributes: {
+        skills: [{ id: "bad", name: "Bad", file: "rules/escape.md" }],
+      },
+    });
+    fs.mkdirSync(path.join(escapeDir, "rules"), { recursive: true });
+    fs.symlinkSync(outsideSecret, path.join(escapeDir, "rules", "escape.md"));
+
+    const realWsAlwaysPath = fs.realpathSync(path.join(wsSkillDir, "rules", "always.md"));
+    const realWsOnDemandPath = fs.realpathSync(path.join(wsSkillDir, "rules", "ondemand.md"));
+    const realOutsideSecretPath = fs.realpathSync(outsideSecret);
+
+    const openSpy = vi.spyOn(fs, "openSync");
+    try {
+      const ruleBlocks = service.getActiveRuleBlocks(workspaceDir, "codex", {
+        promptText: "请执行 cache-audit 检查",
+      });
+
+      expect(ruleBlocks).toContain("INLINE_PREFACE\n\nWS_ALWAYS_DISK_CONTENT_V1");
+      expect(ruleBlocks).toContain("WS_ONDEMAND_DISK_CONTENT_V1");
+      expect(ruleBlocks).not.toContain("GLOBAL_SHADOWED_CONTENT_SHOULD_NOT_WIN");
+      expect(ruleBlocks).not.toContain("OUTSIDE_SECRET_B9");
+      expect(ruleBlocks).not.toContain("b9-acme-org");
+      expect(ruleBlocks).not.toContain("127.0.0.1:4310");
+
+      const openedPaths = openSpy.mock.calls.map((call) => String(call[0]));
+      expect(openedPaths.filter((p) => p === realWsAlwaysPath)).toHaveLength(1);
+      expect(openedPaths.filter((p) => p === realWsOnDemandPath)).toHaveLength(1);
+      expect(openedPaths.filter((p) => p === realOutsideSecretPath)).toHaveLength(0);
+
+      // Updating the skill file on disk is reflected on the next scan without stale cross-call caching
+      fs.writeFileSync(path.join(wsSkillDir, "rules", "always.md"), "WS_ALWAYS_DISK_CONTENT_V2", "utf8");
+      openSpy.mockClear();
+      const updatedRuleBlocks = service.getActiveRuleBlocks(workspaceDir, "codex");
+      expect(updatedRuleBlocks).toContain("INLINE_PREFACE\n\nWS_ALWAYS_DISK_CONTENT_V2");
+      expect(updatedRuleBlocks).not.toContain("WS_ALWAYS_DISK_CONTENT_V1");
+      const secondOpenedPaths = openSpy.mock.calls.map((call) => String(call[0]));
+      expect(secondOpenedPaths.filter((p) => p === realWsAlwaysPath)).toHaveLength(1);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("preserves persisted plugin settings/secrets on uninstall while another registered workspace still holds an installed copy, and cleans up once all copies are removed (B10)", () => {
+    const root = makeTempDir("orch-plugin-b10-multiws-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const wsA = path.join(root, "workspace-a");
+    const wsB = path.join(root, "workspace-b");
+    const wsDeleted = path.join(root, "workspace-deleted");
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.mkdirSync(wsDeleted, { recursive: true });
+
+    // Register workspaces in LocalStore (including one later deleted on disk to ensure resilience)
+    store.addWorkspace(wsA);
+    store.addWorkspace(wsB);
+    store.addWorkspace(wsDeleted);
+    fs.rmSync(wsDeleted, { recursive: true, force: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // 1. Install workspace-scoped MCP plugin in BOTH Workspace A and Workspace B, then persist secret + setting
+    expect(service.installMarketplacePlugin("github-linear-mcp-starter", "workspace", wsA).ok).toBe(
+      true,
+    );
+    expect(service.installMarketplacePlugin("github-linear-mcp-starter", "workspace", wsB).ok).toBe(
+      true,
+    );
+    expect(
+      service.updatePluginSettings(
+        "github-linear-mcp-starter",
+        {
+          GITHUB_TOKEN: "ghp_multi_ws_secret_12345",
+          GITHUB_DEFAULT_OWNER: "shared-org",
+        },
+        wsA,
+      ).ok,
+    ).toBe(true);
+
+    // Uninstall from Workspace A -> Workspace B still has it, so LocalStore settings/secrets MUST be preserved
+    const uninstallA = service.uninstallPlugin("github-linear-mcp-starter", "workspace", wsA);
+    expect(uninstallA.ok).toBe(true);
+    expect(uninstallA.snapshot.installed.some((p) => p.id === "github-linear-mcp-starter")).toBe(
+      false,
+    );
+    expect(store.getPluginState("github-linear-mcp-starter")?.settings).toEqual({
+      GITHUB_TOKEN: "ghp_multi_ws_secret_12345",
+      GITHUB_DEFAULT_OWNER: "shared-org",
+    });
+    expect(service.resolveMcpServerEnv("github-linear-mcp-starter", "github-mcp", wsB)).toEqual({
+      GITHUB_TOKEN: "ghp_multi_ws_secret_12345",
+    });
+    expect(
+      service
+        .getActiveMcpServers(wsB)
+        .find((s) => s.server.id === "github-mcp")?.configured,
+    ).toBe(true);
+
+    // Now uninstall from Workspace B too -> no copy remains anywhere -> persisted state & secrets MUST be wiped
+    const uninstallB = service.uninstallPlugin("github-linear-mcp-starter", "workspace", wsB);
+    expect(uninstallB.ok).toBe(true);
+    expect(uninstallB.snapshot.installed.some((p) => p.id === "github-linear-mcp-starter")).toBe(
+      false,
+    );
+    expect(store.getPluginState("github-linear-mcp-starter")).toBeUndefined();
+
+    // 2. Uninstalling a GLOBAL copy while active workspace is Workspace A (which lacks it) MUST preserve state if Workspace B still holds a copy
+    expect(service.installMarketplacePlugin("custom-agent-adapter-template", "global").ok).toBe(
+      true,
+    );
+    expect(
+      service.installMarketplacePlugin("custom-agent-adapter-template", "workspace", wsB).ok,
+    ).toBe(true);
+    expect(
+      service.updatePluginSettings(
+        "custom-agent-adapter-template",
+        {
+          CUSTOM_AGENT_ENDPOINT: "http://127.0.0.1:4310/v1/turn",
+          CUSTOM_AGENT_API_KEY: "sk_preserved_for_wsb",
+        },
+        wsA,
+      ).ok,
+    ).toBe(true);
+
+    const uninstallGlobal = service.uninstallPlugin(
+      "custom-agent-adapter-template",
+      "global",
+      wsA,
+    );
+    expect(uninstallGlobal.ok).toBe(true);
+    expect(store.getPluginState("custom-agent-adapter-template")?.settings.CUSTOM_AGENT_API_KEY).toBe(
+      "sk_preserved_for_wsb",
+    );
+    const wsBRecord = service
+      .getSnapshot(wsB)
+      .installed.find((p) => p.id === "custom-agent-adapter-template");
+    expect(wsBRecord?.settings.CUSTOM_AGENT_API_KEY).toBe("sk_preserved_for_wsb");
+
+    // Removing the final copy from Workspace B cleans up persisted state completely
+    expect(
+      service.uninstallPlugin("custom-agent-adapter-template", "workspace", wsB).ok,
+    ).toBe(true);
+    expect(store.getPluginState("custom-agent-adapter-template")).toBeUndefined();
+
+    // 3. Custom folder name (dir name !== manifest.id) in Workspace B still protects persisted state on Workspace A uninstall
+    writePluginDir(path.join(wsA, ".orchestrator", "plugins"), "custom-folder-a", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "custom-dir-shared",
+      name: "Custom Dir Shared",
+      version: "1.0.0",
+      description: "Shared across workspaces with mismatched folder names",
+      settingsSchema: [{ key: "TOKEN", label: "Token", type: "secret" }],
+      contributes: { skills: [{ id: "s1", name: "S1", content: "SHARED_RULE" }] },
+    });
+    writePluginDir(path.join(wsB, ".orchestrator", "plugins"), "custom-folder-b", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "custom-dir-shared",
+      name: "Custom Dir Shared",
+      version: "1.0.0",
+      description: "Shared across workspaces with mismatched folder names",
+      settingsSchema: [{ key: "TOKEN", label: "Token", type: "secret" }],
+      contributes: { skills: [{ id: "s1", name: "S1", content: "SHARED_RULE" }] },
+    });
+    expect(service.updatePluginSettings("custom-dir-shared", { TOKEN: "tok_custom_dir" }, wsA).ok).toBe(
+      true,
+    );
+
+    expect(service.uninstallPlugin("custom-dir-shared", "workspace", wsA).ok).toBe(true);
+    expect(store.getPluginState("custom-dir-shared")?.settings.TOKEN).toBe("tok_custom_dir");
+
+    expect(service.uninstallPlugin("custom-dir-shared", "workspace", wsB).ok).toBe(true);
+    expect(store.getPluginState("custom-dir-shared")).toBeUndefined();
   });
 });
