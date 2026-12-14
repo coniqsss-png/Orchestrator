@@ -203,7 +203,23 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   json5: "json",
 };
 
-const MAX_HIGHLIGHT_LINE_LENGTH = 4_000;
+const MAX_HIGHLIGHT_LINE_LENGTH = 1_000;
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isIdentStartCode(code: number): boolean {
+  return isAsciiAlpha(code) || code === 95 || code === 36;
+}
+
+function isIdentPartCode(code: number): boolean {
+  return isIdentStartCode(code) || isAsciiDigit(code);
+}
 const TAG_STICKY_RE = /<\/?([A-Za-z][A-Za-z0-9._:-]*)/y;
 const NUMBER_STICKY_RE = /(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
 
@@ -353,8 +369,13 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
       continue;
     }
 
+    const code = line.charCodeAt(i);
     // HTML/JSX/Vue tags: `<div`, `</template`, `<MyComp`
-    if (allowHtmlTags && ch === "<" && (next === "/" || /[A-Za-z]/.test(next ?? ""))) {
+    if (
+      allowHtmlTags &&
+      ch === "<" &&
+      (next === "/" || (next !== undefined && isAsciiAlpha(line.charCodeAt(i + 1))))
+    ) {
       TAG_STICKY_RE.lastIndex = i;
       const tagMatch = TAG_STICKY_RE.exec(line);
       if (tagMatch) {
@@ -367,7 +388,7 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
     }
 
     // Numbers
-    if (/\d/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
+    if (isAsciiDigit(code) && (i === 0 || !isIdentPartCode(line.charCodeAt(i - 1)))) {
       NUMBER_STICKY_RE.lastIndex = i;
       const numMatch = NUMBER_STICKY_RE.exec(line);
       if (numMatch) {
@@ -378,12 +399,20 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
     }
 
     // Identifiers, keywords, types, functions
-    if (/[A-Za-z_$]/.test(ch)) {
+    if (isIdentStartCode(code)) {
       let j = i + 1;
-      while (j < len && /[A-Za-z0-9_$-]/.test(line[j])) {
-        // Stop on `-` outside CSS/HTML attribute names
-        if (line[j] === "-" && lang !== "css" && !allowHtmlTags) break;
-        j += 1;
+      const allowHyphen = lang === "css" || allowHtmlTags;
+      while (j < len) {
+        const jc = line.charCodeAt(j);
+        if (isIdentPartCode(jc)) {
+          j += 1;
+          continue;
+        }
+        if (allowHyphen && jc === 45) {
+          j += 1;
+          continue;
+        }
+        break;
       }
       const word = line.slice(i, j);
       const afterChar = nextNonSpaceChar(line, j);
@@ -392,7 +421,7 @@ export function tokenizeCodeLine(line: string, language?: string): HighlightToke
         pushToken(tokens, "keyword", word);
       } else if (afterChar === "(") {
         pushToken(tokens, "function", word);
-      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) {
+      } else if (code >= 65 && code <= 90 && word.length > 1 && /^[A-Z][A-Za-z0-9_]*$/.test(word)) {
         pushToken(tokens, "type", word);
       } else if (afterChar === ":" && (lang === "css" || lang === "typescript" || lang === "tsx")) {
         pushToken(tokens, "property", word);

@@ -371,16 +371,40 @@ function InteractiveSvgCanvas({
     if (next) setTransform(next);
   }, [computeFitTransform]);
 
-  // Reset interaction flag and refit whenever artifact / layout mode changes
+  // Reset interaction flag, transient flashes, and refit whenever the artifact or layout mode changes
   useEffect(() => {
     userInteractedRef.current = false;
+    if (exportTimerRef.current !== null) {
+      window.clearTimeout(exportTimerRef.current);
+      exportTimerRef.current = null;
+    }
+    if (copySourceTimerRef.current !== null) {
+      window.clearTimeout(copySourceTimerRef.current);
+      copySourceTimerRef.current = null;
+    }
+    setExportedFlash(false);
+    setCopiedSource(false);
     if (showSource) return;
     const raf = requestAnimationFrame(() => {
       const next = computeFitTransform();
       if (next) setTransform(next);
     });
     return () => cancelAnimationFrame(raf);
-  }, [autoFitKey, showSource, computeFitTransform]);
+  }, [autoFitKey, computeFitTransform]);
+
+  // Switching back from source view preserves user zoom/pan when already interacted
+  useEffect(() => {
+    if (showSource) {
+      prevSizeRef.current = { w: 0, h: 0 };
+      return;
+    }
+    if (userInteractedRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      const next = computeFitTransform();
+      if (next) setTransform(next);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [showSource, computeFitTransform]);
 
   // Refit as bounds grow during live streaming or collapse toggles (unless user manually panned/zoomed)
   useEffect(() => {
@@ -396,6 +420,7 @@ function InteractiveSvgCanvas({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || showSource) return;
+    let resizeRaf: number | null = null;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
@@ -404,12 +429,19 @@ function InteractiveSvgCanvas({
       const wasHidden = prevSizeRef.current.w === 0 || prevSizeRef.current.h === 0;
       prevSizeRef.current = { w, h };
       if (w > 0 && h > 0 && (wasHidden || !userInteractedRef.current)) {
-        const next = computeFitTransform();
-        if (next) setTransform(next);
+        if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = null;
+          const next = computeFitTransform();
+          if (next) setTransform(next);
+        });
       }
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+      observer.disconnect();
+    };
   }, [showSource, computeFitTransform]);
 
   const zoomAtPoint = useCallback((factor: number, clientX?: number, clientY?: number) => {
@@ -450,8 +482,8 @@ function InteractiveSvgCanvas({
 
   const handleMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
-    // Do not start canvas pan when clicking buttons or interactive overlays
-    if ((event.target as HTMLElement).closest("button")) return;
+    // Do not start canvas pan when clicking buttons or interactive collapse pills
+    if ((event.target as Element).closest("button, [data-visual-collapse]")) return;
 
     dragCleanupRef.current?.();
     const startX = event.clientX;
@@ -1113,6 +1145,10 @@ function MindMapRenderer({
 
   // Reset transient state when switching to a different artifact
   useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setCollapsedIds(new Set());
     setSelectedNodeId(null);
     setShowSource(false);
@@ -1410,11 +1446,26 @@ function MindMapRenderer({
             <g
               key={item.id}
               data-visual-node={item.id}
+              tabIndex={0}
+              role="button"
+              aria-label={item.node.note ? `${item.node.label}：${item.node.note}` : item.node.label}
+              aria-pressed={isSelected}
               opacity={dimmed ? 0.56 : 1}
               style={{ cursor: "pointer", transition: "opacity 160ms ease" }}
               onClick={(event) => {
                 event.stopPropagation();
                 setSelectedNodeId((prev) => (prev === item.id ? null : item.id));
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSelectedNodeId((prev) => (prev === item.id ? null : item.id));
+                } else if (event.key === "Escape" && isSelected) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSelectedNodeId(null);
+                }
               }}
             >
               {/* Selection outer halo */}
@@ -1547,10 +1598,22 @@ function MindMapRenderer({
               {/* Collapse / Expand Pill */}
               {!isRoot && item.hasChildren && (
                 <g
+                  data-visual-collapse={item.id}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={item.collapsed ? `展开 ${item.node.label}` : `折叠 ${item.node.label}`}
+                  aria-expanded={!item.collapsed}
                   style={{ cursor: "pointer" }}
                   onClick={(event) => {
                     event.stopPropagation();
                     toggleNodeCollapse(item.id);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      toggleNodeCollapse(item.id);
+                    }
                   }}
                 >
                   <rect
@@ -2130,7 +2193,8 @@ function FlowchartRenderer({
   onOpenInCanvas,
   onPromptAction,
 }: FlowchartRendererProps) {
-  const [direction, setDirection] = useState<"LR" | "TD">(data.direction);
+  const [directionOverride, setDirectionOverride] = useState<"LR" | "TD" | null>(null);
+  const direction = directionOverride ?? data.direction;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
   const [copiedNode, setCopiedNode] = useState(false);
@@ -2151,11 +2215,15 @@ function FlowchartRenderer({
   }, []);
 
   useEffect(() => {
-    setDirection(data.direction);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setDirectionOverride(null);
     setSelectedNodeId(null);
     setShowSource(false);
     setCopiedNode(false);
-  }, [artifact.id, data.direction]);
+  }, [artifact.id]);
 
   const layout = useMemo(
     () => buildFlowchartLayout(data, direction),
@@ -2218,7 +2286,7 @@ function FlowchartRenderer({
     <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-white p-0.5 text-[10.5px] shadow-card">
       <button
         type="button"
-        onClick={() => setDirection("LR")}
+        onClick={() => setDirectionOverride("LR")}
         title="从左到右排列 (LR)"
         className={cn(
           "rounded-md px-1.5 py-0.5 font-medium transition",
@@ -2229,7 +2297,7 @@ function FlowchartRenderer({
       </button>
       <button
         type="button"
-        onClick={() => setDirection("TD")}
+        onClick={() => setDirectionOverride("TD")}
         title="从上到下排列 (TD)"
         className={cn(
           "rounded-md px-1.5 py-0.5 font-medium transition",
@@ -2457,11 +2525,26 @@ function FlowchartRenderer({
             <g
               key={item.node.id}
               data-visual-node={item.node.id}
+              tabIndex={0}
+              role="button"
+              aria-label={item.node.group ? `${item.node.group}：${item.node.label}` : item.node.label}
+              aria-pressed={isSelected}
               opacity={dimmed ? 0.5 : 1}
               style={{ cursor: "pointer", transition: "opacity 160ms ease" }}
               onClick={(event) => {
                 event.stopPropagation();
                 setSelectedNodeId((prev) => (prev === item.node.id ? null : item.node.id));
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSelectedNodeId((prev) => (prev === item.node.id ? null : item.node.id));
+                } else if (event.key === "Escape" && isSelected) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSelectedNodeId(null);
+                }
               }}
             >
               {isSelected &&

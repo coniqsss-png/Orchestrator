@@ -102,6 +102,58 @@ function buildAgentDraft(cfg: AgentConfig): AgentDraft {
   };
 }
 
+const SLASH_TRIGGER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const FORBIDDEN_TRIGGER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function nextUniqueSlashTrigger(existing: ReadonlyArray<{ trigger: string }>): string {
+  const used = new Set(
+    existing.map((cmd) => cmd.trigger.trim().replace(/^\/+/, "").trim().toLowerCase()).filter(Boolean),
+  );
+  if (!used.has("custom")) return "custom";
+  let suffix = 2;
+  while (used.has(`custom-${suffix}`)) {
+    suffix += 1;
+  }
+  return `custom-${suffix}`;
+}
+
+export function validateAndNormalizeSlashCommands(
+  commands: readonly SlashCommand[],
+): { ok: true; commands: SlashCommand[] } | { ok: false; error: string } {
+  const seenTriggers = new Set<string>();
+  const normalized: SlashCommand[] = [];
+  for (const cmd of commands) {
+    const trigger = cmd.trigger.trim().replace(/^\/+/, "").trim();
+    if (!trigger) {
+      return { ok: false, error: "请为每条快捷指令填写触发名（或删除空条目）。" };
+    }
+    if (/\s/.test(trigger) || !SLASH_TRIGGER_RE.test(trigger)) {
+      return {
+        ok: false,
+        error: `指令 /${trigger} 格式无效：仅允许字母、数字、下划线或连字符（1-64 字符，不能包含空白或标点）。`,
+      };
+    }
+    const lowerTrigger = trigger.toLowerCase();
+    if (FORBIDDEN_TRIGGER_KEYS.has(lowerTrigger)) {
+      return { ok: false, error: `指令触发名 /${trigger} 为保留名称，请更换其他名称。` };
+    }
+    if (!cmd.template.trim()) {
+      return { ok: false, error: `指令 /${trigger} 的模板内容不能为空。` };
+    }
+    if (seenTriggers.has(lowerTrigger)) {
+      return { ok: false, error: `指令触发名 /${trigger} 重复，请使用不同名称。` };
+    }
+    seenTriggers.add(lowerTrigger);
+    normalized.push({
+      ...cmd,
+      trigger,
+      label: cmd.label.trim() || trigger,
+      description: cmd.description.trim(),
+    });
+  }
+  return { ok: true, commands: normalized };
+}
+
 function buildAllDrafts(configs: Record<AgentId, AgentConfig>): Record<AgentId, AgentDraft> {
   const initial = {} as Record<AgentId, AgentDraft>;
   for (const id of AGENT_ORDER) {
@@ -152,6 +204,8 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   const savingRef = useRef(false);
   const togglingRef = useRef(false);
   const rescanningRef = useRef(false);
+  const prefSeqRef = useRef(0);
+  const prefQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   isOpenRef.current = open;
   activeSectionRef.current = section;
@@ -318,7 +372,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   };
 
   const handleToggleAgentEnabled = async (agentId: AgentId) => {
-    if (togglingRef.current) return;
+    if (togglingRef.current || savingRef.current) return;
     togglingRef.current = true;
     const targetSection = activeSectionRef.current;
     setErrorMessage(null);
@@ -337,16 +391,27 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
     }
   };
 
-  const handleSafeUpdatePreferences = async (patch: Partial<AppPreferences>) => {
+  const handleSafeUpdatePreferences = (patch: Partial<AppPreferences>): Promise<void> => {
+    const seq = ++prefSeqRef.current;
     const targetSection = activeSectionRef.current;
     setErrorMessage(null);
-    try {
-      await onUpdatePreferences(patch);
-    } catch (error) {
-      if (mountedRef.current && activeSectionRef.current === targetSection) {
-        setErrorMessage(error instanceof Error ? error.message : "保存偏好设置失败。");
-      }
-    }
+    const run = prefQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await onUpdatePreferences(patch);
+        } catch (error) {
+          if (
+            mountedRef.current &&
+            prefSeqRef.current === seq &&
+            activeSectionRef.current === targetSection
+          ) {
+            setErrorMessage(error instanceof Error ? error.message : "保存偏好设置失败。");
+          }
+        }
+      });
+    prefQueueRef.current = run;
+    return run;
   };
 
   const updateDraft = (patch: Partial<AgentDraft>) => {
@@ -360,7 +425,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
   };
 
   const handleSaveAgent = async () => {
-    if (savingRef.current) return;
+    if (savingRef.current || togglingRef.current) return;
     savingRef.current = true;
     const targetAgent = selectedAgent;
     const targetSection: SettingsSection = targetAgent;
@@ -408,31 +473,12 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
     if (savingRef.current) return;
     const targetSection: SettingsSection = "commands";
     setErrorMessage(null);
-    const seenTriggers = new Set<string>();
-    const normalized: SlashCommand[] = [];
-    for (const cmd of commandsDraft) {
-      const trigger = cmd.trigger.replace(/^\/+/, "").trim();
-      if (!trigger) {
-        setErrorMessage("请为每条快捷指令填写触发名（或删除空条目）。");
-        return;
-      }
-      if (!cmd.template.trim()) {
-        setErrorMessage(`指令 /${trigger} 的模板内容不能为空。`);
-        return;
-      }
-      const lowerTrigger = trigger.toLowerCase();
-      if (seenTriggers.has(lowerTrigger)) {
-        setErrorMessage(`指令触发名 /${trigger} 重复，请使用不同名称。`);
-        return;
-      }
-      seenTriggers.add(lowerTrigger);
-      normalized.push({
-        ...cmd,
-        trigger,
-        label: cmd.label.trim() || trigger,
-        description: cmd.description.trim(),
-      });
+    const validation = validateAndNormalizeSlashCommands(commandsDraft);
+    if (!validation.ok) {
+      setErrorMessage(validation.error);
+      return;
     }
+    const normalized = validation.commands;
 
     savingRef.current = true;
     const saveRev = commandsRevisionRef.current;
@@ -698,7 +744,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                         type="button"
                         role="switch"
                         aria-checked={selectedEnabled}
-                        disabled={togglingAgent !== null}
+                        disabled={saving || togglingAgent !== null}
                         onClick={() => void handleToggleAgentEnabled(selectedAgent)}
                         title={
                           selectedEnabled
@@ -865,7 +911,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                   )}
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || togglingAgent !== null}
                     onClick={() => void handleSaveAgent()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                   >
@@ -897,7 +943,7 @@ export const AgentSettingsModal = memo(function AgentSettingsModal({
                         ...prev,
                         {
                           id: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                          trigger: "custom",
+                          trigger: nextUniqueSlashTrigger(prev),
                           label: "自定义配方",
                           description: "",
                           template: "{{first}} 请帮我：",

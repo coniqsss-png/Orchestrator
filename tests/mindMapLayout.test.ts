@@ -1,6 +1,13 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { parseMindMap, type MindMapData, type MindMapNode } from "../shared/visualBlocks";
-import { buildMindMapLayout } from "../src/components/VisualArtifactView";
+import {
+  parseFlowchart,
+  parseMindMap,
+  type MindMapData,
+  type MindMapNode,
+} from "../shared/visualBlocks";
+import { buildMindMapLayout, VisualArtifactView } from "../src/components/VisualArtifactView";
 
 function instrumentMindMapTree(node: MindMapNode, reads: Map<string, number>): MindMapNode {
   const rawLabel = node.label;
@@ -188,5 +195,49 @@ describe("VisualArtifactView buildMindMapLayout (F17 single-pass)", () => {
     expect(leafLayout.nodes[0].hasChildren).toBe(false);
     expect(leafLayout.edges).toHaveLength(0);
     expect(Number.isFinite(leafLayout.bounds.minX)).toBe(true);
+  });
+
+  it("renders keyboard-accessible SVG nodes and collapse pills in VisualArtifactView", () => {
+    const mm = createRichMindMap();
+    const mmHtml = renderToStaticMarkup(
+      createElement(VisualArtifactView, {
+        artifact: {
+          id: "art-mm-1",
+          kind: "mindmap",
+          lang: "mindmap",
+          title: mm.title,
+          raw: "# 架构\n## 模块",
+          closed: true,
+          autoOpen: false,
+          data: mm,
+        },
+        mode: "inline",
+      }),
+    );
+    expect(mmHtml).toContain('data-visual-node="mm_0"');
+    expect(mmHtml).toContain('role="button"');
+    expect(mmHtml).toContain('tabindex="0"');
+    expect(mmHtml).toContain('data-visual-collapse="mm_0_0"');
+    expect(mmHtml).toContain('aria-expanded="true"');
+
+    const flow = parseFlowchart("flowchart LR\nA[入口] --> B[处理]")!;
+    const flowHtml = renderToStaticMarkup(
+      createElement(VisualArtifactView, {
+        artifact: {
+          id: "art-flow-1",
+          kind: "flowchart",
+          lang: "flowchart",
+          title: flow.title,
+          raw: "flowchart LR\nA[入口] --> B[处理]",
+          closed: true,
+          autoOpen: false,
+          data: flow,
+        },
+        mode: "inline",
+      }),
+    );
+    expect(flowHtml).toContain('data-visual-node="A"');
+    expect(flowHtml).toContain('aria-label="入口"');
+    expect(flowHtml).toContain('tabindex="0"');
   });
 });

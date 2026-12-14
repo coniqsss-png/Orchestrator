@@ -110,6 +110,15 @@ export function sanitizeSvgFilename(filenameBase: string): string {
  * cloning `<defs>` and content children (without copying viewport pan/zoom transforms or
  * using raw `.innerHTML` string interpolation), and serializing via `XMLSerializer`.
  */
+export function sanitizeSvgFontFamily(fontFamily: string): string {
+  const cleaned = (typeof fontFamily === "string" ? fontFamily : "")
+    .replace(/[;{}\\\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  return cleaned || "system-ui, sans-serif";
+}
+
 export function buildStandaloneSvgMarkup<
   TNode = unknown,
   TElement extends TNode & SvgElementLike<TNode> = TNode & SvgElementLike<TNode>,
@@ -144,7 +153,7 @@ export function buildStandaloneSvgMarkup<
   svgRoot.setAttribute("viewBox", `${x} ${y} ${width} ${height}`);
 
   const styleEl = ownerDoc.createElementNS(SVG_NS, "style");
-  styleEl.textContent = `text { font-family: ${options.fontFamily}; }`;
+  styleEl.textContent = `text { font-family: ${sanitizeSvgFontFamily(options.fontFamily)}; }`;
   svgRoot.appendChild(styleEl);
 
   if (defsEl && defsEl.childNodes.length > 0) {

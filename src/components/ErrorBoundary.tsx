@@ -117,14 +117,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   private handleCopyDetails = (): void => {
     const { error, componentStack } = this.state;
     if (!error) return;
+    const capturedError = error;
     const details = formatErrorDetails(error, componentStack);
     void copyToClipboard(details).then((ok) => {
-      if (!ok || this.unmounted) return;
+      if (!ok || this.unmounted || this.state.error !== capturedError) return;
       this.setState({ copied: true });
       if (this.copiedTimer !== null) clearTimeout(this.copiedTimer);
       this.copiedTimer = setTimeout(() => {
         this.copiedTimer = null;
-        if (!this.unmounted) {
+        if (!this.unmounted && this.state.error === capturedError) {
           this.setState({ copied: false });
         }
       }, 1800);

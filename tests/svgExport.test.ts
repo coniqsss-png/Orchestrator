@@ -4,6 +4,7 @@ import {
   buildStandaloneSvgMarkup,
   computeSvgExportViewBox,
   sanitizeSvgFilename,
+  sanitizeSvgFontFamily,
   type SvgDocumentLike,
   type SvgElementLike,
   type SvgSerializerLike,
@@ -228,5 +229,11 @@ describe("buildStandaloneSvgMarkup", () => {
       { fontFamily: "sans-serif", doc, serializer },
     );
     expect(fromEmpty).not.toContain("<defs");
+  });
+
+  it("sanitizes CSS rule-breaking characters in exported SVG fontFamily", () => {
+    expect(sanitizeSvgFontFamily("Inter; } * { fill: red; }")).toBe("Inter * fill: red");
+    expect(sanitizeSvgFontFamily("   ;{}\n\t  ")).toBe("system-ui, sans-serif");
+    expect(sanitizeSvgFontFamily("a".repeat(260)).length).toBe(200);
   });
 });

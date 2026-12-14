@@ -12,9 +12,11 @@ import {
 import {
   AgentSettingsModal,
   isValidEnvVarKey,
+  nextUniqueSlashTrigger,
   parseEnvVars,
   serializeEnvVars,
   shouldFlashSettingsSavedTip,
+  validateAndNormalizeSlashCommands,
 } from "../src/components/AgentSettingsModal";
 
 function makeDetections(): Record<AgentId, AgentDetection> {
@@ -149,5 +151,52 @@ describe("AgentSettingsModal memo & async tab race guards (F18)", () => {
     );
     expect(openHtml).toContain("工作台设置");
     expect(openHtml).toContain("保存配置");
+  });
+
+  it("generates unique slash triggers and rejects invalid, whitespace, duplicate, or prototype-reserved triggers", () => {
+    expect(nextUniqueSlashTrigger([])).toBe("custom");
+    expect(nextUniqueSlashTrigger([{ trigger: "custom" }])).toBe("custom-2");
+    expect(
+      nextUniqueSlashTrigger([{ trigger: "/CUSTOM" }, { trigger: "custom-2" }, { trigger: "custom-3" }]),
+    ).toBe("custom-4");
+
+    const okRes = validateAndNormalizeSlashCommands([
+      {
+        id: "c1",
+        trigger: " /my-cmd_1 ",
+        label: "  My Command  ",
+        description: "  desc  ",
+        template: "{{first}} hello",
+      },
+    ]);
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.commands[0]).toMatchObject({
+        trigger: "my-cmd_1",
+        label: "My Command",
+        description: "desc",
+      });
+    }
+
+    const badWhitespace = validateAndNormalizeSlashCommands([
+      { id: "c2", trigger: "bad name", label: "x", description: "", template: "hi" },
+    ]);
+    expect(badWhitespace.ok).toBe(false);
+
+    const badProto = validateAndNormalizeSlashCommands([
+      { id: "c3", trigger: "__proto__", label: "x", description: "", template: "hi" },
+    ]);
+    expect(badProto.ok).toBe(false);
+
+    const badOverlong = validateAndNormalizeSlashCommands([
+      { id: "c4", trigger: "a".repeat(65), label: "x", description: "", template: "hi" },
+    ]);
+    expect(badOverlong.ok).toBe(false);
+
+    const badDuplicate = validateAndNormalizeSlashCommands([
+      { id: "c5", trigger: "Deploy", label: "a", description: "", template: "hi" },
+      { id: "c6", trigger: "deploy", label: "b", description: "", template: "hi" },
+    ]);
+    expect(badDuplicate.ok).toBe(false);
   });
 });

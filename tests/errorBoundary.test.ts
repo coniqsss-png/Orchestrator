@@ -188,4 +188,38 @@ describe("ErrorBoundary", () => {
     expect(onReset).not.toHaveBeenCalled();
     expect(renderToStaticMarkup(boundary.render() as ReactElement)).toContain("App Root");
   });
+
+  it("ignores stale async copy completion after the boundary resets or catches a newer error", async () => {
+    let resolveCopy!: (ok: boolean) => void;
+    vi.spyOn(utils, "copyToClipboard").mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+
+    const boundary = createMountedBoundary({
+      scope: "pane",
+      children: createElement("section", null, "Healthy"),
+    });
+    const firstErr = new Error("first crash");
+    boundary.setState(ErrorBoundary.getDerivedStateFromError(firstErr));
+    const fallbackTree = boundary.render();
+    const copyBtn = findElement(
+      fallbackTree,
+      (el) => el.type === "button" && el.props["data-error-boundary-action"] === "copy",
+    );
+    expect(copyBtn).not.toBeNull();
+
+    // Start async copy, then reset before copy finishes
+    (copyBtn!.props.onClick as () => void)();
+    boundary.reset();
+    expect(boundary.state.error).toBeNull();
+    expect(boundary.state.copied).toBe(false);
+
+    // Resolving the stale copy MUST NOT flip `copied` back to true
+    resolveCopy(true);
+    await Promise.resolve();
+    expect(boundary.state.copied).toBe(false);
+  });
 });
