@@ -20,6 +20,7 @@ import {
   type Thread,
 } from "../shared/types";
 import {
+  CustomSkillWizard,
   InstalledCapabilitiesPanel,
   PluginLibraryModal,
   PluginSettingsForm,
@@ -28,14 +29,18 @@ import { Sidebar } from "../src/components/Sidebar";
 import {
   COMPACT_SUCCESS_BANNER,
   PLUGIN_STARTER_BUNDLES,
+  buildCustomSkillPluginPayload,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
+  createInitialCustomSkillDraft,
   createPluginSettingsDraft,
   extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   extractReadableIpcError,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  findSlashCommandByTrigger,
+  formatPluginRuleBudget,
   formatQuickTrySlashTrigger,
   getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
@@ -43,9 +48,11 @@ import {
   isMarketplaceEntryInstalledInScope,
   isPluginSettingsDirty,
   mergeSlashCommands,
+  parseSkillKeywordsInput,
   rankSlashCommands,
   resolveCompactSessionOutcome,
   resolveStarterBundles,
+  slugifyCustomSkillId,
   validatePluginSettingsDraft,
   type ComposerSlashCommandItem,
 } from "../src/lib/pluginUi";
@@ -323,6 +330,147 @@ describe("rankSlashCommands", () => {
 
     // Leading "/" and uppercase produce identical ranking
     expect(rankSlashCommands(pool, "/PR").map((c) => c.id)).toEqual(ranked);
+
+    // Exact slash lookup for quick-try template expansion (F9)
+    expect(findSlashCommandByTrigger(pool, "pr-summary")?.id).toBe("prefix_plugin_short");
+    expect(findSlashCommandByTrigger(pool, "/PR-SUMMARY ")?.id).toBe("prefix_plugin_short");
+    expect(findSlashCommandByTrigger(pool, "nonexistent")).toBeNull();
+    expect(findSlashCommandByTrigger(pool, "///")).toBeNull();
+  });
+});
+
+describe("Custom Skill wizard helpers & rule budget formatting (FS2)", () => {
+  it("slugifies display names and parses bounded deduplicated Chinese/English keywords", () => {
+    expect(slugifyCustomSkillId("My Team React Rules!!")).toBe("my-team-react-rules");
+    expect(slugifyCustomSkillId("  ---SQL_Guard.v2--- ")).toBe("sql_guard.v2");
+    expect(slugifyCustomSkillId("纯中文名称")).toBe("");
+
+    expect(parseSkillKeywordsInput("sql, 迁移、SQL，索引; migration  schema")).toEqual([
+      "sql",
+      "迁移",
+      "索引",
+      "migration",
+      "schema",
+    ]);
+
+    const many = Array.from({ length: 24 }, (_, idx) => `kw${idx}`).join(" ");
+    expect(parseSkillKeywordsInput(many)).toHaveLength(16);
+  });
+
+  it("builds valid CreateLocalPluginInput payloads and rejects invalid drafts cleanly", () => {
+    const emptyRes = buildCustomSkillPluginPayload(createInitialCustomSkillDraft(), "global");
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.fieldErrors.name).toBeTruthy();
+    expect(emptyRes.fieldErrors.id).toBeTruthy();
+    expect(emptyRes.fieldErrors.ruleMarkdown).toBeTruthy();
+    expect(emptyRes.fieldErrors.keywordsText).toBeTruthy();
+
+    // Workspace scope without workspacePath is rejected
+    const wsMissingRes = buildCustomSkillPluginPayload(
+      {
+        ...createInitialCustomSkillDraft(),
+        name: "SQL 迁移守卫",
+        id: "sql-guard",
+        activation: "always",
+        ruleMarkdown: "- 所有 DDL 需先评估锁表风险",
+      },
+      "workspace",
+      undefined,
+    );
+    expect(wsMissingRes.ok).toBe(false);
+    expect(wsMissingRes.fieldErrors.scope).toBeTruthy();
+
+    // Valid on-demand skill with keywords + optional slash command
+    const okRes = buildCustomSkillPluginPayload(
+      {
+        name: "API 契约审查",
+        id: "team-api-guard",
+        description: "检查接口兼容性与错误码规范",
+        category: "architecture",
+        activation: "on-demand",
+        keywordsText: "api, ipc，契约、schema",
+        slashTrigger: "/api-check",
+        slashLabel: "接口契约检查",
+        slashTemplate: "请按团队 API 规范审查当前接口改动：\n",
+        ruleMarkdown: "# API 规范\n\n- 破坏性字段变更必须提供兼容层",
+      },
+      "workspace",
+      "/tmp/demo-repo",
+    );
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.input.scope).toBe("workspace");
+      expect(okRes.input.workspacePath).toBe("/tmp/demo-repo");
+      expect(okRes.input.manifest.id).toBe("team-api-guard");
+      expect(okRes.input.manifest.contributes.slashCommands).toHaveLength(1);
+      expect(okRes.input.manifest.contributes.slashCommands?.[0].trigger).toBe("api-check");
+      expect(okRes.input.manifest.contributes.skills?.[0]).toMatchObject({
+        file: "rules/team-api-guard.md",
+        activation: "on-demand",
+        keywords: ["api", "ipc", "契约", "schema"],
+        slashTriggers: ["api-check"],
+      });
+      expect(okRes.input.files).toEqual([
+        {
+          relativePath: "rules/team-api-guard.md",
+          content: "# API 规范\n\n- 破坏性字段变更必须提供兼容层\n",
+        },
+      ]);
+    }
+  });
+
+  it("formats PluginRuleBudget tones and resolves truncated plugin display names", () => {
+    expect(formatPluginRuleBudget(null)).toBeNull();
+
+    const baseSnapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/tmp/global",
+      workspacePluginsDir: null,
+      workspacePath: null,
+      installed: [
+        makeInstalledPlugin({ id: "heavy-pack", manifest: { ...makeInstalledPlugin().manifest, id: "heavy-pack", name: "超长规范包" } }),
+      ],
+      loadErrors: [],
+      marketplace: [],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+      ruleBudget: {
+        activeAlwaysChars: 2400,
+        activeOnDemandCount: 12,
+        maxTotalChars: 6000,
+        truncatedPluginIds: [],
+      },
+    };
+    expect(formatPluginRuleBudget(baseSnapshot)).toEqual({
+      activeAlwaysChars: 2400,
+      maxTotalChars: 6000,
+      activeOnDemandCount: 12,
+      usagePercent: 40,
+      truncatedCount: 0,
+      truncatedPluginIds: [],
+      truncatedNames: [],
+      tone: "normal",
+    });
+
+    const truncatedView = formatPluginRuleBudget({
+      ...baseSnapshot,
+      ruleBudget: {
+        activeAlwaysChars: 6850,
+        activeOnDemandCount: 5,
+        maxTotalChars: 6000,
+        truncatedPluginIds: ["heavy-pack"],
+      },
+    });
+    expect(truncatedView).toMatchObject({
+      usagePercent: 100,
+      truncatedCount: 1,
+      truncatedNames: ["超长规范包"],
+      tone: "truncated",
+    });
   });
 });
 
@@ -1340,5 +1488,96 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     );
     expect(disabledHtml).toContain("试一试");
     expect(disabledHtml).toContain('disabled=""');
+  });
+
+  it("renders Tab 1 rule context budget meter + activation badges and Tab 3 CustomSkillWizard SSR markup", () => {
+    const pluginWithSkills = makeInstalledPlugin({
+      id: "budget-pack",
+      ruleCharCount: 1250,
+      alwaysRuleCharCount: 1250,
+      hasOnDemandSkills: false,
+      skillActivationSummary: { always: 1, onDemand: 0 },
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        id: "budget-pack",
+        name: "核心工程规范",
+        contributes: {
+          skills: [{ id: "s1", name: "常驻规范", content: "保持简洁", activation: "always" }],
+        },
+      },
+    });
+
+    const snapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed: [pluginWithSkills],
+      loadErrors: [],
+      marketplace: [],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      ruleBudget: {
+        activeAlwaysChars: 6420,
+        activeOnDemandCount: 3,
+        maxTotalChars: 6000,
+        truncatedPluginIds: ["budget-pack"],
+      },
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+
+    const tab1Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "installed",
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+    expect(tab1Html).toContain("规则上下文预算");
+    expect(tab1Html).toContain("常驻 6,420 / 6,000 字");
+    expect(tab1Html).toContain("按需 3 项");
+    expect(tab1Html).toContain("核心工程规范");
+    expect(tab1Html).toContain("1,250 字");
+
+    const tab3Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "external",
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+    expect(tab3Html).toContain("新建自定义 Skill");
+    expect(tab3Html).toContain("打开创建向导");
+
+    const wizardHtml = renderToStaticMarkup(
+      createElement(CustomSkillWizard, {
+        scope: "global",
+        workspacePath: "/Users/tester/repo",
+        busy: false,
+        onChangeScope: () => {},
+        onSubmit: async () => true,
+      }),
+    );
+    expect(wizardHtml).toContain("技能名称");
+    expect(wizardHtml).toContain("插件 ID");
+    expect(wizardHtml).toContain("按需激活（推荐）");
+    expect(wizardHtml).toContain("常驻上下文");
+    expect(wizardHtml).toContain("按需触发关键词");
+    expect(wizardHtml).toContain("配套快捷斜杠指令（可选）");
+    expect(wizardHtml).toContain("规则正文 Markdown");
+    expect(wizardHtml).toContain("创建并启用");
   });
 });

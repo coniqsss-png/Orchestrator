@@ -237,14 +237,21 @@ export function App() {
   const pendingTurnUpdatesRef = useRef<Map<string, { threadId: string; turn: Turn }>>(new Map());
   const pendingTerminalChunksRef = useRef<Map<string, string>>(new Map());
   const pluginSnapshotSeqRef = useRef(0);
+  const lastLocalPluginMutationAtRef = useRef(0);
+  const pluginUpdatedTimerRef = useRef<number | null>(null);
 
   const api = window.orchestrator;
 
   const fetchPluginSnapshot = useCallback(
-    async (targetWorkspacePath?: string): Promise<PluginLibrarySnapshot | null> => {
+    async (
+      targetWorkspacePath?: string,
+      options?: { silent?: boolean },
+    ): Promise<PluginLibrarySnapshot | null> => {
       if (!api) return null;
       const seq = ++pluginSnapshotSeqRef.current;
-      setPluginLoading(true);
+      if (!options?.silent) {
+        setPluginLoading(true);
+      }
       try {
         const next = await api.pluginsGetSnapshot(targetWorkspacePath);
         if (seq !== pluginSnapshotSeqRef.current) return null;
@@ -253,7 +260,7 @@ export function App() {
       } catch {
         return null;
       } finally {
-        if (seq === pluginSnapshotSeqRef.current) {
+        if (!options?.silent && seq === pluginSnapshotSeqRef.current) {
           setPluginLoading(false);
         }
       }
@@ -264,6 +271,10 @@ export function App() {
   useEffect(() => {
     return () => {
       pluginSnapshotSeqRef.current += 1;
+      if (pluginUpdatedTimerRef.current !== null) {
+        window.clearTimeout(pluginUpdatedTimerRef.current);
+        pluginUpdatedTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -468,7 +479,19 @@ export function App() {
       if (event.type === "plugins-updated") {
         const currentWsPath = activeWorkspaceRef.current?.path;
         if (!event.workspacePath || event.workspacePath === currentWsPath) {
-          void fetchPluginSnapshot(currentWsPath);
+          if (Date.now() - lastLocalPluginMutationAtRef.current < 400) {
+            return;
+          }
+          if (pluginUpdatedTimerRef.current !== null) {
+            window.clearTimeout(pluginUpdatedTimerRef.current);
+          }
+          pluginUpdatedTimerRef.current = window.setTimeout(() => {
+            pluginUpdatedTimerRef.current = null;
+            if (Date.now() - lastLocalPluginMutationAtRef.current < 400) {
+              return;
+            }
+            void fetchPluginSnapshot(activeWorkspaceRef.current?.path, { silent: true });
+          }, 80);
         }
       }
     });
@@ -478,6 +501,10 @@ export function App() {
       unsubscribe();
       if (turnRafId !== null) cancelAnimationFrame(turnRafId);
       if (termRafId !== null) cancelAnimationFrame(termRafId);
+      if (pluginUpdatedTimerRef.current !== null) {
+        window.clearTimeout(pluginUpdatedTimerRef.current);
+        pluginUpdatedTimerRef.current = null;
+      }
       pendingTurnUpdatesRef.current.clear();
       pendingTerminalChunksRef.current.clear();
     };
@@ -551,6 +578,11 @@ export function App() {
   }, []);
 
   const handlePluginSnapshotChange = useCallback((next: PluginLibrarySnapshot) => {
+    lastLocalPluginMutationAtRef.current = Date.now();
+    if (pluginUpdatedTimerRef.current !== null) {
+      window.clearTimeout(pluginUpdatedTimerRef.current);
+      pluginUpdatedTimerRef.current = null;
+    }
     pluginSnapshotSeqRef.current += 1;
     setPluginLoading(false);
     setPluginSnapshot(next);
@@ -563,6 +595,7 @@ export function App() {
   const handleInsertPluginSlashCommand = useCallback((trigger: string) => {
     const token = formatQuickTrySlashTrigger(trigger);
     if (!token) return;
+    const cleanTrigger = token.slice(1);
     setShowPluginLibrary(false);
     if (!activeThreadRef.current) {
       setBannerMessage(`请先打开或新建一个会话后再试用 ${token} 快捷指令。`);
@@ -570,8 +603,8 @@ export function App() {
     }
     setDraftCommand({
       id: draftCounterRef.current++,
-      mode: "insertText",
-      value: `${token} `,
+      mode: "applySlashCommand",
+      value: cleanTrigger,
     });
   }, []);
   const groupRosterPresence = useAnimatedPresence(groupRosterOpen, 130);

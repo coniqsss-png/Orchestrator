@@ -1,16 +1,25 @@
 import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
+  MAX_PLUGIN_SKILL_KEYWORDS,
+  MAX_PLUGIN_SKILL_KEYWORD_CHARS,
+  PLUGIN_ID_REGEX,
+  PLUGIN_SDK_VERSION,
+  PLUGIN_SLUG_REGEX,
+  validatePluginManifest,
   type AppStateSnapshot,
   type CompactThreadSessionResult,
+  type CreateLocalPluginInput,
   type InstalledPluginRecord,
   type PluginCategory,
   type PluginExtensionPoint,
   type PluginExternalAdapterProtocol,
   type PluginLibrarySnapshot,
+  type PluginManifest,
   type PluginMarketplaceEntry,
   type PluginScope,
   type PluginSettingField,
   type PluginSettingsMap,
+  type PluginSkillActivation,
   type PluginSlashCommandItem,
   type SlashCommand,
 } from "../../shared/types";
@@ -100,6 +109,43 @@ export interface InstalledPluginCapabilities {
   }>;
   totalCount: number;
 }
+
+export interface PluginRuleBudgetView {
+  activeAlwaysChars: number;
+  maxTotalChars: number;
+  activeOnDemandCount: number;
+  usagePercent: number;
+  truncatedCount: number;
+  truncatedPluginIds: string[];
+  truncatedNames: string[];
+  tone: "normal" | "warn" | "truncated";
+}
+
+export interface CustomSkillWizardDraft {
+  name: string;
+  id: string;
+  description: string;
+  category: PluginCategory;
+  activation: PluginSkillActivation;
+  keywordsText: string;
+  slashTrigger: string;
+  slashLabel: string;
+  slashTemplate: string;
+  ruleMarkdown: string;
+}
+
+export type CustomSkillBuildResult =
+  | {
+      ok: true;
+      input: CreateLocalPluginInput;
+      fieldErrors: Record<string, string>;
+      manifestErrors: string[];
+    }
+  | {
+      ok: false;
+      fieldErrors: Record<string, string>;
+      manifestErrors: string[];
+    };
 
 export interface SidebarPluginBadge {
   enabledCount: number;
@@ -254,6 +300,236 @@ export function formatQuickTrySlashTrigger(rawTrigger: string): string {
     .replace(/^\/+/, "")
     .replace(/\s+/g, "");
   return cleaned ? `/${cleaned}` : "";
+}
+
+/**
+ * Resolves an exact slash command from the Composer command pool by trigger
+ * (ignoring case and optional leading `/`).
+ */
+export function findSlashCommandByTrigger(
+  commands: readonly ComposerSlashCommandItem[],
+  rawTrigger: string,
+): ComposerSlashCommandItem | null {
+  const target = normalizeTrigger(rawTrigger);
+  if (!target) return null;
+  for (let i = 0; i < commands.length; i += 1) {
+    if (normalizeTrigger(commands[i].trigger) === target) {
+      return commands[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * Formats snapshot `ruleBudget` telemetry into a UI-ready view model for Tab 1's
+ * compact context budget meter.
+ */
+export function formatPluginRuleBudget(
+  snapshot: PluginLibrarySnapshot | null,
+): PluginRuleBudgetView | null {
+  const budget = snapshot?.ruleBudget;
+  if (!budget) return null;
+
+  const nameById = new Map<string, string>();
+  for (const plugin of snapshot.installed) {
+    if (!nameById.has(plugin.id) || !plugin.shadowedByWorkspace) {
+      nameById.set(plugin.id, plugin.manifest.name);
+    }
+  }
+
+  const maxTotalChars = Math.max(1, budget.maxTotalChars);
+  const activeAlwaysChars = Math.max(0, budget.activeAlwaysChars);
+  const activeOnDemandCount = Math.max(0, budget.activeOnDemandCount);
+  const usagePercent = Math.min(100, Math.round((activeAlwaysChars / maxTotalChars) * 100));
+  const truncatedPluginIds = [...budget.truncatedPluginIds];
+  const truncatedNames = truncatedPluginIds.map((id) => nameById.get(id) ?? id);
+  const truncatedCount = truncatedPluginIds.length;
+
+  let tone: PluginRuleBudgetView["tone"] = "normal";
+  if (truncatedCount > 0 || activeAlwaysChars > maxTotalChars) {
+    tone = "truncated";
+  } else if (usagePercent >= 80) {
+    tone = "warn";
+  }
+
+  return {
+    activeAlwaysChars,
+    maxTotalChars,
+    activeOnDemandCount,
+    usagePercent,
+    truncatedCount,
+    truncatedPluginIds,
+    truncatedNames,
+    tone,
+  };
+}
+
+export function createInitialCustomSkillDraft(): CustomSkillWizardDraft {
+  return {
+    name: "",
+    id: "",
+    description: "",
+    category: "workflow",
+    activation: "on-demand",
+    keywordsText: "",
+    slashTrigger: "",
+    slashLabel: "",
+    slashTemplate: "",
+    ruleMarkdown: "",
+  };
+}
+
+/**
+ * Converts a display name into a valid lowercase slug candidate for `orchestrator.plugin.json`.
+ */
+export function slugifyCustomSkillId(raw: string): string {
+  return raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .slice(0, 64)
+    .replace(/[^a-z0-9]+$/g, "");
+}
+
+/**
+ * Parses comma / Chinese-comma / whitespace separated skill keywords cleanly,
+ * deduplicating case-insensitively and enforcing SDK bounds.
+ */
+export function parseSkillKeywordsInput(raw: string): string[] {
+  const parts = raw
+    .split(/[\s,，、;；]+/)
+    .map((part) => part.replace(/\0/g, "").trim())
+    .filter((part) => part.length > 0);
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (result.length >= MAX_PLUGIN_SKILL_KEYWORDS) break;
+    const bounded = part.slice(0, MAX_PLUGIN_SKILL_KEYWORD_CHARS);
+    const key = bounded.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(bounded);
+  }
+  return result;
+}
+
+/**
+ * Validates and builds a `CreateLocalPluginInput` payload for the 1-click "新建自定义 Skill"
+ * wizard, running live `validatePluginManifest` verification before IPC submission.
+ */
+export function buildCustomSkillPluginPayload(
+  draft: CustomSkillWizardDraft,
+  scope: PluginScope,
+  workspacePath?: string,
+): CustomSkillBuildResult {
+  const fieldErrors: Record<string, string> = {};
+  const name = draft.name.trim();
+  const id = draft.id.trim().toLowerCase();
+  const description = draft.description.trim();
+  const ruleMarkdown = draft.ruleMarkdown.trim();
+  const rawTrigger = draft.slashTrigger.trim().replace(/^\/+/, "").toLowerCase();
+  const slashLabel = draft.slashLabel.trim();
+  const slashTemplate = draft.slashTemplate.trim();
+  const hasSlashInput = Boolean(rawTrigger || slashLabel || slashTemplate);
+  const keywords =
+    draft.activation === "on-demand" ? parseSkillKeywordsInput(draft.keywordsText) : [];
+
+  if (!name) {
+    fieldErrors.name = "请填写技能名称";
+  }
+  if (!id) {
+    fieldErrors.id = "请填写英文插件 ID（例如 my-team-skill）";
+  } else if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(id) || !PLUGIN_ID_REGEX.test(id)) {
+    fieldErrors.id = "ID 需为 2–64 位小写字母、数字、点、下划线或连字符，且以字母/数字开头";
+  }
+  if (!ruleMarkdown) {
+    fieldErrors.ruleMarkdown = "请填写至少一条可执行的 Markdown 规则内容";
+  }
+  if (draft.activation === "on-demand" && keywords.length === 0 && !rawTrigger) {
+    fieldErrors.keywordsText = "按需激活请至少填写 1 个关键词，或配置下方斜杠触发词";
+  }
+  if (hasSlashInput) {
+    if (!rawTrigger) {
+      fieldErrors.slashTrigger = "填写快捷指令时请指定英文触发词";
+    } else if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(rawTrigger) || !PLUGIN_SLUG_REGEX.test(rawTrigger)) {
+      fieldErrors.slashTrigger = "触发词仅支持小写字母、数字、下划线或连字符";
+    }
+    if (!slashTemplate) {
+      fieldErrors.slashTemplate = "请填写选中该指令后展开的提示词模板";
+    }
+  }
+  if (scope === "workspace" && !workspacePath?.trim()) {
+    fieldErrors.scope = "当前未打开工作区，请改为创建到全局目录";
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return { ok: false, fieldErrors, manifestErrors: [] };
+  }
+
+  const ruleFilePath = `rules/${id}.md`;
+  const effectiveDescription = description || `${name} 自定义工程技能与规则`;
+
+  const manifest: PluginManifest = {
+    sdkVersion: PLUGIN_SDK_VERSION,
+    id,
+    name,
+    version: "1.0.0",
+    description: effectiveDescription,
+    author: "Local Custom",
+    category: draft.category,
+    ...(keywords.length > 0 ? { tags: keywords.slice(0, 6) } : {}),
+    contributes: {
+      ...(hasSlashInput && rawTrigger
+        ? {
+            slashCommands: [
+              {
+                trigger: rawTrigger,
+                label: slashLabel || name,
+                description: effectiveDescription,
+                template: slashTemplate,
+              },
+            ],
+          }
+        : {}),
+      skills: [
+        {
+          id: `${id}-rules`,
+          name,
+          description: effectiveDescription,
+          file: ruleFilePath,
+          activation: draft.activation,
+          ...(keywords.length > 0 ? { keywords } : {}),
+          ...(rawTrigger ? { slashTriggers: [rawTrigger] } : {}),
+        },
+      ],
+    },
+  };
+
+  const validated = validatePluginManifest(manifest);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      fieldErrors,
+      manifestErrors: validated.errors,
+    };
+  }
+
+  return {
+    ok: true,
+    input: {
+      manifest: validated.manifest,
+      files: [{ relativePath: ruleFilePath, content: `${ruleMarkdown}\n` }],
+      scope,
+      ...(scope === "workspace" && workspacePath?.trim()
+        ? { workspacePath: workspacePath.trim() }
+        : {}),
+    },
+    fieldErrors: {},
+    manifestErrors: [],
+  };
 }
 
 /**

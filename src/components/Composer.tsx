@@ -58,7 +58,11 @@ import {
   type Workspace,
 } from "../../shared/types";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
-import { rankSlashCommands, type ComposerSlashCommandItem } from "../lib/pluginUi";
+import {
+  findSlashCommandByTrigger,
+  rankSlashCommands,
+  type ComposerSlashCommandItem,
+} from "../lib/pluginUi";
 import {
   insertTokenAtCursor,
   isImeComposing,
@@ -74,7 +78,7 @@ import { ModelPicker, resolveActiveModelOption } from "./ModelPicker";
 export type ComposerDraftCommand =
   | {
       id: number;
-      mode: "insertMention" | "insertText" | "replace";
+      mode: "insertMention" | "insertText" | "replace" | "applySlashCommand";
       value: string;
     }
   | {
@@ -469,6 +473,8 @@ export const Composer = memo(function Composer({
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
   const lastCommandIdRef = useRef<number | null>(null);
+  const slashPoolRef = useRef<ComposerSlashCommandItem[]>([]);
+  const applySlashCommandRef = useRef<(cmd: ComposerSlashCommandItem) => void>(() => {});
   const focusRafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const activeCwdRef = useRef(effectiveCwd);
@@ -625,6 +631,22 @@ export const Composer = memo(function Composer({
       return;
     }
 
+    if (draftCommand.mode === "applySlashCommand") {
+      const matched = findSlashCommandByTrigger(slashPoolRef.current, draftCommand.value);
+      if (matched) {
+        applySlashCommandRef.current(matched);
+      } else {
+        const cleanQuery = draftCommand.value.trim().replace(/^\/+/, "");
+        const nextText = `/${cleanQuery}`;
+        setText(nextText);
+        setMentionQuery(null);
+        setFileQuery(null);
+        setSlashQuery(cleanQuery);
+        scheduleTextareaFocus(nextText.length);
+      }
+      return;
+    }
+
     const token =
       draftCommand.mode === "insertText"
         ? draftCommand.value.trim()
@@ -747,6 +769,7 @@ export const Composer = memo(function Composer({
       ? [builtinCompact, ...slashCommands]
       : slashCommands;
   }, [slashCommands, thread.turns.length, isGroupChat]);
+  slashPoolRef.current = slashPool;
 
   const slashCandidates = useMemo(() => {
     if (slashQuery === null) return [];
@@ -951,6 +974,7 @@ export const Composer = memo(function Composer({
     }
     scheduleTextareaFocus(expanded.length);
   };
+  applySlashCommandRef.current = applySlashCommand;
 
   const triggerAtButton = () => {
     const el = textareaRef.current;

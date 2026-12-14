@@ -40,12 +40,14 @@ import {
   PLUGIN_SDK_VERSION,
   createPluginManifestTemplate,
   isSafePluginUrl,
+  type CreateLocalPluginInput,
   type InstalledPluginRecord,
   type PluginLibrarySnapshot,
   type PluginMarketplaceEntry,
   type PluginScope,
   type PluginSettingField,
   type PluginSettingsMap,
+  type PluginSkillActivation,
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
@@ -53,21 +55,28 @@ import {
   PLUGIN_ADAPTER_PROTOCOL_LABELS,
   PLUGIN_ADAPTER_READONLY_LABELS,
   PLUGIN_CATEGORY_LABELS,
+  PLUGIN_CATEGORY_ORDER,
   PLUGIN_EXTENSION_LABELS,
   PLUGIN_SCOPE_LABELS,
   PLUGIN_STARTER_BUNDLES,
+  buildCustomSkillPluginPayload,
   buildPluginSettingsPayload,
+  createInitialCustomSkillDraft,
   createPluginSettingsDraft,
   extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  formatPluginRuleBudget,
   getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
   isPluginSettingsDirty,
+  parseSkillKeywordsInput,
   resolveStarterBundles,
+  slugifyCustomSkillId,
   validatePluginSettingsDraft,
+  type CustomSkillWizardDraft,
   type InstalledScopeFilter,
   type MarketplaceCategoryFilter,
   type MarketplaceExtensionFilter,
@@ -790,6 +799,422 @@ export const InstalledCapabilitiesPanel = memo(function InstalledCapabilitiesPan
   );
 });
 
+export interface CustomSkillWizardProps {
+  scope: PluginScope;
+  workspacePath?: string;
+  busy: boolean;
+  onChangeScope: (scope: PluginScope) => void;
+  onSubmit: (input: CreateLocalPluginInput) => Promise<boolean>;
+}
+
+export const CustomSkillWizard = memo(function CustomSkillWizard({
+  scope,
+  workspacePath,
+  busy,
+  onChangeScope,
+  onSubmit,
+}: CustomSkillWizardProps) {
+  const [draft, setDraft] = useState<CustomSkillWizardDraft>(createInitialCustomSkillDraft);
+  const [idTouched, setIdTouched] = useState(false);
+  const [showErrors, setShowErrors] = useState(false);
+  const wizardMountedRef = useRef(true);
+
+  useEffect(() => {
+    wizardMountedRef.current = true;
+    return () => {
+      wizardMountedRef.current = false;
+    };
+  }, []);
+
+  const validation = useMemo(
+    () => buildCustomSkillPluginPayload(draft, scope, workspacePath),
+    [draft, scope, workspacePath],
+  );
+  const parsedKeywords = useMemo(
+    () => (draft.activation === "on-demand" ? parseSkillKeywordsInput(draft.keywordsText) : []),
+    [draft.activation, draft.keywordsText],
+  );
+
+  const handleNameChange = (nextName: string) => {
+    setDraft((prev) => {
+      const autoSlug = !idTouched ? slugifyCustomSkillId(nextName) : prev.id;
+      return {
+        ...prev,
+        name: nextName,
+        ...(!idTouched && autoSlug ? { id: autoSlug } : {}),
+      };
+    });
+  };
+
+  const handleReset = () => {
+    setDraft(createInitialCustomSkillDraft());
+    setIdTouched(false);
+    setShowErrors(false);
+  };
+
+  const handleCreate = async () => {
+    if (busy) return;
+    if (!validation.ok) {
+      setShowErrors(true);
+      return;
+    }
+    const ok = await onSubmit(validation.input);
+    if (ok && wizardMountedRef.current) {
+      handleReset();
+    }
+  };
+
+  const err = (key: string): string | undefined =>
+    showErrors && Object.prototype.hasOwnProperty.call(validation.fieldErrors, key)
+      ? validation.fieldErrors[key]
+      : undefined;
+
+  return (
+    <div className="mt-3.5 space-y-3 border-t border-zinc-100 pt-3.5">
+      {/* Row 1: Display Name & Slug ID */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div className="space-y-1">
+          <label
+            htmlFor="custom-skill-name"
+            className="block text-[11.5px] font-medium text-zinc-600"
+          >
+            技能名称 <span className="text-brand-600">*</span>
+          </label>
+          <input
+            id="custom-skill-name"
+            type="text"
+            value={draft.name}
+            disabled={busy}
+            onChange={(event) => handleNameChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                event.preventDefault();
+                void handleCreate();
+              }
+            }}
+            placeholder="例如：My Team Code Style / 接口规范助手"
+            className={cn(
+              "field h-8.5 w-full bg-zinc-50/70 px-2.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white",
+              err("name") && "border-rose-300",
+            )}
+          />
+          {err("name") && <div className="text-[11px] text-rose-600">{err("name")}</div>}
+        </div>
+
+        <div className="space-y-1">
+          <label
+            htmlFor="custom-skill-id"
+            className="block text-[11.5px] font-medium text-zinc-600"
+          >
+            插件 ID <span className="text-brand-600">*</span>
+          </label>
+          <input
+            id="custom-skill-id"
+            type="text"
+            value={draft.id}
+            disabled={busy}
+            spellCheck={false}
+            onChange={(event) => {
+              setIdTouched(true);
+              setDraft((prev) => ({ ...prev, id: event.target.value }));
+            }}
+            placeholder="例如：my-team-style（小写英文/数字/连字符）"
+            className={cn(
+              "field h-8.5 w-full bg-zinc-50/70 px-2.5 font-mono text-[12px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white",
+              err("id") && "border-rose-300",
+            )}
+          />
+          {err("id") && <div className="text-[11px] text-rose-600">{err("id")}</div>}
+        </div>
+      </div>
+
+      {/* Row 2: Category & Activation Mode */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div className="space-y-1">
+          <label
+            htmlFor="custom-skill-category"
+            className="block text-[11.5px] font-medium text-zinc-600"
+          >
+            分类
+          </label>
+          <select
+            id="custom-skill-category"
+            value={draft.category}
+            disabled={busy}
+            onChange={(event) =>
+              setDraft((prev) => ({
+                ...prev,
+                category: event.target.value as CustomSkillWizardDraft["category"],
+              }))
+            }
+            className="field h-8.5 w-full bg-zinc-50/70 px-2.5 text-[12.5px] text-zinc-800 focus:bg-white"
+          >
+            {PLUGIN_CATEGORY_ORDER.map((category) => (
+              <option key={category} value={category}>
+                {PLUGIN_CATEGORY_LABELS[category]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="space-y-1">
+          <span className="block text-[11.5px] font-medium text-zinc-600">激活方式</span>
+          <div className="inline-grid h-8.5 w-full grid-cols-2 rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-0.5 text-[12px]">
+            {(
+              [
+                { id: "on-demand", label: "按需激活（推荐）" },
+                { id: "always", label: "常驻上下文" },
+              ] as ReadonlyArray<{ id: PluginSkillActivation; label: string }>
+            ).map((opt) => {
+              const active = draft.activation === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setDraft((prev) => ({ ...prev, activation: opt.id }))}
+                  className={cn(
+                    "rounded-md font-medium transition-colors",
+                    active ? "bg-white text-zinc-900 shadow-card" : "text-zinc-500 hover:text-zinc-800",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Row 3: On-Demand Keywords */}
+      {draft.activation === "on-demand" && (
+        <div className="space-y-1">
+          <label
+            htmlFor="custom-skill-keywords"
+            className="flex items-center justify-between text-[11.5px] font-medium text-zinc-600"
+          >
+            <span>按需触发关键词（中英均可，逗号或空格分隔）</span>
+            <span className="font-normal text-zinc-400 tabular-nums">
+              {parsedKeywords.length} / 16
+            </span>
+          </label>
+          <input
+            id="custom-skill-keywords"
+            type="text"
+            value={draft.keywordsText}
+            disabled={busy}
+            onChange={(event) =>
+              setDraft((prev) => ({ ...prev, keywordsText: event.target.value }))
+            }
+            placeholder="例如：sql, migration, 迁移, 索引, schema"
+            className={cn(
+              "field h-8.5 w-full bg-zinc-50/70 px-2.5 text-[12px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white",
+              err("keywordsText") && "border-rose-300",
+            )}
+          />
+          {parsedKeywords.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {parsedKeywords.map((kw) => (
+                <span
+                  key={kw}
+                  className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] text-zinc-600"
+                >
+                  {kw}
+                </span>
+              ))}
+            </div>
+          )}
+          {err("keywordsText") && (
+            <div className="text-[11px] text-rose-600">{err("keywordsText")}</div>
+          )}
+        </div>
+      )}
+
+      {/* Row 4: Short Description */}
+      <div className="space-y-1">
+        <label
+          htmlFor="custom-skill-desc"
+          className="block text-[11.5px] font-medium text-zinc-600"
+        >
+          简短说明（可选）
+        </label>
+        <input
+          id="custom-skill-desc"
+          type="text"
+          value={draft.description}
+          disabled={busy}
+          onChange={(event) => setDraft((prev) => ({ ...prev, description: event.target.value }))}
+          placeholder="一句话描述该技能的适用场景与价值"
+          className="field h-8.5 w-full bg-zinc-50/70 px-2.5 text-[12px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white"
+        />
+      </div>
+
+      {/* Row 5: Optional Slash Command */}
+      <div className="rounded-lg border border-zinc-200/75 bg-zinc-50/55 p-3">
+        <div className="text-[11.5px] font-medium text-zinc-700">配套快捷斜杠指令（可选）</div>
+        <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <input
+              type="text"
+              value={draft.slashTrigger}
+              disabled={busy}
+              spellCheck={false}
+              aria-label="斜杠触发词"
+              onChange={(event) =>
+                setDraft((prev) => ({ ...prev, slashTrigger: event.target.value }))
+              }
+              placeholder="触发词（例如 team-check，无需 /）"
+              className={cn(
+                "field h-8 w-full bg-white px-2.5 font-mono text-[12px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400",
+                err("slashTrigger") && "border-rose-300",
+              )}
+            />
+            {err("slashTrigger") && (
+              <div className="text-[11px] text-rose-600">{err("slashTrigger")}</div>
+            )}
+          </div>
+          <input
+            type="text"
+            value={draft.slashLabel}
+            disabled={busy}
+            aria-label="斜杠指令名称"
+            onChange={(event) => setDraft((prev) => ({ ...prev, slashLabel: event.target.value }))}
+            placeholder="显示名称（留空则复用技能名称）"
+            className="field h-8 w-full bg-white px-2.5 text-[12px] text-zinc-900 placeholder:text-zinc-400"
+          />
+        </div>
+        <div className="mt-2 space-y-1">
+          <textarea
+            rows={2}
+            value={draft.slashTemplate}
+            disabled={busy}
+            aria-label="斜杠指令展开模板"
+            onChange={(event) =>
+              setDraft((prev) => ({ ...prev, slashTemplate: event.target.value }))
+            }
+            placeholder="选中指令后填入输入框的模板（支持 {{first}} / {{second}} 占位）"
+            className={cn(
+              "field w-full resize-y bg-white px-2.5 py-1.5 text-[12px] leading-relaxed text-zinc-900 placeholder:text-zinc-400",
+              err("slashTemplate") && "border-rose-300",
+            )}
+          />
+          {err("slashTemplate") && (
+            <div className="text-[11px] text-rose-600">{err("slashTemplate")}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Row 6: Rule Markdown Body */}
+      <div className="space-y-1">
+        <label
+          htmlFor="custom-skill-markdown"
+          className="flex items-center justify-between text-[11.5px] font-medium text-zinc-600"
+        >
+          <span>
+            规则正文 Markdown（写入 <code className="font-mono text-[11px]">rules/{draft.id.trim().toLowerCase() || "<id>"}.md</code>）{" "}
+            <span className="text-brand-600">*</span>
+          </span>
+          <span className="font-normal text-zinc-400 tabular-nums">
+            {draft.ruleMarkdown.trim().length} 字
+          </span>
+        </label>
+        <textarea
+          id="custom-skill-markdown"
+          rows={5}
+          value={draft.ruleMarkdown}
+          disabled={busy}
+          onChange={(event) =>
+            setDraft((prev) => ({ ...prev, ruleMarkdown: event.target.value }))
+          }
+          onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              void handleCreate();
+            }
+          }}
+          placeholder={"# 团队工程规范\n\n- 改动接口时同步更新类型定义与单测\n- 优先给出最小可行修改，不顺手重构无关文件"}
+          className={cn(
+            "field w-full resize-y bg-zinc-50/70 px-3 py-2 font-mono text-[12px] leading-relaxed text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white",
+            err("ruleMarkdown") && "border-rose-300",
+          )}
+        />
+        {err("ruleMarkdown") && (
+          <div className="text-[11px] text-rose-600">{err("ruleMarkdown")}</div>
+        )}
+      </div>
+
+      {/* Manifest Validation Errors */}
+      {showErrors && validation.manifestErrors.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-200/80 bg-rose-50/85 px-3 py-2 text-[11.5px] text-rose-700"
+        >
+          清单校验未通过：{validation.manifestErrors.slice(0, 3).join("；")}
+        </div>
+      )}
+
+      {/* Footer: Scope Picker, Live Validation Status & Submit */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-0.5 text-[11.5px]">
+            {(["global", "workspace"] as const).map((target) => {
+              const active = scope === target;
+              const disabled = target === "workspace" && !workspacePath;
+              return (
+                <button
+                  key={target}
+                  type="button"
+                  disabled={disabled || busy}
+                  title={disabled ? "打开项目工作区后可保存到工作区插件目录" : undefined}
+                  onClick={() => onChangeScope(target)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-medium transition-colors",
+                    active
+                      ? "bg-white text-zinc-900 shadow-card"
+                      : "text-zinc-500 hover:text-zinc-900 disabled:opacity-40",
+                  )}
+                >
+                  {PLUGIN_SCOPE_LABELS[target]}
+                </button>
+              );
+            })}
+          </div>
+          {validation.ok ? (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+              <Check className="h-3 w-3" />
+              <span>清单校验通过</span>
+            </span>
+          ) : (
+            <span className="text-[11px] text-zinc-400">⌘↵ 快速创建并立即启用</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleReset}
+            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+          >
+            重置
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleCreate()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>创建并启用</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export const PluginLibraryModal = memo(function PluginLibraryModal({
   open,
   snapshot,
@@ -836,8 +1261,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [registryUrlDraft, setRegistryUrlDraft] = useState("");
   const [refreshingRegistries, setRefreshingRegistries] = useState(false);
 
-  // Tab 3: External import & SDK template state
+  // Tab 3: External import, Custom Skill Wizard & SDK template state
   const [importScope, setImportScope] = useState<PluginScope>("global");
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [importingLocal, setImportingLocal] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
 
@@ -962,6 +1388,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       }),
     [installedPlugins, installedQuery, installedScope],
   );
+
+  const ruleBudgetView = useMemo(() => formatPluginRuleBudget(snapshot), [snapshot]);
 
   const availableMarketCategories = useMemo(
     () => getAvailableMarketplaceCategories(marketplaceEntries),
@@ -1384,6 +1812,41 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     }
   };
 
+  const handleCreateCustomSkill = useCallback(
+    async (input: CreateLocalPluginInput): Promise<boolean> => {
+      const api = window.orchestrator;
+      if (!api || busyRef.current) return false;
+      busyRef.current = true;
+      setMutatingKey("custom-skill:create");
+      setBanner(null);
+      try {
+        const res = await api.pluginsCreateLocal(input);
+        if (!mountedRef.current) return false;
+        onSnapshotChange(res.snapshot);
+        if (!res.ok) {
+          setBanner({ tone: "error", message: res.error ?? "创建自定义 Skill 失败。" });
+          return false;
+        }
+        setWizardOpen(false);
+        setBanner({
+          tone: "success",
+          message: `已创建并启用自定义 Skill「${res.plugin?.manifest.name ?? input.manifest.name}」（${PLUGIN_SCOPE_LABELS[input.scope]}）。`,
+          actionTab: "installed",
+          actionLabel: "查看已安装",
+        });
+        return true;
+      } catch (error) {
+        if (!mountedRef.current) return false;
+        setBanner({ tone: "error", message: getErrorMessage(error, "创建自定义 Skill 失败。") });
+        return false;
+      } finally {
+        busyRef.current = false;
+        if (mountedRef.current) setMutatingKey(null);
+      }
+    },
+    [onSnapshotChange],
+  );
+
   const handleCopyTemplate = async () => {
     const ok = await copyToClipboard(manifestTemplate);
     if (!mountedRef.current) return;
@@ -1631,6 +2094,68 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                 </div>
               </div>
 
+              {/* Rule Context Budget Meter */}
+              {ruleBudgetView &&
+                (ruleBudgetView.activeAlwaysChars > 0 ||
+                  ruleBudgetView.activeOnDemandCount > 0 ||
+                  ruleBudgetView.truncatedCount > 0) && (
+                  <div
+                    className={cn(
+                      "rounded-xl border px-3.5 py-2.5 text-[12px]",
+                      ruleBudgetView.tone === "truncated"
+                        ? "border-amber-200/80 bg-amber-50/70"
+                        : "border-zinc-200/75 bg-white",
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-zinc-700">
+                        <span className="font-medium text-zinc-800">规则上下文预算</span>
+                        <span className="tabular-nums text-zinc-600">
+                          常驻 {ruleBudgetView.activeAlwaysChars.toLocaleString("en-US")} /{" "}
+                          {ruleBudgetView.maxTotalChars.toLocaleString("en-US")} 字
+                        </span>
+                        <span className="text-zinc-300">·</span>
+                        <span className="tabular-nums text-zinc-500">
+                          按需 {ruleBudgetView.activeOnDemandCount} 项（命中时注入）
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <div
+                          aria-hidden="true"
+                          className="h-1.5 w-24 overflow-hidden rounded-full bg-zinc-200/80"
+                        >
+                          <div
+                            style={{ width: `${ruleBudgetView.usagePercent}%` }}
+                            className={cn(
+                              "h-full rounded-full transition-[width] duration-200",
+                              ruleBudgetView.tone === "normal" ? "bg-zinc-900" : "bg-amber-500",
+                            )}
+                          />
+                        </div>
+                        <span
+                          className={cn(
+                            "text-[11px] font-medium tabular-nums",
+                            ruleBudgetView.tone === "normal" ? "text-zinc-500" : "text-amber-700",
+                          )}
+                        >
+                          {ruleBudgetView.usagePercent}%
+                        </span>
+                      </div>
+                    </div>
+
+                    {ruleBudgetView.truncatedCount > 0 && (
+                      <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px] text-amber-800">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                        <span>
+                          常驻规则超出上限，以下插件可能被截断或跳过：
+                          {ruleBudgetView.truncatedNames.join("、")}（建议将专项规则改为按需激活）。
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
               {/* Load Errors Card */}
               {loadErrors.length > 0 && (
                 <div className="rounded-xl border border-amber-200/80 bg-amber-50/70 p-3.5">
@@ -1843,6 +2368,45 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                                   <span>规则/技能 · {skillCount}</span>
                                 </span>
                               )}
+                              {skillCount > 0 &&
+                                (() => {
+                                  const summary = plugin.skillActivationSummary;
+                                  const hasAlways = summary
+                                    ? summary.always > 0
+                                    : (manifest.contributes.skills ?? []).some(
+                                        (s) => s.activation !== "on-demand",
+                                      );
+                                  const hasOnDemand = summary
+                                    ? summary.onDemand > 0
+                                    : Boolean(plugin.hasOnDemandSkills) ||
+                                      (manifest.contributes.skills ?? []).some(
+                                        (s) => s.activation === "on-demand",
+                                      );
+                                  const activationLabel =
+                                    hasAlways && hasOnDemand
+                                      ? "常驻+按需"
+                                      : hasOnDemand
+                                        ? "按需"
+                                        : "常驻";
+                                  return (
+                                    <span
+                                      className={cn(
+                                        "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums",
+                                        hasOnDemand && !hasAlways
+                                          ? "bg-brand-50 text-brand-700"
+                                          : "bg-zinc-100 text-zinc-600",
+                                      )}
+                                    >
+                                      <span>{activationLabel}</span>
+                                      {typeof plugin.ruleCharCount === "number" &&
+                                        plugin.ruleCharCount > 0 && (
+                                          <span className="opacity-75">
+                                            · {plugin.ruleCharCount.toLocaleString("en-US")} 字
+                                          </span>
+                                        )}
+                                    </span>
+                                  );
+                                })()}
                               {mcpCount > 0 && (
                                 <span
                                   title={plugin.mcpStatuses
@@ -1911,7 +2475,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                                   <button
                                     key={cmd.trigger}
                                     type="button"
-                                    title={`${cmd.label}：点击填入 /${cmd.trigger} 到输入框`}
+                                    title={`${cmd.label}：点击直接展开 /${cmd.trigger} 模板到输入框`}
                                     onClick={() => onInsertSlashCommand?.(cmd.trigger)}
                                     className="inline-flex items-center gap-1 rounded-md border border-zinc-200/90 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-700 transition-colors hover:border-brand-200 hover:bg-brand-50/70 hover:text-brand-700"
                                   >
@@ -2674,9 +3238,49 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
             </div>
           )}
 
-          {/* TAB 3: EXTERNAL PLUGINS, LOCAL IMPORT & SDK TEMPLATE */}
+          {/* TAB 3: EXTERNAL PLUGINS, CUSTOM SKILL WIZARD, LOCAL IMPORT & SDK TEMPLATE */}
           {activeTab === "external" && (
             <div className="animate-tab-in space-y-4">
+              {/* Collapsible 1-Click Custom Skill Wizard */}
+              <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold text-zinc-900">
+                      <Sparkles className="h-4 w-4 text-brand-600" />
+                      <span>新建自定义 Skill</span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">
+                      无需手工编写 JSON，直接填写规则、按需关键词与可选斜杠指令，一键生成并自动启用本地插件包。
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-expanded={wizardOpen}
+                    onClick={() => setWizardOpen((prev) => !prev)}
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors",
+                      wizardOpen
+                        ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                        : "border-brand-200 bg-brand-50/70 text-brand-700 hover:bg-brand-50",
+                    )}
+                  >
+                    <Plus className={cn("h-3.5 w-3.5 transition-transform", wizardOpen && "rotate-45")} />
+                    <span>{wizardOpen ? "收起向导" : "打开创建向导"}</span>
+                  </button>
+                </div>
+
+                <CollapsibleSection open={wizardOpen} unmountOnExit>
+                  <CustomSkillWizard
+                    scope={importScope}
+                    workspacePath={workspacePath}
+                    busy={busy}
+                    onChangeScope={setImportScope}
+                    onSubmit={handleCreateCustomSkill}
+                  />
+                </CollapsibleSection>
+              </div>
+
               {/* Local Folder Import & Managed Directories */}
               <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
                 <div className="flex flex-wrap items-start justify-between gap-3">
