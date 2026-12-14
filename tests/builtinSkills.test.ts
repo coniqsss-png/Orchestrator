@@ -28,6 +28,24 @@ const EXPECTED_ROUND1_SKILL_PACKS: Record<string, readonly string[]> = {
   "skill-plugin-author": ["create-skill", "create-plugin", "audit-plugin"],
 };
 
+const EXPECTED_ROUND2_SKILL_PACKS: Record<string, readonly string[]> = {
+  "typescript-strict-guru": ["type-narrow", "zod-boundary", "eliminate-any"],
+  "electron-desktop-guardian": ["electron-sec", "preload-audit", "lifecycle-check"],
+  "python-fastapi-craftsman": ["fastapi-design", "py-async-audit", "pydantic-model"],
+  "node-service-engineer": ["node-perf", "stream-audit", "graceful-shutdown"],
+  "docker-cicd-navigator": ["dockerfile-audit", "ci-pipeline", "deploy-checklist"],
+  "security-threat-modeler": ["threat-model", "ssrf-check", "authz-review"],
+  "legacy-code-archaeologist": ["repo-tour", "trace-flow", "tech-debt-map"],
+  "tech-docs-diagrammer": ["readme-craft", "runbook-write", "arch-diagram"],
+  "multi-agent-orchestrator": ["red-team", "panel-debate", "synth-report"],
+  "indie-mvp-strategist": ["mvp-interview", "launch-plan", "pricing-compare"],
+};
+
+const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
+  ...EXPECTED_ROUND1_SKILL_PACKS,
+  ...EXPECTED_ROUND2_SKILL_PACKS,
+};
+
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -45,14 +63,14 @@ afterEach(() => {
   }
 });
 
-describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
-  it("contains all 18 curated entries with interactive-clarifier first and all 8 engineering packs registered", () => {
+describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
+  it("contains all 28 curated entries with interactive-clarifier first and all 18 engineering/specialist packs registered", () => {
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(18);
+    expect(entries).toHaveLength(28);
     expect(entries[0]?.id).toBe("interactive-clarifier");
 
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
-    for (const [packId, expectedTriggers] of Object.entries(EXPECTED_ROUND1_SKILL_PACKS)) {
+    for (const [packId, expectedTriggers] of Object.entries(ALL_CURATED_SKILL_PACKS)) {
       const entry = byId.get(packId);
       expect(entry, `missing expected built-in skill pack "${packId}"`).toBeDefined();
       const actualTriggers = (entry!.manifest.contributes.slashCommands ?? []).map(
@@ -62,7 +80,7 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
     }
   });
 
-  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across the entire catalog", () => {
+  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 28 packs and core defaults", () => {
     const entries = getBuiltinMarketplaceEntries();
     const seenIds = new Set<string>();
     const seenTriggers = new Map<string, string>();
@@ -108,9 +126,12 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
         seenTriggers.set(normalized, entry.id);
       }
     }
+
+    // 23 core marketplace triggers + 24 Round 1 + 30 Round 2 = 77 unique triggers
+    expect(seenTriggers.size).toBe(77);
   });
 
-  it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds", () => {
+  it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds and includes native Orchestrator guidance", () => {
     const entries = getBuiltinMarketplaceEntries();
 
     for (const entry of entries) {
@@ -153,8 +174,8 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
         expect(bundledContent!.trim().length).toBeGreaterThan(80);
       }
 
-      // Deep quality checks for the 8 practical engineering skill packs
-      if (entry.id in EXPECTED_ROUND1_SKILL_PACKS) {
+      // Deep quality checks for all 18 curated skill packs (Round 1 + Round 2)
+      if (entry.id in ALL_CURATED_SKILL_PACKS) {
         const skills = entry.manifest.contributes.skills ?? [];
         expect(skills.length).toBeGreaterThanOrEqual(1);
         for (const skill of skills) {
@@ -168,16 +189,38 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
       }
     }
 
-    // Verify skill-plugin-author explicitly documents ask-user interview + SDK v1.0 manifest schema
-    const authorPack = entries.find((e) => e.id === "skill-plugin-author");
-    expect(authorPack).toBeDefined();
-    const authorGuide = authorPack!.files?.[0]?.content ?? "";
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+
+    // Verify native Orchestrator block/workflow guidance in key packs
+    const authorGuide = byId.get("skill-plugin-author")?.files?.[0]?.content ?? "";
     expect(authorGuide).toContain("ask-user");
     expect(authorGuide).toContain(PLUGIN_MANIFEST_FILENAME);
     expect(authorGuide).toContain(`sdkVersion: "${PLUGIN_SDK_VERSION}"`);
+
+    const threatGuide = byId.get("security-threat-modeler")?.files?.[0]?.content ?? "";
+    expect(threatGuide).toContain("ask-user");
+    expect(threatGuide).toContain("flowchart");
+
+    const archGuide = byId.get("legacy-code-archaeologist")?.files?.[0]?.content ?? "";
+    expect(archGuide).toContain("mindmap");
+    expect(archGuide).toContain("flowchart");
+
+    const docsGuide = byId.get("tech-docs-diagrammer")?.files?.[0]?.content ?? "";
+    expect(docsGuide).toContain("mindmap");
+    expect(docsGuide).toContain("flowchart");
+    expect(docsGuide).toContain("compare");
+
+    const multiAgentGuide = byId.get("multi-agent-orchestrator")?.files?.[0]?.content ?? "";
+    expect(multiAgentGuide).toContain("{{first}}");
+    expect(multiAgentGuide).toContain("{{second}}");
+    expect(multiAgentGuide).toContain("compare");
+
+    const mvpGuide = byId.get("indie-mvp-strategist")?.files?.[0]?.content ?? "";
+    expect(mvpGuide).toContain("ask-user");
+    expect(mvpGuide).toContain("compare");
   });
 
-  it("declares valid settingsSchema types, options, defaults, and non-secret configs on all skill packs", () => {
+  it("declares valid settingsSchema types, options, defaults, and non-secret configs on all curated skill packs", () => {
     const entries = getBuiltinMarketplaceEntries();
     const validTypes = new Set(["string", "secret", "boolean", "number", "select"]);
 
@@ -196,8 +239,8 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
         if (field.type === "secret") {
           expect(field.defaultValue).toBeUndefined();
           expect(
-            entry.id in EXPECTED_ROUND1_SKILL_PACKS,
-            `engineering skill pack "${entry.id}" must only use non-secret settingsSchema fields`,
+            entry.id in ALL_CURATED_SKILL_PACKS,
+            `curated skill pack "${entry.id}" must only use non-secret settingsSchema fields`,
           ).toBe(false);
         }
 
@@ -236,13 +279,13 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
         }
       }
 
-      if (entry.id in EXPECTED_ROUND1_SKILL_PACKS) {
+      if (entry.id in ALL_CURATED_SKILL_PACKS) {
         expect(schema.length).toBeGreaterThanOrEqual(2);
       }
     }
   });
 
-  it("installs all 18 built-in plugins cleanly via PluginService, activates rules/commands/settings, and uninstalls cleanly", () => {
+  it("installs all 28 built-in plugins cleanly via PluginService, activates rules/commands/settings, and uninstalls cleanly", () => {
     const root = makeTempDir("orch-builtin-skills-");
     const store = new LocalStore(path.join(root, "state.json"));
     const globalPluginsDir = path.join(root, "global-plugins");
@@ -270,17 +313,17 @@ describe("Built-in Marketplace Skills Catalog (all 18 packs)", () => {
       }
     }
 
-    // 2. Verify all 8 Round 1 engineering skill packs activate their slash commands, rules, and non-secret defaults cleanly
+    // 2. Verify all 18 curated skill packs activate their slash commands, rules, and non-secret defaults cleanly
     for (const entry of entries) {
       service.togglePlugin(entry.id, false);
     }
 
-    for (const packId of Object.keys(EXPECTED_ROUND1_SKILL_PACKS)) {
+    for (const packId of Object.keys(ALL_CURATED_SKILL_PACKS)) {
       const entry = entries.find((e) => e.id === packId)!;
       expect(service.togglePlugin(packId, true).ok).toBe(true);
 
       const activeTriggers = service.getActiveSlashCommands().map((c) => c.trigger);
-      expect(activeTriggers).toEqual(EXPECTED_ROUND1_SKILL_PACKS[packId]);
+      expect(activeTriggers).toEqual(ALL_CURATED_SKILL_PACKS[packId]);
 
       const ruleBlock = service.getActiveRuleBlocks();
       expect(ruleBlock).toContain(`[Plugin: ${entry.name}`);
