@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import {
+  Activity,
   AlertTriangle,
   Check,
   ChevronDown,
@@ -24,6 +25,7 @@ import {
   FolderOpen,
   Globe,
   Layers,
+  Pencil,
   Play,
   Plug,
   Plus,
@@ -44,13 +46,17 @@ import {
   createPluginManifestTemplate,
   isSafePluginUrl,
   type CreateLocalPluginInput,
+  type DeclaredExternalAdapterRecord,
   type InstalledPluginRecord,
   type PluginLibrarySnapshot,
+  type PluginManifest,
   type PluginMarketplaceEntry,
+  type PluginMarketplaceFile,
   type PluginScope,
   type PluginSettingField,
   type PluginSettingsMap,
   type PluginSkillActivation,
+  type ProbeExternalAdapterResult,
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
@@ -63,15 +69,18 @@ import {
   PLUGIN_EXTENSION_LABELS,
   PLUGIN_SCOPE_LABELS,
   PLUGIN_STARTER_BUNDLES,
+  applyEditableSkillDraft,
   buildCustomSkillPluginPayload,
   buildInstalledScopesByPluginId,
   buildPluginSettingsPayload,
   createInitialCustomSkillDraft,
   createPluginSettingsDraft,
+  extractEditableSkillDraft,
   extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  formatAdapterProbeResult,
   formatPluginRuleBudget,
   getAvailableMarketplaceCategories,
   getPluginMissingRequiredKeys,
@@ -83,6 +92,7 @@ import {
   slugifyCustomSkillId,
   validatePluginSettingsDraft,
   type CustomSkillWizardDraft,
+  type EditableSkillDraft,
   type ImportablePluginEntry,
   type InstalledScopeFilter,
   type MarketplaceCategoryFilter,
@@ -1554,6 +1564,399 @@ export const PasteJsonImportPanel = memo(function PasteJsonImportPanel({
   );
 });
 
+export interface InstalledSkillEditorPanelProps {
+  plugin: InstalledPluginRecord;
+  sourceManifest: PluginManifest;
+  sourceFiles: readonly PluginMarketplaceFile[];
+  busy: boolean;
+  onCancel: () => void;
+  onSave: (
+    plugin: InstalledPluginRecord,
+    manifest: PluginManifest,
+    files: PluginMarketplaceFile[],
+  ) => Promise<boolean>;
+}
+
+export const InstalledSkillEditorPanel = memo(function InstalledSkillEditorPanel({
+  plugin,
+  sourceManifest,
+  sourceFiles,
+  busy,
+  onCancel,
+  onSave,
+}: InstalledSkillEditorPanelProps) {
+  const [draft, setDraft] = useState<EditableSkillDraft>(() =>
+    extractEditableSkillDraft(sourceManifest, sourceFiles),
+  );
+  const [submittedOnce, setSubmittedOnce] = useState(false);
+
+  useEffect(() => {
+    setDraft(extractEditableSkillDraft(sourceManifest, sourceFiles));
+    setSubmittedOnce(false);
+  }, [sourceManifest, sourceFiles]);
+
+  const validation = useMemo(
+    () => applyEditableSkillDraft(sourceManifest, sourceFiles, draft),
+    [sourceManifest, sourceFiles, draft],
+  );
+  const parsedKeywords = useMemo(
+    () => parseSkillKeywordsInput(draft.keywordsText),
+    [draft.keywordsText],
+  );
+
+  const extraSlashCount = Math.max(0, (sourceManifest.contributes.slashCommands?.length ?? 0) - 1);
+  const extraSkillCount = Math.max(0, (sourceManifest.contributes.skills?.length ?? 0) - 1);
+  const preservedExtrasCount =
+    extraSlashCount +
+    extraSkillCount +
+    (sourceManifest.contributes.mcpServers?.length ?? 0) +
+    (sourceManifest.contributes.agentAdapters?.length ?? 0) +
+    (sourceManifest.settingsSchema?.length ?? 0);
+
+  const handleSave = async () => {
+    setSubmittedOnce(true);
+    if (!validation.ok || busy) return;
+    await onSave(plugin, validation.manifest, validation.files);
+  };
+
+  const handleReset = () => {
+    setDraft(extractEditableSkillDraft(sourceManifest, sourceFiles));
+    setSubmittedOnce(false);
+  };
+
+  const fieldError = (key: string) => (submittedOnce ? validation.fieldErrors[key] : undefined);
+
+  return (
+    <div className="mt-3 space-y-3 rounded-xl border border-zinc-200/85 bg-zinc-50/75 p-3.5 text-[12px]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-semibold text-zinc-900">
+          <Pencil className="h-3.5 w-3.5 text-brand-600" />
+          <span>应用内编辑插件规则</span>
+          <span className="font-mono text-[10.5px] font-normal text-zinc-400">
+            {plugin.id}
+          </span>
+        </div>
+        {preservedExtrasCount > 0 && (
+          <span className="text-[11px] text-zinc-400">
+            自动保留其余配置、MCP、适配器与扩展项
+          </span>
+        )}
+      </div>
+
+      {/* Row 1: Name + Category */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="space-y-1 sm:col-span-2">
+          <label className="text-[11px] font-medium text-zinc-600">插件名称 *</label>
+          <input
+            type="text"
+            value={draft.name}
+            disabled={busy}
+            maxLength={80}
+            onChange={(event) => setDraft((prev) => ({ ...prev, name: event.target.value }))}
+            className={cn(
+              "field h-8 w-full bg-white px-2.5 text-[12px] text-zinc-900",
+              fieldError("name") && "border-rose-300",
+            )}
+          />
+          {fieldError("name") && (
+            <div className="text-[10.5px] text-rose-600">{fieldError("name")}</div>
+          )}
+        </div>
+
+        <div className="space-y-1">
+          <label className="text-[11px] font-medium text-zinc-600">分类</label>
+          <select
+            value={draft.category}
+            disabled={busy}
+            onChange={(event) =>
+              setDraft((prev) => ({
+                ...prev,
+                category: event.target.value as EditableSkillDraft["category"],
+              }))
+            }
+            className="field h-8 w-full bg-white px-2 text-[12px] text-zinc-800"
+          >
+            {PLUGIN_CATEGORY_ORDER.map((category) => (
+              <option key={category} value={category}>
+                {PLUGIN_CATEGORY_LABELS[category]}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Row 2: Description */}
+      <div className="space-y-1">
+        <label className="text-[11px] font-medium text-zinc-600">插件简介 *</label>
+        <input
+          type="text"
+          value={draft.description}
+          disabled={busy}
+          maxLength={240}
+          onChange={(event) => setDraft((prev) => ({ ...prev, description: event.target.value }))}
+          className={cn(
+            "field h-8 w-full bg-white px-2.5 text-[12px] text-zinc-900",
+            fieldError("description") && "border-rose-300",
+          )}
+        />
+        {fieldError("description") && (
+          <div className="text-[10.5px] text-rose-600">{fieldError("description")}</div>
+        )}
+      </div>
+
+      {/* Row 3: Primary Skill Activation, Keywords, Slash Triggers & Rule Markdown */}
+      <div className="space-y-2.5 rounded-lg border border-zinc-200/75 bg-white p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11.5px] font-medium text-zinc-800">
+            主规则技能
+            {extraSkillCount > 0 && (
+              <span className="ml-1.5 font-normal text-zinc-400">
+                （其余 {extraSkillCount} 项技能自动保留）
+              </span>
+            )}
+          </span>
+          <span className="font-mono text-[10.5px] text-zinc-400">
+            {draft.ruleFilePath ? draft.ruleFilePath : draft.ruleStorage === "inline" && draft.hasSkill ? "内联规则" : `rules/${plugin.id}.md`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] text-zinc-500">激活方式</span>
+          <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-50 p-0.5 text-[11px]">
+            {(
+              [
+                { id: "on-demand", label: "按需激活（推荐）" },
+                { id: "always", label: "常驻上下文" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={busy}
+                onClick={() => setDraft((prev) => ({ ...prev, activation: opt.id }))}
+                className={cn(
+                  "rounded-md px-2.5 py-0.5 font-medium transition-colors",
+                  draft.activation === opt.id
+                    ? "bg-white text-zinc-900 shadow-card"
+                    : "text-zinc-500 hover:text-zinc-900",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {draft.activation === "on-demand" && (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-medium text-zinc-600">按需触发关键词</label>
+                <span className="text-[10.5px] text-zinc-400 tabular-nums">
+                  {parsedKeywords.length}/16
+                </span>
+              </div>
+              <input
+                type="text"
+                value={draft.keywordsText}
+                disabled={busy}
+                placeholder="逗号或空格分隔（如 sql, 迁移, index）"
+                onChange={(event) =>
+                  setDraft((prev) => ({ ...prev, keywordsText: event.target.value }))
+                }
+                className={cn(
+                  "field h-8 w-full bg-zinc-50/70 px-2.5 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white",
+                  fieldError("keywordsText") && "border-rose-300",
+                )}
+              />
+              {fieldError("keywordsText") && (
+                <div className="text-[10.5px] text-rose-600">{fieldError("keywordsText")}</div>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-600">
+                关联斜杠触发词（可选）
+              </label>
+              <input
+                type="text"
+                value={draft.slashTriggersText}
+                disabled={busy}
+                placeholder="如 sql-audit, db-check"
+                onChange={(event) =>
+                  setDraft((prev) => ({ ...prev, slashTriggersText: event.target.value }))
+                }
+                className={cn(
+                  "field h-8 w-full bg-zinc-50/70 px-2.5 font-mono text-[11.5px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white",
+                  fieldError("slashTriggersText") && "border-rose-300",
+                )}
+              />
+              {fieldError("slashTriggersText") && (
+                <div className="text-[10.5px] text-rose-600">
+                  {fieldError("slashTriggersText")}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-medium text-zinc-600">
+              规则正文 Markdown{draft.hasSkill ? " *" : "（可选）"}
+            </label>
+            <span className="font-mono text-[10.5px] text-zinc-400 tabular-nums">
+              {draft.ruleMarkdown.trim().length} 字
+            </span>
+          </div>
+          <textarea
+            rows={6}
+            value={draft.ruleMarkdown}
+            disabled={busy}
+            spellCheck={false}
+            onChange={(event) =>
+              setDraft((prev) => ({ ...prev, ruleMarkdown: event.target.value }))
+            }
+            onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !busy) {
+                event.preventDefault();
+                void handleSave();
+              }
+            }}
+            placeholder="# 规则清单&#10;- 写下可执行、可验证的团队工程约束…"
+            className={cn(
+              "field w-full resize-y bg-zinc-50/70 px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-800 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white",
+              fieldError("ruleMarkdown") && "border-rose-300",
+            )}
+          />
+          {fieldError("ruleMarkdown") && (
+            <div className="text-[10.5px] text-rose-600">{fieldError("ruleMarkdown")}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Row 4: Primary Slash Command */}
+      <div className="space-y-2 rounded-lg border border-zinc-200/75 bg-white p-3">
+        <div className="text-[11.5px] font-medium text-zinc-800">
+          主快捷斜杠指令（可选）
+          {extraSlashCount > 0 && (
+            <span className="ml-1.5 font-normal text-zinc-400">
+              （其余 {extraSlashCount} 条指令自动保留）
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <input
+              type="text"
+              value={draft.slashTrigger}
+              disabled={busy}
+              maxLength={64}
+              placeholder="触发词（不含 /，如 sql-audit）"
+              onChange={(event) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  slashTrigger: event.target.value.replace(/^\/+/, ""),
+                }))
+              }
+              className={cn(
+                "field h-8 w-full bg-zinc-50/70 px-2.5 font-mono text-[11.5px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white",
+                fieldError("slashTrigger") && "border-rose-300",
+              )}
+            />
+            {fieldError("slashTrigger") && (
+              <div className="text-[10.5px] text-rose-600">{fieldError("slashTrigger")}</div>
+            )}
+          </div>
+          <input
+            type="text"
+            value={draft.slashLabel}
+            disabled={busy}
+            maxLength={80}
+            placeholder="菜单展示标题（可选）"
+            onChange={(event) =>
+              setDraft((prev) => ({ ...prev, slashLabel: event.target.value }))
+            }
+            className="field h-8 w-full bg-zinc-50/70 px-2.5 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white"
+          />
+        </div>
+        <textarea
+          rows={2}
+          value={draft.slashTemplate}
+          disabled={busy}
+          maxLength={8000}
+          placeholder="选中该快捷指令后自动展开的提示词模板…"
+          onChange={(event) =>
+            setDraft((prev) => ({ ...prev, slashTemplate: event.target.value }))
+          }
+          onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !busy) {
+              event.preventDefault();
+              void handleSave();
+            }
+          }}
+          className={cn(
+            "field w-full resize-y bg-zinc-50/70 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-zinc-800 placeholder:text-zinc-400 focus:bg-white",
+            fieldError("slashTemplate") && "border-rose-300",
+          )}
+        />
+        {fieldError("slashTemplate") && (
+          <div className="text-[10.5px] text-rose-600">{fieldError("slashTemplate")}</div>
+        )}
+      </div>
+
+      {/* Live Manifest Validation Errors */}
+      {submittedOnce && validation.manifestErrors.length > 0 && (
+        <div
+          role="alert"
+          className="space-y-0.5 rounded-lg border border-rose-200/80 bg-rose-50/85 px-3 py-2 text-[11px] text-rose-700"
+        >
+          <div className="font-medium">清单校验未通过：</div>
+          {validation.manifestErrors.slice(0, 4).map((err) => (
+            <div key={err}>• {err}</div>
+          ))}
+        </div>
+      )}
+
+      {/* Footer Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/65 pt-2.5">
+        <span className="text-[11px] text-zinc-400">
+          {validation.ok ? "校验通过 · 保存后立即热重载生效（⌘↵）" : "修正高亮字段后即可保存"}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleReset}
+            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+          >
+            重置
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onCancel}
+            className="rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900 disabled:opacity-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleSave()}
+            className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1 text-[11.5px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:opacity-50"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>保存更改</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export const PluginLibraryModal = memo(function PluginLibraryModal({
   open,
   snapshot,
@@ -1577,6 +1980,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [installedScope, setInstalledScope] = useState<InstalledScopeFilter>("all");
   const [expandedSettingsKeys, setExpandedSettingsKeys] = useState<Record<string, boolean>>({});
   const [expandedDetailsKeys, setExpandedDetailsKeys] = useState<Record<string, boolean>>({});
+  const [expandedEditorKeys, setExpandedEditorKeys] = useState<Record<string, boolean>>({});
+  const [editingSourcesByKey, setEditingSourcesByKey] = useState<
+    Record<string, { manifest: PluginManifest; files: PluginMarketplaceFile[] }>
+  >({});
   const [confirmUninstallKey, setConfirmUninstallKey] = useState<string | null>(null);
   const [savedPluginKey, setSavedPluginKey] = useState<string | null>(null);
   const [loadErrorsOpen, setLoadErrorsOpen] = useState(true);
@@ -1611,9 +2018,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [importingLocal, setImportingLocal] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
   const [copiedBannerJson, setCopiedBannerJson] = useState(false);
+  const [probingAdapterKeys, setProbingAdapterKeys] = useState<Record<string, boolean>>({});
+  const [adapterProbeResults, setAdapterProbeResults] = useState<
+    Record<string, ProbeExternalAdapterResult>
+  >({});
 
   const mountedRef = useRef(true);
   const wasOpenRef = useRef(false);
+  const probingAdapterKeysRef = useRef<Record<string, boolean>>({});
   const copiedTimerRef = useRef<number | null>(null);
   const copiedBannerTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
@@ -1659,6 +2071,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
       setConfirmUninstallKey(null);
+      setExpandedEditorKeys({});
+      setAdapterProbeResults({});
+      setProbingAdapterKeys({});
+      probingAdapterKeysRef.current = {};
       setBanner(null);
       setCopiedBannerJson(false);
       if (!workspacePath) {
@@ -2016,6 +2432,134 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       copiedBannerTimerRef.current = null;
       if (mountedRef.current) setCopiedBannerJson(false);
     }, 1800);
+  };
+
+  const handleToggleEditPlugin = async (plugin: InstalledPluginRecord) => {
+    const recordKey = getPluginRecordKey(plugin);
+    if (expandedEditorKeys[recordKey]) {
+      setExpandedEditorKeys((prev) => ({ ...prev, [recordKey]: false }));
+      return;
+    }
+    const api = window.orchestrator;
+    if (!api || busyRef.current) return;
+    busyRef.current = true;
+    setMutatingKey(`read-source:${recordKey}`);
+    setBanner(null);
+    setCopiedBannerJson(false);
+    try {
+      const res = await api.pluginsReadSource({
+        pluginId: plugin.id,
+        scope: plugin.scope,
+        ...(plugin.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.manifest) {
+        setBanner({ tone: "error", message: res.error ?? "读取插件源码失败。" });
+        return;
+      }
+      setEditingSourcesByKey((prev) => ({
+        ...prev,
+        [recordKey]: { manifest: res.manifest!, files: res.files ?? [] },
+      }));
+      setExpandedEditorKeys((prev) => ({ ...prev, [recordKey]: true }));
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "读取插件源码失败。") });
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleSaveEditedPlugin = useCallback(
+    async (
+      plugin: InstalledPluginRecord,
+      nextManifest: PluginManifest,
+      nextFiles: PluginMarketplaceFile[],
+    ): Promise<boolean> => {
+      const api = window.orchestrator;
+      if (!api || busyRef.current) return false;
+      const recordKey = getPluginRecordKey(plugin);
+      busyRef.current = true;
+      setMutatingKey(`edit-save:${recordKey}`);
+      setBanner(null);
+      setCopiedBannerJson(false);
+      try {
+        const res = await api.pluginsCreateLocal({
+          manifest: nextManifest,
+          ...(nextFiles.length > 0 ? { files: nextFiles } : {}),
+          scope: plugin.scope,
+          ...(plugin.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+          overwrite: true,
+        });
+        if (!mountedRef.current) return false;
+        onSnapshotChange(res.snapshot);
+        if (!res.ok) {
+          setBanner({ tone: "error", message: res.error ?? "保存插件更改失败。" });
+          return false;
+        }
+        setEditingSourcesByKey((prev) => ({
+          ...prev,
+          [recordKey]: { manifest: nextManifest, files: nextFiles },
+        }));
+        setExpandedEditorKeys((prev) => ({ ...prev, [recordKey]: false }));
+        setBanner({
+          tone: "success",
+          message: `已保存「${res.plugin?.manifest.name ?? nextManifest.name}」更改并热生效。`,
+        });
+        return true;
+      } catch (error) {
+        if (!mountedRef.current) return false;
+        setBanner({ tone: "error", message: getErrorMessage(error, "保存插件更改失败。") });
+        return false;
+      } finally {
+        busyRef.current = false;
+        if (mountedRef.current) setMutatingKey(null);
+      }
+    },
+    [onSnapshotChange, workspacePath],
+  );
+
+  const handleProbeExternalAdapter = async (item: DeclaredExternalAdapterRecord) => {
+    const api = window.orchestrator;
+    const adapterKey = `${item.scope}:${item.pluginId}:${item.declaration.id}`;
+    if (!api || probingAdapterKeysRef.current[adapterKey]) return;
+    probingAdapterKeysRef.current[adapterKey] = true;
+    setProbingAdapterKeys((prev) => ({ ...prev, [adapterKey]: true }));
+    try {
+      const res = await api.pluginsProbeExternalAdapter({
+        pluginId: item.pluginId,
+        adapterId: item.declaration.id,
+        scope: item.scope,
+        ...(item.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+      });
+      if (!mountedRef.current) return;
+      setAdapterProbeResults((prev) => ({ ...prev, [adapterKey]: res }));
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const errMsg = getErrorMessage(error, "探测连通性失败。");
+      setAdapterProbeResults((prev) => ({
+        ...prev,
+        [adapterKey]: {
+          ok: false,
+          reachable: false,
+          protocol: item.declaration.protocol,
+          latencyMs: 0,
+          detail: errMsg,
+          error: errMsg,
+        },
+      }));
+    } finally {
+      delete probingAdapterKeysRef.current[adapterKey];
+      if (mountedRef.current) {
+        setProbingAdapterKeys((prev) => {
+          if (!prev[adapterKey]) return prev;
+          const next = { ...prev };
+          delete next[adapterKey];
+          return next;
+        });
+      }
+    }
   };
 
   const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
@@ -3138,6 +3682,29 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                             <button
                               type="button"
                               disabled={busy}
+                              aria-expanded={Boolean(expandedEditorKeys[recordKey])}
+                              title="应用内编辑规则 Markdown、触发方式与快捷指令"
+                              onClick={() => void handleToggleEditPlugin(plugin)}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-50",
+                                expandedEditorKeys[recordKey]
+                                  ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                                  : "border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
+                              )}
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>
+                                {mutatingKey === `read-source:${recordKey}`
+                                  ? "读取中…"
+                                  : expandedEditorKeys[recordKey]
+                                    ? "收起编辑"
+                                    : "编辑"}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={busy}
                               title="导出为可分享的插件 JSON（不含本地配置与密钥）"
                               onClick={() => void handleExportPlugin(plugin)}
                               className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
@@ -3208,6 +3775,28 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               busy={busy}
                               savedFlash={savedPluginKey === recordKey}
                               onSave={handleSavePluginSettings}
+                            />
+                          </CollapsibleSection>
+                        )}
+
+                        {/* Expandable In-App Skill & Rule Editor */}
+                        {editingSourcesByKey[recordKey] && (
+                          <CollapsibleSection
+                            open={Boolean(expandedEditorKeys[recordKey])}
+                            unmountOnExit
+                          >
+                            <InstalledSkillEditorPanel
+                              plugin={plugin}
+                              sourceManifest={editingSourcesByKey[recordKey].manifest}
+                              sourceFiles={editingSourcesByKey[recordKey].files}
+                              busy={busy}
+                              onCancel={() =>
+                                setExpandedEditorKeys((prev) => ({
+                                  ...prev,
+                                  [recordKey]: false,
+                                }))
+                              }
+                              onSave={handleSaveEditedPlugin}
                             />
                           </CollapsibleSection>
                         )}
@@ -4113,42 +4702,93 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                   </p>
                 ) : (
                   <div className="mt-2.5 space-y-2">
-                    {declaredExternalAdapters.map((item) => (
-                      <div
-                        key={`${item.scope}:${item.pluginId}:${item.declaration.id}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200/75 bg-zinc-50/70 px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[12.5px] font-medium text-zinc-900">
-                              {item.declaration.name}
-                            </span>
-                            <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500 ring-1 ring-zinc-200/80">
-                              {PLUGIN_ADAPTER_PROTOCOL_LABELS[item.declaration.protocol] ??
-                                item.declaration.protocol}
-                            </span>
-                            <span className="text-[11px] text-zinc-400">
-                              来自 {item.pluginName} · {PLUGIN_SCOPE_LABELS[item.scope]}
-                            </span>
+                    {declaredExternalAdapters.map((item) => {
+                      const adapterKey = `${item.scope}:${item.pluginId}:${item.declaration.id}`;
+                      const probing = Boolean(probingAdapterKeys[adapterKey]);
+                      const rawProbe = adapterProbeResults[adapterKey];
+                      const formattedProbe = rawProbe ? formatAdapterProbeResult(rawProbe) : null;
+
+                      return (
+                        <div
+                          key={adapterKey}
+                          className="space-y-2 rounded-lg border border-zinc-200/75 bg-zinc-50/70 px-3 py-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[12.5px] font-medium text-zinc-900">
+                                  {item.declaration.name}
+                                </span>
+                                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500 ring-1 ring-zinc-200/80">
+                                  {PLUGIN_ADAPTER_PROTOCOL_LABELS[item.declaration.protocol] ??
+                                    item.declaration.protocol}
+                                </span>
+                                <span className="text-[11px] text-zinc-400">
+                                  来自 {item.pluginName} · {PLUGIN_SCOPE_LABELS[item.scope]}
+                                </span>
+                              </div>
+                              {item.declaration.description && (
+                                <div className="mt-0.5 text-[11.5px] text-zinc-500">
+                                  {item.declaration.description}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={probing}
+                                onClick={() => void handleProbeExternalAdapter(item)}
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-200/90 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                              >
+                                {probing ? (
+                                  <RefreshCw className="h-3 w-3 animate-spin text-brand-600" />
+                                ) : (
+                                  <Activity className="h-3 w-3 text-zinc-400" />
+                                )}
+                                <span>{probing ? "探测中…" : "探测连通性"}</span>
+                              </button>
+
+                              <span
+                                className={cn(
+                                  "shrink-0 rounded-md px-2 py-0.5 text-[10.5px] font-medium",
+                                  item.runtimeRegistered
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-zinc-200/70 text-zinc-600",
+                                )}
+                              >
+                                {item.runtimeRegistered ? "已注册运行" : "已声明 · 预留接口"}
+                              </span>
+                            </div>
                           </div>
-                          {item.declaration.description && (
-                            <div className="mt-0.5 text-[11.5px] text-zinc-500">
-                              {item.declaration.description}
+
+                          {formattedProbe && (
+                            <div
+                              title={formattedProbe.tooltip}
+                              className={cn(
+                                "flex items-center gap-2 rounded-md border px-2.5 py-1 text-[11px]",
+                                formattedProbe.tone === "emerald" &&
+                                  "border-emerald-200/75 bg-emerald-50/75 text-emerald-700",
+                                formattedProbe.tone === "amber" &&
+                                  "border-amber-200/75 bg-amber-50/80 text-amber-800",
+                                formattedProbe.tone === "rose" &&
+                                  "border-rose-200/75 bg-rose-50/80 text-rose-700",
+                              )}
+                            >
+                              <span className="shrink-0 font-medium tabular-nums">
+                                {formattedProbe.label}
+                              </span>
+                              {formattedProbe.detail &&
+                                formattedProbe.detail !== formattedProbe.label && (
+                                  <span className="min-w-0 truncate opacity-85">
+                                    · {formattedProbe.detail}
+                                  </span>
+                                )}
                             </div>
                           )}
                         </div>
-                        <span
-                          className={cn(
-                            "shrink-0 rounded-md px-2 py-0.5 text-[10.5px] font-medium",
-                            item.runtimeRegistered
-                              ? "bg-emerald-50 text-emerald-700"
-                              : "bg-zinc-200/70 text-zinc-600",
-                          )}
-                        >
-                          {item.runtimeRegistered ? "已注册运行" : "已声明 · 预留接口"}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

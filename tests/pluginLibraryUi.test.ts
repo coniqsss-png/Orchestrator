@@ -25,6 +25,7 @@ import { MessageTurn, areMessageTurnPropsEqual } from "../src/components/Message
 import {
   CustomSkillWizard,
   InstalledCapabilitiesPanel,
+  InstalledSkillEditorPanel,
   PasteJsonImportPanel,
   PluginLibraryModal,
   PluginSettingsForm,
@@ -34,18 +35,21 @@ import {
   COMPACT_SUCCESS_BANNER,
   MARKETPLACE_PAGE_SIZE,
   PLUGIN_STARTER_BUNDLES,
+  applyEditableSkillDraft,
   buildCustomSkillPluginPayload,
   buildInstalledScopesByPluginId,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createInitialCustomSkillDraft,
   createPluginSettingsDraft,
+  extractEditableSkillDraft,
   extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   extractReadableIpcError,
   filterInstalledPlugins,
   filterMarketplaceEntries,
   findSlashCommandByTrigger,
+  formatAdapterProbeResult,
   formatPluginRuleBudget,
   formatQuickTrySlashTrigger,
   getAvailableMarketplaceCategories,
@@ -2126,5 +2130,355 @@ describe("Paste-JSON share bundle import & 80-pack marketplace ergonomics (FS-Im
     expect(panelHtml).toContain("选择 .json 文件");
     expect(panelHtml).toContain("允许覆盖已有同名插件");
     expect(panelHtml).toContain("导入并启用");
+  });
+});
+
+describe("In-app Skill Editor & External Adapter Probe UI (P2+P4)", () => {
+  it("extracts and applies editable skill drafts while strictly preserving non-skill contributions and extra files", () => {
+    const richManifest: PluginLibrarySnapshot["installed"][number]["manifest"] = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "full-suite-plugin",
+      name: "全能工程套件",
+      version: "2.1.0",
+      description: "包含技能、多条指令、MCP 与适配器",
+      author: "Platform Team",
+      homepage: "https://example.com/plugin",
+      category: "architecture",
+      tags: ["sql", "mcp"],
+      settingsSchema: [
+        { key: "API_TOKEN", label: "API Token", type: "secret", required: true },
+        { key: "STRICT_MODE", label: "严格模式", type: "boolean", defaultValue: true },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "suite-check",
+            label: "套件检查",
+            description: "主指令描述",
+            template: "请按主规则检查",
+          },
+          {
+            trigger: "suite-extra",
+            label: "保留指令",
+            description: "第二条指令必须原样保留",
+            template: "第二条模板",
+          },
+        ],
+        skills: [
+          {
+            id: "primary-skill",
+            name: "主规则技能",
+            description: "主规则说明",
+            file: "rules/primary.md",
+            agents: ["claude-code", "codex"],
+            activation: "always",
+          },
+          {
+            id: "secondary-skill",
+            name: "辅助技能",
+            file: "rules/secondary.md",
+            activation: "on-demand",
+            keywords: ["legacy"],
+          },
+        ],
+        mcpServers: [
+          {
+            id: "team-mcp",
+            name: "Team MCP",
+            transport: "stdio",
+            command: "npx",
+            args: ["-y", "team-mcp"],
+            envKeys: ["API_TOKEN"],
+          },
+        ],
+        agentAdapters: [
+          {
+            id: "http-runner",
+            name: "HTTP Runner",
+            protocol: "http-bridge",
+            endpoint: "http://127.0.0.1:4321/run",
+          },
+        ],
+      },
+    };
+    const baseFiles = [
+      { relativePath: "rules/primary.md", content: "# 旧主规则\n- 第一条\n" },
+      { relativePath: "rules/secondary.md", content: "# 第二技能规则\n- 不可丢失\n" },
+    ];
+
+    const draft = extractEditableSkillDraft(richManifest, baseFiles);
+    expect(draft.name).toBe("全能工程套件");
+    expect(draft.category).toBe("architecture");
+    expect(draft.activation).toBe("always");
+    expect(draft.ruleFilePath).toBe("rules/primary.md");
+    expect(draft.ruleMarkdown).toBe("# 旧主规则\n- 第一条");
+    expect(draft.slashTrigger).toBe("suite-check");
+
+    // Switch always -> on-demand, edit markdown & primary command -> verify ALL extras preserved!
+    const applied = applyEditableSkillDraft(richManifest, baseFiles, {
+      ...draft,
+      name: "全能工程套件 Pro",
+      activation: "on-demand",
+      keywordsText: "sql, 迁移, sql",
+      slashTriggersText: "/suite-check, suite-extra",
+      ruleMarkdown: "# 新主规则\n- 禁止无锁 DDL",
+      slashTemplate: "请按新版主规则审查",
+    });
+
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      expect(applied.manifest.name).toBe("全能工程套件 Pro");
+      expect(applied.manifest.author).toBe("Platform Team");
+      expect(applied.manifest.homepage).toBe("https://example.com/plugin");
+      expect(applied.manifest.tags).toEqual(["sql", "mcp"]);
+      expect(applied.manifest.settingsSchema).toEqual(richManifest.settingsSchema);
+      expect(applied.manifest.contributes.mcpServers).toEqual(richManifest.contributes.mcpServers);
+      expect(applied.manifest.contributes.agentAdapters).toEqual(
+        richManifest.contributes.agentAdapters,
+      );
+      expect(applied.manifest.contributes.slashCommands).toHaveLength(2);
+      expect(applied.manifest.contributes.slashCommands?.[0].template).toBe("请按新版主规则审查");
+      expect(applied.manifest.contributes.slashCommands?.[1]).toEqual(
+        richManifest.contributes.slashCommands?.[1],
+      );
+      expect(applied.manifest.contributes.skills).toHaveLength(2);
+      expect(applied.manifest.contributes.skills?.[0]).toMatchObject({
+        id: "primary-skill",
+        file: "rules/primary.md",
+        agents: ["claude-code", "codex"],
+        activation: "on-demand",
+        keywords: ["sql", "迁移"],
+        slashTriggers: ["suite-check", "suite-extra"],
+      });
+      expect(applied.manifest.contributes.skills?.[1]).toEqual(richManifest.contributes.skills?.[1]);
+      expect(applied.files).toEqual([
+        { relativePath: "rules/primary.md", content: "# 新主规则\n- 禁止无锁 DDL\n" },
+        { relativePath: "rules/secondary.md", content: "# 第二技能规则\n- 不可丢失\n" },
+      ]);
+    }
+
+    // Inline skill edits stay inline without creating extraneous files
+    const inlineManifest: PluginLibrarySnapshot["installed"][number]["manifest"] = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "inline-only-skill",
+      name: "内联规则",
+      version: "1.0.0",
+      description: "纯内联",
+      contributes: {
+        skills: [{ id: "inline-1", name: "内联规则", content: "- 旧内容", activation: "always" }],
+      },
+    };
+    const inlineDraft = extractEditableSkillDraft(inlineManifest, []);
+    const inlineApplied = applyEditableSkillDraft(inlineManifest, [], {
+      ...inlineDraft,
+      ruleMarkdown: "- 新内联内容",
+    });
+    expect(inlineApplied.ok).toBe(true);
+    if (inlineApplied.ok) {
+      expect(inlineApplied.manifest.contributes.skills?.[0].content).toBe("- 新内联内容");
+      expect(inlineApplied.manifest.contributes.skills?.[0].file).toBeUndefined();
+      expect(inlineApplied.files).toEqual([]);
+    }
+
+    // Validation catches missing on-demand triggers, empty ruleMarkdown, and duplicate trigger collision
+    const missingTriggers = applyEditableSkillDraft(richManifest, baseFiles, {
+      ...draft,
+      activation: "on-demand",
+      keywordsText: "",
+      slashTriggersText: "",
+      slashTrigger: "",
+      slashLabel: "",
+      slashTemplate: "",
+    });
+    expect(missingTriggers.ok).toBe(false);
+    expect(missingTriggers.fieldErrors.keywordsText).toBeTruthy();
+
+    const dupTrigger = applyEditableSkillDraft(richManifest, baseFiles, {
+      ...draft,
+      slashTrigger: "suite-extra",
+    });
+    expect(dupTrigger.ok).toBe(false);
+    expect(dupTrigger.manifestErrors.some((e) => e.includes("duplicated"))).toBe(true);
+  });
+
+  it("formats external adapter probe results across HTTP, CLI, unreachable, and error outcomes", () => {
+    const httpOk = formatAdapterProbeResult({
+      ok: true,
+      reachable: true,
+      protocol: "http-bridge",
+      statusCode: 200,
+      latencyMs: 14.4,
+      resolvedTarget: "http://127.0.0.1:4321/health",
+      detail: "HTTP 200 OK",
+    });
+    expect(httpOk.tone).toBe("emerald");
+    expect(httpOk.label).toBe("已连通 · HTTP 200 · 14ms");
+    expect(httpOk.tooltip).toContain("http://127.0.0.1:4321/health");
+
+    const cliOk = formatAdapterProbeResult({
+      ok: true,
+      reachable: true,
+      protocol: "cli-ndjson",
+      latencyMs: 3,
+      resolvedTarget: "/usr/local/bin/my-agent",
+      detail: "可执行文件已就绪",
+    });
+    expect(cliOk.tone).toBe("emerald");
+    expect(cliOk.label).toBe("可执行 · 3ms");
+
+    const httpAuthWarn = formatAdapterProbeResult({
+      ok: true,
+      reachable: false,
+      protocol: "http-bridge",
+      statusCode: 401,
+      latencyMs: 22,
+      detail: "HTTP 401 Unauthorized",
+    });
+    expect(httpAuthWarn.tone).toBe("amber");
+    expect(httpAuthWarn.label).toBe("不可达 · HTTP 401 · 22ms");
+
+    const http503 = formatAdapterProbeResult({
+      ok: true,
+      reachable: false,
+      protocol: "http-bridge",
+      statusCode: 503,
+      latencyMs: 45,
+      detail: "Service Unavailable",
+    });
+    expect(http503.tone).toBe("rose");
+    expect(http503.label).toBe("不可达 · HTTP 503 · 45ms");
+
+    const cliMissing = formatAdapterProbeResult({
+      ok: true,
+      reachable: false,
+      protocol: "cli-ndjson",
+      latencyMs: 1,
+      detail: "未在 PATH 中找到命令",
+    });
+    expect(cliMissing.tone).toBe("rose");
+    expect(cliMissing.label).toBe("不可执行 · 1ms");
+
+    const ssrfBlocked = formatAdapterProbeResult({
+      ok: false,
+      reachable: false,
+      protocol: "http-bridge",
+      latencyMs: 8,
+      detail: "已拦截不安全的跨网段重定向",
+      error: "已拦截不安全的跨网段重定向",
+    });
+    expect(ssrfBlocked.tone).toBe("rose");
+    expect(ssrfBlocked.label).toBe("探测失败");
+    expect(ssrfBlocked.detail).toContain("重定向");
+  });
+
+  it("renders Tab 1 Edit button, InstalledSkillEditorPanel, and Tab 3 Probe button cleanly in SSR", () => {
+    const installedPlugin = makeInstalledPlugin({
+      id: "editable-pack",
+      scope: "global",
+      extensionPoints: ["slashCommands", "skills"],
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        id: "editable-pack",
+        name: "可编辑规范包",
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "edit-me",
+              label: "示例指令",
+              description: "测试指令",
+              template: "执行示例检查",
+            },
+          ],
+          skills: [
+            {
+              id: "edit-rules",
+              name: "可编辑规则",
+              file: "rules/editable-pack.md",
+              activation: "on-demand",
+              keywords: ["react", "memo"],
+            },
+          ],
+        },
+      },
+    });
+
+    const snapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed: [installedPlugin],
+      loadErrors: [],
+      marketplace: [],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [
+        {
+          pluginId: "custom-adapter-pack",
+          pluginName: "自定义适配器包",
+          pluginVersion: "1.0.0",
+          scope: "global",
+          pluginDir: "/Users/tester/.orchestrator/plugins/custom-adapter-pack",
+          declaration: {
+            id: "local-bridge",
+            name: "Local HTTP Bridge",
+            description: "本地 HTTP 桥接代理",
+            protocol: "http-bridge",
+            endpoint: "http://127.0.0.1:4321/run",
+          },
+          runtimeRegistered: false,
+          protocolSupported: false,
+        },
+      ],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+
+    const tab1Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "installed",
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+    expect(tab1Html).toContain("编辑");
+    expect(tab1Html).toContain("应用内编辑规则 Markdown、触发方式与快捷指令");
+
+    const editorHtml = renderToStaticMarkup(
+      createElement(InstalledSkillEditorPanel, {
+        plugin: installedPlugin,
+        sourceManifest: installedPlugin.manifest,
+        sourceFiles: [{ relativePath: "rules/editable-pack.md", content: "# 规则内容\n- 规则 1\n" }],
+        busy: false,
+        onCancel: () => {},
+        onSave: async () => true,
+      }),
+    );
+    expect(editorHtml).toContain("应用内编辑插件规则");
+    expect(editorHtml).toContain("rules/editable-pack.md");
+    expect(editorHtml).toContain("按需触发关键词");
+    expect(editorHtml).toContain("关联斜杠触发词（可选）");
+    expect(editorHtml).toContain("保存更改");
+
+    const tab3Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "external",
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+    expect(tab3Html).toContain("Local HTTP Bridge");
+    expect(tab3Html).toContain("探测连通性");
   });
 });

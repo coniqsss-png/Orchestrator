@@ -1,7 +1,8 @@
 import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
-  MAX_PLUGIN_SKILL_KEYWORDS,
   MAX_PLUGIN_SKILL_KEYWORD_CHARS,
+  MAX_PLUGIN_SKILL_KEYWORDS,
+  MAX_PLUGIN_SKILL_SLASH_TRIGGERS,
   MAX_REMOTE_REGISTRY_BYTES,
   PLUGIN_ID_REGEX,
   PLUGIN_SDK_VERSION,
@@ -25,7 +26,10 @@ import {
   type PluginSettingField,
   type PluginSettingsMap,
   type PluginSkillActivation,
+  type PluginSkillContribution,
+  type PluginSlashCommandContribution,
   type PluginSlashCommandItem,
+  type ProbeExternalAdapterResult,
   type SlashCommand,
 } from "../../shared/types";
 
@@ -1887,4 +1891,348 @@ export function parseImportablePluginJson(rawText: string): ParseImportablePlugi
     skippedCount: 0,
     warnings,
   };
+}
+
+export interface EditableSkillDraft {
+  name: string;
+  description: string;
+  category: PluginCategory;
+  hasSkill: boolean;
+  ruleStorage: "file" | "inline";
+  ruleFilePath?: string;
+  activation: PluginSkillActivation;
+  keywordsText: string;
+  slashTriggersText: string;
+  ruleMarkdown: string;
+  slashTrigger: string;
+  slashLabel: string;
+  slashTemplate: string;
+}
+
+export type ApplyEditableSkillDraftResult =
+  | {
+      ok: true;
+      manifest: PluginManifest;
+      files: PluginMarketplaceFile[];
+      fieldErrors: Record<string, string>;
+      manifestErrors: string[];
+    }
+  | {
+      ok: false;
+      fieldErrors: Record<string, string>;
+      manifestErrors: string[];
+    };
+
+function parseSkillSlashTriggersInput(raw: string): {
+  triggers: string[];
+  invalidTokens: string[];
+} {
+  const parts = raw
+    .split(/[\s,，、;；]+/)
+    .map((part) => part.replace(/\0/g, "").trim().replace(/^\/+/, "").toLowerCase())
+    .filter((part) => part.length > 0);
+
+  const triggers: string[] = [];
+  const invalidTokens: string[] = [];
+  const seen = new Set<string>();
+
+  for (const token of parts) {
+    if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(token) || !PLUGIN_SLUG_REGEX.test(token)) {
+      invalidTokens.push(token);
+      continue;
+    }
+    if (seen.has(token) || triggers.length >= MAX_PLUGIN_SKILL_SLASH_TRIGGERS) continue;
+    seen.add(token);
+    triggers.push(token);
+  }
+
+  return { triggers, invalidTokens };
+}
+
+/**
+ * Extracts an in-app editable draft from an installed plugin's manifest & bundled files
+ * (returned by `api.pluginsReadSource`).
+ */
+export function extractEditableSkillDraft(
+  manifest: PluginManifest,
+  files: readonly PluginMarketplaceFile[] = [],
+): EditableSkillDraft {
+  const fileMap = new Map<string, string>();
+  for (const file of files) {
+    fileMap.set(file.relativePath, file.content);
+  }
+
+  const primarySkill = manifest.contributes.skills?.[0];
+  const primarySlash = manifest.contributes.slashCommands?.[0];
+  const hasSkill = Boolean(primarySkill);
+  const ruleFilePath = primarySkill?.file?.trim() || undefined;
+  const ruleStorage: "file" | "inline" = ruleFilePath ? "file" : "inline";
+  const rawRuleMarkdown = ruleFilePath
+    ? fileMap.get(ruleFilePath) ?? primarySkill?.content ?? ""
+    : primarySkill?.content ?? "";
+
+  return {
+    name: manifest.name,
+    description: manifest.description,
+    category: manifest.category ?? "workflow",
+    hasSkill,
+    ruleStorage,
+    ...(ruleFilePath ? { ruleFilePath } : {}),
+    activation: primarySkill?.activation === "on-demand" ? "on-demand" : "always",
+    keywordsText: (primarySkill?.keywords ?? []).join(", "),
+    slashTriggersText: (primarySkill?.slashTriggers ?? []).join(", "),
+    ruleMarkdown: rawRuleMarkdown.replace(/\n$/, ""),
+    slashTrigger: primarySlash?.trigger ?? "",
+    slashLabel: primarySlash?.label ?? "",
+    slashTemplate: primarySlash?.template ?? "",
+  };
+}
+
+/**
+ * Applies an `EditableSkillDraft` onto `baseManifest` and `baseFiles`, updating the plugin's
+ * metadata, primary skill, and primary slash command while strictly preserving all other
+ * contributions (`settingsSchema`, `mcpServers`, `agentAdapters`, extra skills, extra slash
+ * commands, and all non-primary bundled files).
+ */
+export function applyEditableSkillDraft(
+  baseManifest: PluginManifest,
+  baseFiles: readonly PluginMarketplaceFile[],
+  draft: EditableSkillDraft,
+): ApplyEditableSkillDraftResult {
+  const fieldErrors: Record<string, string> = {};
+  const name = draft.name.trim();
+  const description = draft.description.trim();
+  const ruleMarkdown = draft.ruleMarkdown.trim();
+  const rawTrigger = draft.slashTrigger.trim().replace(/^\/+/, "").toLowerCase();
+  const slashLabel = draft.slashLabel.trim();
+  const slashTemplate = draft.slashTemplate.trim();
+  const hasSlashInput = Boolean(rawTrigger || slashLabel || slashTemplate);
+
+  const existingSkills = baseManifest.contributes.skills ?? [];
+  const primarySkill = existingSkills[0];
+  const willHaveSkill = Boolean(primarySkill || ruleMarkdown);
+
+  const keywords =
+    willHaveSkill && draft.activation === "on-demand"
+      ? parseSkillKeywordsInput(draft.keywordsText)
+      : [];
+  const parsedSlashTriggers =
+    willHaveSkill && draft.activation === "on-demand"
+      ? parseSkillSlashTriggersInput(draft.slashTriggersText)
+      : { triggers: [], invalidTokens: [] };
+
+  if (!name) {
+    fieldErrors.name = "请填写插件名称";
+  }
+  if (!description) {
+    fieldErrors.description = "请填写插件简介";
+  }
+  if (primarySkill && !ruleMarkdown) {
+    fieldErrors.ruleMarkdown = "请填写至少一条可执行的 Markdown 规则内容";
+  }
+  if (parsedSlashTriggers.invalidTokens.length > 0) {
+    fieldErrors.slashTriggersText = `包含无效触发词：${parsedSlashTriggers.invalidTokens.slice(0, 3).join("、")}`;
+  }
+  if (
+    willHaveSkill &&
+    draft.activation === "on-demand" &&
+    keywords.length === 0 &&
+    parsedSlashTriggers.triggers.length === 0 &&
+    !rawTrigger
+  ) {
+    fieldErrors.keywordsText = "按需激活请至少填写 1 个关键词或斜杠触发词";
+  }
+  if (hasSlashInput) {
+    if (!rawTrigger) {
+      fieldErrors.slashTrigger = "填写快捷指令时请指定英文触发词";
+    } else if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(rawTrigger) || !PLUGIN_SLUG_REGEX.test(rawTrigger)) {
+      fieldErrors.slashTrigger = "触发词仅支持小写字母、数字、下划线或连字符";
+    }
+    if (!slashTemplate) {
+      fieldErrors.slashTemplate = "请填写选中该指令后展开的提示词模板";
+    }
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return { ok: false, fieldErrors, manifestErrors: [] };
+  }
+
+  // Update primary slash command while preserving all extra slash commands verbatim
+  const existingSlashCommands = baseManifest.contributes.slashCommands ?? [];
+  const primarySlash = existingSlashCommands[0];
+  const extraSlashCommands = existingSlashCommands.slice(1);
+  let nextSlashCommands: PluginSlashCommandContribution[] | undefined;
+  if (hasSlashInput && rawTrigger) {
+    const updatedPrimarySlash: PluginSlashCommandContribution = {
+      trigger: rawTrigger,
+      label: slashLabel || primarySlash?.label || name,
+      description: primarySlash?.description || description,
+      template: slashTemplate,
+    };
+    nextSlashCommands = [updatedPrimarySlash, ...extraSlashCommands];
+  } else if (extraSlashCommands.length > 0) {
+    nextSlashCommands = extraSlashCommands;
+  }
+
+  // Update primary skill and its backing file while preserving all extra skills & other files verbatim
+  const extraSkills = existingSkills.slice(1);
+  let nextSkills: PluginSkillContribution[] | undefined =
+    existingSkills.length > 0 ? [...existingSkills] : undefined;
+  let nextFiles: PluginMarketplaceFile[] = baseFiles.map((file) => ({ ...file }));
+
+  if (willHaveSkill) {
+    const useFileStorage = Boolean(
+      primarySkill ? primarySkill.file || draft.ruleStorage === "file" : true,
+    );
+    const targetFilePath = useFileStorage
+      ? primarySkill?.file?.trim() || draft.ruleFilePath?.trim() || `rules/${baseManifest.id}.md`
+      : undefined;
+
+    const effectiveSlashTriggers =
+      draft.activation === "on-demand"
+        ? parsedSlashTriggers.triggers.length > 0
+          ? parsedSlashTriggers.triggers
+          : rawTrigger
+            ? [rawTrigger]
+            : []
+        : [];
+
+    const nextSkillName =
+      primarySkill && primarySkill.name !== baseManifest.name ? primarySkill.name : name;
+    const nextSkillDesc =
+      primarySkill && primarySkill.description && primarySkill.description !== baseManifest.description
+        ? primarySkill.description
+        : description;
+
+    const updatedPrimarySkill: PluginSkillContribution = {
+      id: primarySkill?.id ?? deriveSafeSkillIdSlug(baseManifest.id),
+      name: nextSkillName,
+      ...(nextSkillDesc ? { description: nextSkillDesc } : {}),
+      ...(targetFilePath ? { file: targetFilePath } : { content: ruleMarkdown }),
+      ...(primarySkill?.agents && primarySkill.agents.length > 0
+        ? { agents: [...primarySkill.agents] }
+        : {}),
+      activation: draft.activation,
+      ...(draft.activation === "on-demand" && keywords.length > 0 ? { keywords } : {}),
+      ...(draft.activation === "on-demand" && effectiveSlashTriggers.length > 0
+        ? { slashTriggers: effectiveSlashTriggers }
+        : {}),
+    };
+
+    nextSkills = [updatedPrimarySkill, ...extraSkills];
+
+    if (targetFilePath) {
+      const updatedFile: PluginMarketplaceFile = {
+        relativePath: targetFilePath,
+        content: `${ruleMarkdown}\n`,
+      };
+      const existingIdx = nextFiles.findIndex((file) => file.relativePath === targetFilePath);
+      if (existingIdx >= 0) {
+        nextFiles[existingIdx] = updatedFile;
+      } else {
+        nextFiles = [...nextFiles, updatedFile];
+      }
+    }
+  }
+
+  const nextContributes: PluginManifest["contributes"] = {
+    ...(baseManifest.contributes.mcpServers
+      ? { mcpServers: baseManifest.contributes.mcpServers }
+      : {}),
+    ...(baseManifest.contributes.agentAdapters
+      ? { agentAdapters: baseManifest.contributes.agentAdapters }
+      : {}),
+    ...(nextSlashCommands && nextSlashCommands.length > 0
+      ? { slashCommands: nextSlashCommands }
+      : {}),
+    ...(nextSkills && nextSkills.length > 0 ? { skills: nextSkills } : {}),
+  };
+
+  const nextManifest: PluginManifest = {
+    ...baseManifest,
+    name,
+    description,
+    category: draft.category,
+    contributes: nextContributes,
+  };
+
+  const validated = validatePluginManifest(nextManifest);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      fieldErrors,
+      manifestErrors: validated.errors,
+    };
+  }
+
+  return {
+    ok: true,
+    manifest: validated.manifest,
+    files: nextFiles,
+    fieldErrors: {},
+    manifestErrors: [],
+  };
+}
+
+export interface FormattedAdapterProbeBadge {
+  tone: "emerald" | "amber" | "rose";
+  label: string;
+  detail: string;
+  tooltip: string;
+}
+
+/**
+ * Formats a `ProbeExternalAdapterResult` into a compact, non-overflowing UI badge
+ * and hover tooltip for Tab 3 (`外接 Agent 适配器声明状态`).
+ */
+export function formatAdapterProbeResult(
+  result: ProbeExternalAdapterResult,
+): FormattedAdapterProbeBadge {
+  const latencyText =
+    Number.isFinite(result.latencyMs) && result.latencyMs >= 0
+      ? `${Math.round(result.latencyMs)}ms`
+      : "";
+  const detailText = (result.detail || result.error || "").trim();
+
+  if (result.ok && result.reachable) {
+    let label: string;
+    if (typeof result.statusCode === "number") {
+      label = latencyText
+        ? `已连通 · HTTP ${result.statusCode} · ${latencyText}`
+        : `已连通 · HTTP ${result.statusCode}`;
+    } else if (result.protocol === "cli-ndjson") {
+      label = latencyText ? `可执行 · ${latencyText}` : "可执行";
+    } else {
+      label = latencyText ? `已连通 · ${latencyText}` : "已连通";
+    }
+    const detail = detailText || result.resolvedTarget || label;
+    const tooltip = [label, result.resolvedTarget, detailText].filter(Boolean).join("\n");
+    return { tone: "emerald", label, detail, tooltip };
+  }
+
+  if (result.ok && !result.reachable) {
+    const isWarning =
+      (typeof result.statusCode === "number" &&
+        result.statusCode >= 400 &&
+        result.statusCode < 500) ||
+      /未配置|未指定|missing|unauthorized|forbidden/i.test(detailText);
+    let label: string;
+    if (typeof result.statusCode === "number") {
+      label = latencyText
+        ? `不可达 · HTTP ${result.statusCode} · ${latencyText}`
+        : `不可达 · HTTP ${result.statusCode}`;
+    } else if (result.protocol === "cli-ndjson") {
+      label = latencyText ? `不可执行 · ${latencyText}` : "不可执行";
+    } else {
+      label = latencyText ? `未连通 · ${latencyText}` : "未连通";
+    }
+    const detail = detailText || label;
+    const tooltip = [label, result.resolvedTarget, detailText].filter(Boolean).join("\n");
+    return { tone: isWarning ? "amber" : "rose", label, detail, tooltip };
+  }
+
+  const label = "探测失败";
+  const detail = (result.error || result.detail || "探测请求失败").trim();
+  const tooltip = [label, result.resolvedTarget, detail].filter(Boolean).join("\n");
+  return { tone: "rose", label, detail, tooltip };
 }
