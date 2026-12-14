@@ -442,22 +442,47 @@ const PLAIN_CODE_LANGS = new Set(["", "text", "plaintext", "txt", "log", "output
 const MAX_HIGHLIGHT_FENCE_LINES = 400;
 const MAX_HIGHLIGHT_FENCE_CHARS = 25_000;
 
-const CodeFence = memo(function CodeFence({ lang, content }: { lang?: string; content: string }) {
+const CodeFence = memo(function CodeFence({
+  lang,
+  content,
+  closed = true,
+}: {
+  lang?: string;
+  content: string;
+  closed?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, []);
 
-  const lines = useMemo(() => (content ? content.split(/\r?\n/) : []), [content]);
-  const lineCount = lines.length;
+  const isClosed = closed !== false;
+  const lines = useMemo(
+    () => (isClosed && content ? content.split(/\r?\n/) : []),
+    [isClosed, content],
+  );
+  const lineCount = useMemo(() => {
+    if (!content) return 0;
+    if (isClosed) return lines.length;
+    let count = 1;
+    for (let i = 0; i < content.length; i += 1) {
+      if (content.charCodeAt(i) === 10) count += 1;
+    }
+    return count;
+  }, [isClosed, content, lines]);
   const normalizedLang = (lang ?? "").trim().toLowerCase();
   const shouldHighlight =
+    isClosed &&
     Boolean(normalizedLang) &&
     !PLAIN_CODE_LANGS.has(normalizedLang) &&
     lineCount > 0 &&
@@ -471,16 +496,17 @@ const CodeFence = memo(function CodeFence({ lang, content }: { lang?: string; co
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(content);
-    if (ok) {
-      setCopied(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopied(false);
-      }, 1600);
+    if (!ok || !mountedRef.current) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopied(false);
+      }
+    }, 1600);
   };
 
   return (
@@ -806,7 +832,7 @@ function arraysShallowEqual(a: string[], b: string[]): boolean {
 
 type ResolvedBlock =
   | { type: "text"; content: string }
-  | { type: "code"; lang?: string; content: string }
+  | { type: "code"; lang?: string; content: string; closed?: boolean }
   | { type: "visual"; artifact: VisualArtifact }
   | { type: "ask-user"; key: string; sessionKey?: string; block: AskUserBlock };
 
@@ -930,7 +956,12 @@ export const MarkdownBlock = memo(function MarkdownBlock({
             continue;
           }
         }
-        result.push({ type: "code", lang: block.lang, content: block.content });
+        result.push({
+          type: "code",
+          lang: block.lang,
+          content: block.content,
+          closed: block.closed,
+        });
       }
     }
 
@@ -971,7 +1002,14 @@ export const MarkdownBlock = memo(function MarkdownBlock({
           );
         }
         if (block.type === "code") {
-          return <CodeFence key={index} lang={block.lang} content={block.content} />;
+          return (
+            <CodeFence
+              key={index}
+              lang={block.lang}
+              content={block.content}
+              closed={block.closed}
+            />
+          );
         }
         return (
           <MarkdownTextSection

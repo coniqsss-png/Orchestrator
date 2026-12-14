@@ -6,6 +6,8 @@ import {
   areComposerPropsEqual,
   areComposerThreadsEqual,
   areGitPanelPropsEqual,
+  areModelPickerPropsEqual,
+  areModelPickerThreadsEqual,
   areSidebarPropsEqual,
   areSidebarThreadEqual,
   areSidebarThreadsEqual,
@@ -479,6 +481,104 @@ describe("renderMemo comparators", () => {
         areSidebarPropsEqual(baseProps, { ...baseProps, pluginNeedsAttention: true }),
       ).toBe(false);
       expect(areSidebarPropsEqual(baseProps, { ...baseProps, scanning: true })).toBe(false);
+    });
+  });
+
+  describe("areModelPickerThreadsEqual & areModelPickerPropsEqual (F16)", () => {
+    it("skips ModelPicker re-render on unrelated thread streaming, usage, title, or permission updates", () => {
+      const prevThread = makeThread({
+        agentId: "codex",
+        model: "gpt-5",
+        reasoningEffort: "medium",
+        turns: [makeTurn({ id: "t1", status: "running", content: "part 1" })],
+      });
+      const nextThread: Thread = {
+        ...prevThread,
+        title: "Updated title",
+        updatedAt: "2026-02-01T00:00:00Z",
+        permissionMode: "edit",
+        worktreeBranch: "feat/demo",
+        providerSessionIds: { codex: "sess-new" },
+        turns: [
+          makeTurn({
+            id: "t1",
+            status: "completed",
+            content: "part 1 + part 2",
+            usage: { contextTokens: 50_000, outputTokens: 1_200 },
+          }),
+        ],
+      };
+
+      expect(areModelPickerThreadsEqual(prevThread, nextThread)).toBe(true);
+
+      const detections = {} as Record<string, unknown>;
+      const onSelect = async () => {};
+      const onOpenSettings = () => {};
+      expect(
+        areModelPickerPropsEqual(
+          {
+            thread: prevThread,
+            detections,
+            disabled: false,
+            align: "right",
+            direction: "up",
+            onSelect,
+            onOpenSettings,
+          },
+          {
+            thread: nextThread,
+            detections,
+            disabled: false,
+            align: "right",
+            direction: "up",
+            onSelect,
+            onOpenSettings,
+          },
+        ),
+      ).toBe(true);
+    });
+
+    it("re-renders ModelPicker whenever agentId, model, reasoningEffort, detections, disabled, or layout props change", () => {
+      const baseThread = makeThread({
+        agentId: "codex",
+        model: "gpt-5",
+        reasoningEffort: "medium",
+      });
+      const detections = {} as Record<string, unknown>;
+      const onSelect = async () => {};
+      const onOpenSettings = () => {};
+      const baseProps = {
+        thread: baseThread,
+        detections,
+        disabled: false,
+        align: "right" as "left" | "right",
+        direction: "up" as "up" | "down",
+        onSelect,
+        onOpenSettings,
+      };
+
+      expect(
+        areModelPickerThreadsEqual(baseThread, { ...baseThread, agentId: "claude-code" }),
+      ).toBe(false);
+      expect(areModelPickerThreadsEqual(baseThread, { ...baseThread, model: "gpt-5-mini" })).toBe(
+        false,
+      );
+      expect(
+        areModelPickerThreadsEqual(baseThread, { ...baseThread, reasoningEffort: "high" }),
+      ).toBe(false);
+
+      expect(
+        areModelPickerPropsEqual(baseProps, { ...baseProps, disabled: true }),
+      ).toBe(false);
+      expect(
+        areModelPickerPropsEqual(baseProps, { ...baseProps, direction: "down" as const }),
+      ).toBe(false);
+      expect(
+        areModelPickerPropsEqual(baseProps, { ...baseProps, detections: {} }),
+      ).toBe(false);
+      expect(
+        areModelPickerPropsEqual(baseProps, { ...baseProps, onSelect: async () => {} }),
+      ).toBe(false);
     });
   });
 });

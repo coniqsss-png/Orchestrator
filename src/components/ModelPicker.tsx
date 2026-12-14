@@ -12,6 +12,7 @@ import {
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { areModelPickerPropsEqual } from "../lib/renderMemo";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoAvatar, ModelLogoIcon } from "./ModelLogo";
 
@@ -191,17 +192,22 @@ export const ModelPicker = memo(function ModelPicker({
   const activeAgentDisabled = detections[thread.agentId]?.status === "disabled";
 
   const modelKey = (item: ModelOption) => `${item.agentId}:${item.id}`;
-  const allAgentModels =
-    visibleAgents.length > 0 ? getModelsForAgent(effectiveFocusedAgent, detections) : [];
-  const trimmedSearch = modelSearch.trim().toLowerCase();
-  const agentModels = trimmedSearch
-    ? allAgentModels.filter(
-        (m) =>
-          m.name.toLowerCase().includes(trimmedSearch) ||
-          m.id.toLowerCase().includes(trimmedSearch) ||
-          (m.badge ?? "").toLowerCase().includes(trimmedSearch),
-      )
-    : allAgentModels;
+  const isFocusedAgentReady = detections[effectiveFocusedAgent]?.status === "ready";
+  const allAgentModels = useMemo(
+    () =>
+      visibleAgents.length > 0 ? getModelsForAgent(effectiveFocusedAgent, detections) : [],
+    [visibleAgents.length, effectiveFocusedAgent, detections],
+  );
+  const agentModels = useMemo(() => {
+    const trimmedSearch = modelSearch.trim().toLowerCase();
+    if (!trimmedSearch) return allAgentModels;
+    return allAgentModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(trimmedSearch) ||
+        m.id.toLowerCase().includes(trimmedSearch) ||
+        (m.badge ?? "").toLowerCase().includes(trimmedSearch),
+    );
+  }, [allAgentModels, modelSearch]);
 
   const hoveredModel = agentModels.find((item) => modelKey(item) === hoveredModelKey) ?? null;
   const selectedInAgent =
@@ -389,6 +395,15 @@ export const ModelPicker = memo(function ModelPicker({
                       type="text"
                       value={modelSearch}
                       onChange={(event) => setModelSearch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (isImeComposing(event)) return;
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          if (isFocusedAgentReady && agentModels.length > 0) {
+                            void handleChooseModel(agentModels[0]);
+                          }
+                        }
+                      }}
                       placeholder={`搜索 ${allAgentModels.length} 个模型…`}
                       className="h-6 w-full rounded-lg bg-zinc-100/80 pr-5 pl-6 text-[11px] font-normal text-zinc-800 placeholder:text-zinc-400 focus:bg-zinc-100 focus:outline-none"
                     />
@@ -542,4 +557,4 @@ export const ModelPicker = memo(function ModelPicker({
       )}
     </div>
   );
-});
+}, areModelPickerPropsEqual);

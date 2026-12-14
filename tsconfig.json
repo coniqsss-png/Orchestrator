@@ -26,6 +26,7 @@
     "tests/askUserCard.test.ts",
     "tests/contextIndicator.test.ts",
     "tests/errorBoundary.test.ts",
+    "tests/markdownBlock.test.ts",
     "tests/pendingRelayCard.test.ts",
     "tests/pluginLibraryUi.test.ts"
   ]

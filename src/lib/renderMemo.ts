@@ -345,3 +345,28 @@ export function areSidebarPropsEqual<
     activeRunThreadIds: areStringArraysEqual,
   } as PropComparatorMap<T>);
 }
+
+/**
+ * Compares two Thread objects across the exact fields read by ModelPicker
+ * (`agentId`, `model`, `reasoningEffort`), preventing unnecessary re-renders
+ * when unrelated thread metadata, turns, or usage update.
+ */
+export function areModelPickerThreadsEqual(
+  prev: Pick<Thread, "agentId" | "model" | "reasoningEffort">,
+  next: Pick<Thread, "agentId" | "model" | "reasoningEffort">,
+): boolean {
+  if (prev === next) return true;
+  return (
+    prev.agentId === next.agentId &&
+    prev.model === next.model &&
+    prev.reasoningEffort === next.reasoningEffort
+  );
+}
+
+export function areModelPickerPropsEqual<
+  T extends { thread: Pick<Thread, "agentId" | "model" | "reasoningEffort"> },
+>(prev: T, next: T): boolean {
+  return arePropsEqualWithOverrides(prev, next, {
+    thread: areModelPickerThreadsEqual,
+  } as PropComparatorMap<T>);
+}
