@@ -168,15 +168,22 @@ export const WorkbenchPanel = memo(function WorkbenchPanel({
   const rulesDraftRef = useRef(rulesDraft);
   const workspaceRulesRef = useRef(workspace.rules);
   const workspaceIdRef = useRef(workspace.id);
+  const threadIdRef = useRef(thread.id);
+  const effectiveCwdRef = useRef(effectiveCwd);
   const savingRulesRef = useRef(false);
   const saveRulesSeqRef = useRef(0);
   const rulesSavedTimerRef = useRef<number | null>(null);
+  const clearingSessionKeysRef = useRef<Set<string>>(new Set());
+  const clearSessionEpochRef = useRef(0);
+  const [clearingSessionKeys, setClearingSessionKeys] = useState<Record<string, boolean>>({});
   const mountedRef = useRef(true);
 
   liveWidthRef.current = width;
   rulesDraftRef.current = rulesDraft;
   workspaceRulesRef.current = workspace.rules;
   workspaceIdRef.current = workspace.id;
+  threadIdRef.current = thread.id;
+  effectiveCwdRef.current = effectiveCwd;
 
   const api = window.orchestrator;
   const previewRunning =
@@ -188,6 +195,8 @@ export const WorkbenchPanel = memo(function WorkbenchPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearSessionEpochRef.current += 1;
+      clearingSessionKeysRef.current.clear();
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
       if (rulesSavedTimerRef.current !== null) {
@@ -218,8 +227,50 @@ export const WorkbenchPanel = memo(function WorkbenchPanel({
   }, [activeTab, hasMountedCanvas, hasMountedChanges, hasMountedTerminal]);
 
   useEffect(() => {
+    clearSessionEpochRef.current += 1;
+    clearingSessionKeysRef.current.clear();
+    setClearingSessionKeys({});
     setContextError(null);
-  }, [workspace.id, effectiveCwd]);
+  }, [workspace.id, effectiveCwd, thread.id]);
+
+  const handleClearParticipantSession = useCallback(
+    async (agentId: AgentId, participantKey: string) => {
+      if (clearingSessionKeysRef.current.has(participantKey)) return;
+      clearingSessionKeysRef.current.add(participantKey);
+      const epoch = clearSessionEpochRef.current;
+      const targetWorkspaceId = workspace.id;
+      const targetThreadId = thread.id;
+      const targetCwd = effectiveCwd;
+      setClearingSessionKeys((prev) => ({ ...prev, [participantKey]: true }));
+      setContextError(null);
+      try {
+        await onClearSession(agentId, participantKey);
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          clearSessionEpochRef.current === epoch &&
+          workspaceIdRef.current === targetWorkspaceId &&
+          threadIdRef.current === targetThreadId &&
+          effectiveCwdRef.current === targetCwd
+        ) {
+          setContextError(formatWorkbenchError(error, "重置模型上下文失败"));
+        }
+      } finally {
+        if (clearSessionEpochRef.current === epoch) {
+          clearingSessionKeysRef.current.delete(participantKey);
+          if (mountedRef.current) {
+            setClearingSessionKeys((prev) => {
+              if (!prev[participantKey]) return prev;
+              const next = { ...prev };
+              delete next[participantKey];
+              return next;
+            });
+          }
+        }
+      }
+    },
+    [effectiveCwd, onClearSession, thread.id, workspace.id],
+  );
 
   useEffect(() => {
     setLocalVisualId(null);
@@ -846,16 +897,10 @@ export const WorkbenchPanel = memo(function WorkbenchPanel({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setContextError(null);
-                          void onClearSession(row.agentId, row.participantKey).catch((error) => {
-                            if (mountedRef.current) {
-                              setContextError(formatWorkbenchError(error, "重置模型上下文失败"));
-                            }
-                          });
-                        }}
+                        disabled={Boolean(clearingSessionKeys[row.participantKey])}
+                        onClick={() => void handleClearParticipantSession(row.agentId, row.participantKey)}
                         title="重置此模型原生上下文"
-                        className="rounded-lg border border-zinc-200 bg-white p-1 text-zinc-400 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+                        className="rounded-lg border border-zinc-200 bg-white p-1 text-zinc-400 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-45"
                       >
                         <RotateCcw className="h-3 w-3" />
                       </button>

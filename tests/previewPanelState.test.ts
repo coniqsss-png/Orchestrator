@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../src/lib/asyncGuards";
 import { resolvePreviewAutoLoadTransition } from "../src/lib/previewAutoLoad";
 
 describe("resolvePreviewAutoLoadTransition (F13)", () => {
@@ -66,5 +71,26 @@ describe("resolvePreviewAutoLoadTransition (F13)", () => {
       nextLastAutoLoadedUrl: "http://localhost:5174",
       urlToLoad: "http://localhost:5174",
     });
+  });
+
+  it("gates build and screenshot capture single-flight locks across workspace switches (F27)", () => {
+    const capturingRef = { current: false };
+    const captureSeqRef = { current: 0 };
+
+    const seq1 = beginSingleFlightSeq(capturingRef, captureSeqRef);
+    expect(seq1).toBe(1);
+    // Double-click blocked synchronously
+    expect(beginSingleFlightSeq(capturingRef, captureSeqRef)).toBeNull();
+
+    // Workspace switch invalidates in-flight screenshot and unlocks for the new workspace
+    invalidateSingleFlightSeq(capturingRef, captureSeqRef);
+    const seq2 = beginSingleFlightSeq(capturingRef, captureSeqRef);
+    expect(seq2).toBe(3);
+
+    // Late completion of seq1 cannot clobber seq2's busy state
+    expect(finishSingleFlightSeq(capturingRef, captureSeqRef, seq1!)).toBe(false);
+    expect(capturingRef.current).toBe(true);
+    expect(finishSingleFlightSeq(capturingRef, captureSeqRef, seq2!)).toBe(true);
+    expect(capturingRef.current).toBe(false);
   });
 });

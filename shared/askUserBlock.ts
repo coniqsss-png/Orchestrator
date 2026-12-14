@@ -241,7 +241,7 @@ export function parseAskUserBlock(
     `ask_${computeStableHash(raw)}`,
     new Set<string>(),
   );
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/^\uFEFF/, "").trim();
 
   if (!trimmed) {
     if (!closed) {

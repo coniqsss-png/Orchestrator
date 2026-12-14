@@ -12,8 +12,10 @@ import {
 import type { Turn } from "../shared/types";
 import {
   AskUserCard,
+  isAskUserSubmitShortcut,
   reconcileAskUserAnswers,
   resolveAskUserMentionHandle,
+  resolveRadiogroupArrowIndex,
   toggleAskUserOption,
   updateAskUserCustomText,
 } from "../src/components/AskUserCard";
@@ -23,6 +25,7 @@ import { MessageTurn, areMessageTurnPropsEqual } from "../src/components/Message
 import {
   AskUserSessions,
   EMPTY_ASK_USER_SESSION_STATE,
+  MAX_ASK_USER_SESSIONS,
   buildAskUserSessionKey,
   computeTurnsWithSubsequentUserTurn,
   extractThreadIdFromAskUserKey,
@@ -746,5 +749,89 @@ describe("AskUserCard persistence & historical answered-card SSR rendering (F10)
     );
     expect(turnHtml).toContain("已答 1 / 1");
     expect(turnHtml).toContain('aria-checked="true"');
+  });
+
+  it("supports card-level Cmd/Ctrl+Enter submission (IME-safe), WAI-ARIA radiogroup arrow keys, and roving tabIndex (F26)", () => {
+    expect(isAskUserSubmitShortcut({ key: "Enter", metaKey: true })).toBe(true);
+    expect(isAskUserSubmitShortcut({ key: "Enter", ctrlKey: true })).toBe(true);
+    expect(isAskUserSubmitShortcut({ key: "Enter" })).toBe(false);
+    expect(isAskUserSubmitShortcut({ key: "Enter", metaKey: true, isComposing: true })).toBe(false);
+    expect(isAskUserSubmitShortcut({ key: "Enter", metaKey: true, keyCode: 229 })).toBe(false);
+
+    // Radiogroup arrow-key wrap-around + Home/End
+    expect(resolveRadiogroupArrowIndex(0, 3, "ArrowDown")).toBe(1);
+    expect(resolveRadiogroupArrowIndex(2, 3, "ArrowRight")).toBe(0);
+    expect(resolveRadiogroupArrowIndex(0, 3, "ArrowUp")).toBe(2);
+    expect(resolveRadiogroupArrowIndex(1, 3, "ArrowLeft")).toBe(0);
+    expect(resolveRadiogroupArrowIndex(2, 3, "Home")).toBe(0);
+    expect(resolveRadiogroupArrowIndex(0, 3, "End")).toBe(2);
+    expect(resolveRadiogroupArrowIndex(0, 3, "Tab")).toBeNull();
+    expect(resolveRadiogroupArrowIndex(0, 0, "ArrowDown")).toBeNull();
+
+    // Roving tabIndex in SSR: checked radio has tabIndex=0, unchecked sibling has tabIndex=-1
+    const block = makeSampleBlock({
+      questions: [
+        {
+          id: "q1",
+          question: "选择引擎",
+          allowCustom: false,
+          options: [
+            { id: "opt1", label: "选项一" },
+            { id: "opt2", label: "选项二" },
+          ],
+        },
+      ],
+    });
+    const store = new AskUserSessions();
+    const key = buildAskUserSessionKey("th-kbd", "t-1", block.id);
+    store.setAnswers(key, { q1: { selectedOptionIds: ["opt2"], customText: "" } });
+    const html = renderToStaticMarkup(
+      createElement(AskUserCard, {
+        block,
+        sessionKey: key,
+        sessionStore: store,
+        onSubmitReply: async () => true,
+      }),
+    );
+    expect(html).toContain('role="radio" aria-checked="false" tabindex="-1"');
+    expect(html).toContain('role="radio" aria-checked="true" tabindex="0"');
+  });
+
+  it("enforces bounded LRU eviction in AskUserSessions while protecting actively subscribed keys (F26)", () => {
+    expect(MAX_ASK_USER_SESSIONS).toBe(200);
+    const store = new AskUserSessions(3);
+    const k1 = buildAskUserSessionKey("th-1", "t-1", "a1");
+    const k2 = buildAskUserSessionKey("th-2", "t-1", "a2");
+    const k3 = buildAskUserSessionKey("th-3", "t-1", "a3");
+    const k4 = buildAskUserSessionKey("th-4", "t-1", "a4");
+    const k5 = buildAskUserSessionKey("th-5", "t-1", "a5");
+
+    // Subscribe to k1 so it stays protected as a mounted card
+    const unsubK1 = store.subscribe(k1, () => {});
+    store.setAnswers(k1, { q: { selectedOptionIds: ["a"], customText: "" } });
+    store.setAnswers(k2, { q: { selectedOptionIds: ["b"], customText: "" } });
+    store.setAnswers(k3, { q: { selectedOptionIds: ["c"], customText: "" } });
+    expect(store.size).toBe(3);
+
+    // Touch k2 so k3 becomes oldest unsubscribed entry
+    store.setAnswers(k2, { q: { selectedOptionIds: ["b"], customText: "" } });
+
+    // Adding k4 must keep mounted k1 and recently-touched k2, evicting k3
+    store.setAnswers(k4, { q: { selectedOptionIds: ["d"], customText: "" } });
+    expect(store.size).toBe(3);
+    expect(store.has(k1)).toBe(true);
+    expect(store.has(k2)).toBe(true);
+    expect(store.has(k3)).toBe(false);
+    expect(store.has(k4)).toBe(true);
+
+    // Adding k5 evicts k2 (next oldest unsubscribed) while keeping mounted k1
+    store.setAnswers(k5, { q: { selectedOptionIds: ["e"], customText: "" } });
+    expect(store.size).toBe(3);
+    expect(store.has(k1)).toBe(true);
+    expect(store.has(k2)).toBe(false);
+    expect(store.has(k4)).toBe(true);
+    expect(store.has(k5)).toBe(true);
+
+    unsubK1();
   });
 });

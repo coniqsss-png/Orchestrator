@@ -20,6 +20,11 @@ import {
   X,
 } from "lucide-react";
 
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 
 export interface TerminalPaneProps {
@@ -217,9 +222,14 @@ export const TerminalPane = memo(function TerminalPane({
   const historyRef = useRef<string[]>(history);
   const historyByCwdRef = useRef<Map<string, string[]>>(new Map());
   const startedCwdRef = useRef<string | null>(null);
+  const activeRef = useRef(active);
+  const cwdEpochRef = useRef(0);
+  const lifecycleBusyRef = useRef(false);
+  const lifecycleSeqRef = useRef(0);
   const onStartRef = useRef(onStart);
   const mountedRef = useRef(true);
 
+  activeRef.current = active;
   historyRef.current = history;
   onStartRef.current = onStart;
 
@@ -227,6 +237,8 @@ export const TerminalPane = memo(function TerminalPane({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cwdEpochRef.current += 1;
+      invalidateSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
@@ -255,6 +267,12 @@ export const TerminalPane = memo(function TerminalPane({
 
   // Reset per-workspace input/scroll state and start shell once per cwd switch
   useEffect(() => {
+    cwdEpochRef.current += 1;
+    invalidateSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
     setCommandInput("");
     setHistoryIndex(-1);
     draftBeforeHistoryRef.current = "";
@@ -349,12 +367,13 @@ export const TerminalPane = memo(function TerminalPane({
 
   const safeWrite = useCallback(
     async (data: string): Promise<boolean> => {
+      const epoch = cwdEpochRef.current;
       setTerminalError(null);
       try {
         await onWrite(data);
-        return true;
+        return mountedRef.current && cwdEpochRef.current === epoch;
       } catch (error) {
-        if (mountedRef.current) {
+        if (mountedRef.current && cwdEpochRef.current === epoch) {
           setTerminalError(formatTerminalError(error, "写入终端命令失败"));
         }
         return false;
@@ -364,42 +383,70 @@ export const TerminalPane = memo(function TerminalPane({
   );
 
   const handleManualStart = useCallback(async () => {
+    const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    if (seq === null) return;
+    const epoch = cwdEpochRef.current;
     setTerminalError(null);
     try {
       await onStart();
     } catch (error) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        lifecycleSeqRef.current === seq &&
+        cwdEpochRef.current === epoch
+      ) {
         setTerminalError(formatTerminalError(error, "启动终端失败"));
       }
+    } finally {
+      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
     }
   }, [onStart]);
 
   const handleStop = useCallback(async () => {
+    const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    if (seq === null) return;
+    const epoch = cwdEpochRef.current;
     setTerminalError(null);
     try {
       await onStop();
     } catch (error) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        lifecycleSeqRef.current === seq &&
+        cwdEpochRef.current === epoch
+      ) {
         setTerminalError(formatTerminalError(error, "停止终端失败"));
       }
+    } finally {
+      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
     }
   }, [onStop]);
 
   const handleClear = useCallback(async () => {
+    const seq = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    if (seq === null) return;
+    const epoch = cwdEpochRef.current;
     setTerminalError(null);
     stickToBottomRef.current = true;
     setIsScrolledUp(false);
     try {
       await onClear();
     } catch (error) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        lifecycleSeqRef.current === seq &&
+        cwdEpochRef.current === epoch
+      ) {
         setTerminalError(formatTerminalError(error, "清空终端输出失败"));
       }
+    } finally {
+      finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq);
     }
   }, [onClear]);
 
   const sendCommand = useCallback(
     async (raw: string) => {
+      const epoch = cwdEpochRef.current;
       const trimmed = raw.trim();
       stickToBottomRef.current = true;
       setIsScrolledUp(false);
@@ -409,16 +456,27 @@ export const TerminalPane = memo(function TerminalPane({
       }
       const normalizedPayload = raw.replace(/\r\n/g, "\n").replace(/\n+$/, "");
       const ok = await safeWrite(`${normalizedPayload}\n`);
-      if (!ok) return;
+      if (!ok || !mountedRef.current || cwdEpochRef.current !== epoch) return;
       recordHistory(trimmed);
       setHistoryIndex(-1);
       draftBeforeHistoryRef.current = "";
       setCommandInput("");
-      requestAnimationFrame(() => {
-        if (mountedRef.current && viewportRef.current && stickToBottomRef.current) {
-          viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
-        }
-      });
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+      if (activeRef.current) {
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          if (
+            mountedRef.current &&
+            activeRef.current &&
+            viewportRef.current &&
+            stickToBottomRef.current
+          ) {
+            viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+          }
+        });
+      }
     },
     [recordHistory, safeWrite],
   );

@@ -54,15 +54,30 @@ interface SidebarProps {
   onCollapse: () => void;
 }
 
-function findThreadSearchSnippet(thread: Thread, lowerQuery: string): string | null {
+export function findThreadSearchSnippet(thread: Thread, lowerQuery: string): string | null {
   if (!lowerQuery) return null;
   if (thread.groupTopic && thread.groupTopic.toLowerCase().includes(lowerQuery)) {
     const compact = thread.groupTopic.replace(/\s+/g, " ").trim();
     return compact.length > 56 ? `${compact.slice(0, 56)}…` : compact;
   }
+  const hasWhitespace = /\s/.test(lowerQuery);
   for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
     const raw = thread.turns[i].content;
-    if (!raw || !raw.toLowerCase().includes(lowerQuery)) continue;
+    if (!raw) continue;
+    const rawIdx = raw.toLowerCase().indexOf(lowerQuery);
+    if (rawIdx >= 0) {
+      const winStart = Math.max(0, rawIdx - 80);
+      const winEnd = Math.min(raw.length, rawIdx + lowerQuery.length + 140);
+      const compact = raw.slice(winStart, winEnd).replace(/\s+/g, " ").trim();
+      const localIdx = compact.toLowerCase().indexOf(lowerQuery);
+      if (localIdx < 0) continue;
+      const start = Math.max(0, localIdx - 16);
+      const end = Math.min(compact.length, localIdx + lowerQuery.length + 34);
+      const prefix = winStart > 0 || start > 0 ? "…" : "";
+      const suffix = winEnd < raw.length || end < compact.length ? "…" : "";
+      return `${prefix}${compact.slice(start, end)}${suffix}`;
+    }
+    if (!hasWhitespace) continue;
     const compact = raw.replace(/\s+/g, " ").trim();
     const idx = compact.toLowerCase().indexOf(lowerQuery);
     if (idx < 0) continue;
@@ -103,9 +118,11 @@ export const Sidebar = memo(function Sidebar({
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
   const lastMenuWorkspaceIdRef = useRef<string | null>(null);
-  if (menuWorkspaceId) {
-    lastMenuWorkspaceIdRef.current = menuWorkspaceId;
-  }
+  useEffect(() => {
+    if (menuWorkspaceId) {
+      lastMenuWorkspaceIdRef.current = menuWorkspaceId;
+    }
+  }, [menuWorkspaceId]);
   const menuPresence = useAnimatedPresence(Boolean(menuWorkspaceId), 130);
   const renderedMenuWorkspaceId = menuWorkspaceId ?? lastMenuWorkspaceIdRef.current;
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
@@ -910,9 +927,11 @@ export const Sidebar = memo(function Sidebar({
 
           <button
             type="button"
+            disabled={scanning}
+            aria-busy={scanning}
             onClick={onRescanAgents}
             title="重新检测本机智能体"
-            className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900"
+            className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
           </button>

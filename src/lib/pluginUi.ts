@@ -308,6 +308,19 @@ export const PLUGIN_STARTER_BUNDLES: readonly PluginStarterBundleDefinition[] = 
       "devils-advocate-challenger",
     ],
   },
+  {
+    id: "interactive-cocreation",
+    name: "AI 主动提问与共创",
+    description: "需求访谈澄清、产品共创、技术选型权衡、RFC 方案评审、平滑迁移边界与 AI 编排设计",
+    pluginIds: [
+      "interactive-clarifier",
+      "product-discovery-coach",
+      "tech-stack-selector",
+      "tech-spec-rfc-facilitator",
+      "code-migration-scoper",
+      "ai-workflow-architect",
+    ],
+  },
 ] as const;
 
 export const PLUGIN_ADAPTER_READONLY_LABELS: Record<"sandbox" | "cli-plan" | "none", string> = {

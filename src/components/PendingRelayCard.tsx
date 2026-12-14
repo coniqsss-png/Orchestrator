@@ -10,6 +10,11 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from "../../shared/types";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import {
   canConfirmPendingRelay,
@@ -54,6 +59,8 @@ export const PendingRelayCard = memo(function PendingRelayCard({
   const [submitting, setSubmitting] = useState(false);
 
   const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const submitSeqRef = useRef(0);
   const lastRelayKeyRef = useRef(getPendingRelayIdentityKey(pending));
   const currentPermissionModeRef = useRef(currentPermissionMode);
   currentPermissionModeRef.current = currentPermissionMode;
@@ -65,6 +72,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      invalidateSingleFlightSeq(submittingRef, submitSeqRef);
     };
   }, []);
 
@@ -74,6 +82,8 @@ export const PendingRelayCard = memo(function PendingRelayCard({
     const prevKey = lastRelayKeyRef.current;
     if (relayKey === prevKey) return;
     lastRelayKeyRef.current = relayKey;
+    invalidateSingleFlightSeq(submittingRef, submitSeqRef);
+    setSubmitting(false);
     knownHandlesRef.current.set(pending.toParticipantKey, pending.toHandle);
     setFormState((prev) =>
       reconcilePendingRelayFormState(
@@ -104,6 +114,8 @@ export const PendingRelayCard = memo(function PendingRelayCard({
 
   const handleConfirm = async () => {
     if (!canConfirm) return;
+    const seq = beginSingleFlightSeq(submittingRef, submitSeqRef);
+    if (seq === null) return;
     setSubmitting(true);
     try {
       await onConfirm({
@@ -115,7 +127,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
     } catch {
       // Error surfaced by parent banner
     } finally {
-      if (mountedRef.current) {
+      if (finishSingleFlightSeq(submittingRef, submitSeqRef, seq) && mountedRef.current) {
         setSubmitting(false);
       }
     }
@@ -123,13 +135,15 @@ export const PendingRelayCard = memo(function PendingRelayCard({
 
   const handleCancel = async () => {
     if (submitting) return;
+    const seq = beginSingleFlightSeq(submittingRef, submitSeqRef);
+    if (seq === null) return;
     setSubmitting(true);
     try {
       await onCancel();
     } catch {
       // Error surfaced by parent banner
     } finally {
-      if (mountedRef.current) {
+      if (finishSingleFlightSeq(submittingRef, submitSeqRef, seq) && mountedRef.current) {
         setSubmitting(false);
       }
     }

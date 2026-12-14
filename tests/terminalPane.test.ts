@@ -2,6 +2,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../src/lib/asyncGuards";
+import {
   TerminalPane,
   appendCommandHistoryEntry,
   areTerminalPanePropsEqual,
@@ -145,5 +150,19 @@ describe("TerminalPane hidden-tab gating (F19)", () => {
     expect(activeHtml).toContain("visible stdout");
     expect(activeHtml).not.toContain("\u001b[32m");
     expect(activeHtml).toContain("发给模型");
+  });
+
+  it("guards terminal start/stop/clear lifecycle actions across cwd switches (F27)", () => {
+    const lifecycleBusyRef = { current: false };
+    const lifecycleSeqRef = { current: 0 };
+
+    const seq1 = beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    expect(seq1).toBe(1);
+    expect(beginSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef)).toBeNull();
+
+    // Switching workspace cwd invalidates stale start/stop/clear flight
+    invalidateSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef);
+    expect(lifecycleBusyRef.current).toBe(false);
+    expect(finishSingleFlightSeq(lifecycleBusyRef, lifecycleSeqRef, seq1!)).toBe(false);
   });
 });

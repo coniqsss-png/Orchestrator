@@ -21,7 +21,9 @@ import {
   type Thread,
   type Turn,
 } from "../shared/types";
+import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
 import { MessageTurn, areMessageTurnPropsEqual } from "../src/components/MessageTurn";
+import { ModelPicker } from "../src/components/ModelPicker";
 import {
   CustomSkillWizard,
   InstalledCapabilitiesPanel,
@@ -30,7 +32,7 @@ import {
   PluginLibraryModal,
   PluginSettingsForm,
 } from "../src/components/PluginLibraryModal";
-import { Sidebar } from "../src/components/Sidebar";
+import { Sidebar, findThreadSearchSnippet } from "../src/components/Sidebar";
 import { tryBeginSingleFlight } from "../src/lib/asyncGuards";
 import {
   COMPACT_SUCCESS_BANNER,
@@ -978,7 +980,7 @@ describe("marketplace & installed filtering and scope mapping", () => {
     expect(globalBundles.some((b) => b.id === "architecture-security")).toBe(false);
     expect(globalBundles.some((b) => b.id === "backend-systems")).toBe(false);
 
-    // Expanded 9 starter bundles resolve dynamically as 68-80+ packs enter the catalog
+    // Expanded 10 starter bundles (including interactive-cocreation) resolve dynamically
     expect(PLUGIN_STARTER_BUNDLES.map((b) => b.id)).toEqual([
       "fullstack-core",
       "frontend-craft",
@@ -989,6 +991,7 @@ describe("marketplace & installed filtering and scope mapping", () => {
       "high-concurrency-ops",
       "data-search-rag",
       "security-compliance-guard",
+      "interactive-cocreation",
     ]);
     const expandedCatalog = [
       ...marketplace,
@@ -1015,6 +1018,7 @@ describe("marketplace & installed filtering and scope mapping", () => {
       "high-concurrency-ops",
       "data-search-rag",
       "security-compliance-guard",
+      "interactive-cocreation",
     ]);
   });
 
@@ -2525,5 +2529,117 @@ describe("In-app Skill Editor & External Adapter Probe UI (P2+P4)", () => {
     });
     expect(workspaceOnly).toHaveLength(22);
     expect(workspaceOnly.every((p) => p.scope === "workspace")).toBe(true);
+  });
+
+  it("verifies all 10 Starter Bundles (including interactive-cocreation) reference real built-in marketplace IDs and renders Sidebar/ModelPicker cleanly (F28)", () => {
+    const builtinIds = new Set(getBuiltinMarketplaceEntries().map((entry) => entry.id));
+    expect(PLUGIN_STARTER_BUNDLES).toHaveLength(10);
+
+    for (const bundle of PLUGIN_STARTER_BUNDLES) {
+      expect(bundle.pluginIds.length).toBeGreaterThan(0);
+      for (const pluginId of bundle.pluginIds) {
+        expect(
+          builtinIds.has(pluginId),
+          `starter bundle ${bundle.id} references missing built-in pluginId ${pluginId}`,
+        ).toBe(true);
+      }
+    }
+
+    const cocreation = PLUGIN_STARTER_BUNDLES.find((b) => b.id === "interactive-cocreation");
+    expect(cocreation).toBeDefined();
+    expect(cocreation!.name).toBe("AI 主动提问与共创");
+    expect(cocreation!.pluginIds).toEqual([
+      "interactive-clarifier",
+      "product-discovery-coach",
+      "tech-stack-selector",
+      "tech-spec-rfc-facilitator",
+      "code-migration-scoper",
+      "ai-workflow-architect",
+    ]);
+
+    // Sidebar rescan button disables cleanly with aria-busy when scanning=true
+    const detections = Object.fromEntries(
+      AGENT_ORDER.map((id) => [
+        id,
+        {
+          id,
+          status: id === "codex" ? "ready" : "missing",
+          binaryPath: null,
+          runnerCommand: null,
+          version: null,
+          detail: "",
+          checkedAt: "2026-12-14T00:00:00Z",
+          models:
+            id === "codex"
+              ? [{ id: "gpt-5", name: "GPT-5", agentId: "codex", supportedEfforts: ["medium", "high"] }]
+              : [],
+        },
+      ]),
+    ) as Record<AgentId, AgentDetection>;
+
+    const sidebarScanningHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        workspaces: [],
+        threads: [],
+        activeThreadId: null,
+        activeRunThreadIds: [],
+        detections,
+        scanning: true,
+        onSelectThread: () => {},
+        onCreateThread: () => {},
+        onOpenCreateGroup: () => {},
+        onCreateWorktreeThread: () => {},
+        onDeleteThread: () => {},
+        onRenameThread: () => {},
+        onAddWorkspace: () => {},
+        onRemoveWorkspace: () => {},
+        onRescanAgents: () => {},
+        onOpenPluginLibrary: () => {},
+        onOpenSettings: () => {},
+        onCollapse: () => {},
+      }),
+    );
+    expect(sidebarScanningHtml).toMatch(/disabled=""[^>]*aria-busy="true"[^>]*title="重新检测本机智能体"/);
+
+    // findThreadSearchSnippet matches single-word & whitespace-spanning queries accurately
+    const snippetThread: Thread = {
+      id: "th-snip",
+      workspaceId: "ws-1",
+      title: "搜索测试",
+      agentId: "codex",
+      permissionMode: "default",
+      model: "gpt-5",
+      providerSessionIds: {},
+      turns: [
+        {
+          id: "t1",
+          role: "assistant",
+          status: "completed",
+          agentId: "codex",
+          content: "前置背景".repeat(30) + " 核心 CacheGuard\n  限流策略 已生效 " + "后续说明".repeat(30),
+          startedAt: "2026-12-14T00:00:00Z",
+        },
+      ],
+      createdAt: "2026-12-14T00:00:00Z",
+      updatedAt: "2026-12-14T00:00:00Z",
+    };
+    const singleSnippet = findThreadSearchSnippet(snippetThread, "cacheguard");
+    expect(singleSnippet).toContain("CacheGuard");
+    expect(singleSnippet?.startsWith("…")).toBe(true);
+    expect(singleSnippet?.endsWith("…")).toBe(true);
+
+    const multiWordSnippet = findThreadSearchSnippet(snippetThread, "cacheguard 限流策略");
+    expect(multiWordSnippet).toContain("CacheGuard 限流策略");
+
+    // ModelPicker SSR renders cleanly
+    const pickerHtml = renderToStaticMarkup(
+      createElement(ModelPicker, {
+        thread: snippetThread,
+        detections,
+        onSelect: async () => {},
+        onOpenSettings: () => {},
+      }),
+    );
+    expect(pickerHtml).toContain("GPT-5");
   });
 });

@@ -24,6 +24,11 @@ import {
   type AskUserSessionState,
   type AskUserSessions,
 } from "../lib/askUserSessions";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { cn } from "../lib/utils";
 
@@ -40,6 +45,35 @@ export function resolveAskUserMentionHandle(
   if (!isGroupChat || typeof memberHandle !== "string") return undefined;
   const cleaned = memberHandle.replace(/^@+/, "").trim();
   return cleaned || undefined;
+}
+
+export function isAskUserSubmitShortcut(event: {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number; key?: string };
+}): boolean {
+  if (isImeComposing(event)) return false;
+  return Boolean((event.metaKey || event.ctrlKey) && event.key === "Enter");
+}
+
+export function resolveRadiogroupArrowIndex(
+  currentIndex: number,
+  optionCount: number,
+  key: string,
+): number | null {
+  if (optionCount <= 0) return null;
+  if (key === "ArrowDown" || key === "ArrowRight") {
+    return (currentIndex + 1 + optionCount) % optionCount;
+  }
+  if (key === "ArrowUp" || key === "ArrowLeft") {
+    return (currentIndex - 1 + optionCount) % optionCount;
+  }
+  if (key === "Home") return 0;
+  if (key === "End") return optionCount - 1;
+  return null;
 }
 
 /**
@@ -242,16 +276,23 @@ export const AskUserCard = memo(function AskUserCard({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const busyRef = useRef(false);
+  const submitSeqRef = useRef(0);
+  const activeSessionKeyRef = useRef(sessionKey);
   const mountedRef = useRef(true);
+
+  activeSessionKeyRef.current = sessionKey;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      invalidateSingleFlightSeq(busyRef, submitSeqRef);
     };
   }, []);
 
   useEffect(() => {
+    invalidateSingleFlightSeq(busyRef, submitSeqRef);
+    setSubmitting(false);
     setSubmitError(null);
   }, [sessionKey]);
 
@@ -324,16 +365,18 @@ export const AskUserCard = memo(function AskUserCard({
     formatAskUserAnswers(block, answers, { mentionHandle: effectiveMentionHandle });
 
   const handleSubmit = async () => {
-    if (busyRef.current || disabledActions || !onSubmitReply) return;
+    if (disabledActions || !onSubmitReply) return;
     const submittedAnswers = answers;
     const formatted = formatAskUserAnswers(block, submittedAnswers, {
       mentionHandle: effectiveMentionHandle,
     });
     if (!formatted) return;
 
+    const seq = beginSingleFlightSeq(busyRef, submitSeqRef);
+    if (seq === null) return;
+
     const targetStore = sessionStore;
     const targetKey = sessionKey;
-    busyRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -341,7 +384,11 @@ export const AskUserCard = memo(function AskUserCard({
       if (ok) {
         if (targetStore && targetKey) {
           targetStore.markSubmitted(targetKey, submittedAnswers);
-        } else if (mountedRef.current) {
+        } else if (
+          mountedRef.current &&
+          submitSeqRef.current === seq &&
+          activeSessionKeyRef.current === targetKey
+        ) {
           setLocalSession((prev) => ({
             ...prev,
             answers: submittedAnswers,
@@ -349,16 +396,25 @@ export const AskUserCard = memo(function AskUserCard({
             expanded: false,
           }));
         }
-      } else if (mountedRef.current) {
+      } else if (
+        mountedRef.current &&
+        submitSeqRef.current === seq &&
+        activeSessionKeyRef.current === targetKey
+      ) {
         setSubmitError("发送回答失败，请稍后重试或先填入输入框。");
       }
     } catch {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        submitSeqRef.current === seq &&
+        activeSessionKeyRef.current === targetKey
+      ) {
         setSubmitError("发送回答失败，请稍后重试或先填入输入框。");
       }
     } finally {
-      busyRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
+      if (finishSingleFlightSeq(busyRef, submitSeqRef, seq) && mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -456,6 +512,19 @@ export const AskUserCard = memo(function AskUserCard({
   return (
     <section
       aria-label={cardTitle}
+      onKeyDown={(event) => {
+        if (
+          isAskUserSubmitShortcut(event) &&
+          !disabledActions &&
+          !submitting &&
+          !busyRef.current &&
+          completion.hasAnyAnswer &&
+          onSubmitReply
+        ) {
+          event.preventDefault();
+          void handleSubmit();
+        }
+      }}
       className="@container my-3 rounded-2xl border border-zinc-200/85 bg-zinc-50/60 p-4 font-sans shadow-card"
     >
       {/* Header */}
@@ -545,19 +614,54 @@ export const AskUserCard = memo(function AskUserCard({
                   aria-label={question.question}
                   className="mt-2.5 grid grid-cols-1 gap-1.5 @[460px]:grid-cols-2"
                 >
-                  {question.options.map((option) => {
+                  {question.options.map((option, optIdx) => {
                     const selected = selectedSet.has(option.id);
+                    const hasSelectedInGroup = question.options.some((opt) =>
+                      selectedSet.has(opt.id),
+                    );
+                    const radioTabIndex = !isMulti
+                      ? selected || (!hasSelectedInGroup && optIdx === 0)
+                        ? 0
+                        : -1
+                      : undefined;
                     return (
                       <button
                         key={option.id}
                         type="button"
                         role={isMulti ? "checkbox" : "radio"}
                         aria-checked={selected}
+                        tabIndex={radioTabIndex}
                         disabled={submitting}
                         onClick={() => {
                           setSubmitError(null);
                           applyAnswersUpdate((prev) => toggleAskUserOption(prev, question, option.id));
                         }}
+                        onKeyDown={
+                          !isMulti
+                            ? (event) => {
+                                if (isImeComposing(event) || submitting) return;
+                                const nextIdx = resolveRadiogroupArrowIndex(
+                                  optIdx,
+                                  question.options.length,
+                                  event.key,
+                                );
+                                if (nextIdx === null) return;
+                                event.preventDefault();
+                                const targetOption = question.options[nextIdx];
+                                if (!targetOption) return;
+                                setSubmitError(null);
+                                applyAnswersUpdate((prev) =>
+                                  selectedSet.has(targetOption.id)
+                                    ? prev
+                                    : toggleAskUserOption(prev, question, targetOption.id),
+                                );
+                                const radios = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                                  '[role="radio"]',
+                                );
+                                radios?.[nextIdx]?.focus();
+                              }
+                            : undefined
+                        }
                         className={cn(
                           "group flex items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors duration-150 disabled:opacity-60",
                           selected
@@ -625,20 +729,6 @@ export const AskUserCard = memo(function AskUserCard({
                       applyAnswersUpdate((prev) =>
                         updateAskUserCustomText(prev, question, event.target.value),
                       );
-                    }}
-                    onKeyDown={(event) => {
-                      if (isImeComposing(event)) return;
-                      if (
-                        (event.metaKey || event.ctrlKey) &&
-                        event.key === "Enter" &&
-                        !disabledActions &&
-                        !submitting &&
-                        completion.hasAnyAnswer &&
-                        onSubmitReply
-                      ) {
-                        event.preventDefault();
-                        void handleSubmit();
-                      }
                     }}
                     className="field h-8.5 w-full bg-zinc-50/60 px-2.5 text-[12px] text-zinc-900 placeholder:text-zinc-400 focus:bg-white disabled:opacity-60"
                   />

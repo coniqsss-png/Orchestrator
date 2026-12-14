@@ -10,6 +10,11 @@ import {
 } from "../shared/types";
 import { PendingRelayCard } from "../src/components/PendingRelayCard";
 import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../src/lib/asyncGuards";
+import {
   canConfirmPendingRelay,
   createInitialPendingRelayFormState,
   getPendingRelayIdentityKey,
@@ -255,5 +260,24 @@ describe("PendingRelayCard state & target validation", () => {
     expect(readyHtml).not.toContain('role="status"');
     expect(readyHtml).not.toContain("（未就绪）");
     expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*确认放行[\s\S]*<\/button>/);
+  });
+
+  it("blocks duplicate confirm/cancel submits synchronously and invalidates cleanly on relay identity change (F27)", () => {
+    const submittingRef = { current: false };
+    const submitSeqRef = { current: 0 };
+
+    const seq1 = beginSingleFlightSeq(submittingRef, submitSeqRef);
+    expect(seq1).toBe(1);
+    // Rapid double-Enter or double-click is blocked synchronously
+    expect(beginSingleFlightSeq(submittingRef, submitSeqRef)).toBeNull();
+
+    // New pending relay arrives -> invalidates seq1 and allows confirming the new relay
+    invalidateSingleFlightSeq(submittingRef, submitSeqRef);
+    expect(submittingRef.current).toBe(false);
+    const seq2 = beginSingleFlightSeq(submittingRef, submitSeqRef);
+    expect(seq2).toBe(3);
+    expect(finishSingleFlightSeq(submittingRef, submitSeqRef, seq1!)).toBe(false);
+    expect(finishSingleFlightSeq(submittingRef, submitSeqRef, seq2!)).toBe(true);
+    expect(submittingRef.current).toBe(false);
   });
 });

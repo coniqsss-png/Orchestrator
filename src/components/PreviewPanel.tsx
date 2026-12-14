@@ -30,6 +30,11 @@ import type {
   PreviewWorkspaceState,
   Workspace,
 } from "../../shared/types";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { resolvePreviewAutoLoadTransition } from "../lib/previewAutoLoad";
 import { cn } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
@@ -246,6 +251,11 @@ export const PreviewPanel = memo(function PreviewPanel({
   const lastAutoLoadedUrlRef = useRef<string | null>(null);
   const devActionBusyRef = useRef(false);
   const devActionSeqRef = useRef(0);
+  const buildingRef = useRef(false);
+  const buildSeqRef = useRef(0);
+  const capturingRef = useRef(false);
+  const captureSeqRef = useRef(0);
+  const workspacePathRef = useRef(workspace.path);
   const syncedTargetKeyRef = useRef<string>("");
   const pendingConsoleLogsRef = useRef<ConsoleEntry[]>([]);
   const consoleFlushTimerRef = useRef<number | null>(null);
@@ -257,6 +267,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   webviewReadyRef.current = webviewReady;
   webviewSrcRef.current = webviewSrc;
   currentUrlRef.current = currentUrl;
+  workspacePathRef.current = workspace.path;
 
   const api = window.orchestrator;
 
@@ -283,6 +294,8 @@ export const PreviewPanel = memo(function PreviewPanel({
       mountedRef.current = false;
       devActionSeqRef.current += 1;
       devActionBusyRef.current = false;
+      invalidateSingleFlightSeq(buildingRef, buildSeqRef);
+      invalidateSingleFlightSeq(capturingRef, captureSeqRef);
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
       if (consoleFlushTimerRef.current !== null) {
@@ -387,6 +400,9 @@ export const PreviewPanel = memo(function PreviewPanel({
     devActionSeqRef.current += 1;
     devActionBusyRef.current = false;
     setDevActionBusy(false);
+    invalidateSingleFlightSeq(buildingRef, buildSeqRef);
+    invalidateSingleFlightSeq(capturingRef, captureSeqRef);
+    setCapturing(false);
     syncedTargetKeyRef.current = "";
     setSelectedTargetId("");
     setCustomCommand("");
@@ -813,26 +829,44 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const handleRunBuild = async () => {
     if (!api) return;
+    const seq = beginSingleFlightSeq(buildingRef, buildSeqRef);
+    if (seq === null) return;
+    const targetWorkspacePath = workspace.path;
     setLoadError(null);
     setShowLogs(true);
     setLogTab("server");
     try {
       const next = await api.runPreviewBuild({
-        workspacePath: workspace.path,
+        workspacePath: targetWorkspacePath,
         targetId: activeTarget?.id,
-        cwd: activeTarget?.cwd || workspace.path,
+        cwd: activeTarget?.cwd || targetWorkspacePath,
         command: activeTarget?.buildCommand,
       });
-      onUpdateState(next);
+      if (
+        mountedRef.current &&
+        buildSeqRef.current === seq &&
+        workspacePathRef.current === targetWorkspacePath
+      ) {
+        onUpdateState(next);
+      }
     } catch (error) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        buildSeqRef.current === seq &&
+        workspacePathRef.current === targetWorkspacePath
+      ) {
         setLoadError(formatPreviewError(error, "执行编译检查失败"));
       }
+    } finally {
+      finishSingleFlightSeq(buildingRef, buildSeqRef, seq);
     }
   };
 
   const handleCaptureToComposer = async () => {
     if (!api || !webviewRef.current || !webviewSrc || !webviewReady || capturing) return;
+    const seq = beginSingleFlightSeq(capturingRef, captureSeqRef);
+    if (seq === null) return;
+    const targetWorkspacePath = workspace.path;
     setCapturing(true);
     setLoadError(null);
     try {
@@ -841,7 +875,13 @@ export const PreviewPanel = memo(function PreviewPanel({
         throw new Error("预览页面尚未就绪，请稍后再试");
       }
       const attachment = await api.captureWebviewScreenshot(webContentsId);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        captureSeqRef.current !== seq ||
+        workspacePathRef.current !== targetWorkspacePath
+      ) {
+        return;
+      }
       onAttachScreenshot(attachment);
       setCaptureFlash(true);
       if (captureFlashTimerRef.current !== null) {
@@ -852,11 +892,15 @@ export const PreviewPanel = memo(function PreviewPanel({
         if (mountedRef.current) setCaptureFlash(false);
       }, 1600);
     } catch (error) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        captureSeqRef.current === seq &&
+        workspacePathRef.current === targetWorkspacePath
+      ) {
         setLoadError(formatPreviewError(error, "截取预览画面失败，请确认页面已加载完成"));
       }
     } finally {
-      if (mountedRef.current) {
+      if (finishSingleFlightSeq(capturingRef, captureSeqRef, seq) && mountedRef.current) {
         setCapturing(false);
       }
     }

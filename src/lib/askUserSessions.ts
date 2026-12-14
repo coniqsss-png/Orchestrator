@@ -138,9 +138,16 @@ function areNormalizedAnswersEqual(
  * `CollaborationProcessDrawer` collapse/expand, and component remounts, while
  * supporting deterministic pruning on thread delete, retry/edit, and workspace removal.
  */
+export const MAX_ASK_USER_SESSIONS = 200;
+
 export class AskUserSessions {
   private readonly sessions = new Map<string, AskUserSessionState>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = MAX_ASK_USER_SESSIONS) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
 
   get size(): number {
     return this.sessions.size;
@@ -164,12 +171,27 @@ export class AskUserSessions {
       listeners.delete(listener);
       if (listeners.size === 0) {
         this.listeners.delete(key);
+        this.evictOverflowIfNeeded(null);
       }
     };
   }
 
   private notify(key: string): void {
     this.listeners.get(key)?.forEach((listener) => listener());
+  }
+
+  /**
+   * Evicts oldest unsubscribed entries in LRU order when cache size exceeds `maxEntries`.
+   * Actively subscribed keys (mounted cards) and the just-written key are never evicted.
+   */
+  private evictOverflowIfNeeded(protectedKey: string | null): void {
+    if (this.sessions.size <= this.maxEntries) return;
+    for (const candidateKey of this.sessions.keys()) {
+      if (this.sessions.size <= this.maxEntries) break;
+      if (candidateKey === protectedKey) continue;
+      if (this.listeners.has(candidateKey)) continue;
+      this.sessions.delete(candidateKey);
+    }
   }
 
   set(
@@ -199,6 +221,9 @@ export class AskUserSessions {
       existing.expanded === expanded &&
       areNormalizedAnswersEqual(existing.answers, normalizedAnswers)
     ) {
+      // Refresh LRU recency without notifying listeners when value is unchanged
+      this.sessions.delete(key);
+      this.sessions.set(key, existing);
       return;
     }
 
@@ -207,6 +232,8 @@ export class AskUserSessions {
         ? existing.answers
         : normalizedAnswers;
 
+    // Delete before set to refresh Map LRU recency order
+    this.sessions.delete(key);
     this.sessions.set(
       key,
       Object.freeze({
@@ -215,6 +242,7 @@ export class AskUserSessions {
         expanded,
       }),
     );
+    this.evictOverflowIfNeeded(key);
     this.notify(key);
   }
 

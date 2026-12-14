@@ -255,4 +255,32 @@ describe("shared/askUserBlock protocol parser & formatter", () => {
       "以下是我的选择与补充说明：\n\n1. **继续吗？**：继续",
     );
   });
+
+  it("strips leading UTF-8 BOM (\\uFEFF) cleanly before parsing ask-user JSON (F26)", () => {
+    const bomJson = `\uFEFF${JSON.stringify({
+      id: "bom_card",
+      title: "BOM 测试",
+      questions: [
+        {
+          id: "q1",
+          question: "选择部署方式？",
+          options: [
+            { id: "docker", label: "Docker" },
+            { id: "native", label: "原生进程" },
+          ],
+        },
+      ],
+    })}`;
+    const parsed = parseAskUserBlock(bomJson, true);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.id).toBe("bom_card");
+    expect(parsed!.title).toBe("BOM 测试");
+    expect(parsed!.questions).toHaveLength(1);
+
+    // Partial streaming JSON with BOM still extracts partial title cleanly
+    const streamingBom = parseAskUserBlock('\uFEFF{"title": "流式 BOM 标题"', false);
+    expect(streamingBom).not.toBeNull();
+    expect(streamingBom!.closed).toBe(false);
+    expect(streamingBom!.title).toBe("流式 BOM 标题");
+  });
 });

@@ -10,6 +10,7 @@ import {
   type ReasoningEffort,
   type Thread,
 } from "../../shared/types";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { areModelPickerPropsEqual } from "../lib/renderMemo";
@@ -108,6 +109,7 @@ export const ModelPicker = memo(function ModelPicker({
     maxWidth: 468,
   });
   const containerRef = useRef<HTMLDivElement>(null);
+  const selectingRef = useRef(false);
 
   const activeOption = useMemo(
     () => resolveActiveModelOption({ agentId: thread.agentId, model: thread.model }, detections),
@@ -225,6 +227,7 @@ export const ModelPicker = memo(function ModelPicker({
   };
 
   const handleChooseModel = async (item: ModelOption, effort?: ReasoningEffort) => {
+    if (!tryBeginSingleFlight(selectingRef)) return;
     const resolvedEffort =
       item.supportedEfforts.length > 0
         ? effort ??
@@ -245,6 +248,8 @@ export const ModelPicker = memo(function ModelPicker({
       });
     } catch {
       // Error surfaced by parent banner
+    } finally {
+      selectingRef.current = false;
     }
   };
 
@@ -254,19 +259,18 @@ export const ModelPicker = memo(function ModelPicker({
         type="button"
         disabled={disabled}
         onClick={() => {
-          setOpen((prev) => {
-            const next = !prev;
-            if (next) {
-              setFocusedAgent(
-                visibleAgents.includes(thread.agentId)
-                  ? thread.agentId
-                  : visibleAgents[0] ?? thread.agentId,
-              );
-              setHoveredModelKey(null);
-              setModelSearch("");
-            }
-            return next;
-          });
+          if (open) {
+            setOpen(false);
+            return;
+          }
+          setFocusedAgent(
+            visibleAgents.includes(thread.agentId)
+              ? thread.agentId
+              : visibleAgents[0] ?? thread.agentId,
+          );
+          setHoveredModelKey(null);
+          setModelSearch("");
+          setOpen(true);
         }}
         className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] whitespace-nowrap transition-colors hover:bg-zinc-100 disabled:opacity-50 disabled:hover:bg-transparent"
       >
