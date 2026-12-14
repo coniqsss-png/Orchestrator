@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -155,6 +156,129 @@ export function isAuthorizedLocalTarget(
   roots: Iterable<string>,
   userPicked: UserAuthorizedPathSet,
 ): boolean {
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0")) {
+    return false;
+  }
   if (userPicked.has(targetPath)) return true;
   return isUnderAuthorizedRoots(targetPath, roots);
+}
+
+/**
+ * Only allow adding a workspace folder that the user explicitly chose via the OS
+ * directory picker (or that is already persisted as a workspace) and resolves to
+ * an existing directory. Authorization is verified BEFORE probing the filesystem.
+ */
+export function isAuthorizedWorkspaceAddition(
+  folderPath: unknown,
+  existingWorkspacePaths: Iterable<string>,
+  userPicked: UserAuthorizedPathSet,
+): boolean {
+  if (typeof folderPath !== "string") return false;
+  const trimmed = folderPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+
+  const resolved = path.resolve(trimmed);
+  let authorized = userPicked.has(trimmed);
+  if (!authorized) {
+    for (const existing of existingWorkspacePaths) {
+      if (typeof existing !== "string" || !existing.trim()) continue;
+      const resolvedExisting = path.resolve(existing);
+      if (resolvedExisting === resolved) {
+        authorized = true;
+        break;
+      }
+      const realExisting = tryRealpath(resolvedExisting);
+      if (realExisting && realExisting === resolved) {
+        authorized = true;
+        break;
+      }
+    }
+  }
+  if (!authorized) return false;
+
+  const realTarget = tryRealpath(resolved);
+  if (!realTarget) return false;
+  try {
+    return fs.statSync(realTarget).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function filterAuthorizedImageImportPaths(
+  filePaths: unknown,
+  authorizedRoots: Iterable<string>,
+  userPicked: UserAuthorizedPathSet,
+  maxBatch: number,
+): string[] {
+  if (!Array.isArray(filePaths) || maxBatch <= 0) return [];
+  const scanCap = Math.max(maxBatch * 4, 64);
+  const authorized: string[] = [];
+  for (let i = 0; i < filePaths.length && i < scanCap && authorized.length < maxBatch; i++) {
+    const candidate = filePaths[i];
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.includes("\0") || !path.isAbsolute(trimmed)) continue;
+    if (!isAuthorizedLocalTarget(trimmed, authorizedRoots, userPicked)) continue;
+    authorized.push(trimmed);
+  }
+  return authorized;
+}
+
+export interface WebviewGuestLike {
+  isDestroyed(): boolean;
+  getType(): string;
+  hostWebContents?: unknown;
+}
+
+export function isOwnedWebviewGuest(
+  guest: WebviewGuestLike | null | undefined,
+  sender: unknown,
+): boolean {
+  if (!guest || !sender) return false;
+  try {
+    return (
+      !guest.isDestroyed() &&
+      guest.getType() === "webview" &&
+      guest.hostWebContents === sender
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeCaptureFileName(name: unknown, fallback: string): string {
+  if (typeof name !== "string") return fallback;
+  const cleaned = name
+    .replace(/[\0\r\n\t/\\]/g, "-")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .slice(0, 120)
+    .trim();
+  return cleaned || fallback;
+}
+
+export function writeFileAtomically(filePath: string, content: string): void {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  let moved = false;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    fs.renameSync(tmpPath, filePath);
+    moved = true;
+  } finally {
+    if (!moved) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure when temp file was never created
+      }
+    }
+  }
 }

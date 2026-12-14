@@ -15,9 +15,14 @@ import {
   writeWorkspaceAgentsMd,
 } from "../electron/files/workspaceRules";
 import {
+  filterAuthorizedImageImportPaths,
   isAuthorizedLocalTarget,
+  isAuthorizedWorkspaceAddition,
   isAuthorizedWorkspaceDirectory,
+  isOwnedWebviewGuest,
+  sanitizeCaptureFileName,
   UserAuthorizedPathSet,
+  writeFileAtomically,
 } from "../electron/security/workspaceAccess";
 import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
 
@@ -416,5 +421,90 @@ describe("review fixes: file mode, mutation lock, path auth, store lock", () => 
       accessSpy.mockRestore();
       readdirSpy.mockRestore();
     }
+  });
+
+  it("enforces IPC workspace addition, image import authorization, webview host ownership, and atomic export", () => {
+    const parent = makeTempDir("orch-ipc-sec-");
+    const ws = path.join(parent, "repo");
+    const unpicked = path.join(parent, "secret-dir");
+    const pickedDir = path.join(parent, "picked-dir");
+    const pickedFile = path.join(parent, "not-a-dir.txt");
+    const insideImg = path.join(ws, "a.png");
+    const outsideImg = path.join(unpicked, "secret.png");
+    const pickedImg = path.join(parent, "user-picked.png");
+
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(unpicked, { recursive: true });
+    fs.mkdirSync(pickedDir, { recursive: true });
+    fs.writeFileSync(pickedFile, "file\n");
+    fs.writeFileSync(insideImg, "img\n");
+    fs.writeFileSync(outsideImg, "secret\n");
+    fs.writeFileSync(pickedImg, "picked\n");
+
+    const userPicked = new UserAuthorizedPathSet();
+
+    // 1. add-workspace must reject unpicked directories (including `/` or arbitrary outside dirs)
+    expect(isAuthorizedWorkspaceAddition(unpicked, [ws], userPicked)).toBe(false);
+    expect(isAuthorizedWorkspaceAddition("/", [ws], userPicked)).toBe(false);
+    expect(isAuthorizedWorkspaceAddition(`${ws}\0bad`, [ws], userPicked)).toBe(false);
+    // Re-adding an already registered workspace directory is allowed
+    expect(isAuthorizedWorkspaceAddition(ws, [ws], userPicked)).toBe(true);
+    // Subdirectories of a workspace are not automatically registered workspaces unless picked
+    expect(isAuthorizedWorkspaceAddition(pickedDir, [ws], userPicked)).toBe(false);
+    userPicked.add(pickedDir);
+    expect(isAuthorizedWorkspaceAddition(pickedDir, [ws], userPicked)).toBe(true);
+    // Picking a regular file must still be rejected as a workspace directory
+    userPicked.add(pickedFile);
+    expect(isAuthorizedWorkspaceAddition(pickedFile, [ws], userPicked)).toBe(false);
+
+    // 2. import-image-paths must drop unauthorized outside paths & NUL/relative paths
+    userPicked.add(pickedImg);
+    const allowedImages = filterAuthorizedImageImportPaths(
+      [outsideImg, "relative.png", `${insideImg}\0x`, insideImg, pickedImg],
+      [ws],
+      userPicked,
+      12,
+    );
+    expect(allowedImages).toEqual([insideImg, pickedImg]);
+
+    // 3. capture-webview host ownership & filename sanitization
+    const owner = { id: 1 };
+    const other = { id: 2 };
+    expect(
+      isOwnedWebviewGuest(
+        { isDestroyed: () => false, getType: () => "webview", hostWebContents: owner },
+        owner,
+      ),
+    ).toBe(true);
+    expect(
+      isOwnedWebviewGuest(
+        { isDestroyed: () => false, getType: () => "webview", hostWebContents: other },
+        owner,
+      ),
+    ).toBe(false);
+    expect(
+      isOwnedWebviewGuest(
+        { isDestroyed: () => false, getType: () => "window", hostWebContents: owner },
+        owner,
+      ),
+    ).toBe(false);
+    expect(
+      isOwnedWebviewGuest(
+        { isDestroyed: () => true, getType: () => "webview", hostWebContents: owner },
+        owner,
+      ),
+    ).toBe(false);
+
+    expect(sanitizeCaptureFileName("../../etc/passwd", "fallback.png")).toBe("-..-etc-passwd");
+    expect(sanitizeCaptureFileName("...   ", "fallback.png")).toBe("fallback.png");
+    expect(sanitizeCaptureFileName("preview\0name\n.png", "fallback.png")).toBe("preview-name-.png");
+    expect(sanitizeCaptureFileName("a".repeat(200), "fallback.png").length).toBe(120);
+
+    // 4. Atomic export writes final content cleanly and leaves no temp files behind
+    const exportPath = path.join(ws, "export.md");
+    writeFileAtomically(exportPath, "# Title\n\nContent\n");
+    expect(fs.readFileSync(exportPath, "utf8")).toBe("# Title\n\nContent\n");
+    const leftovers = fs.readdirSync(ws).filter((name) => name.includes(".tmp"));
+    expect(leftovers).toEqual([]);
   });
 });

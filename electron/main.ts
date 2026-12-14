@@ -45,10 +45,15 @@ import { GitService } from "./git/GitService";
 import { PluginService } from "./plugins/PluginService";
 import { PreviewService } from "./preview/PreviewService";
 import {
+  filterAuthorizedImageImportPaths,
   isAuthorizedLocalTarget,
+  isAuthorizedWorkspaceAddition,
   isAuthorizedWorkspaceDirectory,
+  isOwnedWebviewGuest,
+  sanitizeCaptureFileName,
   tryRealpath,
   UserAuthorizedPathSet,
+  writeFileAtomically,
 } from "./security/workspaceAccess";
 import { formatThreadAsMarkdown, LocalStore } from "./store/LocalStore";
 import { handleAuthorizedTerminalWrite, TerminalService } from "./terminal/TerminalService";
@@ -438,10 +443,13 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:add-workspace", async (_event, folderPath: string) => {
-    if (!isNonEmptyString(folderPath)) {
-      throw new Error("无效的项目目录路径。");
+    const existingPaths = store
+      .getData({ includeAttachmentPreviews: false })
+      .workspaces.map((ws) => ws.path);
+    if (!isAuthorizedWorkspaceAddition(folderPath, existingPaths, userAuthorizedExternalPaths)) {
+      throw new Error("安全限制：仅允许添加通过系统目录选择器授权的有效本地项目目录。");
     }
-    store.addWorkspace(folderPath);
+    store.addWorkspace(folderPath.trim());
     return buildStateSnapshot();
   });
 
@@ -465,16 +473,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("orchestrator:import-image-paths", async (_event, filePaths: string[]) => {
-    if (!Array.isArray(filePaths)) return [];
-    const safePaths = filePaths
-      .filter(
-        (p): p is string =>
-          typeof p === "string" &&
-          p.trim().length > 0 &&
-          !p.includes("\0") &&
-          path.isAbsolute(p.trim()),
-      )
-      .slice(0, MAX_ATTACHMENT_IMPORT_BATCH);
+    const safePaths = filterAuthorizedImageImportPaths(
+      filePaths,
+      collectAuthorizedWorkspaceRoots(),
+      userAuthorizedExternalPaths,
+      MAX_ATTACHMENT_IMPORT_BATCH,
+    );
     if (safePaths.length === 0) return [];
     return attachmentStore.importFiles(safePaths);
   });
@@ -772,6 +776,9 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:rename-thread", async (_event, threadId: string, title: string) => {
+    if (!isNonEmptyString(threadId) || typeof title !== "string") {
+      return buildStateSnapshot();
+    }
     store.renameThread(threadId, title);
     return buildStateSnapshot();
   });
@@ -957,14 +964,24 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("orchestrator:send-message", async (_event, input: SendMessageInput) =>
-    orchestrator.sendMessage(input),
-  );
+  ipcMain.handle("orchestrator:send-message", async (_event, input: SendMessageInput) => {
+    if (!input || typeof input !== "object" || Array.isArray(input) || !isNonEmptyString(input.threadId)) {
+      return { ok: false, error: "消息发送参数无效。" };
+    }
+    return orchestrator.sendMessage(input);
+  });
 
   ipcMain.handle(
     "orchestrator:retry-turn",
     async (_event, threadId: string, turnId: string, options?: { rollbackCode?: boolean }) => {
-      const result = await orchestrator.retryTurn(threadId, turnId, options);
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
+        return { ok: false, error: "重试参数无效。", state: buildStateSnapshot() };
+      }
+      const safeOptions =
+        options && typeof options === "object"
+          ? { rollbackCode: Boolean(options.rollbackCode) }
+          : undefined;
+      const result = await orchestrator.retryTurn(threadId, turnId, safeOptions);
       return { ...result, state: buildStateSnapshot() };
     },
   );
@@ -978,7 +995,23 @@ function registerIpcHandlers(): void {
       newPrompt: string,
       options?: { rollbackCode?: boolean },
     ) => {
-      const result = await orchestrator.editAndResendTurn(threadId, userTurnId, newPrompt, options);
+      if (
+        !isNonEmptyString(threadId) ||
+        !isNonEmptyString(userTurnId) ||
+        typeof newPrompt !== "string"
+      ) {
+        return { ok: false, error: "编辑重发参数无效。", state: buildStateSnapshot() };
+      }
+      const safeOptions =
+        options && typeof options === "object"
+          ? { rollbackCode: Boolean(options.rollbackCode) }
+          : undefined;
+      const result = await orchestrator.editAndResendTurn(
+        threadId,
+        userTurnId,
+        newPrompt,
+        safeOptions,
+      );
       return { ...result, state: buildStateSnapshot() };
     },
   );
@@ -986,6 +1019,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "orchestrator:fork-thread",
     async (_event, threadId: string, upToTurnId: string) => {
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(upToTurnId)) {
+        return { ok: false, error: "分叉参数无效。" };
+      }
       const forked = store.forkThread(threadId, upToTurnId);
       if (!forked) {
         return { ok: false, error: "未找到要分叉的会话或消息轮次。" };
@@ -995,6 +1031,9 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:export-thread-markdown", async (_event, threadId: string) => {
+    if (!isNonEmptyString(threadId)) {
+      return { ok: false, error: "无效的会话 ID。" };
+    }
     const thread = store.getThread(threadId);
     if (!thread) {
       return { ok: false, error: "会话不存在。" };
@@ -1025,7 +1064,7 @@ function registerIpcHandlers(): void {
       return { ok: false, canceled: true };
     }
     try {
-      fs.writeFileSync(dialogResult.filePath, markdown, "utf8");
+      writeFileAtomically(dialogResult.filePath, markdown);
       return { ok: true, filePath: dialogResult.filePath };
     } catch (error) {
       return {
@@ -1037,11 +1076,20 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:continue-group-chat",
-    async (_event, threadId: string, extraRounds?: number) =>
-      orchestrator.continueGroupChat(threadId, extraRounds),
+    async (_event, threadId: string, extraRounds?: number) => {
+      if (!isNonEmptyString(threadId)) {
+        return { ok: false, error: "无效的群聊会话 ID。" };
+      }
+      const safeExtraRounds =
+        typeof extraRounds === "number" && Number.isFinite(extraRounds)
+          ? Math.floor(extraRounds)
+          : undefined;
+      return orchestrator.continueGroupChat(threadId, safeExtraRounds);
+    },
   );
 
   ipcMain.handle("orchestrator:abort-run", async (_event, threadId: string) => {
+    if (!isNonEmptyString(threadId)) return;
     orchestrator.abortThread(threadId);
   });
 
@@ -1065,6 +1113,9 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("orchestrator:cancel-pending-relay", async (_event, threadId: string) => {
+    if (!isNonEmptyString(threadId)) {
+      return buildStateSnapshot();
+    }
     orchestrator.cancelPendingRelay(threadId);
     return buildStateSnapshot();
   });
@@ -1351,7 +1402,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:capture-webview",
-    async (_event, guestWebContentsId: number, name?: string) => {
+    async (event, guestWebContentsId: number, name?: string) => {
       if (
         typeof guestWebContentsId !== "number" ||
         !Number.isInteger(guestWebContentsId) ||
@@ -1360,16 +1411,17 @@ function registerIpcHandlers(): void {
         throw new Error("预览页面标识无效，无法截图。");
       }
       const guest = webContents.fromId(guestWebContentsId);
-      if (!guest || guest.isDestroyed() || guest.getType() !== "webview") {
-        throw new Error("预览页面尚未加载完成，无法截图。");
+      if (!isOwnedWebviewGuest(guest, event.sender)) {
+        throw new Error("预览页面尚未加载完成或无权访问，无法截图。");
       }
-      const image = await guest.capturePage();
+      const image = await guest!.capturePage();
       if (image.isEmpty()) {
         throw new Error("预览页面尚未渲染内容，无法截图。");
       }
       const dataUrl = image.toDataURL();
       const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(11, 19);
-      return attachmentStore.saveDataUrl(dataUrl, name || `preview-${timestamp}.png`);
+      const safeName = sanitizeCaptureFileName(name, `preview-${timestamp}.png`);
+      return attachmentStore.saveDataUrl(dataUrl, safeName);
     },
   );
 
