@@ -69,6 +69,38 @@ export interface ResolvedStarterBundle {
   allInstalled: boolean;
 }
 
+export interface InstalledPluginCapabilities {
+  slashCommands: Array<{ trigger: string; label: string; description: string }>;
+  skills: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    activation: "always" | "on-demand";
+    sourceLabel?: string;
+    agents?: string[];
+    keywords?: string[];
+  }>;
+  mcpServers: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    transport: string;
+    configured: boolean;
+    envKeys: string[];
+    missingKeys: string[];
+  }>;
+  agentAdapters: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    protocol: string;
+    readOnlyEnforcement: "sandbox" | "cli-plan" | "none";
+    modelCount: number;
+    modelNames: string[];
+  }>;
+  totalCount: number;
+}
+
 export interface SidebarPluginBadge {
   enabledCount: number;
   installedCount: number;
@@ -105,52 +137,90 @@ export const PLUGIN_STARTER_BUNDLES: readonly PluginStarterBundleDefinition[] = 
   {
     id: "fullstack-core",
     name: "全栈核心",
-    description: "需求澄清、实施规划、根因排错、测试设计与代码审查全链路闭环",
+    description: "需求澄清、实施规划、根因排错、测试设计、代码审查与 Git 规范闭环",
     pluginIds: [
       "interactive-clarifier",
       "dev-plan-coach",
       "bug-detective",
       "test-craftsman",
       "code-review-toolkit",
+      "git-workflow-master",
     ],
   },
   {
     id: "frontend-craft",
-    name: "前端精修",
-    description: "React 渲染性能调优、极简 UI 匠人、产品体验评审与严格类型守卫",
+    name: "前端与设计精修",
+    description: "React 性能调优、极简 UI 匠人、产品体验评审、严格类型与无障碍/动效",
     pluginIds: [
       "react-perf-specialist",
       "tailwind-ui-craftsman",
       "product-ux-critic",
       "typescript-strict-guru",
+      "a11y-i18n-specialist",
+      "css-motion-microinteraction",
+    ],
+  },
+  {
+    id: "backend-systems",
+    name: "后端与系统工程",
+    description: "API/IPC 契约、数据库安全迁移、Node/Python/Go/Rust 服务与 GraphQL/tRPC",
+    pluginIds: [
+      "api-contract-architect",
+      "database-migration-guard",
+      "node-service-engineer",
+      "python-fastapi-craftsman",
+      "go-systems-engineer",
+      "rust-safety-craftsman",
+      "graphql-trpc-designer",
     ],
   },
   {
     id: "architecture-security",
-    name: "架构与安全",
-    description: "API/IPC 契约设计、安全迁移、并发可靠性、ADR 决策与威胁建模",
+    name: "架构与安全护卫",
+    description: "ADR 决策、并发可靠性、威胁建模、Electron 安全、Docker/CI 与 SRE 可观测",
     pluginIds: [
-      "api-contract-architect",
-      "database-migration-guard",
-      "concurrency-reliability-auditor",
       "architecture-adr-writer",
+      "concurrency-reliability-auditor",
       "security-threat-modeler",
+      "electron-desktop-guardian",
+      "docker-cicd-navigator",
+      "observability-sre-coach",
+      "safe-refactoring-coach",
     ],
   },
   {
-    id: "product-workflow",
-    name: "产品与协作",
-    description: "需求访谈、安全重构、Git 规范、版本发布与自定义 Skill 创作",
+    id: "product-indie",
+    name: "产品规划与独立开发",
+    description: "需求访谈、MVP 策略、发布变更日志、技术文档图谱与数据分析建模",
     pluginIds: [
       "interactive-clarifier",
-      "safe-refactoring-coach",
-      "git-workflow-master",
-      "release-changelog-assistant",
-      "skill-plugin-author",
       "indie-mvp-strategist",
+      "dev-plan-coach",
+      "release-changelog-assistant",
+      "tech-docs-diagrammer",
+      "sql-analytics-modeler",
+    ],
+  },
+  {
+    id: "ai-orchestration",
+    name: "AI 工程与多模型协作",
+    description: "多模型辩论统筹、Prompt 评测、自定义 Skill 创作、代码考古与 MCP 工具",
+    pluginIds: [
+      "multi-agent-orchestrator",
+      "skill-plugin-author",
+      "llm-eval-prompt-engineer",
+      "legacy-code-archaeologist",
+      "github-linear-mcp-starter",
+      "postgres-redis-mcp-starter",
     ],
   },
 ] as const;
+
+export const PLUGIN_ADAPTER_READONLY_LABELS: Record<"sandbox" | "cli-plan" | "none", string> = {
+  sandbox: "沙箱只读",
+  "cli-plan": "规划模式",
+  none: "无只读模式",
+};
 
 export const PLUGIN_EXTENSION_LABELS: Record<PluginExtensionPoint, string> = {
   slashCommands: "快捷指令",
@@ -171,6 +241,91 @@ function hasOwn(obj: object | null | undefined, key: string): boolean {
 
 function normalizeTrigger(trigger: string): string {
   return trigger.trim().replace(/^\/+/, "").toLowerCase();
+}
+
+/**
+ * Formats a plugin slash command trigger into a clean Composer insertion token (`/<trigger>`).
+ * Returns `""` when the trigger is empty or invalid.
+ */
+export function formatQuickTrySlashTrigger(rawTrigger: string): string {
+  const cleaned = rawTrigger
+    .replace(/[\r\n\0\t]/g, "")
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/\s+/g, "");
+  return cleaned ? `/${cleaned}` : "";
+}
+
+/**
+ * Extracts structured capability details for an installed plugin card's expandable inspector:
+ * slash commands, skills/rules (with activation & target agents), MCP server envKey readiness,
+ * and reserved external agent adapters (protocol, models, readOnlyEnforcement).
+ */
+export function extractInstalledPluginCapabilities(
+  plugin: InstalledPluginRecord,
+): InstalledPluginCapabilities {
+  const { contributes } = plugin.manifest;
+
+  const slashCommands = (contributes.slashCommands ?? []).map((cmd) => ({
+    trigger: cmd.trigger.trim().replace(/^\/+/, ""),
+    label: cmd.label,
+    description: cmd.description,
+  }));
+
+  const skills = (contributes.skills ?? []).map((skill) => ({
+    id: skill.id,
+    name: skill.name,
+    ...(skill.description ? { description: skill.description } : {}),
+    activation: (skill.activation === "on-demand" ? "on-demand" : "always") as
+      | "always"
+      | "on-demand",
+    ...(skill.file
+      ? { sourceLabel: skill.file }
+      : skill.content
+        ? { sourceLabel: "内联规则" }
+        : {}),
+    ...(skill.agents && skill.agents.length > 0 ? { agents: [...skill.agents] } : {}),
+    ...(skill.keywords && skill.keywords.length > 0 ? { keywords: [...skill.keywords] } : {}),
+  }));
+
+  const mcpStatusById = new Map(plugin.mcpStatuses.map((s) => [s.server.id, s]));
+  const mcpServers = (contributes.mcpServers ?? []).map((server) => {
+    const status = mcpStatusById.get(server.id);
+    const envKeys = server.envKeys ? [...server.envKeys] : [];
+    const missingKeys = status ? [...status.missingKeys] : [];
+    const configured = status ? status.configured : envKeys.length === 0;
+    return {
+      id: server.id,
+      name: server.name,
+      ...(server.description ? { description: server.description } : {}),
+      transport: server.transport,
+      configured,
+      envKeys,
+      missingKeys,
+    };
+  });
+
+  const agentAdapters = (contributes.agentAdapters ?? []).map((adapter) => {
+    const models = adapter.models ?? [];
+    return {
+      id: adapter.id,
+      name: adapter.name,
+      ...(adapter.description ? { description: adapter.description } : {}),
+      protocol: adapter.protocol,
+      readOnlyEnforcement: adapter.readOnlyEnforcement ?? "none",
+      modelCount: models.length,
+      modelNames: models.map((m) => m.name || m.id),
+    };
+  });
+
+  return {
+    slashCommands,
+    skills,
+    mcpServers,
+    agentAdapters,
+    totalCount:
+      slashCommands.length + skills.length + mcpServers.length + agentAdapters.length,
+  };
 }
 
 /**

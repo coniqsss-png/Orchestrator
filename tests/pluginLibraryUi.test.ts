@@ -19,7 +19,11 @@ import {
   type SlashCommand,
   type Thread,
 } from "../shared/types";
-import { PluginLibraryModal, PluginSettingsForm } from "../src/components/PluginLibraryModal";
+import {
+  InstalledCapabilitiesPanel,
+  PluginLibraryModal,
+  PluginSettingsForm,
+} from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
 import {
   COMPACT_SUCCESS_BANNER,
@@ -27,10 +31,12 @@ import {
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createPluginSettingsDraft,
+  extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   extractReadableIpcError,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  formatQuickTrySlashTrigger,
   getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
@@ -753,6 +759,132 @@ describe("marketplace & installed filtering and scope mapping", () => {
 
     // Bundles with zero matching entries in catalog are omitted cleanly
     expect(globalBundles.some((b) => b.id === "architecture-security")).toBe(false);
+    expect(globalBundles.some((b) => b.id === "backend-systems")).toBe(false);
+
+    // Expanded 6 starter bundles resolve dynamically as Round 2 & Round 3 packs enter the catalog
+    expect(PLUGIN_STARTER_BUNDLES.map((b) => b.id)).toEqual([
+      "fullstack-core",
+      "frontend-craft",
+      "backend-systems",
+      "architecture-security",
+      "product-indie",
+      "ai-orchestration",
+    ]);
+    const expandedCatalog = [
+      ...marketplace,
+      makeMarketplaceEntry({ id: "go-systems-engineer", name: "Go 系统工程师", category: "architecture" }),
+      makeMarketplaceEntry({ id: "security-threat-modeler", name: "威胁建模专家", category: "review" }),
+      makeMarketplaceEntry({ id: "indie-mvp-strategist", name: "独立开发 MVP 策略", category: "workflow" }),
+      makeMarketplaceEntry({ id: "multi-agent-orchestrator", name: "多模型辩论统筹官", category: "workflow" }),
+    ];
+    const expandedResolved = resolveStarterBundles(
+      PLUGIN_STARTER_BUNDLES,
+      expandedCatalog,
+      installed,
+      "global",
+    );
+    expect(expandedResolved.map((b) => b.id)).toEqual([
+      "fullstack-core",
+      "frontend-craft",
+      "backend-systems",
+      "architecture-security",
+      "product-indie",
+      "ai-orchestration",
+    ]);
+  });
+
+  it("formats quick-try slash triggers and extracts installed plugin capabilities accurately", () => {
+    expect(formatQuickTrySlashTrigger("clarify")).toBe("/clarify");
+    expect(formatQuickTrySlashTrigger("///perf-react  ")).toBe("/perf-react");
+    expect(formatQuickTrySlashTrigger("  \n\t ")).toBe("");
+    expect(formatQuickTrySlashTrigger("///")).toBe("");
+
+    const richPlugin = makeInstalledPlugin({
+      mcpStatuses: [
+        {
+          pluginId: "team-toolkit",
+          pluginName: "Team Toolkit",
+          server: {
+            id: "pg-mcp",
+            name: "Postgres MCP",
+            transport: "stdio",
+            command: "npx",
+            envKeys: ["PG_URL", "PG_SCHEMA"],
+          },
+          configured: false,
+          missingKeys: ["PG_URL"],
+        },
+      ],
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "/team-review",
+              label: "团队审查",
+              description: "按团队标准审查",
+              template: "review",
+            },
+          ],
+          skills: [
+            {
+              id: "on-demand-rule",
+              name: "按需安全规则",
+              description: "仅在涉及安全审计时触发",
+              file: "rules/sec.md",
+              activation: "on-demand",
+              agents: ["codex"],
+              keywords: ["ssrf", "authz"],
+            },
+          ],
+          mcpServers: [
+            {
+              id: "pg-mcp",
+              name: "Postgres MCP",
+              description: "只读数据库查询",
+              transport: "stdio",
+              command: "npx",
+              envKeys: ["PG_URL", "PG_SCHEMA"],
+            },
+          ],
+          agentAdapters: [
+            {
+              id: "custom-runner",
+              name: "Custom Runner",
+              description: "外部 CLI 桥接",
+              protocol: "cli-ndjson",
+              readOnlyEnforcement: "sandbox",
+              models: [{ id: "m1", name: "Runner V1" }],
+            },
+          ],
+        },
+      },
+    });
+
+    const caps = extractInstalledPluginCapabilities(richPlugin);
+    expect(caps.totalCount).toBe(4);
+    expect(caps.slashCommands[0].trigger).toBe("team-review");
+    expect(caps.skills[0]).toMatchObject({
+      name: "按需安全规则",
+      activation: "on-demand",
+      sourceLabel: "rules/sec.md",
+      agents: ["codex"],
+      keywords: ["ssrf", "authz"],
+    });
+    expect(caps.mcpServers[0]).toMatchObject({
+      name: "Postgres MCP",
+      transport: "stdio",
+      configured: false,
+      envKeys: ["PG_URL", "PG_SCHEMA"],
+      missingKeys: ["PG_URL"],
+    });
+    expect(caps.agentAdapters[0]).toMatchObject({
+      name: "Custom Runner",
+      protocol: "cli-ndjson",
+      readOnlyEnforcement: "sandbox",
+      modelCount: 1,
+      modelNames: ["Runner V1"],
+    });
   });
 });
 
@@ -902,6 +1034,7 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
         onClose: () => {},
         onSnapshotChange: () => {},
         onRefresh: async () => snapshot,
+        onInsertSlashCommand: () => {},
       }),
     );
 
@@ -917,6 +1050,9 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(html).toContain("指令 · 1");
     expect(html).toContain("MCP · 1 (待配置)");
     expect(html).toContain("适配器 · 1 (预留)");
+    expect(html).toContain("快捷试用");
+    expect(html).toContain("/team-review");
+    expect(html).toContain("查看能力详情");
     expect(html).toContain("broken-plugin");
 
     const closedHtml = renderToStaticMarkup(
@@ -1115,5 +1251,94 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(html).toContain("1 项配置");
     expect(html).toContain("预览");
     expect(html).toContain("一键安装");
+  });
+
+  it("renders InstalledCapabilitiesPanel with quick-try button, skill activation, MCP envKeys, and adapter specs", () => {
+    const plugin = makeInstalledPlugin({
+      mcpStatuses: [
+        {
+          pluginId: "team-toolkit",
+          pluginName: "Team Toolkit",
+          server: {
+            id: "gh",
+            name: "GitHub MCP",
+            transport: "stdio",
+            command: "npx",
+            envKeys: ["GH_TOKEN", "GH_ORG"],
+          },
+          configured: false,
+          missingKeys: ["GH_TOKEN"],
+        },
+      ],
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "team-review",
+              label: "团队审查",
+              description: "代码审查清单",
+              template: "review",
+            },
+          ],
+          skills: [
+            {
+              id: "sk1",
+              name: "安全审计规则",
+              description: "检查越权与 SSRF",
+              activation: "on-demand",
+              file: "rules/sec.md",
+              keywords: ["ssrf"],
+            },
+          ],
+          mcpServers: [
+            {
+              id: "gh",
+              name: "GitHub MCP",
+              transport: "stdio",
+              command: "npx",
+              envKeys: ["GH_TOKEN", "GH_ORG"],
+            },
+          ],
+          agentAdapters: [
+            {
+              id: "ext-cli",
+              name: "External CLI",
+              protocol: "cli-ndjson",
+              readOnlyEnforcement: "sandbox",
+              models: [{ id: "m1", name: "ExtModel-1" }],
+            },
+          ],
+        },
+      },
+    });
+
+    const enabledHtml = renderToStaticMarkup(
+      createElement(InstalledCapabilitiesPanel, {
+        plugin,
+        canQuickTry: true,
+        onInsertSlashCommand: () => {},
+      }),
+    );
+    expect(enabledHtml).toContain("/team-review");
+    expect(enabledHtml).toContain("试一试");
+    expect(enabledHtml).not.toContain('disabled=""');
+    expect(enabledHtml).toContain("安全审计规则");
+    expect(enabledHtml).toContain("按需激活");
+    expect(enabledHtml).toContain("GH_TOKEN (未配置)");
+    expect(enabledHtml).toContain("GH_ORG (已配置)");
+    expect(enabledHtml).toContain("External CLI");
+    expect(enabledHtml).toContain("沙箱只读");
+    expect(enabledHtml).toContain("ExtModel-1");
+
+    const disabledHtml = renderToStaticMarkup(
+      createElement(InstalledCapabilitiesPanel, {
+        plugin: { ...plugin, enabled: false },
+        canQuickTry: false,
+        onInsertSlashCommand: () => {},
+      }),
+    );
+    expect(disabledHtml).toContain("试一试");
+    expect(disabledHtml).toContain('disabled=""');
   });
 });

@@ -22,6 +22,7 @@ import {
   FolderOpen,
   Globe,
   Layers,
+  Play,
   Plug,
   Plus,
   Puzzle,
@@ -50,12 +51,14 @@ import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
   PLUGIN_ADAPTER_PROTOCOL_LABELS,
+  PLUGIN_ADAPTER_READONLY_LABELS,
   PLUGIN_CATEGORY_LABELS,
   PLUGIN_EXTENSION_LABELS,
   PLUGIN_SCOPE_LABELS,
   PLUGIN_STARTER_BUNDLES,
   buildPluginSettingsPayload,
   createPluginSettingsDraft,
+  extractInstalledPluginCapabilities,
   extractMarketplacePreview,
   filterInstalledPlugins,
   filterMarketplaceEntries,
@@ -86,6 +89,7 @@ export interface PluginLibraryModalProps {
   onClose: () => void;
   onSnapshotChange: (snapshot: PluginLibrarySnapshot) => void;
   onRefresh: () => Promise<PluginLibrarySnapshot | null>;
+  onInsertSlashCommand?: (trigger: string) => void;
 }
 
 interface InlineBanner {
@@ -547,6 +551,245 @@ const MarketplacePreviewPanel = memo(function MarketplacePreviewPanel({
   );
 });
 
+export interface InstalledCapabilitiesPanelProps {
+  plugin: InstalledPluginRecord;
+  canQuickTry: boolean;
+  onInsertSlashCommand?: (trigger: string) => void;
+}
+
+export const InstalledCapabilitiesPanel = memo(function InstalledCapabilitiesPanel({
+  plugin,
+  canQuickTry,
+  onInsertSlashCommand,
+}: InstalledCapabilitiesPanelProps) {
+  const caps = useMemo(() => extractInstalledPluginCapabilities(plugin), [plugin]);
+
+  if (caps.totalCount === 0) return null;
+
+  return (
+    <div className="mt-3 space-y-3 rounded-xl border border-zinc-200/75 bg-zinc-50/70 p-3.5 text-[12px]">
+      {caps.slashCommands.length > 0 && (
+        <div>
+          <div className="text-[11px] font-medium text-zinc-400">
+            快捷指令（{caps.slashCommands.length}）
+          </div>
+          <div className="mt-1.5 space-y-1.5">
+            {caps.slashCommands.map((cmd) => (
+              <div
+                key={cmd.trigger}
+                className="flex items-start justify-between gap-2.5 rounded-lg bg-white px-3 py-2 ring-1 ring-zinc-200/70 ring-inset"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[12px] font-medium text-zinc-900">
+                      /{cmd.trigger}
+                    </span>
+                    <span className="text-[12px] text-zinc-700">{cmd.label}</span>
+                  </div>
+                  {cmd.description && (
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+                      {cmd.description}
+                    </div>
+                  )}
+                </div>
+                {onInsertSlashCommand && (
+                  <button
+                    type="button"
+                    disabled={!canQuickTry}
+                    title={
+                      canQuickTry
+                        ? `将 /${cmd.trigger} 填入输入框试用`
+                        : "请先启用当前生效版本的插件后再试用"
+                    }
+                    onClick={() => onInsertSlashCommand(cmd.trigger)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200/90 bg-zinc-50 px-2 py-1 text-[11px] font-medium text-zinc-700 transition-colors hover:border-brand-200 hover:bg-brand-50/70 hover:text-brand-700 disabled:opacity-45"
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                    <span>试一试</span>
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {caps.skills.length > 0 && (
+        <div>
+          <div className="text-[11px] font-medium text-zinc-400">
+            规则 / 技能（{caps.skills.length}）
+          </div>
+          <div className="mt-1.5 space-y-1.5">
+            {caps.skills.map((skill) => (
+              <div
+                key={skill.id}
+                className="rounded-lg bg-white px-3 py-2 ring-1 ring-zinc-200/70 ring-inset"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-zinc-800">{skill.name}</span>
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0 text-[10px] font-medium",
+                        skill.activation === "on-demand"
+                          ? "bg-brand-50 text-brand-700"
+                          : "bg-zinc-100 text-zinc-600",
+                      )}
+                    >
+                      {skill.activation === "on-demand" ? "按需激活" : "常驻"}
+                    </span>
+                    {skill.agents && skill.agents.length > 0 && (
+                      <span className="rounded bg-zinc-100 px-1.5 py-0 font-mono text-[10px] text-zinc-500">
+                        仅限 {skill.agents.join(", ")}
+                      </span>
+                    )}
+                  </div>
+                  {skill.sourceLabel && (
+                    <span className="font-mono text-[10.5px] text-zinc-400">
+                      {skill.sourceLabel}
+                    </span>
+                  )}
+                </div>
+                {skill.description && (
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+                    {skill.description}
+                  </p>
+                )}
+                {skill.keywords && skill.keywords.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    <span className="text-[10.5px] text-zinc-400">关键词：</span>
+                    {skill.keywords.slice(0, 6).map((kw) => (
+                      <span
+                        key={kw}
+                        className="rounded bg-zinc-100/90 px-1.5 py-0 text-[10px] text-zinc-600"
+                      >
+                        {kw}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {caps.mcpServers.length > 0 && (
+        <div>
+          <div className="text-[11px] font-medium text-zinc-400">
+            MCP 服务（{caps.mcpServers.length}）
+          </div>
+          <div className="mt-1.5 space-y-1.5">
+            {caps.mcpServers.map((server) => {
+              const missingSet = new Set(server.missingKeys);
+              return (
+                <div
+                  key={server.id}
+                  className="rounded-lg bg-white px-3 py-2 ring-1 ring-zinc-200/70 ring-inset"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-zinc-800">{server.name}</span>
+                      <span className="rounded bg-zinc-100 px-1.5 py-0 font-mono text-[10px] text-zinc-500">
+                        {server.transport}
+                      </span>
+                    </div>
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0 text-[10px] font-medium",
+                        server.configured
+                          ? "bg-emerald-50 text-emerald-700"
+                          : "bg-amber-50 text-amber-700",
+                      )}
+                    >
+                      {server.configured
+                        ? "已就绪"
+                        : `缺 ${server.missingKeys.length} 项配置`}
+                    </span>
+                  </div>
+                  {server.description && (
+                    <p className="mt-0.5 text-[11px] text-zinc-500">{server.description}</p>
+                  )}
+                  {server.envKeys.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                      <span className="text-[10.5px] text-zinc-400">envKeys：</span>
+                      {server.envKeys.map((key) => {
+                        const isMissing = missingSet.has(key);
+                        return (
+                          <span
+                            key={key}
+                            className={cn(
+                              "rounded px-1.5 py-0 font-mono text-[10px]",
+                              isMissing
+                                ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200/70 ring-inset"
+                                : "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70 ring-inset",
+                            )}
+                          >
+                            {key}
+                            {isMissing ? " (未配置)" : " (已配置)"}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {caps.agentAdapters.length > 0 && (
+        <div>
+          <div className="text-[11px] font-medium text-zinc-400">
+            外接 Agent 适配器（{caps.agentAdapters.length} · 预留接口）
+          </div>
+          <div className="mt-1.5 space-y-1.5">
+            {caps.agentAdapters.map((adapter) => (
+              <div
+                key={adapter.id}
+                className="rounded-lg bg-white px-3 py-2 ring-1 ring-zinc-200/70 ring-inset"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-zinc-800">{adapter.name}</span>
+                    <span className="rounded bg-zinc-100 px-1.5 py-0 font-mono text-[10px] text-zinc-600">
+                      {PLUGIN_ADAPTER_PROTOCOL_LABELS[
+                        adapter.protocol as keyof typeof PLUGIN_ADAPTER_PROTOCOL_LABELS
+                      ] ?? adapter.protocol}
+                    </span>
+                    <span className="rounded bg-zinc-100 px-1.5 py-0 text-[10px] text-zinc-500">
+                      {PLUGIN_ADAPTER_READONLY_LABELS[adapter.readOnlyEnforcement]}
+                    </span>
+                  </div>
+                  <span className="text-[10.5px] text-zinc-400 tabular-nums">
+                    {adapter.modelCount > 0 ? `${adapter.modelCount} 个声明模型` : "动态模型"}
+                  </span>
+                </div>
+                {adapter.description && (
+                  <p className="mt-0.5 text-[11px] text-zinc-500">{adapter.description}</p>
+                )}
+                {adapter.modelNames.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {adapter.modelNames.map((name) => (
+                      <span
+                        key={name}
+                        className="rounded bg-zinc-100/90 px-1.5 py-0 font-mono text-[10px] text-zinc-600"
+                      >
+                        {name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const PluginLibraryModal = memo(function PluginLibraryModal({
   open,
   snapshot,
@@ -557,6 +800,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   onClose,
   onSnapshotChange,
   onRefresh,
+  onInsertSlashCommand,
 }: PluginLibraryModalProps) {
   const presence = useAnimatedPresence(open, 150);
   const [activeTab, setActiveTab] = useState<PluginLibraryTab>(initialTab);
@@ -568,6 +812,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [installedQuery, setInstalledQuery] = useState("");
   const [installedScope, setInstalledScope] = useState<InstalledScopeFilter>("all");
   const [expandedSettingsKeys, setExpandedSettingsKeys] = useState<Record<string, boolean>>({});
+  const [expandedDetailsKeys, setExpandedDetailsKeys] = useState<Record<string, boolean>>({});
   const [confirmUninstallKey, setConfirmUninstallKey] = useState<string | null>(null);
   const [savedPluginKey, setSavedPluginKey] = useState<string | null>(null);
   const [loadErrorsOpen, setLoadErrorsOpen] = useState(true);
@@ -1509,6 +1754,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                       (mcp) => !mcp.configured || mcp.missingKeys.length > 0,
                     ).length;
                     const settingsOpen = Boolean(expandedSettingsKeys[recordKey]);
+                    const detailsOpen = Boolean(expandedDetailsKeys[recordKey]);
+                    const hasCapabilities =
+                      slashCount + skillCount + mcpCount + adapterCount > 0;
+                    const canQuickTry =
+                      plugin.enabled && !plugin.shadowedByWorkspace && Boolean(onInsertSlashCommand);
+                    const slashList = manifest.contributes.slashCommands ?? [];
                     const isConfirmingUninstall = confirmUninstallKey === recordKey;
                     const isCardBusy = mutatingKey === recordKey;
 
@@ -1653,6 +1904,37 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               )}
                             </div>
 
+                            {canQuickTry && slashList.length > 0 && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] text-zinc-400">快捷试用</span>
+                                {slashList.slice(0, 3).map((cmd) => (
+                                  <button
+                                    key={cmd.trigger}
+                                    type="button"
+                                    title={`${cmd.label}：点击填入 /${cmd.trigger} 到输入框`}
+                                    onClick={() => onInsertSlashCommand?.(cmd.trigger)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200/90 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-700 transition-colors hover:border-brand-200 hover:bg-brand-50/70 hover:text-brand-700"
+                                  >
+                                    <span>/{cmd.trigger.trim().replace(/^\/+/, "")}</span>
+                                  </button>
+                                ))}
+                                {slashList.length > 3 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedDetailsKeys((prev) => ({
+                                        ...prev,
+                                        [recordKey]: true,
+                                      }))
+                                    }
+                                    className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
+                                  >
+                                    +{slashList.length - 3} 更多
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
                             {plugin.warnings.length > 0 && (
                               <div className="mt-2 rounded-lg bg-amber-50/80 px-2.5 py-1.5 text-[11.5px] text-amber-800 ring-1 ring-amber-200/70 ring-inset">
                                 {plugin.warnings.join("；")}
@@ -1698,6 +1980,28 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                           </span>
 
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {hasCapabilities && (
+                              <button
+                                type="button"
+                                aria-expanded={detailsOpen}
+                                onClick={() =>
+                                  setExpandedDetailsKeys((prev) => ({
+                                    ...prev,
+                                    [recordKey]: !prev[recordKey],
+                                  }))
+                                }
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                                  detailsOpen
+                                    ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                                    : "border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
+                                )}
+                              >
+                                <Eye className="h-3 w-3" />
+                                <span>{detailsOpen ? "收起详情" : "查看能力详情"}</span>
+                              </button>
+                            )}
+
                             {hasSchema && (
                               <button
                                 type="button"
@@ -1764,6 +2068,17 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               ))}
                           </div>
                         </div>
+
+                        {/* Expandable Installed Capabilities Inspector */}
+                        {hasCapabilities && (
+                          <CollapsibleSection open={detailsOpen} unmountOnExit>
+                            <InstalledCapabilitiesPanel
+                              plugin={plugin}
+                              canQuickTry={canQuickTry}
+                              onInsertSlashCommand={onInsertSlashCommand}
+                            />
+                          </CollapsibleSection>
+                        )}
 
                         {/* Expandable Schema-Driven Settings Form */}
                         {hasSchema && (

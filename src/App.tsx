@@ -89,6 +89,7 @@ import { useAnimatedPresence } from "./lib/motion";
 import {
   computeSidebarPluginBadge,
   extractReadableIpcError,
+  formatQuickTrySlashTrigger,
   mergeSlashCommands,
   resolveCompactSessionOutcome,
 } from "./lib/pluginUi";
@@ -558,6 +559,21 @@ export function App() {
   const handleRefreshActivePlugins = useCallback(async () => {
     return fetchPluginSnapshot(activeWorkspaceRef.current?.path);
   }, [fetchPluginSnapshot]);
+
+  const handleInsertPluginSlashCommand = useCallback((trigger: string) => {
+    const token = formatQuickTrySlashTrigger(trigger);
+    if (!token) return;
+    setShowPluginLibrary(false);
+    if (!activeThreadRef.current) {
+      setBannerMessage(`请先打开或新建一个会话后再试用 ${token} 快捷指令。`);
+      return;
+    }
+    setDraftCommand({
+      id: draftCounterRef.current++,
+      mode: "insertText",
+      value: `${token} `,
+    });
+  }, []);
   const groupRosterPresence = useAnimatedPresence(groupRosterOpen, 130);
   const showWorkbench = Boolean(activeThread && activeWorkspace && workbenchOpen);
   const workbenchPresence = useAnimatedPresence(showWorkbench, 180);
@@ -3248,6 +3264,7 @@ export function App() {
         onClose={handleClosePluginLibrary}
         onSnapshotChange={handlePluginSnapshotChange}
         onRefresh={handleRefreshActivePlugins}
+        onInsertSlashCommand={handleInsertPluginSlashCommand}
       />
 
       <GroupChatModal
