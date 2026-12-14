@@ -58,6 +58,7 @@ import {
   type PluginSkillActivation,
   type ProbeExternalAdapterResult,
 } from "../../shared/types";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
@@ -1977,6 +1978,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   // Tab 1: Installed state
   const [installedQuery, setInstalledQuery] = useState("");
+  const deferredInstalledQuery = useDeferredValue(installedQuery);
   const [installedScope, setInstalledScope] = useState<InstalledScopeFilter>("all");
   const [expandedSettingsKeys, setExpandedSettingsKeys] = useState<Record<string, boolean>>({});
   const [expandedDetailsKeys, setExpandedDetailsKeys] = useState<Record<string, boolean>>({});
@@ -2025,6 +2027,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const mountedRef = useRef(true);
   const wasOpenRef = useRef(false);
+  const inFlightActionRef = useRef(false);
+  const probeEpochRef = useRef(0);
   const probingAdapterKeysRef = useRef<Record<string, boolean>>({});
   const copiedTimerRef = useRef<number | null>(null);
   const copiedBannerTimerRef = useRef<number | null>(null);
@@ -2040,13 +2044,13 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   } | null>(null);
 
   const busy = rescanning || importingLocal || refreshingRegistries || mutatingKey !== null;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      probeEpochRef.current += 1;
+      probingAdapterKeysRef.current = {};
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -2066,15 +2070,18 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      probeEpochRef.current += 1;
+      probingAdapterKeysRef.current = {};
       return;
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
+      probeEpochRef.current += 1;
+      probingAdapterKeysRef.current = {};
       setConfirmUninstallKey(null);
       setExpandedEditorKeys({});
       setAdapterProbeResults({});
       setProbingAdapterKeys({});
-      probingAdapterKeysRef.current = {};
       setBanner(null);
       setCopiedBannerJson(false);
       if (!workspacePath) {
@@ -2086,8 +2093,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     }
   }, [open, workspacePath, onRefresh]);
 
-  // If workspace becomes unavailable while modal is open, reset workspace-only scope filters
+  // Reset probe epoch & workspace-only scope filters when workspacePath changes
   useEffect(() => {
+    probeEpochRef.current += 1;
+    probingAdapterKeysRef.current = {};
+    setAdapterProbeResults({});
+    setProbingAdapterKeys({});
     if (!workspacePath) {
       setInstalledScope((prev) => (prev === "workspace" ? "all" : prev));
       setInstallScope((prev) => (prev === "workspace" ? "global" : prev));
@@ -2099,7 +2110,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isImeComposing(event) && !busy) {
+      if (
+        event.key === "Escape" &&
+        !isImeComposing(event) &&
+        !busy &&
+        !inFlightActionRef.current
+      ) {
         event.preventDefault();
         onClose();
       }
@@ -2150,10 +2166,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const filteredInstalled = useMemo(
     () =>
       filterInstalledPlugins(installedPlugins, {
-        query: installedQuery,
+        query: deferredInstalledQuery,
         scope: installedScope,
       }),
-    [installedPlugins, installedQuery, installedScope],
+    [installedPlugins, deferredInstalledQuery, installedScope],
   );
 
   const ruleBudgetView = useMemo(() => formatPluginRuleBudget(snapshot), [snapshot]);
@@ -2250,7 +2266,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleRescan = async () => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     setRescanning(true);
     setBanner(null);
     try {
@@ -2265,13 +2281,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "重新扫描插件失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setRescanning(false);
     }
   };
 
   const handleTogglePlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     const recordKey = getPluginRecordKey(plugin);
     setMutatingKey(recordKey);
     setBanner(null);
@@ -2290,6 +2307,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "切换插件状态失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
@@ -2300,7 +2318,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       draft: PluginSettingsDraft,
     ): Promise<PluginSettingsMap | null> => {
       const api = window.orchestrator;
-      if (!api || busyRef.current) return null;
+      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return null;
       const schema = plugin.manifest.settingsSchema ?? [];
       const payload = buildPluginSettingsPayload(schema, draft);
       const recordKey = getPluginRecordKey(plugin);
@@ -2333,6 +2351,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         setBanner({ tone: "error", message: getErrorMessage(error, "保存插件配置失败。") });
         return null;
       } finally {
+        inFlightActionRef.current = false;
         if (mountedRef.current) setMutatingKey(null);
       }
     },
@@ -2341,7 +2360,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleUninstallPlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     const recordKey = getPluginRecordKey(plugin);
     setMutatingKey(recordKey);
     setBanner(null);
@@ -2366,6 +2385,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "卸载插件失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
@@ -2387,9 +2407,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleExportPlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || busyRef.current) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     const recordKey = getPluginRecordKey(plugin);
-    busyRef.current = true;
     setMutatingKey(`export:${recordKey}`);
     setBanner(null);
     setCopiedBannerJson(false);
@@ -2416,7 +2435,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "导出插件失败。") });
     } finally {
-      busyRef.current = false;
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
@@ -2441,8 +2460,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       return;
     }
     const api = window.orchestrator;
-    if (!api || busyRef.current) return;
-    busyRef.current = true;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     setMutatingKey(`read-source:${recordKey}`);
     setBanner(null);
     setCopiedBannerJson(false);
@@ -2466,7 +2484,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "读取插件源码失败。") });
     } finally {
-      busyRef.current = false;
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
@@ -2478,9 +2496,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       nextFiles: PluginMarketplaceFile[],
     ): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || busyRef.current) return false;
+      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return false;
       const recordKey = getPluginRecordKey(plugin);
-      busyRef.current = true;
       setMutatingKey(`edit-save:${recordKey}`);
       setBanner(null);
       setCopiedBannerJson(false);
@@ -2513,7 +2530,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         setBanner({ tone: "error", message: getErrorMessage(error, "保存插件更改失败。") });
         return false;
       } finally {
-        busyRef.current = false;
+        inFlightActionRef.current = false;
         if (mountedRef.current) setMutatingKey(null);
       }
     },
@@ -2524,6 +2541,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     const api = window.orchestrator;
     const adapterKey = `${item.scope}:${item.pluginId}:${item.declaration.id}`;
     if (!api || probingAdapterKeysRef.current[adapterKey]) return;
+    const probeEpoch = probeEpochRef.current;
     probingAdapterKeysRef.current[adapterKey] = true;
     setProbingAdapterKeys((prev) => ({ ...prev, [adapterKey]: true }));
     try {
@@ -2533,10 +2551,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         scope: item.scope,
         ...(item.scope === "workspace" && workspacePath ? { workspacePath } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || probeEpochRef.current !== probeEpoch) return;
       setAdapterProbeResults((prev) => ({ ...prev, [adapterKey]: res }));
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || probeEpochRef.current !== probeEpoch) return;
       const errMsg = getErrorMessage(error, "探测连通性失败。");
       setAdapterProbeResults((prev) => ({
         ...prev,
@@ -2550,23 +2568,24 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         },
       }));
     } finally {
-      delete probingAdapterKeysRef.current[adapterKey];
-      if (mountedRef.current) {
-        setProbingAdapterKeys((prev) => {
-          if (!prev[adapterKey]) return prev;
-          const next = { ...prev };
-          delete next[adapterKey];
-          return next;
-        });
+      if (probeEpochRef.current === probeEpoch) {
+        delete probingAdapterKeysRef.current[adapterKey];
+        if (mountedRef.current) {
+          setProbingAdapterKeys((prev) => {
+            if (!prev[adapterKey]) return prev;
+            const next = { ...prev };
+            delete next[adapterKey];
+            return next;
+          });
+        }
       }
     }
   };
 
   const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
     const api = window.orchestrator;
-    if (!api || busyRef.current) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     const entryKey = getMarketplaceEntryKey(entry);
-    busyRef.current = true;
     setMutatingKey(entryKey);
     setBanner(null);
     try {
@@ -2592,18 +2611,17 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "安装插件失败。") });
     } finally {
-      busyRef.current = false;
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
 
   const handleInstallStarterBundle = async (bundle: ResolvedStarterBundle) => {
     const api = window.orchestrator;
-    if (!api || busyRef.current || bundle.missingEntries.length === 0) return;
+    if (!api || bundle.missingEntries.length === 0 || !tryBeginSingleFlight(inFlightActionRef)) return;
     const targetScope = installScope;
     const targetWorkspacePath = workspacePath;
     const queue = [...bundle.missingEntries];
-    busyRef.current = true;
     setMutatingKey(`bundle:${bundle.id}`);
     setBundleInstallProgress({ bundleId: bundle.id, current: 0, total: queue.length });
     setBanner(null);
@@ -2661,7 +2679,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
       }
     } finally {
-      busyRef.current = false;
+      inFlightActionRef.current = false;
       if (mountedRef.current) {
         setBundleInstallProgress(null);
         setMutatingKey(null);
@@ -2671,7 +2689,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleAddRegistry = async () => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || inFlightActionRef.current) return;
     const url = registryUrlDraft.trim();
     if (!url) {
       setBanner({ tone: "error", message: "请输入远程插件源 URL（支持 https:// 或本机回环地址）。" });
@@ -2684,6 +2702,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       });
       return;
     }
+    if (!tryBeginSingleFlight(inFlightActionRef)) return;
     setMutatingKey("registry:add");
     setBanner(null);
     try {
@@ -2715,13 +2734,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "添加远程插件源失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
 
   const handleRemoveRegistry = async (registryId: string, registryName: string) => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     setMutatingKey(`registry:${registryId}`);
     setBanner(null);
     try {
@@ -2737,13 +2757,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "移除远程插件源失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
     }
   };
 
   const handleRefreshRegistries = async () => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     setRefreshingRegistries(true);
     setBanner(null);
     try {
@@ -2762,13 +2783,14 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "刷新远程插件源失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setRefreshingRegistries(false);
     }
   };
 
   const handlePickAndImport = async () => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
     setImportingLocal(true);
     setBanner(null);
     try {
@@ -2793,6 +2815,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "导入本地插件目录失败。") });
     } finally {
+      inFlightActionRef.current = false;
       if (mountedRef.current) setImportingLocal(false);
     }
   };
@@ -2800,8 +2823,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const handleCreateCustomSkill = useCallback(
     async (input: CreateLocalPluginInput): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || busyRef.current) return false;
-      busyRef.current = true;
+      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return false;
       setMutatingKey("custom-skill:create");
       setBanner(null);
       try {
@@ -2825,7 +2847,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         setBanner({ tone: "error", message: getErrorMessage(error, "创建自定义 Skill 失败。") });
         return false;
       } finally {
-        busyRef.current = false;
+        inFlightActionRef.current = false;
         if (mountedRef.current) setMutatingKey(null);
       }
     },
@@ -2838,8 +2860,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       options: { scope: PluginScope; overwrite: boolean },
     ): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || busyRef.current || entries.length === 0) return false;
-      busyRef.current = true;
+      if (!api || entries.length === 0 || !tryBeginSingleFlight(inFlightActionRef)) return false;
       setMutatingKey("json-import");
       setBanner(null);
       setCopiedBannerJson(false);
@@ -2912,7 +2933,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
         return false;
       } finally {
-        busyRef.current = false;
+        inFlightActionRef.current = false;
         if (mountedRef.current) setMutatingKey(null);
       }
     },
@@ -2939,7 +2960,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   return (
     <div
       onClick={() => {
-        if (!busy) onClose();
+        if (!busy && !inFlightActionRef.current) onClose();
       }}
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/28 p-6 backdrop-blur-[3px]",

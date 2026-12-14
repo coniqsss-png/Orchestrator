@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -27,6 +27,7 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
@@ -38,7 +39,7 @@ const MAX_ROUNDS_OPTIONS = [4, 6, 8, 12, 0] as const;
 const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
 const GROUP_MODES: GroupChatMode[] = ["free", "round-robin", "broadcast"];
 
-interface GroupChatModalProps {
+export interface GroupChatModalProps {
   open: boolean;
   workspaceId: string;
   workspaces: Workspace[];
@@ -107,7 +108,56 @@ function shortMemberName(handle: string): string {
   return handle.includes("/") ? handle.split("/").slice(1).join("/") : handle;
 }
 
-export function GroupChatModal({
+export function areGroupChatModalPropsEqual(
+  prev: GroupChatModalProps,
+  next: GroupChatModalProps,
+): boolean {
+  if (prev.open !== next.open) return false;
+  // While closed, skip 60fps streaming re-renders even if editingThread updates in background
+  if (!next.open) return true;
+  return (
+    prev.workspaceId === next.workspaceId &&
+    prev.workspaces === next.workspaces &&
+    prev.editingThread === next.editingThread &&
+    prev.detections === next.detections &&
+    prev.onClose === next.onClose &&
+    prev.onAddWorkspace === next.onAddWorkspace &&
+    prev.onCreate === next.onCreate &&
+    prev.onUpdate === next.onUpdate
+  );
+}
+
+export function toggleGroupChatMember(
+  prev: readonly ThreadMember[],
+  item: MentionableModel,
+  maxMembers = 6,
+): { next: ThreadMember[]; removedId: string | null } {
+  if (prev.some((m) => m.id === item.participantKey)) {
+    return {
+      next: prev.filter((m) => m.id !== item.participantKey),
+      removedId: item.participantKey,
+    };
+  }
+  if (prev.length >= maxMembers) {
+    return { next: prev as ThreadMember[], removedId: null };
+  }
+  return {
+    next: [
+      ...prev,
+      {
+        id: item.participantKey,
+        handle: item.handle,
+        role: "",
+        agentId: item.agentId,
+        model: item.model,
+        reasoningEffort: item.reasoningEffort,
+      },
+    ],
+    removedId: null,
+  };
+}
+
+export const GroupChatModal = memo(function GroupChatModal({
   open,
   workspaceId,
   workspaces,
@@ -136,13 +186,20 @@ export function GroupChatModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const initializedTargetKeyRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
+  const pickingWorkspaceRef = useRef(false);
+  const openRef = useRef(open);
+  const membersRef = useRef(members);
   const mountedRef = useRef(true);
+
+  openRef.current = open;
+  membersRef.current = members;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       submittingRef.current = false;
+      pickingWorkspaceRef.current = false;
     };
   }, []);
 
@@ -250,24 +307,13 @@ export function GroupChatModal({
 
   const toggleMember = (item: MentionableModel) => {
     setErrorMessage(null);
-    setMembers((prev) => {
-      if (prev.some((m) => m.id === item.participantKey)) {
-        if (editingRoleId === item.participantKey) setEditingRoleId(null);
-        return prev.filter((m) => m.id !== item.participantKey);
-      }
-      if (prev.length >= 6) return prev;
-      return [
-        ...prev,
-        {
-          id: item.participantKey,
-          handle: item.handle,
-          role: "",
-          agentId: item.agentId,
-          model: item.model,
-          reasoningEffort: item.reasoningEffort,
-        },
-      ];
-    });
+    const { next, removedId } = toggleGroupChatMember(membersRef.current, item);
+    if (next === membersRef.current) return;
+    membersRef.current = next;
+    setMembers(next);
+    if (removedId && editingRoleId === removedId) {
+      setEditingRoleId(null);
+    }
   };
 
   const updateMember = (id: string, patch: Partial<ThreadMember>) => {
@@ -293,17 +339,26 @@ export function GroupChatModal({
   const selectedWorkspace = workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? null;
 
   const handlePickNewWorkspace = async () => {
-    if (!onAddWorkspace || submitting || submittingRef.current) return;
+    if (
+      !onAddWorkspace ||
+      submitting ||
+      submittingRef.current ||
+      !tryBeginSingleFlight(pickingWorkspaceRef)
+    ) {
+      return;
+    }
     setErrorMessage(null);
     try {
       const added = await onAddWorkspace();
-      if (added && mountedRef.current) {
+      if (added && mountedRef.current && openRef.current) {
         setSelectedWorkspaceId(added.id);
       }
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && openRef.current) {
         setErrorMessage(error instanceof Error ? error.message : "添加工作区失败。");
       }
+    } finally {
+      pickingWorkspaceRef.current = false;
     }
   };
 
@@ -922,4 +977,4 @@ export function GroupChatModal({
       </div>
     </div>
   );
-}
+}, areGroupChatModalPropsEqual);

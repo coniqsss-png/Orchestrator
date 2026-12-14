@@ -27,6 +27,7 @@
     "tests/askUserCard.test.ts",
     "tests/contextIndicator.test.ts",
     "tests/errorBoundary.test.ts",
+    "tests/groupChatModal.test.ts",
     "tests/markdownBlock.test.ts",
     "tests/mindMapLayout.test.ts",
     "tests/pendingRelayCard.test.ts",

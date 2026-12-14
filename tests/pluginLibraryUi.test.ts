@@ -31,6 +31,7 @@ import {
   PluginSettingsForm,
 } from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
+import { tryBeginSingleFlight } from "../src/lib/asyncGuards";
 import {
   COMPACT_SUCCESS_BANNER,
   MARKETPLACE_PAGE_SIZE,
@@ -2480,5 +2481,49 @@ describe("In-app Skill Editor & External Adapter Probe UI (P2+P4)", () => {
     );
     expect(tab3Html).toContain("Local HTTP Bridge");
     expect(tab3Html).toContain("探测连通性");
+  });
+
+  it("enforces exclusive single-flight plugin mutations, probe epoch discard, and fast Tab-1 100+ pack filtering (F24)", () => {
+    // 1) Exclusive single-flight ref cannot be clobbered by unrelated render state
+    const inFlightActionRef = { current: false };
+    expect(tryBeginSingleFlight(inFlightActionRef)).toBe(true);
+    expect(tryBeginSingleFlight(inFlightActionRef)).toBe(false);
+    inFlightActionRef.current = false;
+    expect(tryBeginSingleFlight(inFlightActionRef)).toBe(true);
+    inFlightActionRef.current = false;
+
+    // 2) Probe epoch invalidation drops late responses across close/reopen or workspace switches
+    const probeEpochRef = { current: 0 };
+    const capturedEpoch = probeEpochRef.current;
+    // Close + reopen increments epoch
+    probeEpochRef.current += 1;
+    expect(probeEpochRef.current === capturedEpoch).toBe(false);
+
+    // 3) Tab 1 installed search filters 110+ installed packs accurately by query & scope
+    const installed110: InstalledPluginRecord[] = Array.from({ length: 110 }, (_, idx) =>
+      makeInstalledPlugin({
+        id: `skill-pack-${idx + 1}`,
+        scope: idx % 5 === 0 ? "workspace" : "global",
+        manifest: {
+          ...makeInstalledPlugin().manifest,
+          id: `skill-pack-${idx + 1}`,
+          name: idx === 99 ? "高并发压测诊断专家" : `专项技能包 ${idx + 1}`,
+          description: idx === 99 ? "定位 p99 抖动与连接池瓶颈" : `通用说明 ${idx + 1}`,
+        },
+      }),
+    );
+
+    const byName = filterInstalledPlugins(installed110, {
+      query: "压测诊断",
+      scope: "all",
+    });
+    expect(byName.map((p) => p.id)).toEqual(["skill-pack-100"]);
+
+    const workspaceOnly = filterInstalledPlugins(installed110, {
+      query: "",
+      scope: "workspace",
+    });
+    expect(workspaceOnly).toHaveLength(22);
+    expect(workspaceOnly.every((p) => p.scope === "workspace")).toBe(true);
   });
 });

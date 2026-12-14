@@ -830,11 +830,118 @@ function arraysShallowEqual(a: string[], b: string[]): boolean {
   return true;
 }
 
-type ResolvedBlock =
+export type ResolvedBlock =
   | { type: "text"; content: string }
   | { type: "code"; lang?: string; content: string; closed?: boolean }
   | { type: "visual"; artifact: VisualArtifact }
   | { type: "ask-user"; key: string; sessionKey?: string; block: AskUserBlock };
+
+export interface ResolvedMarkdownPlan {
+  blocks: ResolvedBlock[];
+  visualMap: Map<string, VisualArtifact>;
+  askMap: Map<string, AskUserBlock>;
+}
+
+/**
+ * Pure render-plan builder reusing unchanged VisualArtifact / AskUserBlock object
+ * identities from previously committed maps without mutating any caller-owned Map.
+ */
+export function resolveMarkdownRenderPlan(
+  askSegments: ReturnType<typeof splitMarkdownWithAskUserBlocks>,
+  options: {
+    threadId?: string;
+    turnId?: string;
+    memberHandle?: string;
+    prevVisualMap?: ReadonlyMap<string, VisualArtifact>;
+    prevAskMap?: ReadonlyMap<string, AskUserBlock>;
+  },
+): ResolvedMarkdownPlan {
+  const { threadId, turnId, memberHandle, prevVisualMap, prevAskMap } = options;
+  const idPrefix = turnId ?? "doc";
+  let visualIdx = 0;
+  let askIdx = 0;
+  const seenAskBlockIds = new Set<string>();
+  const nextVisualMap = new Map<string, VisualArtifact>();
+  const nextAskMap = new Map<string, AskUserBlock>();
+  const result: ResolvedBlock[] = [];
+
+  for (const segment of askSegments) {
+    if (segment.type === "ask-user") {
+      const askKey = `${idPrefix}::ask_${askIdx}`;
+      askIdx += 1;
+      const prev = prevAskMap?.get(askKey);
+      const stableBlock =
+        prev &&
+        prev.raw === segment.block.raw &&
+        prev.closed === segment.block.closed &&
+        prev.id === segment.block.id
+          ? prev
+          : segment.block;
+      nextAskMap.set(askKey, stableBlock);
+      let uniqueBlockId = stableBlock.id;
+      if (seenAskBlockIds.has(uniqueBlockId)) {
+        let suffix = 2;
+        while (seenAskBlockIds.has(`${stableBlock.id}_${suffix}`)) {
+          suffix += 1;
+        }
+        uniqueBlockId = `${stableBlock.id}_${suffix}`;
+      }
+      seenAskBlockIds.add(uniqueBlockId);
+      const sessionKey =
+        threadId && turnId
+          ? buildAskUserSessionKey(threadId, turnId, uniqueBlockId)
+          : undefined;
+      result.push({ type: "ask-user", key: askKey, sessionKey, block: stableBlock });
+      continue;
+    }
+
+    const blocks = splitMarkdownBlocks(segment.content);
+    for (const block of blocks) {
+      if (block.type === "text") {
+        result.push({ type: "text", content: block.content });
+        continue;
+      }
+      if (isVisualFenceLanguage(block.lang, block.content)) {
+        const artifactId = `${idPrefix}::vis_${visualIdx}`;
+        const parsed = parseVisualFenceBlock(block.lang, block.content, {
+          id: artifactId,
+          closed: block.closed ?? true,
+          meta: block.meta,
+          turnId,
+          memberHandle,
+        });
+        if (parsed) {
+          visualIdx += 1;
+          const prev = prevVisualMap?.get(artifactId);
+          const stableArtifact =
+            prev &&
+            prev.raw === parsed.raw &&
+            prev.closed === parsed.closed &&
+            prev.lang === parsed.lang &&
+            prev.autoOpen === parsed.autoOpen &&
+            prev.memberHandle === parsed.memberHandle
+              ? prev
+              : parsed;
+          nextVisualMap.set(artifactId, stableArtifact);
+          result.push({ type: "visual", artifact: stableArtifact });
+          continue;
+        }
+      }
+      result.push({
+        type: "code",
+        lang: block.lang,
+        content: block.content,
+        closed: block.closed,
+      });
+    }
+  }
+
+  return {
+    blocks: result,
+    visualMap: nextVisualMap,
+    askMap: nextAskMap,
+  };
+}
 
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
@@ -871,12 +978,12 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   const prevHintsRef = useRef<string[]>([]);
   const hintPaths = useMemo(() => {
     const next = extractHintPathsFromMarkdown(content);
-    if (arraysShallowEqual(prevHintsRef.current, next)) {
-      return prevHintsRef.current;
-    }
-    prevHintsRef.current = next;
-    return next;
+    return arraysShallowEqual(prevHintsRef.current, next) ? prevHintsRef.current : next;
   }, [content]);
+
+  useEffect(() => {
+    prevHintsRef.current = hintPaths;
+  }, [hintPaths]);
 
   const ctx = useMemo<InlineRenderContext>(
     () => ({ cwd, hintPaths, onOpenFile }),
@@ -885,90 +992,24 @@ export const MarkdownBlock = memo(function MarkdownBlock({
 
   const prevVisualMapRef = useRef<Map<string, VisualArtifact>>(new Map());
   const prevAskMapRef = useRef<Map<string, AskUserBlock>>(new Map());
-  const resolvedBlocks = useMemo<ResolvedBlock[]>(() => {
-    const idPrefix = turnId ?? "doc";
-    let visualIdx = 0;
-    let askIdx = 0;
-    const seenAskBlockIds = new Set<string>();
-    const nextVisualMap = new Map<string, VisualArtifact>();
-    const nextAskMap = new Map<string, AskUserBlock>();
-    const result: ResolvedBlock[] = [];
+  const resolvedPlan = useMemo(
+    () =>
+      resolveMarkdownRenderPlan(askSegments, {
+        threadId,
+        turnId,
+        memberHandle,
+        prevVisualMap: prevVisualMapRef.current,
+        prevAskMap: prevAskMapRef.current,
+      }),
+    [askSegments, threadId, turnId, memberHandle],
+  );
 
-    for (const segment of askSegments) {
-      if (segment.type === "ask-user") {
-        const askKey = `${idPrefix}::ask_${askIdx}`;
-        askIdx += 1;
-        const prev = prevAskMapRef.current.get(askKey);
-        const stableBlock =
-          prev &&
-          prev.raw === segment.block.raw &&
-          prev.closed === segment.block.closed &&
-          prev.id === segment.block.id
-            ? prev
-            : segment.block;
-        nextAskMap.set(askKey, stableBlock);
-        let uniqueBlockId = stableBlock.id;
-        if (seenAskBlockIds.has(uniqueBlockId)) {
-          let suffix = 2;
-          while (seenAskBlockIds.has(`${stableBlock.id}_${suffix}`)) {
-            suffix += 1;
-          }
-          uniqueBlockId = `${stableBlock.id}_${suffix}`;
-        }
-        seenAskBlockIds.add(uniqueBlockId);
-        const sessionKey =
-          threadId && turnId
-            ? buildAskUserSessionKey(threadId, turnId, uniqueBlockId)
-            : undefined;
-        result.push({ type: "ask-user", key: askKey, sessionKey, block: stableBlock });
-        continue;
-      }
+  useEffect(() => {
+    prevVisualMapRef.current = resolvedPlan.visualMap;
+    prevAskMapRef.current = resolvedPlan.askMap;
+  }, [resolvedPlan]);
 
-      const blocks = splitMarkdownBlocks(segment.content);
-      for (const block of blocks) {
-        if (block.type === "text") {
-          result.push({ type: "text", content: block.content });
-          continue;
-        }
-        if (isVisualFenceLanguage(block.lang, block.content)) {
-          const artifactId = `${idPrefix}::vis_${visualIdx}`;
-          const parsed = parseVisualFenceBlock(block.lang, block.content, {
-            id: artifactId,
-            closed: block.closed ?? true,
-            meta: block.meta,
-            turnId,
-            memberHandle,
-          });
-          if (parsed) {
-            visualIdx += 1;
-            const prev = prevVisualMapRef.current.get(artifactId);
-            const stableArtifact =
-              prev &&
-              prev.raw === parsed.raw &&
-              prev.closed === parsed.closed &&
-              prev.lang === parsed.lang &&
-              prev.autoOpen === parsed.autoOpen &&
-              prev.memberHandle === parsed.memberHandle
-                ? prev
-                : parsed;
-            nextVisualMap.set(artifactId, stableArtifact);
-            result.push({ type: "visual", artifact: stableArtifact });
-            continue;
-          }
-        }
-        result.push({
-          type: "code",
-          lang: block.lang,
-          content: block.content,
-          closed: block.closed,
-        });
-      }
-    }
-
-    prevVisualMapRef.current = nextVisualMap;
-    prevAskMapRef.current = nextAskMap;
-    return result;
-  }, [askSegments, threadId, turnId, memberHandle]);
+  const resolvedBlocks = resolvedPlan.blocks;
 
   return (
     <div className="claude-prose space-y-2.5 text-[14.5px] leading-[1.75] text-zinc-800">

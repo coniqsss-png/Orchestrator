@@ -65,9 +65,18 @@ import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
 import {
-  AskUserSessions,
-  computeTurnsWithSubsequentUserTurn,
-} from "./lib/askUserSessions";
+  buildCodeChangesSignature,
+  buildGroupReplyPreviewMapFromSignature,
+  buildGroupReplyPreviewSignature,
+  buildRunningMembersSignature,
+  buildUserTurnOrderSignature,
+  computeRunningMemberKeysFromSignature,
+  computeTurnsWithSubsequentCodeChangesFromSignature,
+  computeTurnsWithSubsequentUserTurnFromSignature,
+  resolveGlobalShortcutAction,
+} from "./lib/appStreamingMemo";
+import { AskUserSessions } from "./lib/askUserSessions";
+import { tryBeginSingleFlight } from "./lib/asyncGuards";
 import { ComposerDraftStore } from "./lib/composerDrafts";
 import {
   collectActiveWorkspacePaths,
@@ -82,7 +91,7 @@ import {
 } from "./lib/worktreeDialog";
 import { GroupChatModal } from "./components/GroupChatModal";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
-import { MessageTurn, type ReplyToPreview } from "./components/MessageTurn";
+import { MessageTurn } from "./components/MessageTurn";
 import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
 import { PendingRelayCard } from "./components/PendingRelayCard";
 import { PluginLibraryModal } from "./components/PluginLibraryModal";
@@ -710,47 +719,17 @@ export function App() {
       ? { thread: activeThread, workspace: activeWorkspace, effectiveCwd }
       : lastWorkbenchCtxRef.current;
 
-  const turnsWithSubsequentCodeChanges = useMemo(() => {
-    const set = new Set<string>();
-    if (!activeThread || activeThread.turns.length === 0) return set;
-    const turns = activeThread.turns;
-    // Walk backwards: once we see an unrolled-back checkpoint with changed files,
-    // every turn at or before it (and every assistant turn sharing that user exchange) has subsequent changes.
-    let hasChangeAtOrAfter = false;
-    let exchangeEnd = turns.length - 1;
-    while (exchangeEnd >= 0) {
-      let exchangeStart = exchangeEnd;
-      while (exchangeStart > 0 && turns[exchangeStart].role !== "user") {
-        exchangeStart -= 1;
-      }
-      let exchangeHasChange = false;
-      for (let i = exchangeStart; i <= exchangeEnd; i += 1) {
-        const cp = turns[i].checkpoint;
-        if (!turns[i].parallelWorktree && cp?.origin && cp.afterTree &&
-            cp.changedFiles > 0 && !cp.rolledBackAt) {
-          exchangeHasChange = true;
-          break;
-        }
-      }
-      if (exchangeHasChange) {
-        hasChangeAtOrAfter = true;
-      }
-      if (hasChangeAtOrAfter) {
-        for (let i = exchangeStart; i <= exchangeEnd; i += 1) {
-          set.add(turns[i].id);
-        }
-      }
-      exchangeEnd = exchangeStart - 1;
-    }
-    return set;
-  }, [activeThread]);
+  const activeThreadTurns = activeThread?.turns;
+  const codeChangesSignature = buildCodeChangesSignature(activeThreadTurns);
+  const turnsWithSubsequentCodeChanges = useMemo(
+    () => computeTurnsWithSubsequentCodeChangesFromSignature(codeChangesSignature),
+    [codeChangesSignature],
+  );
 
+  const userTurnOrderSignature = buildUserTurnOrderSignature(activeThreadTurns);
   const turnsWithSubsequentUserTurn = useMemo(
-    () =>
-      activeThread
-        ? computeTurnsWithSubsequentUserTurn(activeThread.turns)
-        : new Set<string>(),
-    [activeThread],
+    () => computeTurnsWithSubsequentUserTurnFromSignature(userTurnOrderSignature),
+    [userTurnOrderSignature],
   );
 
   const streamProgressKey = useMemo(() => {
@@ -776,7 +755,6 @@ export function App() {
   );
 
   const activeThreadIdForVisuals = activeThread?.id ?? null;
-  const activeThreadTurns = activeThread?.turns;
   const threadVisualArtifacts = useMemo(() => {
     const next = activeThreadTurns ? getVisualArtifactsForTurns(activeThreadTurns) : [];
     if (areVisualArtifactArraysEqual(prevVisualArtifactsRef.current, next)) {
@@ -839,56 +817,20 @@ export function App() {
     );
   }, [activeThreadIdForVisuals, threadVisualArtifacts]);
 
-  const runningMemberKeys = useMemo(() => {
-    const set = new Set<string>();
-    if (!activeThread) return set;
-    for (const turn of activeThread.turns) {
-      if (turn.role === "assistant" && turn.status === "running") {
-        if (turn.memberId) set.add(turn.memberId);
-        if (turn.memberHandle) set.add(turn.memberHandle);
-      }
-    }
-    return set;
-  }, [activeThread]);
+  const runningMembersSignature = buildRunningMembersSignature(activeThreadTurns);
+  const runningMemberKeys = useMemo(
+    () => computeRunningMemberKeysFromSignature(runningMembersSignature),
+    [runningMembersSignature],
+  );
 
-  const groupReplyPreviewMap = useMemo(() => {
-    const map = new Map<string, ReplyToPreview>();
-    if (!activeThread || activeThread.mode !== "group") return map;
-    const shortName = (handle: string) =>
-      handle.includes("/") ? handle.split("/").slice(1).join("/") : handle;
-    const excerptOf = (text: string) => {
-      const compact = text
-        .replace(/```[\s\S]*?```/g, " [代码] ")
-        .replace(/[#*_>`~]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!compact) return undefined;
-      return compact.length > 68 ? `${compact.slice(0, 68)}…` : compact;
-    };
-
-    for (let i = 0; i < activeThread.turns.length; i += 1) {
-      const turn = activeThread.turns[i];
-      if (turn.role !== "assistant" || !turn.triggeredByHandle) continue;
-      const targetLower = turn.triggeredByHandle.toLowerCase();
-      let matchedTurn: Turn | undefined;
-      for (let j = i - 1; j >= 0; j -= 1) {
-        const prev = activeThread.turns[j];
-        if (
-          prev.role === "assistant" &&
-          prev.memberHandle &&
-          prev.memberHandle.toLowerCase() === targetLower
-        ) {
-          matchedTurn = prev;
-          break;
-        }
-      }
-      map.set(turn.id, {
-        handle: shortName(turn.triggeredByHandle),
-        excerpt: matchedTurn ? excerptOf(matchedTurn.content) : undefined,
-      });
-    }
-    return map;
-  }, [activeThread]);
+  const groupReplyPreviewSignature = buildGroupReplyPreviewSignature(
+    activeThreadTurns,
+    activeThread?.mode === "group",
+  );
+  const groupReplyPreviewMap = useMemo(
+    () => buildGroupReplyPreviewMapFromSignature(groupReplyPreviewSignature),
+    [groupReplyPreviewSignature],
+  );
 
   const groupTypingTurns = useMemo(() => {
     if (!activeThread || activeThread.mode !== "group") return [];
@@ -1316,8 +1258,10 @@ export function App() {
     [api, askUserSessions, composerDrafts, pruneOrphanedWorkspaceState],
   );
 
+  const rescanningRef = useRef(false);
+
   const handleRescanAgents = useCallback(async () => {
-    if (!api) return;
+    if (!api || !tryBeginSingleFlight(rescanningRef)) return;
     setScanning(true);
     try {
       const detections = await api.rescanAgents();
@@ -1325,47 +1269,56 @@ export function App() {
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "重新检测本机智能体失败。"));
     } finally {
+      rescanningRef.current = false;
       setScanning(false);
     }
   }, [api]);
 
+  const pickAndAddWorkspaceWithState = useCallback(
+    async (): Promise<{ workspace: Workspace; state: AppStateSnapshot } | null> => {
+      if (!api) return null;
+      try {
+        const folder = await api.pickWorkspaceFolder();
+        if (!folder) return null;
+        const nextState = await api.addWorkspace(folder);
+        setState(nextState);
+        const workspace =
+          nextState.workspaces.find((item) => item.path === folder) ??
+          nextState.workspaces[0] ??
+          null;
+        return workspace ? { workspace, state: nextState } : null;
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "添加本地项目目录失败。"));
+        return null;
+      }
+    },
+    [api],
+  );
+
   const handlePickAndAddWorkspace = useCallback(async (): Promise<Workspace | null> => {
-    if (!api) return null;
-    try {
-      const folder = await api.pickWorkspaceFolder();
-      if (!folder) return null;
-      const nextState = await api.addWorkspace(folder);
-      setState(nextState);
-      return (
-        nextState.workspaces.find((item) => item.path === folder) ??
-        nextState.workspaces[0] ??
-        null
-      );
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "添加本地项目目录失败。"));
-      return null;
-    }
-  }, [api]);
+    const result = await pickAndAddWorkspaceWithState();
+    return result?.workspace ?? null;
+  }, [pickAndAddWorkspaceWithState]);
 
   const handleAddWorkspace = useCallback(async () => {
     if (!api) return;
-    const added = await handlePickAndAddWorkspace();
-    if (!added) return;
+    const result = await pickAndAddWorkspaceWithState();
+    if (!result) return;
     try {
-      const snapshot = await api.getState();
-      setState(snapshot);
-      const existingThread = snapshot.threads.find((item) => item.workspaceId === added.id);
+      const existingThread = result.state.threads.find(
+        (item) => item.workspaceId === result.workspace.id,
+      );
       if (existingThread) {
         setActiveThreadId(existingThread.id);
       } else {
-        const created = await api.createThread(added.id);
+        const created = await api.createThread(result.workspace.id);
         setState(created.state);
         setActiveThreadId(created.thread.id);
       }
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "打开项目会话失败。"));
     }
-  }, [api, handlePickAndAddWorkspace]);
+  }, [api, pickAndAddWorkspaceWithState]);
 
   const handleOpenSettings = useCallback(() => setShowSettings(true), []);
   const handleCloseSettings = useCallback(() => setShowSettings(false), []);
@@ -1495,59 +1448,72 @@ export function App() {
     [api, activeThreadId],
   );
 
-  // macOS keyboard shortcuts:
+  // macOS keyboard shortcuts (IME-safe and gated against open modals / confirmation dialogs):
   // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+E (Files), Cmd+Shift+F (Repo Search),
   // Cmd+Shift+M (Visual Canvas), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal),
   // Cmd+Shift+X (Plugin Library), Cmd+N (New Thread), Cmd+, (Settings)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.metaKey || event.altKey || event.ctrlKey) return;
-      const key = event.key.toLowerCase();
-      if (event.key === "," && !event.shiftKey) {
-        event.preventDefault();
-        if (!showSettings) setShowPluginLibrary(false);
-        setShowSettings((prev) => !prev);
-      } else if (key === "x" && event.shiftKey) {
-        event.preventDefault();
-        if (!showPluginLibrary) setShowSettings(false);
-        setShowPluginLibrary((prev) => !prev);
-      } else if (key === "b" && !event.shiftKey) {
-        event.preventDefault();
-        setSidebarOpen((prev) => !prev);
-      } else if (event.key === "\\" && !event.shiftKey) {
-        event.preventDefault();
-        setWorkbenchOpen((prev) => !prev);
-      } else if (key === "e" && event.shiftKey) {
-        event.preventDefault();
-        openOrToggleWorkbenchTab("files");
-      } else if (key === "f" && event.shiftKey) {
-        event.preventDefault();
-        setWorkbenchTab("files");
-        setWorkbenchOpen(true);
-        setRepoSearchFocusTick((tick) => tick + 1);
-      } else if (key === "m" && event.shiftKey) {
-        event.preventDefault();
-        openOrToggleWorkbenchTab("canvas");
-      } else if (key === "g" && event.shiftKey) {
-        event.preventDefault();
-        openOrToggleWorkbenchTab("changes");
-      } else if (key === "p" && event.shiftKey) {
-        event.preventDefault();
-        openOrToggleWorkbenchTab("preview");
-      } else if (key === "t" && event.shiftKey) {
-        event.preventDefault();
-        openOrToggleWorkbenchTab("terminal");
-      } else if (
-        key === "n" &&
-        !event.shiftKey &&
-        !showSettings &&
-        !showPluginLibrary &&
-        !groupModal.open
-      ) {
-        const wsId = activeWorkspace?.id ?? state?.workspaces[0]?.id;
-        if (wsId) {
+      const action = resolveGlobalShortcutAction(event, {
+        showSettings,
+        showPluginLibrary,
+        groupModalOpen: groupModal.open,
+        worktreeDialogOpen,
+      });
+      if (!action) return;
+
+      switch (action) {
+        case "toggle-settings":
           event.preventDefault();
-          void handleCreateThread(wsId);
+          if (!showSettings) setShowPluginLibrary(false);
+          setShowSettings((prev) => !prev);
+          break;
+        case "toggle-plugins":
+          event.preventDefault();
+          if (!showPluginLibrary) setShowSettings(false);
+          setShowPluginLibrary((prev) => !prev);
+          break;
+        case "toggle-sidebar":
+          event.preventDefault();
+          setSidebarOpen((prev) => !prev);
+          break;
+        case "toggle-workbench":
+          event.preventDefault();
+          setWorkbenchOpen((prev) => !prev);
+          break;
+        case "workbench-files":
+          event.preventDefault();
+          openOrToggleWorkbenchTab("files");
+          break;
+        case "workbench-repo-search":
+          event.preventDefault();
+          setWorkbenchTab("files");
+          setWorkbenchOpen(true);
+          setRepoSearchFocusTick((tick) => tick + 1);
+          break;
+        case "workbench-canvas":
+          event.preventDefault();
+          openOrToggleWorkbenchTab("canvas");
+          break;
+        case "workbench-changes":
+          event.preventDefault();
+          openOrToggleWorkbenchTab("changes");
+          break;
+        case "workbench-preview":
+          event.preventDefault();
+          openOrToggleWorkbenchTab("preview");
+          break;
+        case "workbench-terminal":
+          event.preventDefault();
+          openOrToggleWorkbenchTab("terminal");
+          break;
+        case "new-thread": {
+          const wsId = activeWorkspace?.id ?? state?.workspaces[0]?.id;
+          if (wsId) {
+            event.preventDefault();
+            void handleCreateThread(wsId);
+          }
+          break;
         }
       }
     };
@@ -1559,6 +1525,7 @@ export function App() {
     showSettings,
     showPluginLibrary,
     groupModal.open,
+    worktreeDialogOpen,
     handleCreateThread,
     openOrToggleWorkbenchTab,
   ]);
