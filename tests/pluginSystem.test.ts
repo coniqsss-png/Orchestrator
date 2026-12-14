@@ -2205,4 +2205,690 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(service.uninstallPlugin("custom-dir-shared", "workspace", wsB).ok).toBe(true);
     expect(store.getPluginState("custom-dir-shared")).toBeUndefined();
   });
+
+  it("reports exact activatedSkills telemetry (always/slash/keyword + matchedToken) and truncatedPluginIds in resolveActiveRules", () => {
+    const root = makeTempDir("orch-plugin-resolve-telemetry-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const service = new PluginService(store, { globalPluginsDir });
+
+    writePluginDir(globalPluginsDir, "alpha-core", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "alpha-core",
+      name: "Alpha Core",
+      version: "1.0.0",
+      description: "Always-on compact core rule",
+      contributes: {
+        skills: [
+          {
+            id: "core-always",
+            name: "Core Always",
+            activation: "always",
+            content: `ALPHA_CORE_BODY ${"A".repeat(200)}`,
+          },
+          {
+            id: "claude-only-always",
+            name: "Claude Only Always",
+            activation: "always",
+            agents: ["claude-code"],
+            content: "CLAUDE_ONLY_BODY",
+          },
+        ],
+      },
+    });
+
+    writePluginDir(globalPluginsDir, "beta-overflow", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "beta-overflow",
+      name: "Beta Overflow",
+      version: "1.0.0",
+      description: "Second always-on rule that overflows tight caps",
+      contributes: {
+        skills: [
+          {
+            id: "beta-always",
+            name: "Beta Always",
+            activation: "always",
+            content: `BETA_OVERFLOW_BODY ${"B".repeat(260)}`,
+          },
+        ],
+      },
+    });
+
+    writePluginDir(globalPluginsDir, "db-ondemand", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "db-ondemand",
+      name: "DB OnDemand",
+      version: "1.0.0",
+      description: "On-demand migration skill",
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "db-migrate",
+            label: "迁移审查",
+            description: "审查数据库迁移",
+            template: "{{first}} 请审查以下数据库变更的零停机迁移安全性：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "migration-guard",
+            name: "零停机迁移准则",
+            activation: "on-demand",
+            keywords: ["零停机", "DDL"],
+            slashTriggers: ["db-migrate", "ddl-check"],
+            content: "MIGRATION_GUARD_BODY",
+          },
+        ],
+      },
+    });
+
+    writePluginDir(globalPluginsDir, "unused-ondemand", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "unused-ondemand",
+      name: "Unused OnDemand",
+      version: "1.0.0",
+      description: "Never triggered by unrelated prompts",
+      contributes: {
+        skills: [
+          {
+            id: "k8s-audit",
+            name: "K8s Audit",
+            activation: "on-demand",
+            keywords: ["kubernetes"],
+            slashTriggers: ["k8s-audit"],
+            content: "K8S_BODY",
+          },
+        ],
+      },
+    });
+
+    // 1. Explicit `/trigger` match records matchedBy: "slash", matchedToken: "/ddl-check" (and takes priority over keyword)
+    const slashRes = service.resolveActiveRules({
+      workspacePath: workspaceDir,
+      agentId: "codex",
+      promptText: "请用 /ddl-check 检查这次零停机 DDL 变更",
+    });
+    expect(slashRes.truncatedPluginIds).toEqual([]);
+    expect(slashRes.activatedSkills).toEqual([
+      {
+        pluginId: "db-ondemand",
+        pluginName: "DB OnDemand",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/ddl-check",
+      },
+      {
+        pluginId: "alpha-core",
+        pluginName: "Alpha Core",
+        skillId: "core-always",
+        skillName: "Core Always",
+        activation: "always",
+        matchedBy: "always",
+      },
+      {
+        pluginId: "beta-overflow",
+        pluginName: "Beta Overflow",
+        skillId: "beta-always",
+        skillName: "Beta Always",
+        activation: "always",
+        matchedBy: "always",
+      },
+    ]);
+    // Backward-compatible wrapper returns byte-for-byte identical text
+    expect(
+      service.getActiveRuleBlocks(workspaceDir, "codex", {
+        promptText: "请用 /ddl-check 检查这次零停机 DDL 变更",
+      }),
+    ).toBe(slashRes.text);
+
+    // 2. Expanded slash command template header records matchedBy: "slash", matchedToken: "/db-migrate"
+    const expandedTemplateRes = service.resolveActiveRules({
+      workspacePath: workspaceDir,
+      agentId: "codex",
+      promptText: "@GPT-6.1-Sol 请审查以下数据库变更的零停机迁移安全性：\nALTER TABLE t ADD c INT;",
+      onDemandOnly: true,
+    });
+    expect(expandedTemplateRes.activatedSkills).toEqual([
+      {
+        pluginId: "db-ondemand",
+        pluginName: "DB OnDemand",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/db-migrate",
+      },
+    ]);
+    expect(expandedTemplateRes.truncatedPluginIds).toEqual([]);
+
+    // 3. Keyword match records matchedBy: "keyword" + exact skill keyword casing
+    const keywordRes = service.resolveActiveRules({
+      workspacePath: workspaceDir,
+      agentId: "codex",
+      promptText: "请帮我检查这段 ddl 语句有没有锁表风险",
+      onDemandOnly: true,
+    });
+    expect(keywordRes.activatedSkills).toEqual([
+      {
+        pluginId: "db-ondemand",
+        pluginName: "DB OnDemand",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "keyword",
+        matchedToken: "DDL",
+      },
+    ]);
+
+    // 4. Agent-scoped skill included for claude-code and excluded for codex
+    const claudeRes = service.resolveActiveRules({
+      workspacePath: workspaceDir,
+      agentId: "claude-code",
+      promptText: "hello",
+    });
+    expect(claudeRes.activatedSkills.some((s) => s.skillId === "claude-only-always")).toBe(true);
+    expect(claudeRes.activatedSkills.some((s) => s.pluginId === "unused-ondemand")).toBe(false);
+
+    // 5. Tight budget excludes completely omitted skill from activatedSkills and records its plugin in truncatedPluginIds
+    const tightRes = service.resolveActiveRules({
+      workspacePath: workspaceDir,
+      agentId: "codex",
+      promptText: "hello",
+      maxTotalChars: 270,
+    });
+    expect(tightRes.activatedSkills.map((s) => s.skillId)).toEqual(["core-always"]);
+    expect(tightRes.activatedSkills.some((s) => s.skillId === "beta-always")).toBe(false);
+    expect(tightRes.text).toContain("ALPHA_CORE_BODY");
+    expect(tightRes.text).not.toContain("BETA_OVERFLOW_BODY");
+    expect(tightRes.truncatedPluginIds).toEqual(["beta-overflow"]);
+  });
+
+  it("records deduplicated turn.activatedSkills in AgentOrchestrator across fresh, resumed, overflow-retry, manual retry, and group chat turns", async () => {
+    const root = makeTempDir("orch-plugin-turn-telemetry-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const wsDir = path.join(root, "repo");
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+    writePluginDir(globalPluginsDir, "core-always-pack", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "core-always-pack",
+      name: "Core Always Pack",
+      version: "1.0.0",
+      description: "Always-on baseline rules",
+      contributes: {
+        skills: [
+          {
+            id: "always-base",
+            name: "基础规范",
+            activation: "always",
+            content: "ALWAYS_BASE_GUIDELINE",
+          },
+        ],
+      },
+    });
+    writePluginDir(globalPluginsDir, "db-migration-pack", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "db-migration-pack",
+      name: "DB Migration Pack",
+      version: "1.0.0",
+      description: "On-demand DB migration skill",
+      contributes: {
+        skills: [
+          {
+            id: "migration-guard",
+            name: "零停机迁移准则",
+            activation: "on-demand",
+            keywords: ["零停机"],
+            slashTriggers: ["ddl-check"],
+            content: "MIGRATION_ONDEMAND_GUIDELINE",
+          },
+        ],
+      },
+    });
+
+    const ws = store.addWorkspace(wsDir);
+    const thread = store.createThread(ws.id, "codex");
+    const mockGitService = {
+      captureCheckpointTree: async () => "tree_clean_sha",
+      getCheckpointOrigin: async () => undefined,
+      computeCheckpointStats: async () => ({
+        changedFiles: 0,
+        insertions: 0,
+        deletions: 0,
+        changedPaths: [],
+      }),
+    } as unknown as ConstructorParameters<typeof AgentOrchestrator>[1];
+    const orchestrator = new AgentOrchestrator(store, mockGitService, service);
+
+    let simulateOverflowOnce = false;
+    let codexRunCount = 0;
+    const internals = orchestrator as unknown as {
+      adapters: Record<
+        AgentId,
+        {
+          id: AgentId;
+          readOnlyEnforcement: "sandbox";
+          detect: () => Promise<unknown>;
+          buildSpawnSpec: () => Promise<unknown>;
+          runTurn: (input: {
+            prompt: string;
+            sessionId?: string;
+            emit: (ev: unknown) => void;
+          }) => Promise<unknown>;
+        }
+      >;
+      detections: Record<
+        AgentId,
+        {
+          id: AgentId;
+          status: "ready" | "missing";
+          binaryPath: string | null;
+          runnerCommand: string | null;
+          version: string | null;
+          detail: string;
+          checkedAt: string;
+          models: Array<{ id: string; name: string; agentId: AgentId; supportedEfforts: string[] }>;
+        }
+      >;
+    };
+    const readyCodex = {
+      id: "codex" as const,
+      status: "ready" as const,
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "2026-12-14T00:00:00.000Z",
+      models: [{ id: "gpt-test", name: "GPT-Test", agentId: "codex" as const, supportedEfforts: [] }],
+    };
+    const readyClaude = {
+      id: "claude-code" as const,
+      status: "ready" as const,
+      binaryPath: "/claude",
+      runnerCommand: "/claude",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "2026-12-14T00:00:00.000Z",
+      models: [
+        { id: "claude-test", name: "Claude-Test", agentId: "claude-code" as const, supportedEfforts: [] },
+      ],
+    };
+    internals.detections.codex = readyCodex;
+    internals.detections["claude-code"] = readyClaude;
+
+    const makeMockAdapter = (agentId: "codex" | "claude-code") => ({
+      id: agentId,
+      readOnlyEnforcement: "sandbox" as const,
+      detect: async () => (agentId === "codex" ? readyCodex : readyClaude),
+      buildSpawnSpec: async () => ({ command: agentId, args: [], env: {}, preview: agentId }),
+      runTurn: async (input: {
+        prompt: string;
+        sessionId?: string;
+        emit: (ev: unknown) => void;
+      }) => {
+        if (agentId === "codex") codexRunCount += 1;
+        if (agentId === "codex" && simulateOverflowOnce && input.sessionId) {
+          simulateOverflowOnce = false;
+          input.emit({ type: "error", message: "context_length_exceeded: maximum context length" });
+          return { exitCode: 1, aborted: false, commandPreview: agentId };
+        }
+        input.emit({ type: "session", sessionId: `sess_${agentId}_${codexRunCount}` });
+        input.emit({ type: "text_replace", text: `ok from ${agentId}` });
+        return { exitCode: 0, aborted: false, commandPreview: agentId };
+      },
+    });
+    internals.adapters.codex = makeMockAdapter("codex");
+    internals.adapters["claude-code"] = makeMockAdapter("claude-code");
+    store.updateThreadSettings(thread.id, { model: "gpt-test" });
+
+    const waitFinish = (targetThreadId: string, expectedAssistantCount: number) =>
+      new Promise<void>((resolve) => {
+        let seen = 0;
+        const unsub = orchestrator.subscribe((ev) => {
+          if (ev.type === "turn-finished" && ev.threadId === targetThreadId) {
+            seen += 1;
+            if (seen >= expectedAssistantCount) {
+              unsub();
+              resolve();
+            }
+          }
+        });
+      });
+
+    // Turn 1 (fresh session, unrelated prompt): records ONLY always skill
+    const t1 = waitFinish(thread.id, 1);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "先看一下项目结构" })).ok).toBe(
+      true,
+    );
+    await t1;
+    const turn1 = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant")[0]!;
+    expect(turn1.activatedSkills).toEqual([
+      {
+        pluginId: "core-always-pack",
+        pluginName: "Core Always Pack",
+        skillId: "always-base",
+        skillName: "基础规范",
+        activation: "always",
+        matchedBy: "always",
+      },
+    ]);
+
+    // Turn 2 (resumed native session, `/ddl-check` prompt): records ONLY matched on-demand skill (slash)
+    const t2 = waitFinish(thread.id, 1);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "用 /ddl-check 审计" })).ok).toBe(
+      true,
+    );
+    await t2;
+    const turn2 = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant")[1]!;
+    expect(turn2.activatedSkills).toEqual([
+      {
+        pluginId: "db-migration-pack",
+        pluginName: "DB Migration Pack",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/ddl-check",
+      },
+    ]);
+
+    // Turn 3 (resumed native session, keyword + reactive context-overflow auto-retry): deduplicated cleanly!
+    simulateOverflowOnce = true;
+    const runsBeforeT3 = codexRunCount;
+    const t3 = waitFinish(thread.id, 1);
+    expect(
+      (await orchestrator.sendMessage({ threadId: thread.id, prompt: "检查这次零停机变更方案" })).ok,
+    ).toBe(true);
+    await t3;
+    // Proves reactive context-overflow auto-retry actually executed twice within Turn 3
+    expect(codexRunCount - runsBeforeT3).toBe(2);
+    const turn3 = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant")[2]!;
+    expect(turn3.status).toBe("completed");
+    expect(turn3.compactedNotice).toBeTruthy();
+    expect(turn3.activatedSkills).toEqual([
+      {
+        pluginId: "db-migration-pack",
+        pluginName: "DB Migration Pack",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "keyword",
+        matchedToken: "零停机",
+      },
+    ]);
+
+    // Turn 4 (resumed native session, unrelated prompt): no skills activated -> undefined
+    const t4 = waitFinish(thread.id, 1);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "好的，谢谢" })).ok).toBe(
+      true,
+    );
+    await t4;
+    const turn4 = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant")[3]!;
+    expect(turn4.activatedSkills).toBeUndefined();
+
+    // Manual retryTurn on Turn 2 replaces Turn 2 cleanly (resets stale session -> fresh turn injects slash + always, deduplicated)
+    const retryWait = waitFinish(thread.id, 1);
+    const retryRes = await orchestrator.retryTurn(thread.id, turn2.id);
+    expect(retryRes.ok).toBe(true);
+    await retryWait;
+    const retriedTurn = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant").at(-1)!;
+    expect(retriedTurn.activatedSkills).toEqual([
+      {
+        pluginId: "db-migration-pack",
+        pluginName: "DB Migration Pack",
+        skillId: "migration-guard",
+        skillName: "零停机迁移准则",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/ddl-check",
+      },
+      {
+        pluginId: "core-always-pack",
+        pluginName: "Core Always Pack",
+        skillId: "always-base",
+        skillName: "基础规范",
+        activation: "always",
+        matchedBy: "always",
+      },
+    ]);
+
+    // Group chat broadcast turn records activatedSkills on every participant turn
+    const groupThread = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "技能遥测群聊",
+      groupMode: "broadcast",
+      members: [
+        { id: "m_codex", handle: "Codex", role: "后端", agentId: "codex", model: "gpt-test" },
+        { id: "m_claude", handle: "Claude", role: "审查", agentId: "claude-code", model: "claude-test" },
+      ],
+    });
+    const groupWait = waitFinish(groupThread.id, 1);
+    expect(
+      (await orchestrator.sendMessage({ threadId: groupThread.id, prompt: "请评估零停机迁移方案" })).ok,
+    ).toBe(true);
+    await groupWait;
+    const groupAssistants = store
+      .getThread(groupThread.id)!
+      .turns.filter((t) => t.role === "assistant");
+    expect(groupAssistants).toHaveLength(2);
+    for (const gTurn of groupAssistants) {
+      expect(gTurn.activatedSkills?.map((s) => `${s.pluginId}:${s.skillId}:${s.matchedBy}`)).toEqual([
+        "db-migration-pack:migration-guard:keyword",
+        "core-always-pack:always-base:always",
+      ]);
+    }
+  });
+
+  it("exports portable, schema-compliant single-entry plugin bundles that round-trip through parseRemoteRegistryPayload and NEVER leak settings, secrets, stray files, or symlinks", () => {
+    const root = makeTempDir("orch-plugin-export-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const outsideDir = path.join(root, "outside");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // 1. Export built-in file-backed MCP plugin with persisted secret + non-secret settings
+    expect(service.installMarketplacePlugin("postgres-redis-mcp-starter", "global").ok).toBe(true);
+    const pgSecret = "postgresql://ro:ULTRA_SECRET_EXPORT_NEVER_LEAK@127.0.0.1:5432/prod";
+    const redisCustomHost = "10.99.88.77:6379";
+    expect(
+      service.updatePluginSettings("postgres-redis-mcp-starter", {
+        POSTGRES_READONLY_URL: pgSecret,
+        REDIS_HOST: redisCustomHost,
+        MAX_INSPECT_ROWS: 123,
+      }).ok,
+    ).toBe(true);
+
+    const exportedPg = service.exportPluginBundle({
+      pluginId: "postgres-redis-mcp-starter",
+      scope: "global",
+    });
+    expect(exportedPg.ok).toBe(true);
+    expect(exportedPg.filename).toBe("postgres-redis-mcp-starter-v1.0.0.orchestrator-plugin.json");
+    expect(exportedPg.bundleJson).toBeTruthy();
+
+    // CRITICAL SECURITY INVARIANT: zero persisted user settings or secrets in exported JSON
+    expect(exportedPg.bundleJson!).not.toContain(pgSecret);
+    expect(exportedPg.bundleJson!).not.toContain("ULTRA_SECRET_EXPORT_NEVER_LEAK");
+    expect(exportedPg.bundleJson!).not.toContain(redisCustomHost);
+    expect(exportedPg.bundleJson!).not.toContain("123");
+
+    const parsedPgPayload = JSON.parse(exportedPg.bundleJson!);
+    expect(parsedPgPayload.sdkVersion).toBe(PLUGIN_SDK_VERSION);
+    expect(parsedPgPayload.schemaVersion).toBe(PLUGIN_SDK_VERSION);
+    expect(parsedPgPayload.plugins).toHaveLength(1);
+    expect(parsedPgPayload.plugins[0].files.map((f: { relativePath: string }) => f.relativePath)).toEqual([
+      "rules/postgres-redis-mcp-starter.md",
+    ]);
+
+    // Round-trip cleanly through parseRemoteRegistryPayload
+    const roundTripPg = parseRemoteRegistryPayload(parsedPgPayload, {
+      id: "reg_exported",
+      name: "Fallback Name",
+    });
+    expect(roundTripPg.ok).toBe(true);
+    if (roundTripPg.ok) {
+      expect(roundTripPg.skippedCount).toBe(0);
+      expect(roundTripPg.entries).toHaveLength(1);
+      expect(roundTripPg.entries[0]!.id).toBe("postgres-redis-mcp-starter");
+      expect(roundTripPg.entries[0]!.files).toHaveLength(1);
+      expect(roundTripPg.entries[0]!.files![0]!.content).toBe(
+        fs.readFileSync(
+          path.join(globalPluginsDir, "postgres-redis-mcp-starter", "rules", "postgres-redis-mcp-starter.md"),
+          "utf8",
+        ),
+      );
+    }
+
+    // 2. Skill-less MCP plugin (zero bundled files) exports cleanly & never leaks tokens/settings
+    expect(service.installMarketplacePlugin("github-linear-mcp-starter", "global").ok).toBe(true);
+    expect(
+      service.updatePluginSettings("github-linear-mcp-starter", {
+        GITHUB_TOKEN: "ghp_NEVER_EXPORT_TOKEN_999",
+        GITHUB_DEFAULT_OWNER: "private-corp-org",
+      }).ok,
+    ).toBe(true);
+    const exportedMcp = service.exportPluginBundle({
+      pluginId: "github-linear-mcp-starter",
+      scope: "global",
+    });
+    expect(exportedMcp.ok).toBe(true);
+    expect(exportedMcp.bundleJson!).not.toContain("ghp_NEVER_EXPORT_TOKEN_999");
+    expect(exportedMcp.bundleJson!).not.toContain("private-corp-org");
+    const roundTripMcp = parseRemoteRegistryPayload(JSON.parse(exportedMcp.bundleJson!), {
+      id: "reg_mcp",
+      name: "MCP",
+    });
+    expect(roundTripMcp.ok).toBe(true);
+
+    // 3. Workspace-scoped plugin under mismatched folder name + stray .env/secrets.json ignored + reinstallable in a fresh PluginService
+    const wsPluginsDir = path.join(workspaceDir, ".orchestrator", "plugins");
+    const customDir = writePluginDir(
+      wsPluginsDir,
+      "custom-export-folder",
+      {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "portable-ws-pack",
+        name: "Portable Workspace Pack",
+        version: "2.1.0",
+        description: "Workspace plugin for export round-trip",
+        settingsSchema: [
+          { key: "SECRET_KEY", label: "Secret", type: "secret" },
+          { key: "CUSTOM_LABEL", label: "Label", type: "string", defaultValue: "default-val" },
+        ],
+        contributes: {
+          skills: [
+            {
+              id: "ws-rule",
+              name: "WS Rule",
+              activation: "on-demand",
+              keywords: ["export-test"],
+              file: "rules/ws-rule.md",
+            },
+          ],
+        },
+      },
+      {
+        "rules/ws-rule.md": "# Portable Rule\nAlways validate inputs.",
+        "README.md": "Plugin usage notes.",
+        ".env": "DOTENV_SECRET_DO_NOT_EXPORT=1",
+        "secrets.json": '{"apiKey":"STRAY_JSON_SECRET_DO_NOT_EXPORT"}',
+      },
+    );
+    expect(
+      service.updatePluginSettings(
+        "portable-ws-pack",
+        { SECRET_KEY: "sk_ws_secret_never_export", CUSTOM_LABEL: "user-persisted-label" },
+        workspaceDir,
+      ).ok,
+    ).toBe(true);
+
+    const exportedWs = service.exportPluginBundle({
+      pluginId: "portable-ws-pack",
+      scope: "workspace",
+      workspacePath: workspaceDir,
+    });
+    expect(exportedWs.ok).toBe(true);
+    expect(exportedWs.filename).toBe("portable-ws-pack-v2.1.0.orchestrator-plugin.json");
+    expect(exportedWs.bundleJson!).not.toContain("sk_ws_secret_never_export");
+    expect(exportedWs.bundleJson!).not.toContain("user-persisted-label");
+    expect(exportedWs.bundleJson!).not.toContain("DOTENV_SECRET_DO_NOT_EXPORT");
+    expect(exportedWs.bundleJson!).not.toContain("STRAY_JSON_SECRET_DO_NOT_EXPORT");
+    const roundTripWs = parseRemoteRegistryPayload(JSON.parse(exportedWs.bundleJson!), {
+      id: "reg_ws",
+      name: "WS",
+    });
+    expect(roundTripWs.ok).toBe(true);
+    if (roundTripWs.ok) {
+      expect(roundTripWs.entries[0]!.files?.map((f) => f.relativePath)).toEqual([
+        "README.md",
+        "rules/ws-rule.md",
+      ]);
+      // Re-create from exported bundle into a clean destination PluginService
+      const targetStore = new LocalStore(path.join(root, "target-state.json"));
+      const targetService = new PluginService(targetStore, {
+        globalPluginsDir: path.join(root, "target-global"),
+      });
+      const recreated = targetService.createLocalPlugin({
+        manifest: roundTripWs.entries[0]!.manifest,
+        files: roundTripWs.entries[0]!.files,
+        scope: "global",
+      });
+      expect(recreated.ok).toBe(true);
+      expect(
+        targetService.getActiveRuleBlocks(undefined, "codex", { promptText: "run export-test" }),
+      ).toContain("Always validate inputs.");
+    }
+
+    // 4. Security & fail-closed guards: escaping symlink skill file, missing file, invalid ID, unauthorized workspace
+    const outsideSecretFile = path.join(outsideDir, "outside-secret.md");
+    fs.writeFileSync(outsideSecretFile, "OUTSIDE_SECRET_EXPORT_TRAP", "utf8");
+    const symlinkPluginDir = writePluginDir(globalPluginsDir, "symlink-export-trap", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "symlink-export-trap",
+      name: "Symlink Export Trap",
+      version: "1.0.0",
+      description: "Contains escaping symlink rule file",
+      contributes: {
+        skills: [{ id: "trap", name: "Trap", file: "rules/trap.md" }],
+      },
+    });
+    fs.mkdirSync(path.join(symlinkPluginDir, "rules"), { recursive: true });
+    fs.symlinkSync(outsideSecretFile, path.join(symlinkPluginDir, "rules", "trap.md"));
+
+    const symlinkExport = service.exportPluginBundle({
+      pluginId: "symlink-export-trap",
+      scope: "global",
+    });
+    expect(symlinkExport.ok).toBe(false);
+    expect(symlinkExport.error).toContain("符号链接");
+    expect(symlinkExport.bundleJson).toBeUndefined();
+
+    // Missing declared skill file fails closed
+    fs.rmSync(path.join(customDir, "rules", "ws-rule.md"));
+    const missingFileExport = service.exportPluginBundle({
+      pluginId: "portable-ws-pack",
+      scope: "workspace",
+      workspacePath: workspaceDir,
+    });
+    expect(missingFileExport.ok).toBe(false);
+    expect(missingFileExport.error).toContain("rules/ws-rule.md");
+
+    // Invalid ID & unauthorized workspace check
+    expect(service.exportPluginBundle({ pluginId: "../escape", scope: "global" }).ok).toBe(false);
+    expect(service.exportPluginBundle({ pluginId: "nonexistent-pack", scope: "global" }).ok).toBe(
+      false,
+    );
+    expect(isAuthorizedWorkspaceDirectory(outsideDir, [workspaceDir])).toBe(false);
+  });
 });

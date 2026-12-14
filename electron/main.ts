@@ -11,6 +11,8 @@ import {
   type AppStateSnapshot,
   type CreateGroupThreadInput,
   type CreateLocalPluginInput,
+  type ExportPluginBundleInput,
+  type ExportPluginBundleResult,
   type LocalFileOpenRequest,
   type LocalFileRequest,
   type LocalFileWriteRequest,
@@ -1510,6 +1512,27 @@ function registerIpcHandlers(): void {
         return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
       }
       return pluginService.uninstallPlugin(input.pluginId, input.scope, wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-export",
+    async (_event, input: ExportPluginBundleInput): Promise<ExportPluginBundleResult> => {
+      if (!input || !isNonEmptyString(input.pluginId) || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的插件导出参数。" };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error };
+      }
+      return pluginService.exportPluginBundle({
+        pluginId: input.pluginId,
+        scope: input.scope,
+        workspacePath: wsCheck.workspacePath,
+      });
     },
   );
 

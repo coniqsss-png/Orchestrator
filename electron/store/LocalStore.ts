@@ -12,6 +12,7 @@ import {
   createDefaultPreferences,
   createDefaultSlashCommands,
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
+  type ActivatedSkillRecord,
   type AgentConfig,
   type AgentId,
   type AppPreferences,
@@ -80,6 +81,8 @@ const MAX_TOOL_SUMMARY_CHARS = 1_200;
 const MAX_THINKING_CHARS = 24_000;
 const MAX_ERROR_CHARS = 8_000;
 const MAX_COMPACTED_SUMMARY_CHARS = 24_000;
+const MAX_ACTIVATED_SKILLS_PER_TURN = 24;
+const MAX_ACTIVATED_SKILL_FIELD_CHARS = 80;
 
 function trimStoredString(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
@@ -137,6 +140,89 @@ export function sanitizeTurnForStorage(turn: Turn): boolean {
       }
       if (typeof tc.output === "string" && tc.output.length > MAX_TOOL_OUTPUT_CHARS) {
         tc.output = trimStoredString(tc.output, MAX_TOOL_OUTPUT_CHARS);
+        mutated = true;
+      }
+    }
+  }
+  if (turn.activatedSkills !== undefined) {
+    if (!Array.isArray(turn.activatedSkills)) {
+      delete turn.activatedSkills;
+      mutated = true;
+    } else {
+      const cleaned: ActivatedSkillRecord[] = [];
+      const seen = new Set<string>();
+      let skillsChanged = false;
+      for (const rawItem of turn.activatedSkills) {
+        if (cleaned.length >= MAX_ACTIVATED_SKILLS_PER_TURN) {
+          skillsChanged = true;
+          break;
+        }
+        if (!isPlainObject(rawItem)) {
+          skillsChanged = true;
+          continue;
+        }
+        const rawPluginId = typeof rawItem.pluginId === "string" ? rawItem.pluginId.trim() : "";
+        const rawPluginName =
+          typeof rawItem.pluginName === "string" ? rawItem.pluginName.trim() : "";
+        const rawSkillId = typeof rawItem.skillId === "string" ? rawItem.skillId.trim() : "";
+        const rawSkillName = typeof rawItem.skillName === "string" ? rawItem.skillName.trim() : "";
+        const activation = rawItem.activation;
+        const matchedBy = rawItem.matchedBy;
+        if (
+          !rawPluginId ||
+          !rawPluginName ||
+          !rawSkillId ||
+          !rawSkillName ||
+          (activation !== "always" && activation !== "on-demand") ||
+          (matchedBy !== "always" && matchedBy !== "slash" && matchedBy !== "keyword")
+        ) {
+          skillsChanged = true;
+          continue;
+        }
+        const pluginId = rawPluginId.slice(0, MAX_ACTIVATED_SKILL_FIELD_CHARS);
+        const pluginName = rawPluginName.slice(0, MAX_ACTIVATED_SKILL_FIELD_CHARS);
+        const skillId = rawSkillId.slice(0, MAX_ACTIVATED_SKILL_FIELD_CHARS);
+        const skillName = rawSkillName.slice(0, MAX_ACTIVATED_SKILL_FIELD_CHARS);
+        const dedupeKey = `${pluginId}:${skillId}`;
+        if (seen.has(dedupeKey)) {
+          skillsChanged = true;
+          continue;
+        }
+        seen.add(dedupeKey);
+
+        const rawToken =
+          typeof rawItem.matchedToken === "string" ? rawItem.matchedToken.trim() : "";
+        const matchedToken = rawToken ? rawToken.slice(0, MAX_ACTIVATED_SKILL_FIELD_CHARS) : undefined;
+        const entry: ActivatedSkillRecord = {
+          pluginId,
+          pluginName,
+          skillId,
+          skillName,
+          activation,
+          matchedBy,
+          ...(matchedToken ? { matchedToken } : {}),
+        };
+
+        const rawKeys = Object.keys(rawItem);
+        const expectedKeyCount = matchedToken ? 7 : 6;
+        if (
+          rawKeys.length !== expectedKeyCount ||
+          rawItem.pluginId !== pluginId ||
+          rawItem.pluginName !== pluginName ||
+          rawItem.skillId !== skillId ||
+          rawItem.skillName !== skillName ||
+          (matchedToken ? rawItem.matchedToken !== matchedToken : "matchedToken" in rawItem)
+        ) {
+          skillsChanged = true;
+        }
+        cleaned.push(entry);
+      }
+
+      if (cleaned.length === 0) {
+        delete turn.activatedSkills;
+        mutated = true;
+      } else if (skillsChanged || cleaned.length !== turn.activatedSkills.length) {
+        turn.activatedSkills = cleaned;
         mutated = true;
       }
     }

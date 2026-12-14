@@ -1,5 +1,8 @@
 import type {
+  ActivatedSkillRecord,
   CreateLocalPluginInput,
+  ExportPluginBundleInput,
+  ExportPluginBundleResult,
   InstalledPluginRecord,
   PluginLibrarySnapshot,
   PluginRegistryConfig,
@@ -468,6 +471,7 @@ export interface Turn {
   commandPreview?: string;
   providerSessionId?: string;
   handoffFrom?: AgentId;
+  activatedSkills?: ActivatedSkillRecord[];
   usage?: UsageStats;
   startedAt: string;
   finishedAt?: string;
@@ -962,6 +966,7 @@ export interface OrchestratorApi {
     scope: PluginScope;
     workspacePath?: string;
   }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
+  pluginsExport(input: ExportPluginBundleInput): Promise<ExportPluginBundleResult>;
   pluginsOpenDir(input: {
     pluginId?: string;
     scope: PluginScope;

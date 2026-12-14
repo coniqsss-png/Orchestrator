@@ -343,6 +343,37 @@ export interface PluginSkillActivationSummary {
   onDemand: number;
 }
 
+export type ActivatedSkillMatchKind = "always" | "slash" | "keyword";
+
+export interface ActivatedSkillRecord {
+  pluginId: string;
+  pluginName: string;
+  skillId: string;
+  skillName: string;
+  activation: PluginSkillActivation;
+  matchedBy: ActivatedSkillMatchKind;
+  matchedToken?: string;
+}
+
+export interface ResolveActiveRulesResult {
+  text: string;
+  activatedSkills: ActivatedSkillRecord[];
+  truncatedPluginIds: string[];
+}
+
+export interface ExportPluginBundleInput {
+  pluginId: string;
+  scope: PluginScope;
+  workspacePath?: string;
+}
+
+export interface ExportPluginBundleResult {
+  ok: boolean;
+  bundleJson?: string;
+  filename?: string;
+  error?: string;
+}
+
 export interface PluginRuleBudget {
   /** Uncapped total characters across all currently active always-on skill rule blocks (and their non-secret settings footers). */
   activeAlwaysChars: number;

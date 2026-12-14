@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { AttachmentStore } from "../electron/attachments/AttachmentStore";
-import { LocalStore, LocalStoreConflictError } from "../electron/store/LocalStore";
-import { AGENT_DESCRIPTORS, type AgentDetection, type AgentId } from "../shared/types";
+import { LocalStore, LocalStoreConflictError, sanitizeTurnForStorage } from "../electron/store/LocalStore";
+import { AGENT_DESCRIPTORS, type ActivatedSkillRecord, type AgentDetection, type AgentId, type Turn } from "../shared/types";
 
 const tempDirs: string[] = [];
 
@@ -707,5 +707,121 @@ describe("LocalStore", () => {
     expect(lastTurn.content).toContain("tok59 ");
     expect(lastTurn.thinking).toBe("thought");
     expect(streamedContents.at(-1)).toBe(lastTurn.content);
+  });
+
+  it("sanitizes, deduplicates, and bounds turn.activatedSkills in sanitizeTurnForStorage and LocalStore persistence", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-activated-skills-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+    const store = new LocalStore(filePath);
+    const ws = store.addWorkspace(path.join(dir, "repo"));
+    const thread = store.createThread(ws.id, "codex");
+
+    // 1. Clean activatedSkills does NOT trigger unnecessary mutation
+    const cleanTurn: Turn = {
+      id: "turn_clean",
+      role: "assistant",
+      agentId: "codex",
+      content: "done",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      activatedSkills: [
+        {
+          pluginId: "code-review-toolkit",
+          pluginName: "代码审查工具箱",
+          skillId: "code-review",
+          skillName: "代码审查规范",
+          activation: "always",
+          matchedBy: "always",
+        },
+        {
+          pluginId: "db-guard",
+          pluginName: "DB Guard",
+          skillId: "ddl",
+          skillName: "零停机迁移",
+          activation: "on-demand",
+          matchedBy: "slash",
+          matchedToken: "/ddl-check",
+        },
+      ],
+    };
+    expect(sanitizeTurnForStorage(cleanTurn)).toBe(false);
+    expect(cleanTurn.activatedSkills).toHaveLength(2);
+
+    // 2. Deduplicates, drops malformed items, strips extra keys, truncates >80 chars, and caps at 24
+    const oversizedSkills: unknown[] = [
+      null,
+      { pluginId: "bad", pluginName: "Bad", skillId: "s", skillName: "S", activation: "invalid", matchedBy: "always" },
+      {
+        pluginId: "  dup-plugin  ",
+        pluginName: "N".repeat(120),
+        skillId: "dup-skill",
+        skillName: "S".repeat(120),
+        activation: "on-demand",
+        matchedBy: "keyword",
+        matchedToken: "  " + "K".repeat(120),
+        extraSecret: "should-be-stripped",
+      },
+      // Duplicate of dup-plugin:dup-skill must be dropped
+      {
+        pluginId: "dup-plugin",
+        pluginName: "Dup",
+        skillId: "dup-skill",
+        skillName: "Dup Skill",
+        activation: "on-demand",
+        matchedBy: "slash",
+        matchedToken: "/dup",
+      },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        pluginId: `pack-${i}`,
+        pluginName: `Pack ${i}`,
+        skillId: `skill-${i}`,
+        skillName: `Skill ${i}`,
+        activation: "always" as const,
+        matchedBy: "always" as const,
+      })),
+    ];
+
+    const noisyTurn: Turn = {
+      id: "turn_noisy",
+      role: "assistant",
+      agentId: "codex",
+      content: "ok",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      activatedSkills: oversizedSkills as ActivatedSkillRecord[],
+    };
+    expect(sanitizeTurnForStorage(noisyTurn)).toBe(true);
+    expect(noisyTurn.activatedSkills).toHaveLength(24);
+    expect(noisyTurn.activatedSkills![0]).toEqual({
+      pluginId: "dup-plugin",
+      pluginName: "N".repeat(80),
+      skillId: "dup-skill",
+      skillName: "S".repeat(80),
+      activation: "on-demand",
+      matchedBy: "keyword",
+      matchedToken: "K".repeat(80),
+    });
+    expect("extraSecret" in noisyTurn.activatedSkills![0]!).toBe(false);
+
+    // Empty / non-array activatedSkills is removed cleanly
+    const emptyTurn: Turn = {
+      id: "turn_empty",
+      role: "assistant",
+      agentId: "codex",
+      content: "ok",
+      status: "completed",
+      startedAt: new Date().toISOString(),
+      activatedSkills: [],
+    };
+    expect(sanitizeTurnForStorage(emptyTurn)).toBe(true);
+    expect(emptyTurn.activatedSkills).toBeUndefined();
+
+    // Persists and reloads cleanly through LocalStore
+    store.appendTurn(thread.id, cleanTurn);
+    const reloaded = new LocalStore(filePath);
+    expect(reloaded.getThread(thread.id)?.turns[0]?.activatedSkills).toEqual(
+      cleanTurn.activatedSkills,
+    );
   });
 });
