@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPluginManifestTemplate,
   isSafePluginUrl,
@@ -21,6 +21,7 @@ import type { AgentId } from "../shared/types";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
 import { PluginService } from "../electron/plugins/PluginService";
+import { isAuthorizedWorkspaceDirectory } from "../electron/security/workspaceAccess";
 import { LocalStore } from "../electron/store/LocalStore";
 
 const tempDirs: string[] = [];
@@ -1534,5 +1535,331 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(capturedPrompts[2]).not.toContain("<project_rules>");
     expect(capturedPrompts[2]).not.toContain("<active_skills>");
     expect(capturedPrompts[2]).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+  });
+
+  it("creates local custom skills safely across global & workspace scopes with overwrite, path, manifest, and sibling-ID guards (BS2)", () => {
+    const root = makeTempDir("orch-plugin-create-local-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const service = new PluginService(store, { globalPluginsDir });
+
+    const notifiedPaths: Array<string | null> = [];
+    service.subscribe((ws) => notifiedPaths.push(ws));
+
+    // 1. Valid global creation with bundled rules/*.md + on-demand activation + case-insensitive file dedup
+    const validManifest: PluginManifest = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "custom-api-guard",
+      name: "Custom API Guard",
+      version: "1.0.0",
+      description: "团队自定义 API 审查技能",
+      category: "review",
+      settingsSchema: [
+        { key: "STRICT_MODE", label: "严格模式", type: "boolean", defaultValue: true },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "custom-api",
+            label: "API 契约检查",
+            description: "核查接口入参与错误码",
+            template: "请按团队规范核查以下 API 契约：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "api-rules",
+            name: "API 契约准则",
+            file: "rules/api.md",
+            activation: "on-demand",
+            keywords: ["openapi", "endpoint"],
+            slashTriggers: ["custom-api"],
+          },
+        ],
+      },
+    };
+
+    const createdGlobal = service.createLocalPlugin({
+      manifest: validManifest,
+      files: [
+        { relativePath: "rules/api.md", content: "CUSTOM_API_RULE_V1: 所有接口必须显式校验入参。" },
+        { relativePath: "RULES/API.MD", content: "DUPLICATE_SHOULD_BE_IGNORED" },
+      ],
+      scope: "global",
+    });
+    expect(createdGlobal.ok).toBe(true);
+    expect(createdGlobal.plugin?.id).toBe("custom-api-guard");
+    expect(createdGlobal.plugin?.scope).toBe("global");
+    expect(createdGlobal.plugin?.enabled).toBe(true);
+    expect(createdGlobal.plugin?.hasOnDemandSkills).toBe(true);
+    expect(createdGlobal.snapshot.activeSlashCommands.some((c) => c.trigger === "custom-api")).toBe(
+      true,
+    );
+    expect(
+      fs.readFileSync(path.join(globalPluginsDir, "custom-api-guard", "rules", "api.md"), "utf8"),
+    ).toBe("CUSTOM_API_RULE_V1: 所有接口必须显式校验入参。");
+    expect(notifiedPaths).toEqual([null]);
+    expect(
+      service.getActiveRuleBlocks(workspaceDir, "codex", { promptText: "请帮我审一下 OpenAPI schema" }),
+    ).toContain("CUSTOM_API_RULE_V1");
+
+    // 2. Overwrite guard: overwrite=false rejects without mutating existing plugin; overwrite=true replaces cleanly
+    const blockedOverwrite = service.createLocalPlugin({
+      manifest: { ...validManifest, version: "1.1.0" },
+      files: [{ relativePath: "rules/api.md", content: "CUSTOM_API_RULE_V2" }],
+      scope: "global",
+      overwrite: false,
+    });
+    expect(blockedOverwrite.ok).toBe(false);
+    expect(blockedOverwrite.error).toContain("已存在");
+    expect(
+      fs.readFileSync(path.join(globalPluginsDir, "custom-api-guard", "rules", "api.md"), "utf8"),
+    ).toContain("CUSTOM_API_RULE_V1");
+
+    const allowedOverwrite = service.createLocalPlugin({
+      manifest: { ...validManifest, version: "1.1.0" },
+      files: [{ relativePath: "rules/api.md", content: "CUSTOM_API_RULE_V2" }],
+      scope: "global",
+      overwrite: true,
+    });
+    expect(allowedOverwrite.ok).toBe(true);
+    expect(allowedOverwrite.plugin?.manifest.version).toBe("1.1.0");
+    expect(
+      fs.readFileSync(path.join(globalPluginsDir, "custom-api-guard", "rules", "api.md"), "utf8"),
+    ).toBe("CUSTOM_API_RULE_V2");
+
+    // 3. Valid workspace creation (overrides global record cleanly)
+    const createdWs = service.createLocalPlugin({
+      manifest: { ...validManifest, version: "2.0.0", name: "Workspace API Guard" },
+      files: [{ relativePath: "rules/api.md", content: "WS_CUSTOM_API_RULE" }],
+      scope: "workspace",
+      workspacePath: workspaceDir,
+    });
+    expect(createdWs.ok).toBe(true);
+    expect(createdWs.plugin?.scope).toBe("workspace");
+    expect(createdWs.plugin?.shadowsGlobal).toBe(true);
+    expect(
+      service.getActiveRuleBlocks(workspaceDir, "codex", { promptText: "review endpoint" }),
+    ).toContain("WS_CUSTOM_API_RULE");
+
+    // 4. Security & validation rejections: invalid manifest, path traversal, manifest overwrite, missing skill file, missing/escaping workspace
+    const badManifest = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "../bad-id" } as PluginManifest,
+      scope: "global",
+    });
+    expect(badManifest.ok).toBe(false);
+    expect(badManifest.error).toContain("校验失败");
+
+    const traversalFile = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "traversal-test" },
+      files: [
+        { relativePath: "rules/api.md", content: "ok" },
+        { relativePath: "../outside.md", content: "evil" },
+      ],
+      scope: "global",
+    });
+    expect(traversalFile.ok).toBe(false);
+    expect(traversalFile.error).toContain("非法插件资源路径");
+    expect(fs.existsSync(path.join(globalPluginsDir, "outside.md"))).toBe(false);
+
+    const manifestOverwrite = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "overwrite-manifest-test" },
+      files: [
+        { relativePath: "rules/api.md", content: "ok" },
+        { relativePath: "ORCHESTRATOR.PLUGIN.JSON", content: "{}" },
+      ],
+      scope: "global",
+    });
+    expect(manifestOverwrite.ok).toBe(false);
+    expect(manifestOverwrite.error).toContain(PLUGIN_MANIFEST_FILENAME);
+
+    const missingReferencedFile = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "missing-rule-ref" },
+      files: [],
+      scope: "global",
+    });
+    expect(missingReferencedFile.ok).toBe(false);
+    expect(missingReferencedFile.error).toContain("rules/api.md");
+
+    const missingWorkspace = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "ws-required-test" },
+      files: [{ relativePath: "rules/api.md", content: "ok" }],
+      scope: "workspace",
+    });
+    expect(missingWorkspace.ok).toBe(false);
+    expect(missingWorkspace.error).toContain("工作区");
+
+    const nonexistentWs = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "ws-nonexistent-test" },
+      files: [{ relativePath: "rules/api.md", content: "ok" }],
+      scope: "workspace",
+      workspacePath: path.join(root, "does-not-exist-ws"),
+    });
+    expect(nonexistentWs.ok).toBe(false);
+    expect(nonexistentWs.error).toContain("工作区目录不存在");
+
+    // Unauthorized workspace directory is rejected by main IPC workspace authorization guard
+    const unauthorizedWsDir = path.join(root, "unauthorized-ws");
+    fs.mkdirSync(unauthorizedWsDir, { recursive: true });
+    expect(isAuthorizedWorkspaceDirectory(unauthorizedWsDir, [workspaceDir])).toBe(false);
+    expect(isAuthorizedWorkspaceDirectory(workspaceDir, [workspaceDir])).toBe(true);
+
+    const escapingWs = path.join(root, "escaping-ws");
+    const outsideDir = path.join(root, "outside-target");
+    fs.mkdirSync(escapingWs, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(escapingWs, ".orchestrator"));
+    const symlinkWsRes = service.createLocalPlugin({
+      manifest: { ...validManifest, id: "symlink-ws-test" },
+      files: [{ relativePath: "rules/api.md", content: "ok" }],
+      scope: "workspace",
+      workspacePath: escapingWs,
+    });
+    expect(symlinkWsRes.ok).toBe(false);
+    expect(symlinkWsRes.error).toContain("安全限制");
+
+    // 5. Duplicate-ID sibling directory guard in BOTH createLocalPlugin (even with overwrite=true) AND installMarketplacePlugin
+    writePluginDir(globalPluginsDir, "custom-sibling-folder", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "interactive-clarifier",
+      name: "Manual Sibling Clarifier",
+      version: "1.0.0",
+      description: "Manually placed under a different folder name",
+      contributes: {
+        skills: [{ id: "sib-rule", name: "Sibling Rule", content: "KEEP_ME" }],
+      },
+    });
+
+    const createSiblingConflict = service.createLocalPlugin({
+      manifest: {
+        ...validManifest,
+        id: "interactive-clarifier",
+        contributes: {
+          skills: [{ id: "s1", name: "S1", content: "NEW" }],
+        },
+      },
+      scope: "global",
+      overwrite: true,
+    });
+    expect(createSiblingConflict.ok).toBe(false);
+    expect(createSiblingConflict.error).toContain("custom-sibling-folder");
+    expect(fs.existsSync(path.join(globalPluginsDir, "interactive-clarifier"))).toBe(false);
+
+    const installSiblingConflict = service.installMarketplacePlugin(
+      "interactive-clarifier",
+      "global",
+    );
+    expect(installSiblingConflict.ok).toBe(false);
+    expect(installSiblingConflict.error).toContain("custom-sibling-folder");
+    expect(fs.existsSync(path.join(globalPluginsDir, "interactive-clarifier"))).toBe(false);
+  });
+
+  it("deduplicates scanAll during toggle/settings/uninstall mutations and safely caches builtin marketplace entries (BS3)", () => {
+    const root = makeTempDir("orch-plugin-bs3-dedup-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const service = new PluginService(store, { globalPluginsDir });
+
+    const created = service.createLocalPlugin({
+      manifest: {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "bs3-dedup-plugin",
+        name: "BS3 Dedup Plugin",
+        version: "1.0.0",
+        description: "Tests single-scan mutations and snapshot consistency",
+        settingsSchema: [
+          { key: "MODE", label: "模式", type: "string", defaultValue: "fast" },
+          { key: "API_TOKEN", label: "API Token", type: "secret", required: true },
+        ],
+        contributes: {
+          slashCommands: [
+            { trigger: "bs3-cmd", label: "BS3 Cmd", description: "desc", template: "run bs3" },
+          ],
+          skills: [{ id: "bs3-skill", name: "BS3 Skill", content: "BS3_RULE_CONTENT" }],
+          mcpServers: [
+            {
+              id: "bs3-mcp",
+              name: "BS3 MCP",
+              transport: "http",
+              url: "https://mcp.example.com/sse",
+              envKeys: ["API_TOKEN"],
+            },
+          ],
+        },
+      },
+      scope: "global",
+    });
+    expect(created.ok).toBe(true);
+
+    const scanSpy = vi.spyOn(
+      service as unknown as { scanAll: (ws?: string | null) => unknown },
+      "scanAll",
+    );
+
+    // 1. togglePlugin runs scanAll ONCE and returns a snapshot identical to fresh getSnapshot
+    scanSpy.mockClear();
+    const toggledOff = service.togglePlugin("bs3-dedup-plugin", false, workspaceDir);
+    expect(toggledOff.ok).toBe(true);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(toggledOff.snapshot.installed.find((p) => p.id === "bs3-dedup-plugin")?.enabled).toBe(
+      false,
+    );
+    expect(toggledOff.snapshot.activeSlashCommands).toEqual([]);
+    expect(toggledOff.snapshot.ruleBudget?.activeAlwaysChars).toBe(0);
+
+    // Non-existent plugin toggle also runs scanAll ONCE (not twice!)
+    scanSpy.mockClear();
+    const missingToggle = service.togglePlugin("no-such-plugin", true, workspaceDir);
+    expect(missingToggle.ok).toBe(false);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+
+    // Toggle back on
+    scanSpy.mockClear();
+    const toggledOn = service.togglePlugin("bs3-dedup-plugin", true, workspaceDir);
+    expect(toggledOn.ok).toBe(true);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(toggledOn.snapshot.activeSlashCommands.map((c) => c.trigger)).toEqual(["bs3-cmd"]);
+
+    // 2. updatePluginSettings runs scanAll ONCE and refreshes settings, MCP configured status, warnings, and ruleBudget
+    scanSpy.mockClear();
+    const updated = service.updatePluginSettings(
+      "bs3-dedup-plugin",
+      { MODE: "thorough-audit-mode", API_TOKEN: "tok_live_secret" },
+      workspaceDir,
+    );
+    expect(updated.ok).toBe(true);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    const updatedRec = updated.snapshot.installed.find((p) => p.id === "bs3-dedup-plugin")!;
+    expect(updatedRec.settings.MODE).toBe("thorough-audit-mode");
+    expect(updatedRec.mcpStatuses[0]?.configured).toBe(true);
+    expect(updatedRec.warnings).toEqual([]);
+
+    // Compare mutated snapshot against a fresh scan to verify 100% consistency
+    const freshAfterSettings = service.getSnapshot(workspaceDir);
+    const freshRec = freshAfterSettings.installed.find((p) => p.id === "bs3-dedup-plugin")!;
+    expect(updatedRec.ruleCharCount).toBe(freshRec.ruleCharCount);
+    expect(updatedRec.alwaysRuleCharCount).toBe(freshRec.alwaysRuleCharCount);
+    expect(updated.snapshot.ruleBudget).toEqual(freshAfterSettings.ruleBudget);
+
+    // 3. uninstallPlugin runs scanAll ONCE post-removal and cleans persisted state
+    scanSpy.mockClear();
+    const uninstalled = service.uninstallPlugin("bs3-dedup-plugin", "global", workspaceDir);
+    expect(uninstalled.ok).toBe(true);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(uninstalled.snapshot.installed.some((p) => p.id === "bs3-dedup-plugin")).toBe(false);
+    expect(store.getPluginState("bs3-dedup-plugin")).toBeUndefined();
+
+    // 4. Builtin marketplace cache isolation: mutating returned arrays never pollutes subsequent snapshots
+    const snap1 = service.getSnapshot(workspaceDir);
+    const firstTagCount = snap1.marketplace[0]!.tags.length;
+    snap1.marketplace[0]!.tags.push("mutated-by-caller");
+    snap1.marketplace[0]!.installed = true;
+    const snap2 = service.getSnapshot(workspaceDir);
+    expect(snap2.marketplace[0]!.tags).toHaveLength(firstTagCount);
+    expect(snap2.marketplace[0]!.installed).toBe(false);
   });
 });

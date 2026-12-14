@@ -10,12 +10,16 @@ import {
   isLoopbackPluginUrl,
   isSafePluginUrl,
   isSafeRelativePluginPath,
+  MAX_MARKETPLACE_FILE_CHARS,
+  MAX_MARKETPLACE_FILES_PER_PLUGIN,
+  MAX_MARKETPLACE_TOTAL_FILES_CHARS,
   MAX_REMOTE_REGISTRY_BYTES,
   parseRemoteRegistryPayload,
   PLUGIN_ID_REGEX,
   PLUGIN_MANIFEST_FILENAME,
   PLUGIN_SDK_VERSION,
   validatePluginManifest,
+  type CreateLocalPluginInput,
   type DeclaredExternalAdapterRecord,
   type ExternalPluginAdapterBridge,
   type ExternalPluginAdapterFactory,
@@ -26,6 +30,7 @@ import {
   type PluginLoadError,
   type PluginManifest,
   type PluginMarketplaceEntry,
+  type PluginMarketplaceFile,
   type PluginMcpServerStatus,
   type PluginRegistryConfig,
   type PluginRuleBudget,
@@ -77,10 +82,30 @@ export interface ActiveRuleBlocksOptions {
   onDemandOnly?: boolean;
 }
 
+interface ScannedPluginSkillMetrics {
+  allSkillChars: number;
+  allSkillBlockCount: number;
+  anyPopulatedSkillCount: number;
+  alwaysSkillBlocks: string[];
+  alwaysSkillChars: number;
+  alwaysPopulatedSkillCount: number;
+  declaredSkillCount: number;
+  skillWarnings: string[];
+}
+
 interface ScannedRootResult {
   plugins: InstalledPluginRecord[];
   errors: PluginLoadError[];
   alwaysRuleBlocksByKey: Map<string, string[]>;
+  skillMetricsByKey: Map<string, ScannedPluginSkillMetrics>;
+}
+
+interface ScanAllResult {
+  installed: InstalledPluginRecord[];
+  active: InstalledPluginRecord[];
+  loadErrors: PluginLoadError[];
+  alwaysRuleBlocksByKey: Map<string, string[]>;
+  skillMetricsByKey: Map<string, ScannedPluginSkillMetrics>;
 }
 
 function hasOwn(obj: Record<string, unknown>, key: string): boolean {
@@ -562,6 +587,123 @@ function collectSafeDirectoryTree(
   return { ok: true, files: collected };
 }
 
+function computePluginRuleCharTotals(
+  manifest: PluginManifest,
+  settings: PluginSettingsMap,
+  persistedSettings: PluginSettingsMap | undefined,
+  metrics: ScannedPluginSkillMetrics,
+): {
+  ruleCharCount: number;
+  alwaysRuleCharCount: number;
+  alwaysRuleBlocks: string[];
+} {
+  let ruleCharCount = metrics.allSkillChars;
+  let allRuleBlockCount = metrics.allSkillBlockCount;
+  let alwaysRuleCharCount = metrics.alwaysSkillChars;
+  const alwaysRuleBlocks = [...metrics.alwaysSkillBlocks];
+
+  if (metrics.anyPopulatedSkillCount > 0 || metrics.declaredSkillCount === 0) {
+    const settingLines = formatNonSecretPluginSettingsLines(
+      manifest,
+      settings,
+      persistedSettings,
+      metrics.anyPopulatedSkillCount > 0,
+    );
+    if (settingLines.length > 0) {
+      const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${settingLines.join("\n")}`;
+      ruleCharCount += (allRuleBlockCount > 0 ? 2 : 0) + settingsBlock.length;
+      allRuleBlockCount += 1;
+    }
+  }
+  if (metrics.alwaysPopulatedSkillCount > 0 || metrics.declaredSkillCount === 0) {
+    const alwaysSettingLines = formatNonSecretPluginSettingsLines(
+      manifest,
+      settings,
+      persistedSettings,
+      metrics.alwaysPopulatedSkillCount > 0,
+    );
+    if (alwaysSettingLines.length > 0) {
+      const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${alwaysSettingLines.join("\n")}`;
+      alwaysRuleCharCount += (alwaysRuleBlocks.length > 0 ? 2 : 0) + settingsBlock.length;
+      alwaysRuleBlocks.push(settingsBlock);
+    }
+  }
+
+  return { ruleCharCount, alwaysRuleCharCount, alwaysRuleBlocks };
+}
+
+function validateAndNormalizePluginFiles(
+  rawFiles: unknown,
+): { ok: true; files: PluginMarketplaceFile[] } | { ok: false; error: string } {
+  if (rawFiles === undefined) {
+    return { ok: true, files: [] };
+  }
+  if (!Array.isArray(rawFiles)) {
+    return { ok: false, error: "插件资源文件列表必须是数组。" };
+  }
+  if (rawFiles.length > MAX_MARKETPLACE_FILES_PER_PLUGIN) {
+    return {
+      ok: false,
+      error: `插件资源文件数量超过上限（最多 ${MAX_MARKETPLACE_FILES_PER_PLUGIN} 个）。`,
+    };
+  }
+  const normalized: PluginMarketplaceFile[] = [];
+  const seenLower = new Set<string>();
+  let totalChars = 0;
+
+  for (const item of rawFiles) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, error: "插件资源文件项必须是对象。" };
+    }
+    const candidate = item as Record<string, unknown>;
+    if (!isSafeRelativePluginPath(candidate.relativePath, [".md", ".txt", ".json"])) {
+      return {
+        ok: false,
+        error: `非法插件资源路径（仅允许安全相对 .md/.txt/.json 路径）：${String(candidate.relativePath)}`,
+      };
+    }
+    if (typeof candidate.content !== "string") {
+      return {
+        ok: false,
+        error: `插件资源文件内容必须为字符串：${candidate.relativePath}`,
+      };
+    }
+    if (candidate.content.includes("\0")) {
+      return {
+        ok: false,
+        error: `安全限制：插件资源文件不能包含空字节：${candidate.relativePath}`,
+      };
+    }
+    if (candidate.content.length > MAX_MARKETPLACE_FILE_CHARS) {
+      return {
+        ok: false,
+        error: `插件资源文件超过单文件长度上限（${MAX_MARKETPLACE_FILE_CHARS} 字符）：${candidate.relativePath}`,
+      };
+    }
+    const relTrimmed = candidate.relativePath.trim();
+    const relLower = relTrimmed.toLowerCase();
+    if (relLower === PLUGIN_MANIFEST_FILENAME.toLowerCase()) {
+      return {
+        ok: false,
+        error: `安全限制：插件资源文件禁止覆盖 ${PLUGIN_MANIFEST_FILENAME}`,
+      };
+    }
+    if (seenLower.has(relLower)) continue;
+    seenLower.add(relLower);
+
+    totalChars += candidate.content.length;
+    if (totalChars > MAX_MARKETPLACE_TOTAL_FILES_CHARS) {
+      return {
+        ok: false,
+        error: `插件资源文件总大小超过上限（${MAX_MARKETPLACE_TOTAL_FILES_CHARS} 字符）。`,
+      };
+    }
+    normalized.push({ relativePath: relTrimmed, content: candidate.content });
+  }
+
+  return { ok: true, files: normalized };
+}
+
 function swapStagedDir(stagingDir: string, destDir: string): void {
   const backupDir = pathExistsIncludingSymlink(destDir)
     ? path.join(
@@ -610,6 +752,8 @@ export class PluginService {
   private readonly remoteEntriesByRegistryId = new Map<string, PluginMarketplaceEntry[]>();
   private readonly externalAdapterFactories = new Map<string, ExternalPluginAdapterFactory>();
   private readonly listeners = new Set<(workspacePath: string | null) => void>();
+  private cachedBuiltinEntries: readonly PluginMarketplaceEntry[] | null = null;
+  private readonly cachedManifestTemplate = createPluginManifestTemplate();
 
   constructor(store: LocalStore, options?: PluginServiceOptions) {
     this.store = store;
@@ -757,6 +901,7 @@ export class PluginService {
     const plugins: InstalledPluginRecord[] = [];
     const errors: PluginLoadError[] = [];
     const alwaysRuleBlocksByKey = new Map<string, string[]>();
+    const skillMetricsByKey = new Map<string, ScannedPluginSkillMetrics>();
     const persistedStates = this.store.getPluginStates();
 
     let entries: fs.Dirent[];
@@ -765,7 +910,7 @@ export class PluginService {
         .readdirSync(rootRealDir, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
     } catch {
-      return { plugins, errors, alwaysRuleBlocksByKey };
+      return { plugins, errors, alwaysRuleBlocksByKey, skillMetricsByKey };
     }
 
     let scannedCount = 0;
@@ -864,14 +1009,14 @@ export class PluginService {
 
       // Validate file-backed skills fail-closed and compute resolved rule char metrics in one pass.
       const declaredSkills = manifest.contributes.skills ?? [];
-      let ruleCharCount = 0;
-      let alwaysRuleCharCount = 0;
+      let allSkillChars = 0;
+      let alwaysSkillChars = 0;
       let alwaysSkillCount = 0;
       let onDemandSkillCount = 0;
       let anyPopulatedSkillCount = 0;
       let alwaysPopulatedSkillCount = 0;
-      let allRuleBlockCount = 0;
-      const alwaysRuleBlocks: string[] = [];
+      let allSkillBlockCount = 0;
+      const alwaysSkillBlocks: string[] = [];
 
       for (const skill of declaredSkills) {
         const parts: string[] = [];
@@ -901,43 +1046,32 @@ export class PluginService {
         if (parts.length > 0) {
           anyPopulatedSkillCount += 1;
           const block = `[Plugin: ${manifest.name} · ${skill.name}]\n${parts.join("\n\n")}`;
-          ruleCharCount += (allRuleBlockCount > 0 ? 2 : 0) + block.length;
-          allRuleBlockCount += 1;
+          allSkillChars += (allSkillBlockCount > 0 ? 2 : 0) + block.length;
+          allSkillBlockCount += 1;
           if (!isOnDemand) {
             alwaysPopulatedSkillCount += 1;
-            alwaysRuleCharCount += (alwaysRuleBlocks.length > 0 ? 2 : 0) + block.length;
-            alwaysRuleBlocks.push(block);
+            alwaysSkillChars += (alwaysSkillBlocks.length > 0 ? 2 : 0) + block.length;
+            alwaysSkillBlocks.push(block);
           }
         }
       }
 
-      if (anyPopulatedSkillCount > 0 || declaredSkills.length === 0) {
-        const settingLines = formatNonSecretPluginSettingsLines(
-          manifest,
-          settings,
-          persisted?.settings,
-          anyPopulatedSkillCount > 0,
-        );
-        if (settingLines.length > 0) {
-          const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${settingLines.join("\n")}`;
-          ruleCharCount += (allRuleBlockCount > 0 ? 2 : 0) + settingsBlock.length;
-          allRuleBlockCount += 1;
-        }
-      }
-      if (alwaysPopulatedSkillCount > 0 || declaredSkills.length === 0) {
-        const alwaysSettingLines = formatNonSecretPluginSettingsLines(
-          manifest,
-          settings,
-          persisted?.settings,
-          alwaysPopulatedSkillCount > 0,
-        );
-        if (alwaysSettingLines.length > 0) {
-          const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${alwaysSettingLines.join("\n")}`;
-          alwaysRuleCharCount += (alwaysRuleBlocks.length > 0 ? 2 : 0) + settingsBlock.length;
-          alwaysRuleBlocks.push(settingsBlock);
-        }
-      }
-      alwaysRuleBlocksByKey.set(`${scope}:${manifest.id}`, alwaysRuleBlocks);
+      const skillWarnings = [...warnings];
+      const skillMetrics: ScannedPluginSkillMetrics = {
+        allSkillChars,
+        allSkillBlockCount,
+        anyPopulatedSkillCount,
+        alwaysSkillBlocks,
+        alwaysSkillChars,
+        alwaysPopulatedSkillCount,
+        declaredSkillCount: declaredSkills.length,
+        skillWarnings,
+      };
+      const { ruleCharCount, alwaysRuleCharCount, alwaysRuleBlocks } =
+        computePluginRuleCharTotals(manifest, settings, persisted?.settings, skillMetrics);
+      const recordKey = `${scope}:${manifest.id}`;
+      alwaysRuleBlocksByKey.set(recordKey, alwaysRuleBlocks);
+      skillMetricsByKey.set(recordKey, skillMetrics);
 
       const mcpStatuses = computeMcpStatuses(manifest, settings);
       for (const status of mcpStatuses) {
@@ -977,34 +1111,39 @@ export class PluginService {
     }
 
     plugins.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name, "zh-CN"));
-    return { plugins, errors, alwaysRuleBlocksByKey };
+    return { plugins, errors, alwaysRuleBlocksByKey, skillMetricsByKey };
   }
 
   /**
    * Scans global and (optional) workspace plugins directories with deterministic precedence:
    * workspace plugins override global plugins sharing the same `manifest.id`.
    */
-  private scanAll(workspacePath?: string | null): {
-    installed: InstalledPluginRecord[];
-    active: InstalledPluginRecord[];
-    loadErrors: PluginLoadError[];
-    alwaysRuleBlocksByKey: Map<string, string[]>;
-  } {
+  private scanAll(workspacePath?: string | null): ScanAllResult {
     const loadErrors: PluginLoadError[] = [];
     const alwaysRuleBlocksByKey = new Map<string, string[]>();
+    const skillMetricsByKey = new Map<string, ScannedPluginSkillMetrics>();
     const globalDir = this.resolveSafeGlobalPluginsDir(false);
-    const globalResult = globalDir.ok
+    const globalResult: ScannedRootResult = globalDir.ok
       ? this.scanPluginsRoot(globalDir.realDir, "global")
-      : { plugins: [], errors: [], alwaysRuleBlocksByKey: new Map<string, string[]>() };
+      : {
+          plugins: [],
+          errors: [],
+          alwaysRuleBlocksByKey: new Map<string, string[]>(),
+          skillMetricsByKey: new Map<string, ScannedPluginSkillMetrics>(),
+        };
     loadErrors.push(...globalResult.errors);
     for (const [k, v] of globalResult.alwaysRuleBlocksByKey) {
       alwaysRuleBlocksByKey.set(k, v);
+    }
+    for (const [k, v] of globalResult.skillMetricsByKey) {
+      skillMetricsByKey.set(k, v);
     }
 
     let workspaceResult: ScannedRootResult = {
       plugins: [],
       errors: [],
       alwaysRuleBlocksByKey: new Map<string, string[]>(),
+      skillMetricsByKey: new Map<string, ScannedPluginSkillMetrics>(),
     };
     if (workspacePath && workspacePath.trim()) {
       const wsDir = this.resolveSafeWorkspacePluginsDir(workspacePath, false);
@@ -1013,6 +1152,9 @@ export class PluginService {
         loadErrors.push(...workspaceResult.errors);
         for (const [k, v] of workspaceResult.alwaysRuleBlocksByKey) {
           alwaysRuleBlocksByKey.set(k, v);
+        }
+        for (const [k, v] of workspaceResult.skillMetricsByKey) {
+          skillMetricsByKey.set(k, v);
         }
       } else if (wsDir.error.startsWith("安全限制")) {
         loadErrors.push({ dirName: ".orchestrator/plugins", scope: "workspace", message: wsDir.error });
@@ -1034,7 +1176,7 @@ export class PluginService {
     const installed = [...workspaceRecords, ...globalRecords];
     const active = installed.filter((record) => record.enabled && !record.shadowedByWorkspace);
 
-    return { installed, active, loadErrors, alwaysRuleBlocksByKey };
+    return { installed, active, loadErrors, alwaysRuleBlocksByKey, skillMetricsByKey };
   }
 
   getActiveSlashCommands(workspacePath?: string | null): PluginSlashCommandItem[] {
@@ -1327,6 +1469,43 @@ export class PluginService {
     return factory(structuredClone(declaration), context);
   }
 
+  private getCachedBuiltinMarketplaceEntries(): readonly PluginMarketplaceEntry[] {
+    if (!this.cachedBuiltinEntries) {
+      this.cachedBuiltinEntries = getBuiltinMarketplaceEntries();
+    }
+    return this.cachedBuiltinEntries;
+  }
+
+  private findMarketplaceEntry(
+    pluginId: string,
+    registryId?: string,
+  ): PluginMarketplaceEntry | undefined {
+    const builtinEntries = this.getCachedBuiltinMarketplaceEntries();
+    const registries = this.store.getPluginRegistries();
+
+    if (registryId) {
+      for (const reg of registries) {
+        if (!reg.enabled || reg.id !== registryId) continue;
+        const found = this.remoteEntriesByRegistryId
+          .get(reg.id)
+          ?.find((entry) => entry.id === pluginId);
+        if (found) return found;
+      }
+    }
+
+    const builtinMatch = builtinEntries.find((entry) => entry.id === pluginId);
+    if (builtinMatch) return builtinMatch;
+
+    for (const reg of registries) {
+      if (!reg.enabled) continue;
+      const found = this.remoteEntriesByRegistryId
+        .get(reg.id)
+        ?.find((entry) => entry.id === pluginId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   private buildMarketplaceList(installed: InstalledPluginRecord[]): PluginMarketplaceEntry[] {
     const installedScopesById = new Map<string, Set<PluginScope>>();
     for (const item of installed) {
@@ -1335,7 +1514,7 @@ export class PluginService {
       installedScopesById.set(item.id, set);
     }
 
-    const builtinEntries = getBuiltinMarketplaceEntries();
+    const builtinEntries = this.getCachedBuiltinMarketplaceEntries();
     const remoteEntries: PluginMarketplaceEntry[] = [];
     const registries = this.store.getPluginRegistries();
     for (const reg of registries) {
@@ -1350,15 +1529,19 @@ export class PluginService {
       const scopes = installedScopesById.get(entry.id);
       return {
         ...entry,
+        tags: [...entry.tags],
+        extensionPoints: [...entry.extensionPoints],
         installed: Boolean(scopes && scopes.size > 0),
         installedScopes: scopes ? Array.from(scopes) : [],
       };
     });
   }
 
-  getSnapshot(workspacePath?: string | null): PluginLibrarySnapshot {
-    const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
-    const { installed, active, loadErrors, alwaysRuleBlocksByKey } = this.scanAll(normalizedWs);
+  private buildSnapshotFromScan(
+    normalizedWs: string | null,
+    scan: ScanAllResult,
+  ): PluginLibrarySnapshot {
+    const { installed, active, loadErrors, alwaysRuleBlocksByKey } = scan;
 
     const activeSlashCommands: PluginSlashCommandItem[] = [];
     const seenTriggers = new Set<string>();
@@ -1419,8 +1602,14 @@ export class PluginService {
       ruleBudget,
       sdkVersion: PLUGIN_SDK_VERSION,
       manifestFilename: PLUGIN_MANIFEST_FILENAME,
-      manifestTemplate: createPluginManifestTemplate(),
+      manifestTemplate: this.cachedManifestTemplate,
     };
+  }
+
+  getSnapshot(workspacePath?: string | null): PluginLibrarySnapshot {
+    const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
+    const scan = this.scanAll(normalizedWs);
+    return this.buildSnapshotFromScan(normalizedWs, scan);
   }
 
   togglePlugin(
@@ -1428,28 +1617,39 @@ export class PluginService {
     enabled: boolean,
     workspacePath?: string | null,
   ): { ok: boolean; error?: string; snapshot: PluginLibrarySnapshot } {
+    const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
     if (!isValidPluginId(pluginId)) {
-      return { ok: false, error: "无效的插件 ID。", snapshot: this.getSnapshot(workspacePath) };
+      return { ok: false, error: "无效的插件 ID。", snapshot: this.getSnapshot(normalizedWs) };
     }
-    const { installed } = this.scanAll(workspacePath);
-    const match = installed.find((p) => p.id === pluginId);
+    const scan = this.scanAll(normalizedWs);
+    const match = scan.installed.find((p) => p.id === pluginId);
     if (!match) {
       return {
         ok: false,
         error: `未找到已安装的插件：${pluginId}`,
-        snapshot: this.getSnapshot(workspacePath),
+        snapshot: this.buildSnapshotFromScan(normalizedWs, scan),
       };
     }
 
+    const nextEnabled = Boolean(enabled);
     this.store.upsertPluginState(pluginId, {
-      enabled: Boolean(enabled),
+      enabled: nextEnabled,
       settings: match.settings,
       source: match.source,
       ...(match.registryId ? { registryId: match.registryId } : {}),
       ...(match.installedAt ? { installedAt: match.installedAt } : {}),
     });
-    this.notifyUpdated(workspacePath);
-    return { ok: true, snapshot: this.getSnapshot(workspacePath) };
+
+    const updatedInstalled = scan.installed.map((record) =>
+      record.id === pluginId ? { ...record, enabled: nextEnabled } : record,
+    );
+    const updatedScan: ScanAllResult = {
+      ...scan,
+      installed: updatedInstalled,
+      active: updatedInstalled.filter((record) => record.enabled && !record.shadowedByWorkspace),
+    };
+    this.notifyUpdated(normalizedWs);
+    return { ok: true, snapshot: this.buildSnapshotFromScan(normalizedWs, updatedScan) };
   }
 
   updatePluginSettings(
@@ -1457,21 +1657,22 @@ export class PluginService {
     settings: PluginSettingsMap,
     workspacePath?: string | null,
   ): { ok: boolean; error?: string; snapshot: PluginLibrarySnapshot } {
+    const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
     if (!isValidPluginId(pluginId)) {
-      return { ok: false, error: "无效的插件 ID。", snapshot: this.getSnapshot(workspacePath) };
+      return { ok: false, error: "无效的插件 ID。", snapshot: this.getSnapshot(normalizedWs) };
     }
     if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-      return { ok: false, error: "插件配置参数无效。", snapshot: this.getSnapshot(workspacePath) };
+      return { ok: false, error: "插件配置参数无效。", snapshot: this.getSnapshot(normalizedWs) };
     }
-    const { installed } = this.scanAll(workspacePath);
+    const scan = this.scanAll(normalizedWs);
     const match =
-      installed.find((p) => p.id === pluginId && !p.shadowedByWorkspace) ??
-      installed.find((p) => p.id === pluginId);
+      scan.installed.find((p) => p.id === pluginId && !p.shadowedByWorkspace) ??
+      scan.installed.find((p) => p.id === pluginId);
     if (!match) {
       return {
         ok: false,
         error: `未找到已安装的插件：${pluginId}`,
-        snapshot: this.getSnapshot(workspacePath),
+        snapshot: this.buildSnapshotFromScan(normalizedWs, scan),
       };
     }
 
@@ -1483,8 +1684,79 @@ export class PluginService {
       ...(match.registryId ? { registryId: match.registryId } : {}),
       ...(match.installedAt ? { installedAt: match.installedAt } : {}),
     });
-    this.notifyUpdated(workspacePath);
-    return { ok: true, snapshot: this.getSnapshot(workspacePath) };
+
+    const nextAlwaysRuleBlocksByKey = new Map(scan.alwaysRuleBlocksByKey);
+    const updatedInstalled = scan.installed.map((record) => {
+      if (record.id !== pluginId) return record;
+      const mergedSettings: PluginSettingsMap = {
+        ...buildDefaultSettingsForManifest(record.manifest),
+        ...sanitized,
+      };
+      const mcpStatuses = computeMcpStatuses(record.manifest, mergedSettings);
+      const recordKey = `${record.scope}:${record.id}`;
+      const metrics = scan.skillMetricsByKey.get(recordKey);
+      const warnings = [...(metrics?.skillWarnings ?? [])];
+      for (const status of mcpStatuses) {
+        if (!status.configured) {
+          warnings.push(
+            `MCP「${status.server.name}」缺少配置项：${status.missingKeys.join(", ")}`,
+          );
+        }
+      }
+      if (metrics) {
+        const totals = computePluginRuleCharTotals(
+          record.manifest,
+          mergedSettings,
+          sanitized,
+          metrics,
+        );
+        nextAlwaysRuleBlocksByKey.set(recordKey, totals.alwaysRuleBlocks);
+        return {
+          ...record,
+          settings: mergedSettings,
+          mcpStatuses,
+          warnings,
+          ruleCharCount: totals.ruleCharCount,
+          alwaysRuleCharCount: totals.alwaysRuleCharCount,
+        };
+      }
+      return {
+        ...record,
+        settings: mergedSettings,
+        mcpStatuses,
+        warnings,
+      };
+    });
+
+    const updatedScan: ScanAllResult = {
+      ...scan,
+      installed: updatedInstalled,
+      active: updatedInstalled.filter((record) => record.enabled && !record.shadowedByWorkspace),
+      alwaysRuleBlocksByKey: nextAlwaysRuleBlocksByKey,
+    };
+    this.notifyUpdated(normalizedWs);
+    return { ok: true, snapshot: this.buildSnapshotFromScan(normalizedWs, updatedScan) };
+  }
+
+  private findConflictingSiblingPluginDir(
+    rootRealDir: string,
+    scope: PluginScope,
+    pluginId: string,
+    destDir: string,
+  ): string | null {
+    const scanned = this.scanPluginsRoot(rootRealDir, scope);
+    const targetDirName = path.basename(destDir);
+    const existingSameId = scanned.plugins.find((p) => p.id === pluginId);
+    if (existingSameId && path.resolve(existingSameId.installDir) !== path.resolve(destDir)) {
+      return path.basename(existingSameId.installDir);
+    }
+    const duplicateErr = scanned.errors.find(
+      (err) => err.dirName !== targetDirName && err.message.includes(`"${pluginId}"`),
+    );
+    if (duplicateErr) {
+      return duplicateErr.dirName;
+    }
+    return null;
   }
 
   private resolveManagedTargetRoot(
@@ -1593,6 +1865,19 @@ export class PluginService {
     const isSameDir = !destIsSymlink && existingDestReal !== null && existingDestReal === realSourceDir;
 
     if (!isSameDir) {
+      const siblingConflict = this.findConflictingSiblingPluginDir(
+        targetRoot.realDir,
+        scope,
+        manifest.id,
+        destDir,
+      );
+      if (siblingConflict) {
+        return {
+          ok: false,
+          error: `当前作用域目录「${siblingConflict}」已声明相同的插件 ID "${manifest.id}"，请先卸载冲突目录或更换插件 ID。`,
+          snapshot: this.getSnapshot(workspacePath),
+        };
+      }
       const stagingDir = path.join(
         targetRoot.realDir,
         `.staging-${manifest.id}-${randomUUID().slice(0, 8)}`,
@@ -1649,6 +1934,148 @@ export class PluginService {
     };
   }
 
+  createLocalPlugin(input: CreateLocalPluginInput): {
+    ok: boolean;
+    error?: string;
+    plugin?: InstalledPluginRecord;
+    snapshot: PluginLibrarySnapshot;
+  } {
+    const workspacePath = input?.workspacePath;
+    if (!input || typeof input !== "object" || (input.scope !== "global" && input.scope !== "workspace")) {
+      return {
+        ok: false,
+        error: "无效的本地插件创建参数。",
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
+    const validated = validatePluginManifest(input.manifest);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        error: `插件清单校验失败：${validated.errors.slice(0, 4).join("；")}`,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+    const { manifest } = validated;
+
+    const normalizedFilesRes = validateAndNormalizePluginFiles(input.files);
+    if (!normalizedFilesRes.ok) {
+      return {
+        ok: false,
+        error: normalizedFilesRes.error,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+    const normalizedFiles = normalizedFilesRes.files;
+
+    const providedRelPaths = new Set(normalizedFiles.map((file) => file.relativePath));
+    for (const skill of manifest.contributes.skills ?? []) {
+      if (skill.file && !providedRelPaths.has(skill.file)) {
+        return {
+          ok: false,
+          error: `技能「${skill.name}」引用的规则文件未包含在创建列表中：${skill.file}`,
+          snapshot: this.getSnapshot(workspacePath),
+        };
+      }
+    }
+
+    const targetRoot = this.resolveManagedTargetRoot(input.scope, workspacePath, true);
+    if (!targetRoot.ok) {
+      return {
+        ok: false,
+        error: targetRoot.error,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
+    const destDir = path.join(targetRoot.realDir, manifest.id);
+    const siblingConflict = this.findConflictingSiblingPluginDir(
+      targetRoot.realDir,
+      input.scope,
+      manifest.id,
+      destDir,
+    );
+    if (siblingConflict) {
+      return {
+        ok: false,
+        error: `当前作用域目录「${siblingConflict}」已声明相同的插件 ID "${manifest.id}"，请先卸载冲突目录或更换插件 ID。`,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
+    if (!input.overwrite && pathExistsIncludingSymlink(destDir)) {
+      return {
+        ok: false,
+        error: `当前作用域已存在插件 "${manifest.id}"，如需覆盖请启用覆盖选项或更换插件 ID。`,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
+    const stagingDir = path.join(
+      targetRoot.realDir,
+      `.staging-${manifest.id}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      fs.mkdirSync(stagingDir, {
+        recursive: true,
+        mode: input.scope === "global" ? 0o700 : 0o755,
+      });
+      for (const file of normalizedFiles) {
+        const destFile = path.resolve(stagingDir, file.relativePath);
+        if (!isPathInsideOrEqual(destFile, stagingDir) || destFile === stagingDir) {
+          throw new Error(`插件资源路径越界：${file.relativePath}`);
+        }
+        fs.mkdirSync(path.dirname(destFile), { recursive: true });
+        fs.writeFileSync(destFile, file.content, "utf8");
+      }
+      // Write validated manifest LAST as defense-in-depth so bundled files can never overwrite it.
+      fs.writeFileSync(
+        path.join(stagingDir, PLUGIN_MANIFEST_FILENAME),
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        "utf8",
+      );
+      swapStagedDir(stagingDir, destDir);
+    } catch (error) {
+      if (fs.existsSync(stagingDir)) {
+        try {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      return {
+        ok: false,
+        error: `创建本地插件失败：${error instanceof Error ? error.message : String(error)}`,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
+    const existingState = this.store.getPluginState(manifest.id);
+    const mergedSettings = sanitizeSettingsAgainstSchema(
+      manifest,
+      existingState?.settings ?? {},
+      buildDefaultSettingsForManifest(manifest),
+    );
+    this.store.upsertPluginState(manifest.id, {
+      enabled: true,
+      settings: mergedSettings,
+      installedAt: new Date().toISOString(),
+      source: "local",
+    });
+
+    this.notifyUpdated(workspacePath);
+    const snapshot = this.getSnapshot(workspacePath);
+    const createdPlugin = snapshot.installed.find(
+      (p) => p.id === manifest.id && p.scope === input.scope,
+    );
+    return {
+      ok: true,
+      ...(createdPlugin ? { plugin: createdPlugin } : {}),
+      snapshot,
+    };
+  }
+
   installMarketplacePlugin(
     pluginId: string,
     scope: PluginScope,
@@ -1664,12 +2091,7 @@ export class PluginService {
       return { ok: false, error: "无效的插件 ID。", snapshot: this.getSnapshot(workspacePath) };
     }
 
-    const candidates = this.buildMarketplaceList([]);
-    const entry =
-      (registryId
-        ? candidates.find((c) => c.id === pluginId && c.registryId === registryId)
-        : undefined) ?? candidates.find((c) => c.id === pluginId);
-
+    const entry = this.findMarketplaceEntry(pluginId, registryId);
     if (!entry) {
       return {
         ok: false,
@@ -1694,6 +2116,20 @@ export class PluginService {
     }
 
     const destDir = path.join(targetRoot.realDir, manifest.id);
+    const siblingConflict = this.findConflictingSiblingPluginDir(
+      targetRoot.realDir,
+      scope,
+      manifest.id,
+      destDir,
+    );
+    if (siblingConflict) {
+      return {
+        ok: false,
+        error: `当前作用域目录「${siblingConflict}」已声明相同的插件 ID "${manifest.id}"，请先卸载冲突目录后再安装。`,
+        snapshot: this.getSnapshot(workspacePath),
+      };
+    }
+
     const stagingDir = path.join(
       targetRoot.realDir,
       `.staging-${manifest.id}-${randomUUID().slice(0, 8)}`,
@@ -1847,14 +2283,17 @@ export class PluginService {
       };
     }
 
-    // Remove persisted state (including secrets) once no copy remains in either scope
-    const remaining = this.scanAll(workspacePath).installed.some((p) => p.id === pluginId);
+    // Remove persisted state (including secrets) once no copy remains in either scope,
+    // reusing this single post-uninstall scan for the returned snapshot.
+    const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
+    const postScan = this.scanAll(normalizedWs);
+    const remaining = postScan.installed.some((p) => p.id === pluginId);
     if (!remaining) {
       this.store.removePluginState(pluginId);
     }
 
-    this.notifyUpdated(workspacePath);
-    return { ok: true, snapshot: this.getSnapshot(workspacePath) };
+    this.notifyUpdated(normalizedWs);
+    return { ok: true, snapshot: this.buildSnapshotFromScan(normalizedWs, postScan) };
   }
 
   private async fetchRemoteRegistryJson(

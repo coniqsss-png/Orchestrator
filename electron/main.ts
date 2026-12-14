@@ -10,6 +10,7 @@ import {
   type AppPreferences,
   type AppStateSnapshot,
   type CreateGroupThreadInput,
+  type CreateLocalPluginInput,
   type LocalFileOpenRequest,
   type LocalFileRequest,
   type LocalFileWriteRequest,
@@ -1465,6 +1466,33 @@ function registerIpcHandlers(): void {
         };
       }
       return pluginService.importLocalPlugin(sourceDir, input.scope, wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-create-local",
+    async (_event, input: CreateLocalPluginInput) => {
+      if (!input || typeof input !== "object" || !isValidPluginScope(input.scope)) {
+        return {
+          ok: false,
+          error: "无效的本地插件创建参数。",
+          snapshot: pluginService.getSnapshot(),
+        };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.createLocalPlugin({
+        manifest: input.manifest,
+        files: Array.isArray(input.files) ? input.files : undefined,
+        scope: input.scope,
+        workspacePath: wsCheck.workspacePath,
+        overwrite: Boolean(input.overwrite),
+      });
     },
   );
 

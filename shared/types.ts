@@ -1,4 +1,5 @@
 import type {
+  CreateLocalPluginInput,
   InstalledPluginRecord,
   PluginLibrarySnapshot,
   PluginRegistryConfig,
@@ -946,6 +947,12 @@ export interface OrchestratorApi {
   }): Promise<{
     ok: boolean;
     canceled?: boolean;
+    error?: string;
+    plugin?: InstalledPluginRecord;
+    snapshot: PluginLibrarySnapshot;
+  }>;
+  pluginsCreateLocal(input: CreateLocalPluginInput): Promise<{
+    ok: boolean;
     error?: string;
     plugin?: InstalledPluginRecord;
     snapshot: PluginLibrarySnapshot;

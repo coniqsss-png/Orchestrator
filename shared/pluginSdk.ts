@@ -391,6 +391,14 @@ export interface PluginMarketplaceFile {
   content: string;
 }
 
+export interface CreateLocalPluginInput {
+  manifest: PluginManifest;
+  files?: PluginMarketplaceFile[];
+  scope: PluginScope;
+  workspacePath?: string;
+  overwrite?: boolean;
+}
+
 export interface PluginMarketplaceEntry {
   id: string;
   name: string;

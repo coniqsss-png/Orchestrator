@@ -111,6 +111,7 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:plugins-install-marketplace", input),
   pluginsPickAndImport: (input) =>
     ipcRenderer.invoke("orchestrator:plugins-pick-and-import", input),
+  pluginsCreateLocal: (input) => ipcRenderer.invoke("orchestrator:plugins-create-local", input),
   pluginsUninstall: (input) => ipcRenderer.invoke("orchestrator:plugins-uninstall", input),
   pluginsOpenDir: (input) => ipcRenderer.invoke("orchestrator:plugins-open-dir", input),
   pluginsAddRegistry: (input) => ipcRenderer.invoke("orchestrator:plugins-add-registry", input),
