@@ -25,6 +25,11 @@ import {
   type Thread,
   type Workspace,
 } from "../../shared/types";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { areGitPanelPropsEqual } from "../lib/renderMemo";
 import { cn } from "../lib/utils";
@@ -98,8 +103,10 @@ export const GitPanel = memo(function GitPanel({
   const diffSeqRef = useRef(0);
   const stagingSeqRef = useRef(0);
   const commitSeqRef = useRef(0);
+  const worktreeSeqRef = useRef(0);
   const stagingBusyRef = useRef(false);
   const committingRef = useRef(false);
+  const worktreeBusyRef = useRef(false);
   const needsRefreshRef = useRef(false);
   const prevCwdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
@@ -116,6 +123,7 @@ export const GitPanel = memo(function GitPanel({
       diffSeqRef.current += 1;
       stagingSeqRef.current += 1;
       commitSeqRef.current += 1;
+      invalidateSingleFlightSeq(worktreeBusyRef, worktreeSeqRef);
     };
   }, []);
 
@@ -242,6 +250,8 @@ export const GitPanel = memo(function GitPanel({
       stagingBusyRef.current = false;
       setCommitting(false);
       committingRef.current = false;
+      invalidateSingleFlightSeq(worktreeBusyRef, worktreeSeqRef);
+      setWorktreeBusy(false);
     }
 
     if (!activeRef.current) {
@@ -252,6 +262,32 @@ export const GitPanel = memo(function GitPanel({
     needsRefreshRef.current = false;
     void loadStatus();
   }, [cwd, refreshSignal, loadStatus]);
+
+  const runWorktreeAction = useCallback(
+    async (action: () => Promise<void>, fallbackError: string) => {
+      const seq = beginSingleFlightSeq(worktreeBusyRef, worktreeSeqRef);
+      if (seq === null) return;
+      const targetCwd = cwd;
+      setWorktreeBusy(true);
+      setActionError(null);
+      try {
+        await action();
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          worktreeSeqRef.current === seq &&
+          cwdRef.current === targetCwd
+        ) {
+          setActionError(formatGitError(error, fallbackError));
+        }
+      } finally {
+        if (finishSingleFlightSeq(worktreeBusyRef, worktreeSeqRef, seq) && mountedRef.current) {
+          setWorktreeBusy(false);
+        }
+      }
+    },
+    [cwd],
+  );
 
   // Refresh when tab becomes visible after a deferred refreshSignal or workspace switch
   useEffect(() => {
@@ -559,21 +595,7 @@ export const GitPanel = memo(function GitPanel({
                   <button
                     type="button"
                     disabled={worktreeBusy}
-                    onClick={async () => {
-                      setWorktreeBusy(true);
-                      setActionError(null);
-                      try {
-                        await onMergeWorktree();
-                      } catch (error) {
-                        if (mountedRef.current) {
-                          setActionError(formatGitError(error, "合并 Worktree 失败"));
-                        }
-                      } finally {
-                        if (mountedRef.current) {
-                          setWorktreeBusy(false);
-                        }
-                      }
-                    }}
+                    onClick={() => void runWorktreeAction(onMergeWorktree, "合并 Worktree 失败")}
                     className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
                   >
                     <GitMerge className="h-3 w-3" />
@@ -596,21 +618,7 @@ export const GitPanel = memo(function GitPanel({
                   <button
                     type="button"
                     disabled={worktreeBusy}
-                    onClick={async () => {
-                      setWorktreeBusy(true);
-                      setActionError(null);
-                      try {
-                        await onRemoveWorktree();
-                      } catch (error) {
-                        if (mountedRef.current) {
-                          setActionError(formatGitError(error, "清理 Worktree 失败"));
-                        }
-                      } finally {
-                        if (mountedRef.current) {
-                          setWorktreeBusy(false);
-                        }
-                      }
-                    }}
+                    onClick={() => void runWorktreeAction(onRemoveWorktree, "清理 Worktree 失败")}
                     className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
                   >
                     <Trash2 className="h-3 w-3" />

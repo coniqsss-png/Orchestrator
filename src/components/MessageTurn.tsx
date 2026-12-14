@@ -38,6 +38,12 @@ import {
 } from "../../shared/usage";
 import type { VisualArtifact } from "../../shared/visualBlocks";
 import type { AskUserSessions } from "../lib/askUserSessions";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+  tryBeginSingleFlight,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { summarizeActivatedSkills } from "../lib/pluginUi";
@@ -301,11 +307,20 @@ export const MessageTurn = memo(function MessageTurn({
   const [adoptingWorktree, setAdoptingWorktree] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const diffSeqRef = useRef(0);
+  const loadingDiffRef = useRef(false);
+  const submittingEditRef = useRef(false);
+  const rollingBackRef = useRef(false);
+  const retryingRef = useRef(false);
+  const forkingRef = useRef(false);
+  const adoptingWorktreeRef = useRef(false);
+  const checkpointCwd = turn.parallelWorktree?.baseCwd || effectiveCwd;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      invalidateSingleFlightSeq(loadingDiffRef, diffSeqRef);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -324,10 +339,12 @@ export const MessageTurn = memo(function MessageTurn({
   }, [previewImage]);
 
   useEffect(() => {
+    invalidateSingleFlightSeq(loadingDiffRef, diffSeqRef);
+    setLoadingDiff(false);
     setCheckpointDiffText(null);
     setCheckpointDiffError(null);
     setShowFullDiff(false);
-  }, [effectiveCwd, turn.checkpoint?.beforeTree, turn.checkpoint?.afterTree]);
+  }, [checkpointCwd, turn.checkpoint?.beforeTree, turn.checkpoint?.afterTree]);
 
   const markCopied = () => {
     setCopied(true);
@@ -365,7 +382,8 @@ export const MessageTurn = memo(function MessageTurn({
         submittingEdit ||
         disabledActions ||
         !onEditAndResend ||
-        (!editDraft.trim() && (turn.attachments?.length ?? 0) === 0)
+        (!editDraft.trim() && (turn.attachments?.length ?? 0) === 0) ||
+        !tryBeginSingleFlight(submittingEditRef)
       ) {
         return;
       }
@@ -378,6 +396,7 @@ export const MessageTurn = memo(function MessageTurn({
         })
         .catch(() => {})
         .finally(() => {
+          submittingEditRef.current = false;
           if (mountedRef.current) setSubmittingEdit(false);
         });
     };
@@ -603,37 +622,35 @@ export const MessageTurn = memo(function MessageTurn({
   const isConsecutiveAssistant = previousTurnRole === "assistant";
   const useRelayCard = compactParallel;
 
-  const checkpointCwd = turn.parallelWorktree?.baseCwd || effectiveCwd;
-
   const loadCheckpointDiffIfNeeded = async () => {
     if (
-      checkpointDiffText === null &&
-      !loadingDiff &&
-      checkpointCwd &&
-      turn.checkpoint &&
-      window.orchestrator
+      checkpointDiffText !== null ||
+      !checkpointCwd ||
+      !turn.checkpoint ||
+      !window.orchestrator
     ) {
-      setLoadingDiff(true);
-      setCheckpointDiffError(null);
-      try {
-        const diff = await window.orchestrator.getCheckpointDiff(
-          checkpointCwd,
-          turn.checkpoint.beforeTree,
-          turn.checkpoint.afterTree,
-        );
-        if (mountedRef.current) {
-          setCheckpointDiffText(diff);
-        }
-      } catch (error) {
-        if (mountedRef.current) {
-          setCheckpointDiffError(
-            error instanceof Error ? error.message : "加载本轮代码差异失败。",
-          );
-        }
-      } finally {
-        if (mountedRef.current) {
-          setLoadingDiff(false);
-        }
+      return;
+    }
+    const seq = beginSingleFlightSeq(loadingDiffRef, diffSeqRef);
+    if (seq === null) return;
+    setLoadingDiff(true);
+    setCheckpointDiffError(null);
+    try {
+      const diff = await window.orchestrator.getCheckpointDiff(
+        checkpointCwd,
+        turn.checkpoint.beforeTree,
+        turn.checkpoint.afterTree,
+      );
+      if (!mountedRef.current || diffSeqRef.current !== seq) return;
+      setCheckpointDiffText(diff);
+    } catch (error) {
+      if (!mountedRef.current || diffSeqRef.current !== seq) return;
+      setCheckpointDiffError(
+        error instanceof Error ? error.message : "加载本轮代码差异失败。",
+      );
+    } finally {
+      if (finishSingleFlightSeq(loadingDiffRef, diffSeqRef, seq) && mountedRef.current) {
+        setLoadingDiff(false);
       }
     }
   };
@@ -648,7 +665,15 @@ export const MessageTurn = memo(function MessageTurn({
   };
 
   const handleConfirmRollback = async () => {
-    if (!onRollbackCheckpoint || !turn.checkpoint?.origin || rollingBack || disabledActions) return;
+    if (
+      !onRollbackCheckpoint ||
+      !turn.checkpoint?.origin ||
+      rollingBack ||
+      disabledActions ||
+      !tryBeginSingleFlight(rollingBackRef)
+    ) {
+      return;
+    }
     setRollingBack(true);
     try {
       await onRollbackCheckpoint(turn.id);
@@ -656,6 +681,7 @@ export const MessageTurn = memo(function MessageTurn({
     } catch {
       // Error surfaced by parent banner
     } finally {
+      rollingBackRef.current = false;
       if (mountedRef.current) setRollingBack(false);
     }
   };
@@ -732,7 +758,14 @@ export const MessageTurn = memo(function MessageTurn({
   };
 
   const handleRunRetry = async (rollbackCode: boolean) => {
-    if (!onRetryTurn || retrying || disabledActions) return;
+    if (
+      !onRetryTurn ||
+      retrying ||
+      disabledActions ||
+      !tryBeginSingleFlight(retryingRef)
+    ) {
+      return;
+    }
     setRetrying(true);
     try {
       await onRetryTurn(turn.id, { rollbackCode });
@@ -740,12 +773,13 @@ export const MessageTurn = memo(function MessageTurn({
     } catch {
       // Error surfaced by parent banner
     } finally {
+      retryingRef.current = false;
       if (mountedRef.current) setRetrying(false);
     }
   };
 
   const handleTriggerRetryClick = () => {
-    if (!onRetryTurn || retrying || disabledActions) return;
+    if (!onRetryTurn || retryingRef.current || retrying || disabledActions) return;
     if (hasSubsequentCodeChanges) {
       setConfirmingRetry((prev) => !prev);
       return;
@@ -754,13 +788,14 @@ export const MessageTurn = memo(function MessageTurn({
   };
 
   const handleRunFork = async () => {
-    if (!onForkThread || forking) return;
+    if (!onForkThread || forking || !tryBeginSingleFlight(forkingRef)) return;
     setForking(true);
     try {
       await onForkThread(turn.id);
     } catch {
       // Error surfaced by parent banner
     } finally {
+      forkingRef.current = false;
       if (mountedRef.current) setForking(false);
     }
   };
@@ -1415,11 +1450,22 @@ export const MessageTurn = memo(function MessageTurn({
                     type="button"
                     disabled={disabledActions || adoptingWorktree}
                     onClick={() => {
-                      if (adoptingWorktree) return;
+                      if (
+                        disabledActions ||
+                        adoptingWorktree ||
+                        !tryBeginSingleFlight(adoptingWorktreeRef)
+                      ) {
+                        return;
+                      }
                       setAdoptingWorktree(true);
-                      void onAdoptParallelWorktree(turn.id).finally(() => {
-                        if (mountedRef.current) setAdoptingWorktree(false);
-                      });
+                      void onAdoptParallelWorktree(turn.id)
+                        .catch(() => {
+                          // Error surfaced by parent banner
+                        })
+                        .finally(() => {
+                          adoptingWorktreeRef.current = false;
+                          if (mountedRef.current) setAdoptingWorktree(false);
+                        });
                     }}
                     title={
                       turn.parallelWorktree.baseBranch

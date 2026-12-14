@@ -1,4 +1,12 @@
 import { describe, expect, it } from "vitest";
+import type { MentionableModel } from "../shared/catalog";
+import {
+  MAX_IMAGE_BATCH_COUNT,
+  compileMentionMatchers,
+  detectDraftMentions,
+  detectDraftMentionsFromMatchers,
+  sliceImageUploadBatch,
+} from "../src/lib/composerMentions";
 import {
   insertTokenAtCursor,
   isImeComposing,
@@ -164,6 +172,82 @@ describe("keyboard helpers", () => {
       const second = insertTokenAtCursor("abc", "#a.ts", null, undefined);
       expect(first).toEqual(second);
       expect(first).toEqual({ text: "abc #a.ts ", cursor: 10 });
+    });
+  });
+
+  describe("pre-compiled mention matchers & image batch cap (F22)", () => {
+    const sampleCatalog: MentionableModel[] = [
+      {
+        participantKey: "claude-code::claude-opus-4-6",
+        agentId: "claude-code",
+        model: "claude-opus-4-6",
+        handle: "opus",
+        modelName: "Claude Opus",
+        aliases: ["claude-opus", "claude"],
+        supportedEfforts: ["low", "medium", "high", "max"],
+        reasoningEffort: "medium",
+        ready: true,
+      },
+      {
+        participantKey: "codex::gpt-5.4",
+        agentId: "codex",
+        model: "gpt-5.4",
+        handle: "codex",
+        modelName: "GPT-5.4",
+        aliases: ["gpt"],
+        supportedEfforts: ["low", "medium", "high"],
+        reasoningEffort: "medium",
+        ready: true,
+      },
+    ];
+
+    it("reuses pre-compiled regex matchers across repeated scans without lastIndex drift", () => {
+      const matchers = compileMentionMatchers(sampleCatalog);
+      expect(matchers.length).toBeGreaterThanOrEqual(4);
+
+      const first = detectDraftMentionsFromMatchers(
+        "请 @opus:high 先设计方案，再请 @codex 复核，最后让 @opus 补充总结",
+        matchers,
+        { "codex::gpt-5.4": "low" },
+      );
+      const second = detectDraftMentionsFromMatchers(
+        "请 @opus:high 先设计方案，再请 @codex 复核，最后让 @opus 补充总结",
+        matchers,
+        { "codex::gpt-5.4": "low" },
+      );
+
+      expect(first.map((m) => [m.participantKey, m.reasoningEffort, Boolean(m.explicitEffort)])).toEqual([
+        ["claude-code::claude-opus-4-6", "high", true],
+        ["codex::gpt-5.4", "low", false],
+      ]);
+      expect(second).toEqual(first);
+
+      // Works identically via convenience wrapper and handles non-mention drafts fast
+      expect(detectDraftMentions("no mentions here", sampleCatalog)).toEqual([]);
+      expect(
+        detectDraftMentions("@gpt#max review please", sampleCatalog).map((m) => [
+          m.participantKey,
+          m.reasoningEffort,
+          Boolean(m.explicitEffort),
+        ]),
+      ).toEqual([["codex::gpt-5.4", "high", true]]);
+    });
+
+    it("caps image upload batches at 12 and emits clear Chinese overflow feedback", () => {
+      const withinLimit = Array.from({ length: MAX_IMAGE_BATCH_COUNT }, (_, i) => `img-${i}`);
+      expect(sliceImageUploadBatch(withinLimit)).toEqual({
+        accepted: withinLimit,
+        skippedCount: 0,
+        warning: null,
+      });
+
+      const overflow = Array.from({ length: 15 }, (_, i) => `img-${i}`);
+      const sliced = sliceImageUploadBatch(overflow);
+      expect(sliced.accepted).toHaveLength(12);
+      expect(sliced.accepted[0]).toBe("img-0");
+      expect(sliced.accepted[11]).toBe("img-11");
+      expect(sliced.skippedCount).toBe(3);
+      expect(sliced.warning).toBe("单次最多添加 12 张图片，已跳过其余 3 张。");
     });
   });
 });

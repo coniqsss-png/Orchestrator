@@ -185,6 +185,69 @@ const emptyState: FileEditorState = {
  * In-memory, per-effective-worktree editor state for the life of the app window.
  * Closing/switching the panel does not write drafts to disk or discard them.
  */
+export interface DeferredPanelRefreshState {
+  needsWorkspaceLoad: boolean;
+  needsSilentRefresh: boolean;
+}
+
+export type DeferredPanelRefreshEvent = "workspace-change" | "refresh-signal" | "activate";
+export type DeferredPanelRefreshAction = "none" | "load-workspace" | "silent-refresh";
+
+/**
+ * State transition helper for panels kept mounted while hidden (`active === false`).
+ * Defers workspace tree/file-list loads and silent refresh signals until the tab
+ * becomes visible again, coalescing multiple background refreshes into a single flush.
+ */
+export function resolveFileViewerRefreshEvent(
+  state: DeferredPanelRefreshState,
+  event: DeferredPanelRefreshEvent,
+  active: boolean,
+): { next: DeferredPanelRefreshState; action: DeferredPanelRefreshAction } {
+  if (event === "workspace-change") {
+    if (!active) {
+      return {
+        next: { needsWorkspaceLoad: true, needsSilentRefresh: false },
+        action: "none",
+      };
+    }
+    return {
+      next: { needsWorkspaceLoad: false, needsSilentRefresh: false },
+      action: "load-workspace",
+    };
+  }
+
+  if (event === "refresh-signal") {
+    if (!active) {
+      return {
+        next: { ...state, needsSilentRefresh: true },
+        action: "none",
+      };
+    }
+    return {
+      next: { needsWorkspaceLoad: false, needsSilentRefresh: false },
+      action: "silent-refresh",
+    };
+  }
+
+  // event === "activate"
+  if (!active) {
+    return { next: state, action: "none" };
+  }
+  if (state.needsSilentRefresh) {
+    return {
+      next: { needsWorkspaceLoad: false, needsSilentRefresh: false },
+      action: "silent-refresh",
+    };
+  }
+  if (state.needsWorkspaceLoad) {
+    return {
+      next: { needsWorkspaceLoad: false, needsSilentRefresh: false },
+      action: "load-workspace",
+    };
+  }
+  return { next: state, action: "none" };
+}
+
 export class FileEditorSessions {
   private readonly states = new Map<string, FileEditorState>();
   private readonly listeners = new Map<string, Set<() => void>>();

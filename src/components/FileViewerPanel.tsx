@@ -43,12 +43,15 @@ import {
   tokenizeCodeLine,
   type HighlightToken,
 } from "../lib/syntaxHighlight";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import {
   MAX_AUTO_REFRESH_EXPANDED_DIRS,
   collectDirectoriesToRefresh,
   isViewerTabDirty,
   isViewerTabEditable,
+  resolveFileViewerRefreshEvent,
   shouldSilentRefreshTab,
+  type DeferredPanelRefreshState,
   type FileEditorSessions,
   type ViewerTab,
 } from "../lib/fileEditorSessions";
@@ -349,6 +352,12 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const workspaceEpochRef = useRef(0);
   const openRequestSeqRef = useRef(0);
   const repoSearchSeqRef = useRef(0);
+  const activeRef = useRef(active);
+  const deferredRefreshRef = useRef<DeferredPanelRefreshState>({
+    needsWorkspaceLoad: false,
+    needsSilentRefresh: false,
+  });
+  const confirmingPendingRef = useRef(false);
   const tabsRef = useRef(tabs);
   const activeTabIdRef = useRef(activeTabId);
   const treeEntriesRef = useRef(treeEntriesByDir);
@@ -365,6 +374,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const onDirtyCountChangeRef = useRef(onDirtyCountChange);
   const mountedRef = useRef(true);
 
+  activeRef.current = active;
   tabsRef.current = tabs;
   activeTabIdRef.current = activeTabId;
   treeEntriesRef.current = treeEntriesByDir;
@@ -441,9 +451,25 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     [api, effectiveCwd],
   );
 
+  const loadWorkspaceInitialData = useCallback(() => {
+    if (!api || !effectiveCwd) return;
+    const epoch = workspaceEpochRef.current;
+    void loadDirectoryEntries(effectiveCwd);
+    void api
+      .listWorkspaceFiles(effectiveCwd)
+      .then((files) => {
+        if (mountedRef.current && workspaceEpochRef.current === epoch) {
+          setWorkspaceFiles(files);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, [api, effectiveCwd, loadDirectoryEntries]);
+
   // Reset transient views on workspace change; the editor session retains unsaved text.
   useEffect(() => {
-    const epoch = ++workspaceEpochRef.current;
+    workspaceEpochRef.current += 1;
     openRequestSeqRef.current += 1;
     repoSearchSeqRef.current += 1;
 
@@ -466,19 +492,21 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     setFindQuery("");
     setOpenFeedback(null);
 
-    if (!api || !effectiveCwd) return;
-    void loadDirectoryEntries(effectiveCwd);
-    void api
-      .listWorkspaceFiles(effectiveCwd)
-      .then((files) => {
-        if (mountedRef.current && workspaceEpochRef.current === epoch) {
-          setWorkspaceFiles(files);
-        }
-      })
-      .catch(() => {
-        // ignore
-      });
-  }, [api, effectiveCwd, loadDirectoryEntries]);
+    if (!api || !effectiveCwd) {
+      deferredRefreshRef.current = { needsWorkspaceLoad: false, needsSilentRefresh: false };
+      return;
+    }
+
+    const { next, action } = resolveFileViewerRefreshEvent(
+      deferredRefreshRef.current,
+      "workspace-change",
+      activeRef.current,
+    );
+    deferredRefreshRef.current = next;
+    if (action === "load-workspace") {
+      loadWorkspaceInitialData();
+    }
+  }, [api, effectiveCwd, loadWorkspaceInitialData]);
 
   // Expand ancestor directories inside the tree when a file under cwd is opened
   const revealPathInTree = useCallback(
@@ -638,10 +666,11 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (searchFocusSignal === 0) return;
     setTreeOpen(true);
     setLeftMode("search");
-    requestAnimationFrame(() => {
+    const raf = requestAnimationFrame(() => {
       repoSearchInputRef.current?.focus();
       repoSearchInputRef.current?.select();
     });
+    return () => cancelAnimationFrame(raf);
   }, [searchFocusSignal]);
 
   // Debounced full-repo content search with strict stale-response cancellation
@@ -722,9 +751,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
   }, [api, effectiveCwd, leftMode, repoQuery, repoCaseSensitive]);
 
-  // Silently refresh active clean file + workspace files when an agent completes edits
-  useEffect(() => {
-    if (refreshSignal === 0 || !api || !effectiveCwd) return;
+  const runSilentRefresh = useCallback(() => {
+    if (!api || !effectiveCwd) return;
     const epoch = workspaceEpochRef.current;
     void api
       .listWorkspaceFiles(effectiveCwd)
@@ -760,7 +788,38 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     for (const dir of dirsToRefresh) {
       void loadDirectoryEntries(dir);
     }
-  }, [refreshSignal, api, effectiveCwd, getEditorState, openTarget, loadDirectoryEntries]);
+  }, [api, effectiveCwd, getEditorState, openTarget, loadDirectoryEntries]);
+
+  // Silently refresh active clean file + workspace files when an agent completes edits
+  // (deferred while hidden to avoid background IPC and syntax-tokenization storms)
+  useEffect(() => {
+    if (refreshSignal === 0 || !api || !effectiveCwd) return;
+    const { next, action } = resolveFileViewerRefreshEvent(
+      deferredRefreshRef.current,
+      "refresh-signal",
+      activeRef.current,
+    );
+    deferredRefreshRef.current = next;
+    if (action === "silent-refresh") {
+      runSilentRefresh();
+    }
+  }, [refreshSignal, api, effectiveCwd, runSilentRefresh]);
+
+  // Flush any deferred workspace load or silent refresh once the Files tab becomes visible
+  useEffect(() => {
+    if (!active || !api || !effectiveCwd) return;
+    const { next, action } = resolveFileViewerRefreshEvent(
+      deferredRefreshRef.current,
+      "activate",
+      active,
+    );
+    deferredRefreshRef.current = next;
+    if (action === "silent-refresh") {
+      runSilentRefresh();
+    } else if (action === "load-workspace") {
+      loadWorkspaceInitialData();
+    }
+  }, [active, api, effectiveCwd, runSilentRefresh, loadWorkspaceInitialData]);
 
   const isEditingActive = Boolean(activeTab && editingTabIds[activeTab.id]);
   const activeDraft = activeTab
@@ -960,15 +1019,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const activeLanguage = activeTab?.data.language;
 
   // Memoize syntax tokenization independently of selection & in-file search query,
-  // with safety caps for huge / minified lines.
+  // skipping work when not in source view and enforcing safety caps for huge / minified lines.
   const tokenizedLines = useMemo(() => {
+    if (!isSourceView) return [];
     return codeLines.map((lineText, idx) => {
       if (idx >= MAX_HIGHLIGHT_LINES || lineText.length > MAX_HIGHLIGHT_LINE_LENGTH) {
         return null;
       }
       return tokenizeCodeLine(lineText, activeLanguage);
     });
-  }, [codeLines, activeLanguage]);
+  }, [codeLines, activeLanguage, isSourceView]);
 
   const lineChunks = useMemo(() => {
     const chunks: Array<{ startIdx: number; endIdx: number }> = [];
@@ -995,13 +1055,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   useEffect(() => {
     setFindMatchIdx(0);
-    if (effectiveFindNeedle && findMatchedLines.length > 0 && isSourceView) {
-      const firstLine = findMatchedLines[0];
-      requestAnimationFrame(() => {
-        const row = lineRefs.current.get(firstLine);
-        row?.scrollIntoView({ block: "center", behavior: "auto" });
-      });
-    }
+    if (!effectiveFindNeedle || findMatchedLines.length === 0 || !isSourceView) return;
+    const firstLine = findMatchedLines[0];
+    const raf = requestAnimationFrame(() => {
+      const row = lineRefs.current.get(firstLine);
+      row?.scrollIntoView({ block: "center", behavior: "auto" });
+    });
+    return () => cancelAnimationFrame(raf);
   }, [effectiveFindNeedle, activeTabId, findMatchedLines, isSourceView]);
 
   // Scroll to target line only on explicit line-jump requests (not normal line-click selection)
@@ -1176,37 +1236,49 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   };
 
   const handleConfirmPendingAction = async (saveFirst: boolean) => {
-    if (!pendingUnsavedAction) return;
+    if (!pendingUnsavedAction || !tryBeginSingleFlight(confirmingPendingRef)) return;
+    const epoch = workspaceEpochRef.current;
     const { kind, tabId } = pendingUnsavedAction;
 
-    if (saveFirst) {
-      const saved = await handleSaveFile(tabId);
-      if (!saved) return; // keep banner & edit state open so user sees saveError
-      const state = getEditorState();
-      const tab = state.tabs.find((item) => item.id === tabId);
-      if (tab && state.draftsByTabId[tabId] !== undefined &&
-          state.draftsByTabId[tabId] !== (tab.data.content ?? "")) return;
-    }
-
-    setPendingUnsavedAction(null);
-
-    if (kind === "close") {
-      forceCloseTab(tabId);
-    } else if (kind === "discard") {
-      forceExitEditMode(tabId);
-    } else if (kind === "reload") {
-      const target = tabsRef.current.find((t) => t.id === tabId);
-      forceExitEditMode(tabId);
-      if (target) {
-        void openTarget(
-          {
-            path: target.resolvedPath,
-            line: selectedRange?.start ?? target.line,
-            endLine: selectedRange?.end ?? target.endLine,
-          },
-          { keepViewMode: true, forceReplaceContent: true },
-        );
+    try {
+      if (saveFirst) {
+        const saved = await handleSaveFile(tabId);
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
+        if (!saved) return; // keep banner & edit state open so user sees saveError
+        const state = getEditorState();
+        const tab = state.tabs.find((item) => item.id === tabId);
+        if (
+          tab &&
+          state.draftsByTabId[tabId] !== undefined &&
+          state.draftsByTabId[tabId] !== (tab.data.content ?? "")
+        ) {
+          return;
+        }
       }
+
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
+      setPendingUnsavedAction(null);
+
+      if (kind === "close") {
+        forceCloseTab(tabId);
+      } else if (kind === "discard") {
+        forceExitEditMode(tabId);
+      } else if (kind === "reload") {
+        const target = tabsRef.current.find((t) => t.id === tabId);
+        forceExitEditMode(tabId);
+        if (target) {
+          void openTarget(
+            {
+              path: target.resolvedPath,
+              line: selectedRange?.start ?? target.line,
+              endLine: selectedRange?.end ?? target.endLine,
+            },
+            { keepViewMode: true, forceReplaceContent: true },
+          );
+        }
+      }
+    } finally {
+      confirmingPendingRef.current = false;
     }
   };
 

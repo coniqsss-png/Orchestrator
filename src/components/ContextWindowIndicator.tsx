@@ -50,6 +50,33 @@ function recoverLegacyUsage(content: string): UsageStats | undefined {
   }
 }
 
+/**
+ * Resolves the active session ID for the currently selected model/participant.
+ * Falls back to legacy `providerSessionIds[agentId]` ONLY when `memberSessionIds`
+ * does not already track any per-model session under the same agent — preventing a
+ * fresh model under the same CLI (e.g. `devin::claude-sonnet-5.5`) from inheriting
+ * a sibling model's session (`devin::swe-2.1`).
+ */
+export function resolveBoundSessionId(
+  thread: Pick<Thread, "agentId" | "memberSessionIds" | "providerSessionIds">,
+  activeParticipantKey?: string,
+): string | undefined {
+  if (activeParticipantKey) {
+    const direct = thread.memberSessionIds?.[activeParticipantKey];
+    if (direct) return direct;
+    const memberMap = thread.memberSessionIds;
+    if (memberMap) {
+      const prefix = `${thread.agentId}::`;
+      for (const [key, value] of Object.entries(memberMap)) {
+        if (value && (key === thread.agentId || key.startsWith(prefix))) {
+          return undefined;
+        }
+      }
+    }
+  }
+  return thread.providerSessionIds[thread.agentId];
+}
+
 export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   thread,
   activeModel,
@@ -65,9 +92,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   const presence = useAnimatedPresence(open, 130);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const boundSessionId =
-    (activeParticipantKey ? thread.memberSessionIds?.[activeParticipantKey] : undefined) ??
-    thread.providerSessionIds[thread.agentId];
+  const boundSessionId = resolveBoundSessionId(thread, activeParticipantKey);
   const pendingCompaction = Boolean(
     activeParticipantKey && thread.memberPendingCompaction?.[activeParticipantKey],
   );
@@ -103,7 +128,10 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
     () => computeCacheHitStats(latestUsage, latestTurnInfo?.agentId ?? thread.agentId),
     [latestUsage, latestTurnInfo?.agentId, thread.agentId],
   );
-  const threadSummary = useMemo(() => computeThreadUsageSummary(thread.turns), [thread.turns]);
+  const threadSummary = useMemo(
+    () => (presence.mounted ? computeThreadUsageSummary(thread.turns) : null),
+    [presence.mounted, thread.turns],
+  );
 
   const ratio =
     trustedUsedTokens !== null && contextWindow > 0
@@ -364,7 +392,7 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
               </>
             )}
 
-            {threadSummary.totalCumulativeTokens > 0 && (
+            {threadSummary && threadSummary.totalCumulativeTokens > 0 && (
               <div className="mt-2 space-y-1.5 border-t border-zinc-100 pt-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-zinc-400">

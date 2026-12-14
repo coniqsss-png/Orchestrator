@@ -1,9 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+  tryBeginSingleFlight,
+} from "../src/lib/asyncGuards";
+import {
   MAX_AUTO_REFRESH_EXPANDED_DIRS,
   collectActiveWorkspacePaths,
   collectDirectoriesToRefresh,
   FileEditorSessions,
+  resolveFileViewerRefreshEvent,
   retainRecordKeys,
   shouldSilentRefreshTab,
   type ViewerTab,
@@ -537,6 +544,96 @@ describe("workbench editor sessions", () => {
       expect(collectDirectoriesToRefresh("", { "/repo/src": true })).toEqual([]);
       expect(collectDirectoriesToRefresh("/repo", { "/repo/src": true }, 0)).toEqual([]);
       expect(collectDirectoriesToRefresh("/repo", { "/repo/src": true }, 1)).toEqual(["/repo"]);
+    });
+  });
+
+  describe("resolveFileViewerRefreshEvent (F20 hidden-tab deferral)", () => {
+    it("defers workspace loads and multiple refresh signals while hidden and coalesces them on activate", () => {
+      let state = { needsWorkspaceLoad: false, needsSilentRefresh: false };
+
+      // Workspace switch while hidden -> defer load
+      let step = resolveFileViewerRefreshEvent(state, "workspace-change", false);
+      expect(step.action).toBe("none");
+      expect(step.next).toEqual({ needsWorkspaceLoad: true, needsSilentRefresh: false });
+      state = step.next;
+
+      // Repeated refresh signals while hidden -> coalesce into silent-refresh
+      step = resolveFileViewerRefreshEvent(state, "refresh-signal", false);
+      expect(step.action).toBe("none");
+      state = step.next;
+      step = resolveFileViewerRefreshEvent(state, "refresh-signal", false);
+      expect(step.action).toBe("none");
+      expect(step.next).toEqual({ needsWorkspaceLoad: true, needsSilentRefresh: true });
+      state = step.next;
+
+      // Tab becomes active -> single silent-refresh flush (covers files + root + expanded dirs)
+      step = resolveFileViewerRefreshEvent(state, "activate", true);
+      expect(step.action).toBe("silent-refresh");
+      expect(step.next).toEqual({ needsWorkspaceLoad: false, needsSilentRefresh: false });
+      state = step.next;
+
+      // Subsequent activate with no pending work -> no-op
+      step = resolveFileViewerRefreshEvent(state, "activate", true);
+      expect(step.action).toBe("none");
+    });
+
+    it("flushes workspace load when only a workspace switch occurred while hidden, and runs immediately when active", () => {
+      const hiddenSwitch = resolveFileViewerRefreshEvent(
+        { needsWorkspaceLoad: false, needsSilentRefresh: false },
+        "workspace-change",
+        false,
+      );
+      expect(hiddenSwitch.action).toBe("none");
+
+      const flushed = resolveFileViewerRefreshEvent(hiddenSwitch.next, "activate", true);
+      expect(flushed.action).toBe("load-workspace");
+      expect(flushed.next).toEqual({ needsWorkspaceLoad: false, needsSilentRefresh: false });
+
+      // Active workspace switch and refresh signal execute immediately
+      expect(
+        resolveFileViewerRefreshEvent(flushed.next, "workspace-change", true).action,
+      ).toBe("load-workspace");
+      expect(
+        resolveFileViewerRefreshEvent(flushed.next, "refresh-signal", true).action,
+      ).toBe("silent-refresh");
+    });
+  });
+
+  describe("asyncGuards single-flight & stale-sequence suppression (F20/F21)", () => {
+    it("blocks synchronous re-entrancy via tryBeginSingleFlight until released", () => {
+      const busyRef = { current: false };
+      expect(tryBeginSingleFlight(busyRef)).toBe(true);
+      expect(tryBeginSingleFlight(busyRef)).toBe(false);
+      busyRef.current = false;
+      expect(tryBeginSingleFlight(busyRef)).toBe(true);
+    });
+
+    it("suppresses stale diff/worktree completions across cwd/checkpoint switches without breaking newer flights", () => {
+      const busyRef = { current: false };
+      const seqRef = { current: 0 };
+
+      // Start request #1 (e.g. checkpoint diff or worktree merge)
+      const seq1 = beginSingleFlightSeq(busyRef, seqRef);
+      expect(seq1).toBe(1);
+      // Duplicate click while #1 is in flight is blocked synchronously
+      expect(beginSingleFlightSeq(busyRef, seqRef)).toBeNull();
+
+      // Workspace or checkpoint switches mid-flight -> invalidate #1 and unlock for new target
+      invalidateSingleFlightSeq(busyRef, seqRef);
+      expect(busyRef.current).toBe(false);
+
+      // Start request #2 on the new target
+      const seq2 = beginSingleFlightSeq(busyRef, seqRef);
+      expect(seq2).toBe(3);
+
+      // Late completion of request #1 must NOT clear request #2's busy state or write stale results
+      expect(finishSingleFlightSeq(busyRef, seqRef, seq1!)).toBe(false);
+      expect(busyRef.current).toBe(true);
+      expect(seqRef.current).toBe(seq2);
+
+      // Request #2 completes cleanly and releases lock
+      expect(finishSingleFlightSeq(busyRef, seqRef, seq2!)).toBe(true);
+      expect(busyRef.current).toBe(false);
     });
   });
 });

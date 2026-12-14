@@ -41,7 +41,6 @@ import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
   GROUP_CHAT_MODE_LABELS,
-  parseReasoningEffortToken,
   PERMISSION_MODE_LABELS,
   REASONING_EFFORT_LABELS,
   type AgentDetection,
@@ -57,7 +56,14 @@ import {
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
+import {
+  compileMentionMatchers,
+  detectDraftMentionsFromMatchers,
+  rewriteDraftMentionEffort,
+  sliceImageUploadBatch,
+} from "../lib/composerMentions";
 import {
   findSlashCommandByTrigger,
   rankSlashCommands,
@@ -130,98 +136,6 @@ interface ComposerProps {
   onCompactSession: (agentId: AgentId, participantKey?: string, focusNote?: string) => Promise<void>;
   onClearSession: (agentId: AgentId, participantKey?: string) => Promise<void>;
   onOpenSettings: () => void;
-}
-
-const EFFORT_SUFFIX_SOURCE = "(?:[:#](off|none|low|medium|med|high|xhigh|extra-high|extra_high|max))?";
-const MENTION_END_BOUNDARY = "(?=$|[\\s，。！？、；：（）()\\[\\]「」“”\"',:;!?]|\\.(?![A-Za-z0-9]))";
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function resolveItemEffort(
-  item: MentionableModel,
-  rawEffort?: string,
-  memberEfforts?: Record<string, ReasoningEffort>,
-): MentionableModel {
-  const parsed = parseReasoningEffortToken(rawEffort);
-  if (parsed && item.supportedEfforts.length > 0) {
-    const resolved = item.supportedEfforts.includes(parsed)
-      ? parsed
-      : parsed === "max"
-        ? item.supportedEfforts[item.supportedEfforts.length - 1]
-        : item.reasoningEffort;
-    return { ...item, reasoningEffort: resolved, explicitEffort: true };
-  }
-  const saved = memberEfforts?.[item.participantKey];
-  if (saved && item.supportedEfforts.includes(saved)) {
-    return { ...item, reasoningEffort: saved };
-  }
-  return item;
-}
-
-function detectDraftMentions(
-  text: string,
-  catalog: MentionableModel[],
-  memberEfforts?: Record<string, ReasoningEffort>,
-): MentionableModel[] {
-  if (!text.includes("@") || catalog.length === 0) return [];
-  const candidates: Array<{ token: string; item: MentionableModel }> = [];
-  for (const item of catalog) {
-    if (item.handle.trim()) candidates.push({ token: item.handle.trim(), item });
-    for (const alias of item.aliases) {
-      if (alias.trim()) candidates.push({ token: alias.trim(), item });
-    }
-  }
-  candidates.sort((a, b) => b.token.length - a.token.length);
-
-  const hits: Array<{ index: number; item: MentionableModel }> = [];
-  for (const { token, item } of candidates) {
-    const regex = new RegExp(
-      `(?:^|[\\s，。！？、；：（）()\\[\\]「」“”"'])(@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE})${MENTION_END_BOUNDARY}`,
-      "gi",
-    );
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(text)) !== null) {
-      hits.push({
-        index: match.index + match[0].indexOf("@"),
-        item: resolveItemEffort(item, match[2], memberEfforts),
-      });
-    }
-  }
-  hits.sort((a, b) => a.index - b.index);
-  const seen = new Map<string, number>();
-  const ordered: MentionableModel[] = [];
-  for (const hit of hits) {
-    const existingIdx = seen.get(hit.item.participantKey);
-    if (existingIdx !== undefined) {
-      if (hit.item.explicitEffort && !ordered[existingIdx].explicitEffort) {
-        ordered[existingIdx] = hit.item;
-      }
-      continue;
-    }
-    seen.set(hit.item.participantKey, ordered.length);
-    ordered.push(hit.item);
-  }
-  return ordered;
-}
-
-function rewriteDraftMentionEffort(
-  text: string,
-  item: MentionableModel,
-  effort: ReasoningEffort,
-): string {
-  const tokens = [item.handle, ...item.aliases]
-    .map((t) => t.trim())
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length);
-  if (tokens.length === 0) return text;
-  const pattern = tokens.map(escapeRegExp).join("|");
-  const regex = new RegExp(
-    `(^|[\\s，。！？、；：（）()\\[\\]「」“”"'])@(?:${pattern})${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
-    "gi",
-  );
-  return text.replace(regex, `$1@${item.handle}:${effort}`);
 }
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -441,6 +355,7 @@ export const Composer = memo(function Composer({
   const [dragging, setDragging] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>("parallel");
   const [dispatchModeManual, setDispatchModeManual] = useState(false);
   const [parallelWriteMode, setParallelWriteMode] = useState<ParallelWriteMode>("read-only");
@@ -592,9 +507,10 @@ export const Composer = memo(function Composer({
   const activeParticipantKey = makeParticipantKey(activeModel.agentId, activeModel.id);
 
   const catalog = useMemo(() => buildMentionCatalog(detections), [detections]);
+  const compiledMentionMatchers = useMemo(() => compileMentionMatchers(catalog), [catalog]);
   const draftMentions = useMemo(
-    () => detectDraftMentions(text, catalog, thread.memberEfforts),
-    [text, catalog, thread.memberEfforts],
+    () => detectDraftMentionsFromMatchers(text, compiledMentionMatchers, thread.memberEfforts),
+    [text, compiledMentionMatchers, thread.memberEfforts],
   );
 
   // Smart default dispatch mode: parallel when delegating independent work to 2+ models,
@@ -1034,10 +950,11 @@ export const Composer = memo(function Composer({
     if (!api || inputLocked) return;
     const targetThreadId = thread.id;
     setAttachmentError(null);
+    const imageCandidates = files.filter(isImageFile);
+    const { accepted, warning } = sliceImageUploadBatch(imageCandidates);
     const saved: ImageAttachment[] = [];
-    let lastError: string | null = null;
-    for (const file of files) {
-      if (!isImageFile(file)) continue;
+    let lastError: string | null = warning;
+    for (const file of accepted) {
       if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
         lastError = `图片「${file.name || "剪贴板图片"}」大小超出限制（最大 15MB）。`;
         continue;
@@ -1123,7 +1040,15 @@ export const Composer = memo(function Composer({
 
   const submit = async (interrupt = false) => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || inputLocked || sending || compacting) return;
+    if (
+      (!trimmed && attachments.length === 0) ||
+      inputLocked ||
+      sending ||
+      compacting ||
+      sendingRef.current
+    ) {
+      return;
+    }
 
     const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(trimmed);
     if (
@@ -1133,6 +1058,7 @@ export const Composer = memo(function Composer({
       attachments.length === 0 &&
       !isRunning
     ) {
+      if (!tryBeginSingleFlight(sendingRef)) return;
       const submittedThreadId = thread.id;
       const submittedText = text;
       const submittedAttachments = attachments;
@@ -1150,12 +1076,14 @@ export const Composer = memo(function Composer({
       } catch {
         // Error surfaced by parent banner; keep /compact draft intact
       } finally {
+        sendingRef.current = false;
         if (mountedRef.current) setSending(false);
       }
       return;
     }
 
     if (!targetReadyToSend) return;
+    if (!tryBeginSingleFlight(sendingRef)) return;
 
     const submittedThreadId = thread.id;
     const submittedText = text;
@@ -1198,6 +1126,7 @@ export const Composer = memo(function Composer({
     } catch {
       // Error surfaced by parent banner; preserve draft text and attachments
     } finally {
+      sendingRef.current = false;
       if (mountedRef.current) setSending(false);
     }
   };
