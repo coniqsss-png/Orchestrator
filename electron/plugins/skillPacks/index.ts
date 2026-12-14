@@ -2,9 +2,11 @@ import { API_GRAPH_AND_DATA_MCP_SKILL_SEEDS } from "./apiGraphAndDataMcpSkills";
 import { APPLE_AND_AI_ENGINEERING_SKILL_SEEDS } from "./appleAndAiEngineeringSkills";
 import { ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS } from "./archaeologyAndDocsSkills";
 import { ASYNC_QUEUE_AND_PRIVACY_SKILL_SEEDS } from "./asyncQueueAndPrivacySkills";
+import { AUTH_AND_REALTIME_SKILL_SEEDS } from "./authAndRealtimeSkills";
 import { BACKEND_AND_DATA_SKILL_SEEDS } from "./backendAndDataSkills";
 import { BUILD_AND_STATE_MODELING_SKILL_SEEDS } from "./buildAndStateModelingSkills";
 import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrategySkills";
+import { DATA_ML_AND_NETWORK_SKILL_SEEDS } from "./dataMlAndNetworkSkills";
 import { DESIGN_AND_TUTOR_SKILL_SEEDS } from "./designAndTutorSkills";
 import { E2E_AND_NEXTJS_SKILL_SEEDS } from "./e2eAndNextjsSkills";
 import { ENTERPRISE_RUNTIME_SKILL_SEEDS } from "./enterpriseRuntimeSkills";
@@ -15,7 +17,10 @@ import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntim
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
 import { OSS_AND_CHALLENGER_SKILL_SEEDS } from "./ossAndChallengerSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
+import { PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS } from "./productCopyAndFinopsSkills";
 import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefactoringSkills";
+import { ROLLOUT_AND_ONBOARDING_SKILL_SEEDS } from "./rolloutAndOnboardingSkills";
+import { SEARCH_AND_GRAPHICS_SKILL_SEEDS } from "./searchAndGraphicsSkills";
 import { SHELL_AND_PAYMENT_SKILL_SEEDS } from "./shellAndPaymentSkills";
 import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
 import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
@@ -30,9 +35,11 @@ export {
   APPLE_AND_AI_ENGINEERING_SKILL_SEEDS,
   ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS,
   ASYNC_QUEUE_AND_PRIVACY_SKILL_SEEDS,
+  AUTH_AND_REALTIME_SKILL_SEEDS,
   BACKEND_AND_DATA_SKILL_SEEDS,
   BUILD_AND_STATE_MODELING_SKILL_SEEDS,
   COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
+  DATA_ML_AND_NETWORK_SKILL_SEEDS,
   DESIGN_AND_TUTOR_SKILL_SEEDS,
   E2E_AND_NEXTJS_SKILL_SEEDS,
   ENTERPRISE_RUNTIME_SKILL_SEEDS,
@@ -43,7 +50,10 @@ export {
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
   OSS_AND_CHALLENGER_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
+  PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
   RELIABILITY_AND_REFACTORING_SKILL_SEEDS,
+  ROLLOUT_AND_ONBOARDING_SKILL_SEEDS,
+  SEARCH_AND_GRAPHICS_SKILL_SEEDS,
   SHELL_AND_PAYMENT_SKILL_SEEDS,
   SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   SYSTEMS_LANGUAGES_SKILL_SEEDS,
@@ -87,4 +97,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...ASYNC_QUEUE_AND_PRIVACY_SKILL_SEEDS,
   ...WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS,
   ...OSS_AND_CHALLENGER_SKILL_SEEDS,
+  // Batch 6 (10 specialist Auth/OAuth, Realtime/WS, Hybrid Search, WebGL/Canvas, Product Copy, FinOps, Data/ML, Linux Net, Feature Flags & Onboarding packs)
+  ...AUTH_AND_REALTIME_SKILL_SEEDS,
+  ...SEARCH_AND_GRAPHICS_SKILL_SEEDS,
+  ...PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
+  ...DATA_ML_AND_NETWORK_SKILL_SEEDS,
+  ...ROLLOUT_AND_ONBOARDING_SKILL_SEEDS,
 ];
