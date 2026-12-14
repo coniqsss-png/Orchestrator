@@ -1,13 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
   isSafeRelativePluginPath,
   MAX_MARKETPLACE_FILE_CHARS,
   MAX_MARKETPLACE_FILES_PER_PLUGIN,
   MAX_MARKETPLACE_TOTAL_FILES_CHARS,
+  MAX_PLUGIN_SKILL_KEYWORD_CHARS,
+  MAX_PLUGIN_SKILL_KEYWORDS,
   PLUGIN_MANIFEST_FILENAME,
   PLUGIN_SDK_VERSION,
   validatePluginManifest,
@@ -72,6 +74,20 @@ const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND2_SKILL_PACKS,
   ...EXPECTED_ROUND3_SKILL_PACKS,
 };
+
+const ALWAYS_ON_CORE_PACK_IDS = new Set<string>([
+  "interactive-clarifier",
+  "dev-plan-coach",
+  "code-review-toolkit",
+]);
+
+const SKILL_LESS_PACK_IDS = new Set<string>([
+  "github-linear-mcp-starter",
+  "custom-agent-adapter-template",
+]);
+
+const HAS_CJK_REGEX = /[\u4e00-\u9fff]/;
+const IS_ENGLISH_KEYWORD_REGEX = /^[a-z0-9][a-z0-9 .+/#_-]*$/i;
 
 const tempDirs: string[] = [];
 
@@ -363,105 +379,321 @@ describe("Built-in Marketplace Skills Catalog (all 38 packs)", () => {
     ]);
   });
 
-  it("installs all 38 built-in plugins cleanly via PluginService, activates rules/commands/settings, isolates MCP secrets, and uninstalls cleanly", () => {
-    const root = makeTempDir("orch-builtin-skills-");
-    const store = new LocalStore(path.join(root, "state.json"));
-    const globalPluginsDir = path.join(root, "global-plugins");
-    const service = new PluginService(store, { globalPluginsDir });
+  it("enforces smart on-demand activation tiering across all 38 packs (3 always-on core, 33 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
     const entries = getBuiltinMarketplaceEntries();
+    let alwaysPackCount = 0;
+    let onDemandPackCount = 0;
+    let skillLessPackCount = 0;
 
-    // 1. Install every built-in plugin and verify zero load errors & all bundled files materialized
     for (const entry of entries) {
-      const installRes = service.installMarketplacePlugin(entry.id, "global");
-      expect(installRes.ok, `install failed for "${entry.id}": ${installRes.error ?? ""}`).toBe(
+      const skills = entry.manifest.contributes.skills ?? [];
+      if (SKILL_LESS_PACK_IDS.has(entry.id)) {
+        expect(skills, `skill-less pack "${entry.id}" should not declare skills`).toHaveLength(0);
+        skillLessPackCount += 1;
+        continue;
+      }
+
+      expect(skills.length, `pack "${entry.id}" should declare at least one skill`).toBeGreaterThanOrEqual(
+        1,
+      );
+
+      if (ALWAYS_ON_CORE_PACK_IDS.has(entry.id)) {
+        alwaysPackCount += 1;
+        for (const skill of skills) {
+          expect(
+            skill.activation,
+            `core pack "${entry.id}" skill "${skill.id}" must stay activation: "always"`,
+          ).toBe("always");
+        }
+        continue;
+      }
+
+      onDemandPackCount += 1;
+      const expectedTriggers = (entry.manifest.contributes.slashCommands ?? []).map(
+        (cmd) => cmd.trigger,
+      );
+      for (const skill of skills) {
+        expect(
+          skill.activation,
+          `specialist pack "${entry.id}" skill "${skill.id}" must use activation: "on-demand"`,
+        ).toBe("on-demand");
+
+        const keywords = skill.keywords ?? [];
+        expect(
+          keywords.length,
+          `"${entry.id}" should declare 6–12 high-signal keywords`,
+        ).toBeGreaterThanOrEqual(6);
+        expect(keywords.length).toBeLessThanOrEqual(12);
+        expect(keywords.length).toBeLessThanOrEqual(MAX_PLUGIN_SKILL_KEYWORDS);
+        for (const kw of keywords) {
+          expect(kw.trim().length).toBeGreaterThan(0);
+          expect(kw.length).toBeLessThanOrEqual(MAX_PLUGIN_SKILL_KEYWORD_CHARS);
+        }
+        expect(
+          keywords.some((kw) => HAS_CJK_REGEX.test(kw)),
+          `"${entry.id}" must include Chinese keywords`,
+        ).toBe(true);
+        expect(
+          keywords.some((kw) => IS_ENGLISH_KEYWORD_REGEX.test(kw)),
+          `"${entry.id}" must include English keywords`,
+        ).toBe(true);
+
+        expect(
+          skill.slashTriggers,
+          `"${entry.id}" slashTriggers must match its slashCommands`,
+        ).toEqual(expectedTriggers);
+      }
+    }
+
+    expect(alwaysPackCount).toBe(3);
+    expect(onDemandPackCount).toBe(33);
+    expect(skillLessPackCount).toBe(2);
+  });
+
+  describe("PluginService live lifecycle (all 38 built-in packs)", () => {
+    let suiteRoot = "";
+    let globalPluginsDir = "";
+    let service: PluginService;
+    const entries = getBuiltinMarketplaceEntries();
+    const onDemandEntries = entries.filter(
+      (entry) => !ALWAYS_ON_CORE_PACK_IDS.has(entry.id) && !SKILL_LESS_PACK_IDS.has(entry.id),
+    );
+    const installResults: Array<{
+      entry: (typeof entries)[number];
+      result: ReturnType<PluginService["installMarketplacePlugin"]>;
+    }> = [];
+
+    beforeAll(() => {
+      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all38-"));
+      globalPluginsDir = path.join(suiteRoot, "global-plugins");
+      const store = new LocalStore(path.join(suiteRoot, "state.json"));
+      service = new PluginService(store, { globalPluginsDir });
+      for (const entry of entries) {
+        installResults.push({
+          entry,
+          result: service.installMarketplacePlugin(entry.id, "global"),
+        });
+      }
+    }, 20_000);
+
+    afterAll(() => {
+      if (suiteRoot && fs.existsSync(suiteRoot)) {
+        fs.rmSync(suiteRoot, { recursive: true, force: true });
+      }
+    });
+
+    it(
+      "installs all 38 built-in plugins cleanly with materialized files, all 106 triggers, and always-on budget <= 4000 with 0 truncation",
+      () => {
+        for (const { entry, result: installRes } of installResults) {
+          expect(installRes.ok, `install failed for "${entry.id}": ${installRes.error ?? ""}`).toBe(
+            true,
+          );
+          expect(installRes.plugin?.id).toBe(entry.id);
+          expect(installRes.snapshot.loadErrors).toEqual([]);
+
+          const skillFileWarnings = (installRes.plugin?.warnings ?? []).filter((w) =>
+            w.includes("规则文件不可用"),
+          );
+          expect(skillFileWarnings).toEqual([]);
+
+          for (const bundled of entry.files ?? []) {
+            const diskPath = path.join(globalPluginsDir, entry.id, bundled.relativePath);
+            expect(fs.existsSync(diskPath)).toBe(true);
+            expect(fs.readFileSync(diskPath, "utf8")).toBe(bundled.content);
+          }
+        }
+
+        const allEnabledSnapshot = service.getSnapshot();
+        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(106);
+        expect(allEnabledSnapshot.ruleBudget).toBeDefined();
+        expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeGreaterThan(0);
+        expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeLessThanOrEqual(4_000);
+        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(33);
+        expect(allEnabledSnapshot.ruleBudget!.truncatedPluginIds).toEqual([]);
+      },
+      20_000,
+    );
+
+    it(
+      "injects only the 3 always-on core packs on casual prompt and activates all 33 on-demand packs via slashTriggers with non-secret defaults",
+      () => {
+        const casualRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
+          promptText: "你好",
+        });
+        for (const coreId of ALWAYS_ON_CORE_PACK_IDS) {
+          const coreEntry = entries.find((e) => e.id === coreId)!;
+          expect(
+            casualRuleBlock,
+            `always-on core pack "${coreId}" must be injected on casual prompt`,
+          ).toContain(`[Plugin: ${coreEntry.name}`);
+        }
+
+        expect(onDemandEntries).toHaveLength(33);
+        for (const entry of onDemandEntries) {
+          expect(
+            casualRuleBlock,
+            `on-demand pack "${entry.id}" must NOT be injected on casual prompt "你好"`,
+          ).not.toContain(`[Plugin: ${entry.name}`);
+
+          const skill = entry.manifest.contributes.skills![0];
+          const triggers = skill.slashTriggers ?? [];
+          for (let idx = 0; idx < triggers.length; idx += 1) {
+            const trigger = triggers[idx];
+            const byTrigger = service.getActiveRuleBlocks(undefined, undefined, {
+              promptText: `/${trigger} 请帮我检查这个模块`,
+            });
+            expect(
+              byTrigger,
+              `on-demand pack "${entry.id}" failed to activate via slash trigger "/${trigger}"`,
+            ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
+
+            if (idx === 0 && entry.id in ALL_CURATED_SKILL_PACKS) {
+              expect(byTrigger).toContain(`[Plugin: ${entry.name} · 偏好设置]`);
+              for (const field of entry.manifest.settingsSchema ?? []) {
+                if (field.type === "secret") {
+                  expect(byTrigger).not.toContain(`- ${field.label}:`);
+                } else if (field.defaultValue !== undefined) {
+                  expect(byTrigger).toContain(`- ${field.label}:`);
+                }
+              }
+            }
+          }
+        }
+      },
+      20_000,
+    );
+
+    it(
+      "activates all 33 on-demand packs via both English and Chinese keywords",
+      () => {
+        for (const entry of onDemandEntries) {
+          const skill = entry.manifest.contributes.skills![0];
+          const englishKw = skill.keywords!.find((kw) => IS_ENGLISH_KEYWORD_REGEX.test(kw))!;
+          const chineseKw = skill.keywords!.find((kw) => HAS_CJK_REGEX.test(kw))!;
+
+          const byEnglish = service.getActiveRuleBlocks(undefined, undefined, {
+            promptText: `Please review our ${englishKw} implementation`,
+          });
+          expect(
+            byEnglish,
+            `on-demand pack "${entry.id}" failed to activate via English keyword "${englishKw}"`,
+          ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
+
+          const byChinese = service.getActiveRuleBlocks(undefined, undefined, {
+            promptText: `帮我做一下${chineseKw}相关的优化建议`,
+          });
+          expect(
+            byChinese,
+            `on-demand pack "${entry.id}" failed to activate via Chinese keyword "${chineseKw}"`,
+          ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
+        }
+      },
+      20_000,
+    );
+
+    it(
+      "uninstalls all 38 built-in plugins cleanly",
+      () => {
+        for (const entry of entries) {
+          const uninstallRes = service.uninstallPlugin(entry.id, "global");
+          expect(uninstallRes.ok).toBe(true);
+          expect(fs.existsSync(path.join(globalPluginsDir, entry.id))).toBe(false);
+        }
+        expect(service.getSnapshot().installed).toEqual([]);
+      },
+      20_000,
+    );
+  });
+
+  it(
+    "isolates individual on-demand packs on casual prompts and enforces declarative MCP envKeys & secret isolation for postgres-redis-mcp-starter",
+    () => {
+      const root = makeTempDir("orch-builtin-mcp-isolated-");
+      const store = new LocalStore(path.join(root, "state.json"));
+      const globalPluginsDir = path.join(root, "global-plugins");
+      const service = new PluginService(store, { globalPluginsDir });
+      const entries = getBuiltinMarketplaceEntries();
+
+      // Verify representative on-demand packs across Round 1/2/3 emit empty rules on "你好" and exact triggers when isolated
+      const isolatedSampleIds = [
+        "react-perf-specialist",
+        "security-threat-modeler",
+        "go-systems-engineer",
+        "llm-eval-prompt-engineer",
+      ] as const;
+
+      for (const packId of isolatedSampleIds) {
+        const entry = entries.find((e) => e.id === packId)!;
+        expect(service.installMarketplacePlugin(packId, "global").ok).toBe(true);
+        expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
+          ALL_CURATED_SKILL_PACKS[packId],
+        );
+        expect(service.getActiveRuleBlocks(undefined, undefined, { promptText: "你好" })).toBe("");
+
+        const firstTrigger = ALL_CURATED_SKILL_PACKS[packId][0];
+        const triggeredBlock = service.getActiveRuleBlocks(undefined, undefined, {
+          promptText: `/${firstTrigger} 目标模块`,
+        });
+        expect(triggeredBlock).toContain(`[Plugin: ${entry.name}`);
+        expect(triggeredBlock).toContain(`[Plugin: ${entry.name} · 偏好设置]`);
+        expect(service.uninstallPlugin(packId, "global").ok).toBe(true);
+      }
+
+      // Verify postgres-redis-mcp-starter declarative MCP status, envKeys resolution, and strict secret isolation
+      expect(service.installMarketplacePlugin("postgres-redis-mcp-starter", "global").ok).toBe(
         true,
       );
-      expect(installRes.plugin?.id).toBe(entry.id);
-      expect(installRes.snapshot.loadErrors).toEqual([]);
+      expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual([
+        "db-inspect",
+        "cache-audit",
+      ]);
 
-      const skillFileWarnings = (installRes.plugin?.warnings ?? []).filter((w) =>
-        w.includes("规则文件不可用"),
+      const beforeMcp = service.getActiveMcpServers();
+      expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(
+        false,
       );
-      expect(skillFileWarnings).toEqual([]);
+      expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.missingKeys).toEqual([
+        "POSTGRES_READONLY_URL",
+      ]);
+      expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(false);
+      expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.missingKeys).toEqual([
+        "REDIS_HOST",
+      ]);
 
-      for (const bundled of entry.files ?? []) {
-        const diskPath = path.join(globalPluginsDir, entry.id, bundled.relativePath);
-        expect(fs.existsSync(diskPath)).toBe(true);
-        expect(fs.readFileSync(diskPath, "utf8")).toBe(bundled.content);
-      }
-    }
+      const secretPgUrl = "postgresql://ro_user:SUPER_SECRET_PG_PASS_991@127.0.0.1:5432/analytics";
+      expect(
+        service.updatePluginSettings("postgres-redis-mcp-starter", {
+          POSTGRES_READONLY_URL: secretPgUrl,
+          REDIS_HOST: "127.0.0.1:6379",
+        }).ok,
+      ).toBe(true);
 
-    // 2. Verify all 28 curated skill packs activate their slash commands, rules, and non-secret defaults cleanly
-    for (const entry of entries) {
-      service.togglePlugin(entry.id, false);
-    }
-
-    for (const packId of Object.keys(ALL_CURATED_SKILL_PACKS)) {
-      const entry = entries.find((e) => e.id === packId)!;
-      expect(service.togglePlugin(packId, true).ok).toBe(true);
-
-      const activeTriggers = service.getActiveSlashCommands().map((c) => c.trigger);
-      expect(activeTriggers).toEqual(ALL_CURATED_SKILL_PACKS[packId]);
-
-      const ruleBlock = service.getActiveRuleBlocks();
-      expect(ruleBlock).toContain(`[Plugin: ${entry.name}`);
-      expect(ruleBlock).toContain(`[Plugin: ${entry.name} · 偏好设置]`);
-      for (const field of entry.manifest.settingsSchema ?? []) {
-        if (field.type === "secret") {
-          expect(ruleBlock).not.toContain(`- ${field.label}:`);
-        } else if (field.defaultValue !== undefined) {
-          expect(ruleBlock).toContain(`- ${field.label}:`);
-        }
-      }
-
-      expect(service.togglePlugin(packId, false).ok).toBe(true);
-    }
-
-    // 2b. Verify postgres-redis-mcp-starter declarative MCP status, envKeys resolution, and strict secret isolation
-    expect(service.togglePlugin("postgres-redis-mcp-starter", true).ok).toBe(true);
-    const beforeMcp = service.getActiveMcpServers();
-    expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(false);
-    expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.missingKeys).toEqual([
-      "POSTGRES_READONLY_URL",
-    ]);
-    expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(false);
-    expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.missingKeys).toEqual([
-      "REDIS_HOST",
-    ]);
-
-    const secretPgUrl = "postgresql://ro_user:SUPER_SECRET_PG_PASS_991@127.0.0.1:5432/analytics";
-    expect(
-      service.updatePluginSettings("postgres-redis-mcp-starter", {
+      const afterMcp = service.getActiveMcpServers();
+      expect(afterMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(true);
+      expect(afterMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(true);
+      expect(
+        service.resolveMcpServerEnv("postgres-redis-mcp-starter", "postgres-readonly-mcp"),
+      ).toEqual({
         POSTGRES_READONLY_URL: secretPgUrl,
-        REDIS_HOST: "127.0.0.1:6379",
-      }).ok,
-    ).toBe(true);
+      });
+      expect(service.resolveMcpServerEnv("postgres-redis-mcp-starter", "redis-inspect-mcp")).toEqual(
+        {
+          REDIS_HOST: "127.0.0.1:6379",
+        },
+      );
 
-    const afterMcp = service.getActiveMcpServers();
-    expect(afterMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(true);
-    expect(afterMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(true);
-    expect(
-      service.resolveMcpServerEnv("postgres-redis-mcp-starter", "postgres-readonly-mcp"),
-    ).toEqual({
-      POSTGRES_READONLY_URL: secretPgUrl,
-    });
-    expect(service.resolveMcpServerEnv("postgres-redis-mcp-starter", "redis-inspect-mcp")).toEqual({
-      REDIS_HOST: "127.0.0.1:6379",
-    });
-
-    const pgRedisRuleBlock = service.getActiveRuleBlocks();
-    expect(pgRedisRuleBlock).toContain("127.0.0.1:6379");
-    expect(pgRedisRuleBlock).not.toContain("SUPER_SECRET_PG_PASS_991");
-    expect(pgRedisRuleBlock).not.toContain(secretPgUrl);
-    expect(pgRedisRuleBlock).not.toContain("PostgreSQL 只读连接串");
-    expect(service.togglePlugin("postgres-redis-mcp-starter", false).ok).toBe(true);
-
-    // 3. Uninstall every plugin cleanly
-    for (const entry of entries) {
-      const uninstallRes = service.uninstallPlugin(entry.id, "global");
-      expect(uninstallRes.ok).toBe(true);
-      expect(fs.existsSync(path.join(globalPluginsDir, entry.id))).toBe(false);
-    }
-    expect(service.getSnapshot().installed).toEqual([]);
-  });
+      expect(service.getActiveRuleBlocks(undefined, undefined, { promptText: "你好" })).toBe("");
+      const pgRedisRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
+        promptText: "/db-inspect 检查慢查询与索引",
+      });
+      expect(pgRedisRuleBlock).toContain("127.0.0.1:6379");
+      expect(pgRedisRuleBlock).not.toContain("SUPER_SECRET_PG_PASS_991");
+      expect(pgRedisRuleBlock).not.toContain(secretPgUrl);
+      expect(pgRedisRuleBlock).not.toContain("PostgreSQL 只读连接串");
+      expect(service.uninstallPlugin("postgres-redis-mcp-starter", "global").ok).toBe(true);
+      expect(service.getSnapshot().installed).toEqual([]);
+    },
+    15_000,
+  );
 });
