@@ -737,13 +737,12 @@ function InteractiveSvgCanvas({
 // 1. Mind Map Layout & Interactive SVG Renderer
 // ---------------------------------------------------------------------------
 
-type MindMapLayoutMode = "balanced" | "right";
+export type MindMapLayoutMode = "balanced" | "right";
 type BranchSide = "root" | "left" | "right";
 
 interface MeasuredMindNode {
   node: MindMapNode;
   depth: number;
-  side: BranchSide;
   paletteIdx: number;
   labelLines: string[];
   noteLines: string[];
@@ -759,7 +758,7 @@ interface MeasuredMindNode {
   subtreeHeight: number;
 }
 
-interface PlacedMindNode {
+export interface PlacedMindNode {
   id: string;
   node: MindMapNode;
   depth: number;
@@ -781,7 +780,7 @@ interface PlacedMindNode {
   hasChildren: boolean;
 }
 
-interface PlacedMindEdge {
+export interface PlacedMindEdge {
   id: string;
   fromId: string;
   toId: string;
@@ -815,7 +814,6 @@ function findAncestorChain(root: MindMapNode, targetId: string): MindMapNode[] |
 function measureMindNodeBox(
   node: MindMapNode,
   depth: number,
-  side: BranchSide,
   paletteIdx: number,
   collapsedIds: Set<string>,
 ): MeasuredMindNode {
@@ -866,7 +864,6 @@ function measureMindNodeBox(
         measureMindNodeBox(
           child,
           depth + 1,
-          side === "root" ? "right" : side,
           isRoot ? idx : paletteIdx,
           collapsedIds,
         ),
@@ -882,7 +879,6 @@ function measureMindNodeBox(
   return {
     node,
     depth,
-    side,
     paletteIdx,
     labelLines: wrappedLabel.lines,
     noteLines: wrappedNote.lines,
@@ -899,29 +895,28 @@ function measureMindNodeBox(
   };
 }
 
-function buildMindMapLayout(
+export function buildMindMapLayout(
   data: MindMapData,
   layoutMode: MindMapLayoutMode,
   collapsedIds: Set<string>,
 ): { nodes: PlacedMindNode[]; edges: PlacedMindEdge[]; bounds: SvgBounds } {
-  const rootMeasured = measureMindNodeBox(data.root, 0, "root", 0, collapsedIds);
+  const rootMeasured = measureMindNodeBox(data.root, 0, 0, collapsedIds);
 
-  // Assign left/right sides for root's direct children
-  const rawTopChildren = data.root.children;
-  const rightTop: MeasuredMindNode[] = [];
-  const leftTop: MeasuredMindNode[] = [];
+  // Reuse already-measured direct children in a single pass (side assignment is purely geometric)
+  const measuredTopChildren = rootMeasured.children;
+  let rightTop: MeasuredMindNode[];
+  let leftTop: MeasuredMindNode[];
 
-  if (layoutMode === "balanced" && rawTopChildren.length >= 2) {
-    // Pre-measure heights to pick a reading-order balanced split
-    const heights = rawTopChildren.map(
-      (child, idx) => measureMindNodeBox(child, 1, "right", idx, collapsedIds).subtreeHeight,
-    );
-    const total = heights.reduce((a, b) => a + b, 0);
-    let bestSplit = Math.ceil(rawTopChildren.length / 2);
+  if (layoutMode === "balanced" && measuredTopChildren.length >= 2) {
+    let total = 0;
+    for (let i = 0; i < measuredTopChildren.length; i += 1) {
+      total += measuredTopChildren[i].subtreeHeight;
+    }
+    let bestSplit = Math.ceil(measuredTopChildren.length / 2);
     let bestDiff = Number.POSITIVE_INFINITY;
     let acc = 0;
-    for (let i = 0; i < rawTopChildren.length - 1; i += 1) {
-      acc += heights[i];
+    for (let i = 0; i < measuredTopChildren.length - 1; i += 1) {
+      acc += measuredTopChildren[i].subtreeHeight;
       const diff = Math.abs(acc - (total - acc));
       if (diff < bestDiff) {
         bestDiff = diff;
@@ -929,16 +924,11 @@ function buildMindMapLayout(
       }
     }
 
-    for (let i = 0; i < rawTopChildren.length; i += 1) {
-      const side: BranchSide = i < bestSplit ? "right" : "left";
-      const measured = measureMindNodeBox(rawTopChildren[i], 1, side, i, collapsedIds);
-      if (side === "right") rightTop.push(measured);
-      else leftTop.push(measured);
-    }
+    rightTop = measuredTopChildren.slice(0, bestSplit);
+    leftTop = measuredTopChildren.slice(bestSplit);
   } else {
-    for (let i = 0; i < rawTopChildren.length; i += 1) {
-      rightTop.push(measureMindNodeBox(rawTopChildren[i], 1, "right", i, collapsedIds));
-    }
+    rightTop = measuredTopChildren;
+    leftTop = [];
   }
 
   const placedNodes: PlacedMindNode[] = [];
@@ -965,25 +955,26 @@ function buildMindMapLayout(
     toneWidth: rootMeasured.toneWidth,
     collapsed: false,
     hiddenDescendantCount: 0,
-    hasChildren: rawTopChildren.length > 0,
+    hasChildren: measuredTopChildren.length > 0,
   };
   placedNodes.push(rootPlaced);
 
   const placeSubtree = (
     box: MeasuredMindNode,
+    side: "left" | "right",
     anchorX: number,
     centerY: number,
     parentAnchor: { id: string; x: number; y: number; depth: number },
   ) => {
     const palette = BRANCH_PALETTES[box.paletteIdx % BRANCH_PALETTES.length];
-    const x = box.side === "left" ? anchorX - box.width : anchorX;
+    const x = side === "left" ? anchorX - box.width : anchorX;
     const y = centerY - box.height / 2;
 
     const placed: PlacedMindNode = {
       id: box.node.id,
       node: box.node,
       depth: box.depth,
-      side: box.side,
+      side,
       palette,
       x,
       y,
@@ -1002,7 +993,7 @@ function buildMindMapLayout(
     };
     placedNodes.push(placed);
 
-    const endX = box.side === "left" ? x + box.width : x;
+    const endX = side === "left" ? x + box.width : x;
     const endY = centerY;
     const midX = parentAnchor.x + (endX - parentAnchor.x) * 0.52;
     const path = `M ${parentAnchor.x.toFixed(1)} ${parentAnchor.y.toFixed(1)} C ${midX.toFixed(1)} ${parentAnchor.y.toFixed(1)}, ${midX.toFixed(1)} ${endY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
@@ -1025,13 +1016,13 @@ function buildMindMapLayout(
     }
 
     const childAnchorX =
-      box.side === "left" ? x - MM_BRANCH_H_GAP : x + box.width + MM_BRANCH_H_GAP;
-    const outX = box.side === "left" ? x : x + box.width;
+      side === "left" ? x - MM_BRANCH_H_GAP : x + box.width + MM_BRANCH_H_GAP;
+    const outX = side === "left" ? x : x + box.width;
 
     let cursorY = centerY - totalH / 2;
     for (const child of box.children) {
       const childCenterY = cursorY + child.subtreeHeight / 2;
-      placeSubtree(child, childAnchorX, childCenterY, {
+      placeSubtree(child, side, childAnchorX, childCenterY, {
         id: box.node.id,
         x: outX,
         y: centerY,
@@ -1055,7 +1046,7 @@ function buildMindMapLayout(
     let cursorY = -totalH / 2;
     for (const child of list) {
       const childCenterY = cursorY + child.subtreeHeight / 2;
-      placeSubtree(child, anchorX, childCenterY, {
+      placeSubtree(child, side, anchorX, childCenterY, {
         id: rootMeasured.node.id,
         x: rootOutX,
         y: 0,

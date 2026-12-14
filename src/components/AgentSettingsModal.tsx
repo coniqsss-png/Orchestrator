@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Bell,
   Check,
@@ -43,27 +43,46 @@ interface AgentSettingsModalProps {
   onSaveSlashCommands: (commands: SlashCommand[]) => Promise<void>;
 }
 
-function serializeEnvVars(envVars: Record<string, string>): string {
+const ENV_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_ENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isValidEnvVarKey(key: string): boolean {
+  return ENV_VAR_KEY_RE.test(key) && !FORBIDDEN_ENV_KEYS.has(key);
+}
+
+export function serializeEnvVars(envVars: Record<string, string>): string {
+  if (!envVars || typeof envVars !== "object") return "";
   return Object.entries(envVars)
+    .filter(([key]) => !FORBIDDEN_ENV_KEYS.has(key))
     .map(([key, value]) => `${key}=${value}`)
     .join("\n");
 }
 
-function parseEnvVars(text: string): Record<string, string> {
-  const result: Record<string, string> = {};
+export function parseEnvVars(text: string): Record<string, string> {
+  const result: Record<string, string> = Object.create(null);
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const eqIdx = line.indexOf("=");
     if (eqIdx <= 0) continue;
     const key = line.slice(0, eqIdx).trim();
+    if (!isValidEnvVarKey(key)) continue;
     const value = line.slice(eqIdx + 1).trim();
-    if (key) result[key] = value;
+    result[key] = value;
   }
   return result;
 }
 
-type SettingsSection = AgentId | "commands" | "general";
+export type SettingsSection = AgentId | "commands" | "general";
+
+export function shouldFlashSettingsSavedTip(
+  mounted: boolean,
+  isOpen: boolean,
+  activeSection: SettingsSection,
+  targetSection: SettingsSection,
+): boolean {
+  return mounted && isOpen && activeSection === targetSection;
+}
 
 interface AgentDraft {
   binaryPath: string;
@@ -91,7 +110,7 @@ function buildAllDrafts(configs: Record<AgentId, AgentConfig>): Record<AgentId, 
   return initial;
 }
 
-export function AgentSettingsModal({
+export const AgentSettingsModal = memo(function AgentSettingsModal({
   open,
   configs,
   detections,
@@ -123,13 +142,27 @@ export function AgentSettingsModal({
   const [showAllModels, setShowAllModels] = useState(false);
   const dirtyAgentsRef = useRef<Set<AgentId>>(new Set());
   const commandsDirtyRef = useRef(false);
+  const draftRevisionRef = useRef<Partial<Record<AgentId, number>>>({});
+  const commandsRevisionRef = useRef(0);
   const savedTimerRef = useRef<number | null>(null);
   const wasOpenRef = useRef(open);
+  const isOpenRef = useRef(open);
+  const activeSectionRef = useRef<SettingsSection>(section);
+  const mountedRef = useRef(true);
+  const savingRef = useRef(false);
+  const togglingRef = useRef(false);
+  const rescanningRef = useRef(false);
+
+  isOpenRef.current = open;
+  activeSectionRef.current = section;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
       }
     };
   }, []);
@@ -211,7 +244,14 @@ export function AgentSettingsModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isImeComposing(event) && !saving && !togglingAgent) {
+      if (
+        event.key === "Escape" &&
+        !isImeComposing(event) &&
+        !saving &&
+        !togglingAgent &&
+        !savingRef.current &&
+        !togglingRef.current
+      ) {
         onClose();
       }
     };
@@ -240,50 +280,78 @@ export function AgentSettingsModal({
   const visibleModels =
     showAllModels || detectedModels.length <= 8 ? detectedModels : detectedModels.slice(0, 8);
 
-  const flashSavedTip = () => {
+  const flashSavedTip = (targetSection: SettingsSection) => {
+    if (
+      !shouldFlashSettingsSavedTip(
+        mountedRef.current,
+        isOpenRef.current,
+        activeSectionRef.current,
+        targetSection,
+      )
+    ) {
+      return;
+    }
     setSavedTip(true);
     if (savedTimerRef.current !== null) {
       window.clearTimeout(savedTimerRef.current);
     }
     savedTimerRef.current = window.setTimeout(() => {
       savedTimerRef.current = null;
+      if (!mountedRef.current) return;
       setSavedTip(false);
     }, 1800);
   };
 
   const handleRescan = async () => {
+    if (scanning || rescanningRef.current) return;
+    rescanningRef.current = true;
     setErrorMessage(null);
     try {
       await onRescan();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "重新检测智能体失败。");
+      if (mountedRef.current) {
+        setErrorMessage(error instanceof Error ? error.message : "重新检测智能体失败。");
+      }
+    } finally {
+      rescanningRef.current = false;
     }
   };
 
   const handleToggleAgentEnabled = async (agentId: AgentId) => {
-    if (togglingAgent) return;
+    if (togglingRef.current) return;
+    togglingRef.current = true;
+    const targetSection = activeSectionRef.current;
     setErrorMessage(null);
     setTogglingAgent(agentId);
     try {
       await onSaveConfig(agentId, { enabled: configs[agentId].enabled === false });
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "切换智能体状态失败。");
+      if (mountedRef.current && activeSectionRef.current === targetSection) {
+        setErrorMessage(error instanceof Error ? error.message : "切换智能体状态失败。");
+      }
     } finally {
-      setTogglingAgent(null);
+      togglingRef.current = false;
+      if (mountedRef.current) {
+        setTogglingAgent(null);
+      }
     }
   };
 
   const handleSafeUpdatePreferences = async (patch: Partial<AppPreferences>) => {
+    const targetSection = activeSectionRef.current;
     setErrorMessage(null);
     try {
       await onUpdatePreferences(patch);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "保存偏好设置失败。");
+      if (mountedRef.current && activeSectionRef.current === targetSection) {
+        setErrorMessage(error instanceof Error ? error.message : "保存偏好设置失败。");
+      }
     }
   };
 
   const updateDraft = (patch: Partial<AgentDraft>) => {
     dirtyAgentsRef.current.add(selectedAgent);
+    draftRevisionRef.current[selectedAgent] = (draftRevisionRef.current[selectedAgent] ?? 0) + 1;
     setErrorMessage(null);
     setDrafts((prev) => ({
       ...prev,
@@ -292,7 +360,11 @@ export function AgentSettingsModal({
   };
 
   const handleSaveAgent = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const targetAgent = selectedAgent;
+    const targetSection: SettingsSection = targetAgent;
+    const saveRev = draftRevisionRef.current[targetAgent] ?? 0;
     setErrorMessage(null);
     setSaving(true);
     const parsedEnv = parseEnvVars(draft.envText);
@@ -304,28 +376,37 @@ export function AgentSettingsModal({
       envVars: parsedEnv,
     };
     try {
-      await onSaveConfig(selectedAgent, normalizedPatch);
-      dirtyAgentsRef.current.delete(selectedAgent);
-      setDrafts((prev) => ({
-        ...prev,
-        [selectedAgent]: {
-          binaryPath: normalizedPatch.binaryPath ?? "",
-          defaultMode: normalizedPatch.defaultMode ?? draft.defaultMode,
-          model: normalizedPatch.model ?? "",
-          extraArgs: normalizedPatch.extraArgs ?? "",
-          envText: serializeEnvVars(parsedEnv),
-        },
-      }));
-      flashSavedTip();
+      await onSaveConfig(targetAgent, normalizedPatch);
+      if (!mountedRef.current) return;
+      if ((draftRevisionRef.current[targetAgent] ?? 0) === saveRev) {
+        dirtyAgentsRef.current.delete(targetAgent);
+        setDrafts((prev) => ({
+          ...prev,
+          [targetAgent]: {
+            binaryPath: normalizedPatch.binaryPath ?? "",
+            defaultMode: normalizedPatch.defaultMode ?? draft.defaultMode,
+            model: normalizedPatch.model ?? "",
+            extraArgs: normalizedPatch.extraArgs ?? "",
+            envText: serializeEnvVars(parsedEnv),
+          },
+        }));
+      }
+      flashSavedTip(targetSection);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "保存配置失败，请重试。");
+      if (mountedRef.current && activeSectionRef.current === targetSection) {
+        setErrorMessage(error instanceof Error ? error.message : "保存配置失败，请重试。");
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleSaveCommands = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    const targetSection: SettingsSection = "commands";
     setErrorMessage(null);
     const seenTriggers = new Set<string>();
     const normalized: SlashCommand[] = [];
@@ -353,23 +434,33 @@ export function AgentSettingsModal({
       });
     }
 
+    savingRef.current = true;
+    const saveRev = commandsRevisionRef.current;
     setSaving(true);
     try {
       await onSaveSlashCommands(normalized);
-      commandsDirtyRef.current = false;
-      setCommandsDraft(normalized);
-      flashSavedTip();
+      if (!mountedRef.current) return;
+      if (commandsRevisionRef.current === saveRev) {
+        commandsDirtyRef.current = false;
+        setCommandsDraft(normalized);
+      }
+      flashSavedTip(targetSection);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "保存快捷指令失败，请重试。");
+      if (mountedRef.current && activeSectionRef.current === targetSection) {
+        setErrorMessage(error instanceof Error ? error.message : "保存快捷指令失败，请重试。");
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   return (
     <div
       onClick={() => {
-        if (!saving && !togglingAgent) onClose();
+        if (!saving && !togglingAgent && !savingRef.current && !togglingRef.current) onClose();
       }}
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[3px]",
@@ -800,6 +891,7 @@ export function AgentSettingsModal({
                     type="button"
                     onClick={() => {
                       commandsDirtyRef.current = true;
+                      commandsRevisionRef.current += 1;
                       setErrorMessage(null);
                       setCommandsDraft((prev) => [
                         ...prev,
@@ -833,6 +925,7 @@ export function AgentSettingsModal({
                             value={cmd.trigger}
                             onChange={(event) => {
                               commandsDirtyRef.current = true;
+                              commandsRevisionRef.current += 1;
                               setErrorMessage(null);
                               setCommandsDraft((prev) =>
                                 prev.map((item, i) =>
@@ -848,6 +941,7 @@ export function AgentSettingsModal({
                           value={cmd.label}
                           onChange={(event) => {
                             commandsDirtyRef.current = true;
+                            commandsRevisionRef.current += 1;
                             setCommandsDraft((prev) =>
                               prev.map((item, i) =>
                                 i === idx ? { ...item, label: event.target.value } : item,
@@ -861,6 +955,7 @@ export function AgentSettingsModal({
                           type="button"
                           onClick={() => {
                             commandsDirtyRef.current = true;
+                            commandsRevisionRef.current += 1;
                             setErrorMessage(null);
                             setCommandsDraft((prev) => prev.filter((_, i) => i !== idx));
                           }}
@@ -875,6 +970,7 @@ export function AgentSettingsModal({
                         value={cmd.description}
                         onChange={(event) => {
                           commandsDirtyRef.current = true;
+                          commandsRevisionRef.current += 1;
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
                               i === idx ? { ...item, description: event.target.value } : item,
@@ -889,6 +985,7 @@ export function AgentSettingsModal({
                         value={cmd.template}
                         onChange={(event) => {
                           commandsDirtyRef.current = true;
+                          commandsRevisionRef.current += 1;
                           setErrorMessage(null);
                           setCommandsDraft((prev) =>
                             prev.map((item, i) =>
@@ -1235,4 +1332,4 @@ export function AgentSettingsModal({
       </div>
     </div>
   );
-}
+});

@@ -22,7 +22,7 @@ import {
 
 import { isImeComposing } from "../lib/keyboard";
 
-interface TerminalPaneProps {
+export interface TerminalPaneProps {
   cwd: string;
   output: string;
   running: boolean;
@@ -50,7 +50,7 @@ const RESIDUAL_ANSI_RE =
 // eslint-disable-next-line no-control-regex
 const STRAY_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
-function sanitizeDisplayOutput(raw: string): string {
+export function sanitizeDisplayOutput(raw: string): string {
   if (!raw) return "";
   // Fast path when no ESC / CR / control characters exist
   // eslint-disable-next-line no-control-regex
@@ -65,6 +65,77 @@ function sanitizeDisplayOutput(raw: string): string {
     .replace(STRAY_CONTROL_RE, "");
 }
 
+export function buildTerminalOutputChunks(
+  output: string,
+  maxRenderLines = MAX_RENDER_LINES,
+  chunkLines = OUTPUT_CHUNK_LINES,
+): { chunks: string[]; omittedLines: number } {
+  const cleaned = sanitizeDisplayOutput(output);
+  if (!cleaned) {
+    return { chunks: [], omittedLines: 0 };
+  }
+  const safeMaxLines = Math.max(1, maxRenderLines);
+  const safeChunkLines = Math.max(1, chunkLines);
+  const allLines = cleaned.split("\n");
+  const omitted = allLines.length > safeMaxLines ? allLines.length - safeMaxLines : 0;
+  const visibleLines = omitted > 0 ? allLines.slice(-safeMaxLines) : allLines;
+  const grouped: string[] = [];
+  for (let i = 0; i < visibleLines.length; i += safeChunkLines) {
+    grouped.push(visibleLines.slice(i, i + safeChunkLines).join("\n"));
+  }
+  return { chunks: grouped, omittedLines: omitted };
+}
+
+export function appendCommandHistoryEntry(
+  prev: readonly string[],
+  entry: string,
+  maxEntries = MAX_HISTORY_PER_CWD,
+): string[] {
+  return [entry, ...prev.filter((item) => item !== entry)].slice(0, maxEntries);
+}
+
+export function updateWorkspaceCommandHistory(
+  historyByCwd: Map<string, string[]>,
+  cwd: string,
+  entry: string,
+  maxEntriesPerCwd = MAX_HISTORY_PER_CWD,
+  maxWorkspaces = MAX_HISTORY_WORKSPACES,
+): string[] {
+  const prev = historyByCwd.get(cwd) ?? [];
+  const next = appendCommandHistoryEntry(prev, entry, maxEntriesPerCwd);
+  historyByCwd.delete(cwd);
+  historyByCwd.set(cwd, next);
+  while (historyByCwd.size > maxWorkspaces) {
+    const oldestKey = historyByCwd.keys().next().value;
+    if (oldestKey === undefined) break;
+    historyByCwd.delete(oldestKey);
+  }
+  return next;
+}
+
+export function areTerminalPanePropsEqual(
+  prev: TerminalPaneProps,
+  next: TerminalPaneProps,
+): boolean {
+  const prevActive = prev.active ?? true;
+  const nextActive = next.active ?? true;
+  if (prevActive !== nextActive) return false;
+  if (
+    prev.cwd !== next.cwd ||
+    prev.running !== next.running ||
+    prev.onStart !== next.onStart ||
+    prev.onWrite !== next.onWrite ||
+    prev.onStop !== next.onStop ||
+    prev.onClear !== next.onClear ||
+    prev.onSendOutputToComposer !== next.onSendOutputToComposer
+  ) {
+    return false;
+  }
+  // Freeze hidden background terminal rendering until the tab becomes visible again
+  if (!nextActive) return true;
+  return prev.output === next.output;
+}
+
 function formatTerminalError(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
   const cleaned = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
@@ -76,20 +147,7 @@ interface TerminalOutputViewProps {
 }
 
 const TerminalOutputView = memo(function TerminalOutputView({ output }: TerminalOutputViewProps) {
-  const { chunks, omittedLines } = useMemo(() => {
-    const cleaned = sanitizeDisplayOutput(output);
-    if (!cleaned) {
-      return { chunks: [] as string[], omittedLines: 0 };
-    }
-    const allLines = cleaned.split("\n");
-    const omitted = allLines.length > MAX_RENDER_LINES ? allLines.length - MAX_RENDER_LINES : 0;
-    const visibleLines = omitted > 0 ? allLines.slice(-MAX_RENDER_LINES) : allLines;
-    const grouped: string[] = [];
-    for (let i = 0; i < visibleLines.length; i += OUTPUT_CHUNK_LINES) {
-      grouped.push(visibleLines.slice(i, i + OUTPUT_CHUNK_LINES).join("\n"));
-    }
-    return { chunks: grouped, omittedLines: omitted };
-  }, [output]);
+  const { chunks, omittedLines } = useMemo(() => buildTerminalOutputChunks(output), [output]);
 
   if (chunks.length === 0) {
     return <span className="text-zinc-400">正在等待终端输出…</span>;
@@ -135,17 +193,34 @@ export const TerminalPane = memo(function TerminalPane({
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [isScrolledUp, setIsScrolledUp] = useState(false);
   const [terminalError, setTerminalError] = useState<string | null>(null);
+  const [frozenOutput, setFrozenOutput] = useState("");
+  const [prevActive, setPrevActive] = useState(active);
+  const [prevCwd, setPrevCwd] = useState(cwd);
+
+  if (prevActive !== active || prevCwd !== cwd) {
+    setPrevActive(active);
+    setPrevCwd(cwd);
+    if (!active) {
+      setFrozenOutput(prevCwd === cwd ? output : "");
+    } else if (frozenOutput) {
+      setFrozenOutput("");
+    }
+  }
+
+  const displayOutput = active ? output : frozenOutput;
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
   const scrollRafRef = useRef<number | null>(null);
   const draftBeforeHistoryRef = useRef("");
+  const historyRef = useRef<string[]>(history);
   const historyByCwdRef = useRef<Map<string, string[]>>(new Map());
   const startedCwdRef = useRef<string | null>(null);
   const onStartRef = useRef(onStart);
   const mountedRef = useRef(true);
 
+  historyRef.current = history;
   onStartRef.current = onStart;
 
   useEffect(() => {
@@ -188,12 +263,15 @@ export const TerminalPane = memo(function TerminalPane({
     setIsScrolledUp(false);
 
     if (!cwd) {
+      historyRef.current = [];
       setHistory([]);
       startedCwdRef.current = null;
       return;
     }
 
-    setHistory(historyByCwdRef.current.get(cwd) ?? []);
+    const restored = historyByCwdRef.current.get(cwd) ?? [];
+    historyRef.current = restored;
+    setHistory(restored);
 
     if (startedCwdRef.current === cwd) return;
     startedCwdRef.current = cwd;
@@ -218,8 +296,15 @@ export const TerminalPane = memo(function TerminalPane({
     return () => cancelAnimationFrame(raf);
   }, [active, cwd]);
 
-  // Auto-scroll when output changes (tracks string identity, not output.length, so 80KB buffer cap still scrolls)
+  // Auto-scroll when visible output changes (tracks string identity, not length, so 80KB cap still scrolls)
   useEffect(() => {
+    if (!active) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      return;
+    }
     if (!stickToBottomRef.current) return;
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
@@ -231,7 +316,7 @@ export const TerminalPane = memo(function TerminalPane({
         el.scrollTop = el.scrollHeight;
       }
     });
-  }, [output]);
+  }, [active, displayOutput]);
 
   const handleViewportScroll = useCallback(() => {
     const el = viewportRef.current;
@@ -242,23 +327,22 @@ export const TerminalPane = memo(function TerminalPane({
     setIsScrolledUp(!nearBottom && el.scrollHeight > el.clientHeight + STICK_BOTTOM_THRESHOLD_PX);
   }, []);
 
-  const hasOutput = useMemo(() => output.length > 0 && /\S/.test(output), [output]);
+  const hasOutput = useMemo(
+    () => displayOutput.length > 0 && /\S/.test(displayOutput),
+    [displayOutput],
+  );
 
   const recordHistory = useCallback(
     (entry: string) => {
-      setHistory((prev) => {
-        const next = [entry, ...prev.filter((item) => item !== entry)].slice(0, MAX_HISTORY_PER_CWD);
-        if (cwd) {
-          const map = historyByCwdRef.current;
-          map.delete(cwd);
-          map.set(cwd, next);
-          if (map.size > MAX_HISTORY_WORKSPACES) {
-            const oldestKey = map.keys().next().value;
-            if (oldestKey !== undefined) map.delete(oldestKey);
-          }
-        }
-        return next;
-      });
+      if (cwd) {
+        const next = updateWorkspaceCommandHistory(historyByCwdRef.current, cwd, entry);
+        historyRef.current = next;
+        setHistory(next);
+        return;
+      }
+      const next = appendCommandHistoryEntry(historyRef.current, entry);
+      historyRef.current = next;
+      setHistory(next);
     },
     [cwd],
   );
@@ -331,7 +415,7 @@ export const TerminalPane = memo(function TerminalPane({
       draftBeforeHistoryRef.current = "";
       setCommandInput("");
       requestAnimationFrame(() => {
-        if (viewportRef.current && stickToBottomRef.current) {
+        if (mountedRef.current && viewportRef.current && stickToBottomRef.current) {
           viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
         }
       });
@@ -419,7 +503,7 @@ export const TerminalPane = memo(function TerminalPane({
     setCommandInput(nextValue);
     setHistoryIndex(-1);
     requestAnimationFrame(() => {
-      if (inputRef.current) {
+      if (mountedRef.current && inputRef.current) {
         const cursor = start + cleaned.length;
         inputRef.current.selectionStart = cursor;
         inputRef.current.selectionEnd = cursor;
@@ -557,7 +641,7 @@ export const TerminalPane = memo(function TerminalPane({
           onClick={handleViewportClick}
           className="flex-1 overflow-y-auto px-3.5 py-3 font-mono text-[12px] leading-[1.6] text-zinc-800"
         >
-          <TerminalOutputView output={output} />
+          <TerminalOutputView output={displayOutput} />
         </div>
 
         {isScrolledUp && (
@@ -601,4 +685,4 @@ export const TerminalPane = memo(function TerminalPane({
       </div>
     </div>
   );
-});
+}, areTerminalPanePropsEqual);

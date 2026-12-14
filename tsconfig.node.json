@@ -20,11 +20,14 @@
   },
   "include": ["electron/**/*", "shared/**/*", "tests/**/*", "electron.vite.config.ts"],
   "exclude": [
+    "tests/agentSettingsModal.test.ts",
     "tests/askUserCard.test.ts",
     "tests/contextIndicator.test.ts",
     "tests/errorBoundary.test.ts",
     "tests/markdownBlock.test.ts",
+    "tests/mindMapLayout.test.ts",
     "tests/pendingRelayCard.test.ts",
-    "tests/pluginLibraryUi.test.ts"
+    "tests/pluginLibraryUi.test.ts",
+    "tests/terminalPane.test.ts"
   ]
 }
