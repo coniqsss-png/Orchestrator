@@ -8,6 +8,7 @@ import { AttachmentStore } from "../electron/attachments/AttachmentStore";
 import {
   LocalStore,
   LocalStoreConflictError,
+  MAX_AGENT_ENV_VARS,
   MAX_SLASH_COMMANDS,
   sanitizeTurnForStorage,
 } from "../electron/store/LocalStore";
@@ -1090,5 +1091,256 @@ describe("LocalStore", () => {
 
     expect(savedCmds[2].id).not.toBe("dup-id");
     expect(savedCmds[2].builtin).toBeUndefined();
+  });
+
+  it("hardens updateAgentConfig, cleans memberSessionCwds on member removal, and validates thread enums and efforts (B23)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-store-b23-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+    const store = new LocalStore(filePath);
+    const initialCodex = store.getAgentConfig("codex");
+
+    // 1. updateAgentConfig allowlists fields, validates enums, filters prototype/invalid env vars, and caps count
+    const maliciousCfg = JSON.parse(
+      '{"__proto__":{"cfgPolluted":true},"unknownField":"drop","enabled":false,"binaryPath":"/usr/local/bin/codex\\u0000evil","defaultMode":"invalid-mode","defaultEffort":"ultra","model":"gpt-6.1-sol","extraArgs":"--ok\\u0000bad","envVars":{"VALID_KEY":"hello","BAD-KEY":"drop","123INVALID":"drop","__proto__":{"envPolluted":true},"NUL_VAL":"a\\u0000b","NUM_VAL":123}}',
+    );
+    const updatedCfg = store.updateAgentConfig("codex", maliciousCfg);
+    expect((Object.prototype as Record<string, unknown>).cfgPolluted).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>).envPolluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(updatedCfg, "unknownField")).toBe(false);
+    expect(updatedCfg.enabled).toBe(false);
+    expect(updatedCfg.binaryPath).toBe("/usr/local/bin/codexevil");
+    expect(updatedCfg.defaultMode).toBe(initialCodex.defaultMode);
+    expect(updatedCfg.defaultEffort).toBe(initialCodex.defaultEffort);
+    expect(updatedCfg.model).toBe("gpt-6.1-sol");
+    expect(updatedCfg.extraArgs).toBe("--okbad");
+    expect(updatedCfg.envVars).toEqual({ VALID_KEY: "hello" });
+
+    // Valid mode/effort updates succeed and envVars cap at MAX_AGENT_ENV_VARS
+    const manyEnv: Record<string, string> = {};
+    for (let i = 0; i < MAX_AGENT_ENV_VARS + 10; i += 1) {
+      manyEnv[`ENV_KEY_${i}`] = `val_${i}`;
+    }
+    const cappedCfg = store.updateAgentConfig("codex", {
+      defaultMode: "plan",
+      defaultEffort: "xhigh",
+      envVars: manyEnv,
+    });
+    expect(cappedCfg.defaultMode).toBe("plan");
+    expect(cappedCfg.defaultEffort).toBe("xhigh");
+    expect(Object.keys(cappedCfg.envVars)).toHaveLength(MAX_AGENT_ENV_VARS);
+
+    // 2. updateThreadSettings cleans memberSessionCwds on member removal & rejects invalid enums/efforts/prototype keys
+    const ws = store.addWorkspace(path.join(dir, "repo"));
+    const groupThread = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "B23 Group",
+      members: [
+        { id: "m1", handle: "codex-1", role: "Lead", agentId: "codex", model: "gpt-6.1-sol" },
+        { id: "m2", handle: "claude-1", role: "Reviewer", agentId: "claude-code", model: "claude-sonnet-5-5" },
+      ],
+    });
+    store.setProviderSessionId(groupThread.id, "codex", "sess-m1", "m1", path.join(dir, "repo"));
+    store.setProviderSessionId(groupThread.id, "claude-code", "sess-m2", "m2", path.join(dir, "repo"));
+    expect(store.getThread(groupThread.id)?.memberSessionCwds).toEqual({
+      m1: path.resolve(path.join(dir, "repo")),
+      m2: path.resolve(path.join(dir, "repo")),
+    });
+
+    // Remove m2 and pass invalid enum strings + polluted memberEfforts
+    const badMemberEfforts = JSON.parse(
+      '{"__proto__":{"effPolluted":true},"m1":"invalid-effort","valid_key":"high"}',
+    );
+    store.updateThreadSettings(groupThread.id, {
+      mode: "invalid-mode" as never,
+      groupMode: "invalid-group" as never,
+      permissionMode: "root" as never,
+      reasoningEffort: "mega" as never,
+      relayMode: "turbo" as never,
+      members: [
+        { id: "m1", handle: "codex-1", role: "Lead", agentId: "codex", model: "gpt-6.1-sol" },
+        { id: "__proto__", handle: "bad", role: "", agentId: "codex", model: "x" },
+        { id: "bad-agent", handle: "bad2", role: "", agentId: "unknown" as never, model: "x" },
+      ],
+      memberEfforts: badMemberEfforts,
+    });
+    expect((Object.prototype as Record<string, unknown>).effPolluted).toBeUndefined();
+    const afterUpdate = store.getThread(groupThread.id)!;
+    expect(afterUpdate.mode).toBe("group");
+    expect(afterUpdate.groupMode).toBe("free");
+    expect(afterUpdate.permissionMode).not.toBe("root");
+    expect(afterUpdate.reasoningEffort).not.toBe("mega");
+    expect(afterUpdate.members?.map((m) => m.id)).toEqual(["m1"]);
+    expect(afterUpdate.memberSessionIds).toEqual({ m1: "sess-m1" });
+    expect(afterUpdate.memberSessionCwds).toEqual({
+      m1: path.resolve(path.join(dir, "repo")),
+    });
+    expect(afterUpdate.memberEfforts).toEqual({ valid_key: "high" });
+
+    // 3. setMemberEffort rejects prototype keys and invalid efforts while accepting valid ones
+    store.setMemberEffort(groupThread.id, "__proto__", "high");
+    store.setMemberEffort(groupThread.id, "m1", "ultra" as never);
+    expect(store.getThread(groupThread.id)?.memberEfforts).toEqual({ valid_key: "high" });
+
+    store.setMemberEffort(groupThread.id, "m1", "medium");
+    expect(store.getThread(groupThread.id)?.memberEfforts).toEqual({
+      valid_key: "high",
+      m1: "medium",
+    });
+  });
+
+  it("calls buildSpawnSpec only once per turn/retry via precomputedSpec, cleans up temp files, and settles running toolCalls + auxiliaryOverhead when adapter.runTurn throws (B24)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-b24-"));
+    tempDirs.push(dir);
+    const repoDir = path.join(dir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(repoDir);
+    const thread = store.createThread(ws.id, "codex");
+
+    // Stub GitService so overflow retry can positively confirm clean working tree (beforeTree === midTree)
+    const cleanGitStub = {
+      captureCheckpointTree: async () => "tree-clean-sha",
+      getCheckpointOrigin: async () => undefined,
+      computeCheckpointStats: async () => ({
+        changedFiles: 0,
+        insertions: 0,
+        deletions: 0,
+        changedPaths: [],
+      }),
+    };
+    const orchestrator = new AgentOrchestrator(store, cleanGitStub as never);
+
+    let buildSpecCount = 0;
+    let runTurnCount = 0;
+    const allocatedTempFiles: string[] = [];
+    let mode: "normal" | "overflow-then-throw" = "normal";
+
+    const fakeAdapter: AgentAdapter = {
+      id: "codex",
+      detect: async () => ({
+        id: "codex",
+        status: "ready",
+        binaryPath: "/usr/bin/codex",
+        runnerCommand: "/usr/bin/codex",
+        version: "1.0.0",
+        detail: "ok",
+        checkedAt: new Date().toISOString(),
+        models: [
+          {
+            id: "gpt-6.1-sol",
+            name: "GPT 6.1",
+            agentId: "codex",
+            supportedEfforts: ["medium", "high"],
+            defaultEffort: "high",
+            contextWindow: 200_000,
+          },
+        ],
+      }),
+      buildSpawnSpec: async (input) => {
+        buildSpecCount += 1;
+        const tempFile = path.join(dir, `ephemeral-spec-${buildSpecCount}.tmp`);
+        fs.writeFileSync(tempFile, input.prompt, "utf8");
+        allocatedTempFiles.push(tempFile);
+        return {
+          command: "codex",
+          args: ["--spec-seq", String(buildSpecCount)],
+          env: {},
+          preview: `codex --spec-seq ${buildSpecCount}`,
+          cleanupFiles: [tempFile],
+        };
+      },
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        runTurnCount += 1;
+        // Must receive precomputedSpec rather than forcing a second buildSpawnSpec call
+        expect(input.precomputedSpec).toBeDefined();
+        expect(input.precomputedSpec?.cleanupFiles?.[0]).toBeTruthy();
+        expect(fs.existsSync(input.precomputedSpec!.cleanupFiles![0]!)).toBe(true);
+
+        if (mode === "normal") {
+          input.emit({ type: "session", sessionId: "sess-b24" });
+          input.emit({ type: "text_delta", text: "normal ok" });
+          return { exitCode: 0, aborted: false, commandPreview: input.precomputedSpec!.preview };
+        }
+
+        if (runTurnCount === 2) {
+          // Overflow on resumed turn with read-only usage so orchestrator retries cleanly
+          input.emit({
+            type: "usage",
+            usage: { scope: "request", inputTokens: 1200, outputTokens: 300, totalTokens: 1500 },
+          });
+          input.emit({ type: "error", message: "maximum context length exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: input.precomputedSpec!.preview };
+        }
+
+        // On retry (runTurnCount === 3): emit a running tool call, then throw an unexpected exception!
+        input.emit({
+          type: "tool_call",
+          toolCall: {
+            id: "tc_stuck",
+            name: "read_file",
+            summary: "reading file",
+            status: "running",
+          },
+        });
+        throw new Error("adapter crashed mid-retry");
+      },
+    };
+
+    const internal = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internal.adapters.codex = fakeAdapter;
+    internal.detections.codex = await fakeAdapter.detect(store.getAgentConfig("codex"));
+
+    // 1. Normal turn calls buildSpawnSpec strictly once and cleans up its ephemeral file
+    const waitTurnDone = () =>
+      new Promise<void>((resolve) => {
+        const unsub = orchestrator.subscribe((event) => {
+          if (event.type === "turn-finished" && event.threadId === thread.id) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+    const firstDone = waitTurnDone();
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "first turn",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await firstDone;
+
+    expect(buildSpecCount).toBe(1);
+    expect(runTurnCount).toBe(1);
+    expect(fs.existsSync(allocatedTempFiles[0]!)).toBe(false);
+
+    // 2. Overflow + retry throw: buildSpawnSpec called once for attempt + once for retry (total 3, not 6),
+    //    all ephemeral files cleaned up, running toolCall settled to "error", and auxiliaryOverhead preserved!
+    mode = "overflow-then-throw";
+    const secondDone = waitTurnDone();
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "trigger overflow then throw",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await secondDone;
+
+    expect(buildSpecCount).toBe(3);
+    expect(runTurnCount).toBe(3);
+    for (const f of allocatedTempFiles) {
+      expect(fs.existsSync(f)).toBe(false);
+    }
+
+    const lastTurn = store.getThread(thread.id)!.turns.at(-1)!;
+    expect(lastTurn.status).toBe("error");
+    expect(lastTurn.error).toContain("adapter crashed mid-retry");
+    expect(lastTurn.toolCalls?.find((tc) => tc.id === "tc_stuck")?.status).toBe("error");
+    expect(lastTurn.usage?.auxiliaryTotalTokens).toBe(1500);
+    expect(lastTurn.usage?.auxiliaryBillableTokens).toBeGreaterThan(0);
   });
 });

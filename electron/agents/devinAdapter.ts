@@ -16,6 +16,7 @@ import type {
 import { stripAnsi } from "../preview/PreviewService";
 import {
   buildAugmentedPath,
+  cleanupSpawnSpecFiles,
   ensurePrivateTempDir,
   expandHomePath,
   findInPath,
@@ -626,6 +627,13 @@ export class DevinAdapter implements AgentAdapter {
       throw new Error("未找到 Devin CLI（devin），请先安装或在设置中配置路径。");
     }
 
+    const resolvedExportPath =
+      exportPath ??
+      path.join(
+        ensurePrivateTempDir("orchestrator-devin-exports"),
+        `devin-${process.pid}-${randomUUID().slice(0, 12)}.json`,
+      );
+
     const args = buildDevinArgs({
       prompt: input.prompt,
       attachments: input.attachments,
@@ -635,7 +643,7 @@ export class DevinAdapter implements AgentAdapter {
       variantMap: this.cachedVariantMap,
       defaultUidMap: this.cachedDefaultUidMap,
       sessionId: input.sessionId,
-      exportPath,
+      exportPath: resolvedExportPath,
       extraArgs: input.config.extraArgs,
     });
 
@@ -651,37 +659,46 @@ export class DevinAdapter implements AgentAdapter {
       args,
       env,
       preview: formatCommandPreview(binaryPath, args),
+      cleanupFiles: [resolvedExportPath],
     };
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
-    const exportDir = ensurePrivateTempDir("orchestrator-devin-exports");
-    const exportPath = path.join(exportDir, `devin-${process.pid}-${randomUUID().slice(0, 12)}.json`);
+    const spec = input.precomputedSpec ?? (await this.buildSpawnSpec(input));
+    const exportIdx = spec.args.indexOf("--export");
+    const exportPath =
+      exportIdx >= 0 && typeof spec.args[exportIdx + 1] === "string"
+        ? spec.args[exportIdx + 1]
+        : undefined;
 
     try {
-      const spec = await this.buildSpawnSpec(input, exportPath);
       const result = await spawnStreamingCli(this.id, spec, input);
-      try {
-        const lstat = fs.lstatSync(exportPath);
-        if (!lstat.isSymbolicLink() && lstat.isFile()) {
-          const raw = fs.readFileSync(exportPath, "utf8");
-          const exported = parseDevinExportJson(raw);
-          if (exported.sessionId) {
-            input.emit({ type: "session", sessionId: exported.sessionId });
+      if (exportPath) {
+        try {
+          const lstat = fs.lstatSync(exportPath);
+          if (!lstat.isSymbolicLink() && lstat.isFile()) {
+            const raw = fs.readFileSync(exportPath, "utf8");
+            const exported = parseDevinExportJson(raw);
+            if (exported.sessionId) {
+              input.emit({ type: "session", sessionId: exported.sessionId });
+            }
+            if (exported.usage) {
+              input.emit({ type: "usage", usage: exported.usage });
+            }
           }
-          if (exported.usage) {
-            input.emit({ type: "usage", usage: exported.usage });
-          }
+        } catch {
+          // Ignore missing or unreadable export file so completed turn output is preserved
         }
-      } catch {
-        // Ignore missing or unreadable export file so completed turn output is preserved
       }
       return result;
     } finally {
-      try {
-        fs.rmSync(exportPath, { force: true });
-      } catch {
-        // ignore cleanup failure
+      cleanupSpawnSpecFiles(spec);
+      if (exportPath) {
+        try {
+          fs.rmSync(exportPath, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
       }
     }
   }

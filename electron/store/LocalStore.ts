@@ -14,11 +14,13 @@ import {
   createDefaultPreferences,
   createDefaultSlashCommands,
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
+  isValidPermissionMode,
   type ActivatedSkillRecord,
   type AgentConfig,
   type AgentId,
   type AppPreferences,
   type CreateGroupThreadInput,
+  type GroupChatMode,
   type PendingRelay,
   type PermissionMode,
   type PluginPersistedState,
@@ -26,9 +28,12 @@ import {
   type PluginSettingsMap,
   type PluginSourceKind,
   type ReasoningEffort,
+  type RelayMode,
   type SessionUsageSnapshot,
   type SlashCommand,
   type Thread,
+  type ThreadMember,
+  type ThreadMode,
   type Turn,
   type Workspace,
 } from "../../shared/types";
@@ -337,6 +342,87 @@ const MAX_SLASH_COMMAND_TRIGGER_CHARS = 64;
 const MAX_SLASH_COMMAND_LABEL_CHARS = 120;
 const MAX_SLASH_COMMAND_DESCRIPTION_CHARS = 400;
 const MAX_SLASH_COMMAND_TEMPLATE_CHARS = 16_000;
+
+export const MAX_AGENT_ENV_VARS = 64;
+const MAX_AGENT_ENV_KEY_CHARS = 128;
+const MAX_AGENT_ENV_VALUE_CHARS = 8_192;
+const MAX_THREAD_MEMBERS = 24;
+const VALID_ENV_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const VALID_REASONING_EFFORTS = new Set<string>(["off", "low", "medium", "high", "xhigh", "max"]);
+const VALID_THREAD_MODES = new Set<string>(["chat", "group"]);
+const VALID_GROUP_CHAT_MODES = new Set<string>(["free", "round-robin", "broadcast"]);
+const VALID_RELAY_MODES = new Set<string>(["auto", "confirm", "manual"]);
+
+function isValidReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && VALID_REASONING_EFFORTS.has(value);
+}
+
+function isValidThreadMode(value: unknown): value is ThreadMode {
+  return typeof value === "string" && VALID_THREAD_MODES.has(value);
+}
+
+function isValidGroupChatMode(value: unknown): value is GroupChatMode {
+  return typeof value === "string" && VALID_GROUP_CHAT_MODES.has(value);
+}
+
+function isValidRelayMode(value: unknown): value is RelayMode {
+  return typeof value === "string" && VALID_RELAY_MODES.has(value);
+}
+
+function sanitizeAgentEnvVars(raw: unknown): Record<string, string> {
+  if (!isPlainObject(raw)) return {};
+  const result: Record<string, string> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw)) {
+    if (count >= MAX_AGENT_ENV_VARS) break;
+    if (
+      !key ||
+      key.length > MAX_AGENT_ENV_KEY_CHARS ||
+      FORBIDDEN_PLUGIN_OBJECT_KEYS.has(key) ||
+      !VALID_ENV_VAR_KEY_RE.test(key)
+    ) {
+      continue;
+    }
+    if (typeof val !== "string" || val.includes("\0")) continue;
+    result[key] = val.slice(0, MAX_AGENT_ENV_VALUE_CHARS);
+    count += 1;
+  }
+  return result;
+}
+
+function sanitizeThreadMembers(rawMembers: unknown[]): ThreadMember[] {
+  const result: ThreadMember[] = [];
+  const seenIds = new Set<string>();
+  for (const raw of rawMembers) {
+    if (result.length >= MAX_THREAD_MEMBERS) break;
+    if (!isPlainObject(raw)) continue;
+    const rawId = hasOwnProp(raw, "id") && typeof raw.id === "string" ? raw.id : "";
+    const id = stripControlChars(rawId).trim().slice(0, 128);
+    if (!id || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(id) || seenIds.has(id)) continue;
+    const rawAgentId = hasOwnProp(raw, "agentId") ? raw.agentId : undefined;
+    if (typeof rawAgentId !== "string" || !AGENT_ORDER.includes(rawAgentId as AgentId)) {
+      continue;
+    }
+    const rawHandle = hasOwnProp(raw, "handle") && typeof raw.handle === "string" ? raw.handle : "";
+    const handle = stripControlChars(rawHandle).trim().slice(0, 80) || id;
+    const rawRole = hasOwnProp(raw, "role") && typeof raw.role === "string" ? raw.role : "";
+    const role = stripControlChars(rawRole).trim().slice(0, 240);
+    const rawModel = hasOwnProp(raw, "model") && typeof raw.model === "string" ? raw.model : "";
+    const model = stripControlChars(rawModel).trim().slice(0, 256);
+    const rawEffort = hasOwnProp(raw, "reasoningEffort") ? raw.reasoningEffort : undefined;
+    const member: ThreadMember = {
+      id,
+      handle,
+      role,
+      agentId: rawAgentId as AgentId,
+      model,
+      ...(isValidReasoningEffort(rawEffort) ? { reasoningEffort: rawEffort } : {}),
+    };
+    seenIds.add(id);
+    result.push(member);
+  }
+  return result;
+}
 
 function hasOwnProp(obj: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -1333,8 +1419,9 @@ export class LocalStore {
   ): void {
     if (!isPlainObject(patch)) return;
     const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    if (patch.workspaceId !== undefined && patch.workspaceId !== thread.workspaceId) {
+    if (!thread || !isPlainObject(patch)) return;
+    const rawPatch = patch as Record<string, unknown>;
+    if (hasOwnProp(rawPatch, "workspaceId") && typeof patch.workspaceId === "string" && patch.workspaceId !== thread.workspaceId) {
       if (thread.worktreePath || thread.worktreeBranch) {
         throw new Error(
           "当前会话已绑定独立 Git Worktree，无法直接切换工作区。请先合入或清理该 Worktree 后再切换。",
@@ -1364,62 +1451,73 @@ export class LocalStore {
         thread.pendingRelay = undefined;
       }
     }
-    if (patch.title !== undefined && typeof patch.title === "string" && patch.title.trim()) {
-      thread.title = patch.title.trim();
+    if (hasOwnProp(rawPatch, "title") && typeof patch.title === "string" && patch.title.trim()) {
+      thread.title = stripControlChars(patch.title).trim().slice(0, 200);
     }
-    if (patch.mode !== undefined) {
+    if (hasOwnProp(rawPatch, "mode") && isValidThreadMode(patch.mode)) {
       thread.mode = patch.mode;
     }
-    if (patch.groupMode !== undefined) {
+    if (hasOwnProp(rawPatch, "groupMode") && isValidGroupChatMode(patch.groupMode)) {
       thread.groupMode = patch.groupMode;
     }
-    if ("groupTopic" in patch) {
+    if (hasOwnProp(rawPatch, "groupTopic")) {
       thread.groupTopic =
-        typeof patch.groupTopic === "string" ? patch.groupTopic.trim() || undefined : undefined;
+        typeof patch.groupTopic === "string"
+          ? stripControlChars(patch.groupTopic).trim().slice(0, 400) || undefined
+          : undefined;
     }
-    if (typeof patch.groupMaxRounds === "number" && Number.isFinite(patch.groupMaxRounds)) {
+    if (
+      hasOwnProp(rawPatch, "groupMaxRounds") &&
+      typeof patch.groupMaxRounds === "number" &&
+      Number.isFinite(patch.groupMaxRounds)
+    ) {
       thread.groupMaxRounds =
         patch.groupMaxRounds <= 0 ? 0 : Math.min(50, Math.floor(patch.groupMaxRounds));
     }
-    if (patch.agentId !== undefined && AGENT_ORDER.includes(patch.agentId)) {
+    if (hasOwnProp(rawPatch, "agentId") && typeof patch.agentId === "string" && AGENT_ORDER.includes(patch.agentId)) {
       thread.agentId = patch.agentId;
       const agentCfg = this.data.agentConfigs[patch.agentId];
-      if (patch.model === undefined) {
+      if (!hasOwnProp(rawPatch, "model") || typeof patch.model !== "string") {
         thread.model = agentCfg.model;
       }
-      if (patch.reasoningEffort === undefined) {
+      if (!hasOwnProp(rawPatch, "reasoningEffort")) {
         thread.reasoningEffort = agentCfg.defaultEffort;
       }
-      if (patch.permissionMode === undefined) {
+      if (!hasOwnProp(rawPatch, "permissionMode") || !isValidPermissionMode(patch.permissionMode)) {
         thread.permissionMode = agentCfg.defaultMode;
       }
     }
-    if (patch.permissionMode !== undefined) {
+    if (hasOwnProp(rawPatch, "permissionMode") && isValidPermissionMode(patch.permissionMode)) {
       thread.permissionMode = patch.permissionMode;
     }
-    if (patch.model !== undefined) {
-      thread.model = patch.model;
+    if (hasOwnProp(rawPatch, "model") && typeof patch.model === "string") {
+      thread.model = stripControlChars(patch.model).slice(0, 256);
     }
-    if ("reasoningEffort" in patch) {
-      thread.reasoningEffort = patch.reasoningEffort;
-    }
-    if (Array.isArray(patch.members)) {
-      thread.members = structuredClone(patch.members);
-      // Sync primary agent/model & per-member reasoning efforts when group roster changes
-      if (patch.members.length > 0 && thread.mode === "group") {
-        if (patch.agentId === undefined && AGENT_ORDER.includes(patch.members[0].agentId)) {
-          thread.agentId = patch.members[0].agentId;
-        }
-        if (patch.model === undefined) thread.model = patch.members[0].model;
+    if (hasOwnProp(rawPatch, "reasoningEffort")) {
+      if (patch.reasoningEffort === undefined) {
+        thread.reasoningEffort = undefined;
+      } else if (isValidReasoningEffort(patch.reasoningEffort)) {
+        thread.reasoningEffort = patch.reasoningEffort;
       }
-      const validIds = new Set(patch.members.map((m) => m.id));
+    }
+    if (hasOwnProp(rawPatch, "members") && Array.isArray(patch.members)) {
+      const sanitizedMembers = sanitizeThreadMembers(patch.members);
+      thread.members = sanitizedMembers;
+      // Sync primary agent/model & per-member reasoning efforts when group roster changes
+      if (sanitizedMembers.length > 0 && thread.mode === "group") {
+        if (!hasOwnProp(rawPatch, "agentId") && AGENT_ORDER.includes(sanitizedMembers[0].agentId)) {
+          thread.agentId = sanitizedMembers[0].agentId;
+        }
+        if (!hasOwnProp(rawPatch, "model")) thread.model = sanitizedMembers[0].model;
+      }
+      const validIds = new Set(sanitizedMembers.map((m) => m.id));
       const syncedEfforts: Record<string, ReasoningEffort> = {};
       for (const [id, effort] of Object.entries(thread.memberEfforts ?? {})) {
-        if (validIds.has(id)) {
+        if (validIds.has(id) && isValidReasoningEffort(effort)) {
           syncedEfforts[id] = effort;
         }
       }
-      for (const member of patch.members) {
+      for (const member of sanitizedMembers) {
         if (member.reasoningEffort) {
           syncedEfforts[member.id] = member.reasoningEffort;
         }
@@ -1429,10 +1527,15 @@ export class LocalStore {
       } else {
         delete thread.memberEfforts;
       }
-      // Clean up stale session IDs/cursors for removed members
+      // Clean up ALL stale per-member session maps (including memberSessionCwds) for removed members
       if (thread.memberSessionIds) {
         for (const id of Object.keys(thread.memberSessionIds)) {
           if (!validIds.has(id)) delete thread.memberSessionIds[id];
+        }
+      }
+      if (thread.memberSessionCwds) {
+        for (const id of Object.keys(thread.memberSessionCwds)) {
+          if (!validIds.has(id)) delete thread.memberSessionCwds[id];
         }
       }
       if (thread.memberCursors) {
@@ -1466,20 +1569,35 @@ export class LocalStore {
         }
       }
     }
-    if (patch.memberEfforts !== undefined && isPlainObject(patch.memberEfforts)) {
-      thread.memberEfforts = { ...(thread.memberEfforts ?? {}), ...patch.memberEfforts };
+    if (hasOwnProp(rawPatch, "memberEfforts") && isPlainObject(patch.memberEfforts)) {
+      const mergedEfforts: Record<string, ReasoningEffort> = {
+        ...(thread.memberEfforts ?? {}),
+      };
+      for (const [key, val] of Object.entries(patch.memberEfforts)) {
+        const cleanKey = stripControlChars(key).trim().slice(0, 128);
+        if (!cleanKey || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(cleanKey)) continue;
+        if (!isValidReasoningEffort(val)) continue;
+        mergedEfforts[cleanKey] = val;
+      }
+      if (Object.keys(mergedEfforts).length > 0) {
+        thread.memberEfforts = mergedEfforts;
+      }
     }
-    if (patch.autoRelayEnabled !== undefined) {
+    if (hasOwnProp(rawPatch, "autoRelayEnabled") && typeof patch.autoRelayEnabled === "boolean") {
       thread.autoRelayEnabled = patch.autoRelayEnabled;
-      if (patch.relayMode === undefined) {
+      if (!hasOwnProp(rawPatch, "relayMode") || !isValidRelayMode(patch.relayMode)) {
         thread.relayMode = patch.autoRelayEnabled ? "auto" : "manual";
       }
     }
-    if (patch.relayMode !== undefined) {
+    if (hasOwnProp(rawPatch, "relayMode") && isValidRelayMode(patch.relayMode)) {
       thread.relayMode = patch.relayMode;
       thread.autoRelayEnabled = patch.relayMode !== "manual";
     }
-    if (typeof patch.maxAutoRelays === "number" && Number.isFinite(patch.maxAutoRelays)) {
+    if (
+      hasOwnProp(rawPatch, "maxAutoRelays") &&
+      typeof patch.maxAutoRelays === "number" &&
+      Number.isFinite(patch.maxAutoRelays)
+    ) {
       thread.maxAutoRelays = Math.max(1, Math.min(12, Math.floor(patch.maxAutoRelays)));
     }
     thread.updatedAt = new Date().toISOString();
@@ -1489,9 +1607,14 @@ export class LocalStore {
   setMemberEffort(threadId: string, participantKey: string, effort: ReasoningEffort): void {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return;
+    if (typeof participantKey !== "string") return;
+    const cleanKey = stripControlChars(participantKey).trim().slice(0, 128);
+    if (!cleanKey || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(cleanKey) || !isValidReasoningEffort(effort)) {
+      return;
+    }
     thread.memberEfforts = {
       ...(thread.memberEfforts ?? {}),
-      [participantKey]: effort,
+      [cleanKey]: effort,
     };
     thread.updatedAt = new Date().toISOString();
     this.save();
@@ -1955,14 +2078,49 @@ export class LocalStore {
       throw new Error(`Unknown agentId: ${String(agentId)}`);
     }
     const current = this.data.agentConfigs[agentId];
-    const safePatch = isPlainObject(patch) ? (patch as Partial<AgentConfig>) : {};
+    const safePatch = isPlainObject(patch) ? (patch as Record<string, unknown>) : {};
+
+    const enabled =
+      hasOwnProp(safePatch, "enabled") && typeof safePatch.enabled === "boolean"
+        ? safePatch.enabled
+        : current.enabled;
+    const binaryPath =
+      hasOwnProp(safePatch, "binaryPath") && typeof safePatch.binaryPath === "string"
+        ? safePatch.binaryPath.replace(/\0/g, "").slice(0, 1_024)
+        : current.binaryPath;
+    const defaultMode: PermissionMode =
+      hasOwnProp(safePatch, "defaultMode") && isValidPermissionMode(safePatch.defaultMode)
+        ? safePatch.defaultMode
+        : current.defaultMode;
+    const model =
+      hasOwnProp(safePatch, "model") && typeof safePatch.model === "string"
+        ? stripControlChars(safePatch.model).slice(0, 256)
+        : current.model;
+    const extraArgs =
+      hasOwnProp(safePatch, "extraArgs") && typeof safePatch.extraArgs === "string"
+        ? safePatch.extraArgs.replace(/\0/g, "").slice(0, 4_096)
+        : current.extraArgs;
+    let defaultEffort = current.defaultEffort;
+    if (hasOwnProp(safePatch, "defaultEffort")) {
+      if (safePatch.defaultEffort === undefined) {
+        defaultEffort = undefined;
+      } else if (isValidReasoningEffort(safePatch.defaultEffort)) {
+        defaultEffort = safePatch.defaultEffort;
+      }
+    }
+    const envVars =
+      hasOwnProp(safePatch, "envVars") && isPlainObject(safePatch.envVars)
+        ? sanitizeAgentEnvVars(safePatch.envVars)
+        : { ...current.envVars };
+
     const next: AgentConfig = {
-      ...current,
-      ...safePatch,
-      defaultMode: (safePatch.defaultMode ?? current.defaultMode) as PermissionMode,
-      envVars: isPlainObject(safePatch.envVars)
-        ? ({ ...safePatch.envVars } as Record<string, string>)
-        : { ...current.envVars },
+      enabled,
+      binaryPath,
+      defaultMode,
+      model,
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      extraArgs,
+      envVars,
     };
     this.data.agentConfigs[agentId] = next;
     this.save();

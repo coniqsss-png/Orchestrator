@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  canonicalizePluginRegistryUrl,
   createPluginManifestTemplate,
   DEFAULT_MAX_PLUGIN_RULE_CHARS,
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
   getPluginExtensionPoints,
+  isIpLiteralHost,
+  isLoopbackHost,
   isLoopbackPluginUrl,
+  isPrivateOrRestrictedHost,
   isSafePluginUrl,
   isSafeRelativePluginPath,
   MAX_MARKETPLACE_FILE_CHARS,
@@ -69,6 +74,12 @@ const DEFAULT_REMOTE_FETCH_TIMEOUT_MS = 8_000;
 const ADAPTER_PROBE_TIMEOUT_MS = 5_000;
 const MAX_REMOTE_REDIRECTS = 3;
 const MAX_SETTING_STRING_CHARS = 4_096;
+export const MAX_PLUGIN_REGISTRIES = 20;
+const MAX_CONCURRENT_REGISTRY_REFRESHES = 3;
+
+export type PluginDnsLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family?: number }>>;
 
 const SUPPORTED_EXTERNAL_PROTOCOLS = new Set<PluginExternalAdapterProtocol>([
   "cli-ndjson",
@@ -81,6 +92,8 @@ export interface PluginServiceOptions {
   globalPluginsDir?: string;
   /** Optional custom fetch implementation (for tests or proxies). */
   fetchImpl?: typeof fetch;
+  /** Optional DNS lookup resolver used to verify remote host A/AAAA records against DNS rebinding. */
+  dnsLookupImpl?: PluginDnsLookupFn;
   /** Fetch timeout in ms for remote registries (default 8000). */
   remoteFetchTimeoutMs?: number;
 }
@@ -848,6 +861,7 @@ export class PluginService {
   private readonly store: LocalStore;
   private readonly globalPluginsDir: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly dnsLookupImpl: PluginDnsLookupFn | null;
   private readonly remoteFetchTimeoutMs: number;
   private readonly remoteEntriesByRegistryId = new Map<string, PluginMarketplaceEntry[]>();
   private readonly externalAdapterFactories = new Map<string, ExternalPluginAdapterFactory>();
@@ -866,6 +880,13 @@ export class PluginService {
         ? path.join(path.resolve(envDataDir), "plugins")
         : path.join(os.homedir(), ".orchestrator", "plugins");
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    // In production (default fetch), always verify remote DNS records via OS lookup to block DNS rebinding.
+    // When tests supply a custom mock `fetchImpl` without `dnsLookupImpl`, skip live OS DNS unless explicitly injected.
+    this.dnsLookupImpl =
+      options?.dnsLookupImpl ??
+      (options?.fetchImpl
+        ? null
+        : async (hostname: string) => dns.lookup(hostname, { all: true, verbatim: true }));
     this.remoteFetchTimeoutMs =
       typeof options?.remoteFetchTimeoutMs === "number" &&
       Number.isFinite(options.remoteFetchTimeoutMs) &&
@@ -2953,13 +2974,63 @@ export class PluginService {
     return declarationEndpoint?.trim() || undefined;
   }
 
+  private async verifyRemoteHostDnsSafe(
+    rawUrl: string,
+    initialIsLoopback: boolean,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { ok: false, error: "安全限制：目标 URL 无效。" };
+    }
+    const hostname = parsed.hostname;
+    if (initialIsLoopback && isLoopbackHost(hostname)) {
+      return { ok: true };
+    }
+    if (isLoopbackHost(hostname) || isPrivateOrRestrictedHost(hostname)) {
+      return {
+        ok: false,
+        error: "安全限制：禁止访问回环、内网或云元数据地址。",
+      };
+    }
+    if (isIpLiteralHost(hostname) || !this.dnsLookupImpl) {
+      return { ok: true };
+    }
+
+    let records: Array<{ address: string; family?: number }>;
+    try {
+      records = await this.dnsLookupImpl(hostname);
+    } catch {
+      return {
+        ok: false,
+        error: "安全限制：目标域名 DNS 解析失败，已拒绝请求。",
+      };
+    }
+    if (!Array.isArray(records) || records.length === 0) {
+      return {
+        ok: false,
+        error: "安全限制：目标域名未返回有效 IP 地址，已拒绝请求。",
+      };
+    }
+    for (const record of records) {
+      if (typeof record?.address !== "string" || isPrivateOrRestrictedHost(record.address)) {
+        return {
+          ok: false,
+          error: "安全限制：目标域名解析到回环、内网或受限 IP（疑似 DNS 重绑定），已拦截请求。",
+        };
+      }
+    }
+    return { ok: true };
+  }
+
   private async probeHttpAdapterEndpoint(
     rawUrl: string,
     protocol: PluginExternalAdapterProtocol,
     startedAt: number,
   ): Promise<ProbeExternalAdapterResult> {
     if (!isSafePluginUrl(rawUrl, true)) {
-      const error = "安全限制：外接适配器端点必须为 https:// 或本地回环 http:// 地址。";
+      const error = "安全限制：外接适配器端点必须为公网 https:// 或显式本地回环地址，禁止内网/云元数据地址。";
       return {
         ok: false,
         reachable: false,
@@ -2993,7 +3064,7 @@ export class PluginService {
     try {
       for (let hop = 0; hop <= MAX_REMOTE_REDIRECTS; hop += 1) {
         if (!isSafePluginUrl(currentUrl, initialIsLoopback)) {
-          const error = "安全限制：外接适配器端点必须为 https:// 或本地回环 http:// 地址。";
+          const error = "安全限制：外接适配器端点必须为公网 https:// 或显式本地回环地址，禁止内网/云元数据地址。";
           return {
             ok: false,
             reachable: false,
@@ -3002,6 +3073,19 @@ export class PluginService {
             resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
             detail: error,
             error,
+          };
+        }
+
+        const dnsCheck = await this.verifyRemoteHostDnsSafe(currentUrl, initialIsLoopback);
+        if (!dnsCheck.ok) {
+          return {
+            ok: false,
+            reachable: false,
+            protocol,
+            latencyMs: Date.now() - startedAt,
+            resolvedTarget: this.formatSafeProbeUrlTarget(currentUrl),
+            detail: dnsCheck.error,
+            error: dnsCheck.error,
           };
         }
 
@@ -3439,7 +3523,10 @@ export class PluginService {
     rawUrl: string,
   ): Promise<{ ok: true; payload: unknown } | { ok: false; error: string }> {
     if (!isSafePluginUrl(rawUrl, true)) {
-      return { ok: false, error: "安全限制：Registry URL 必须为 https:// 或本地回环 http:// 地址。" };
+      return {
+        ok: false,
+        error: "安全限制：Registry URL 必须为公网 https:// 或本地回环地址，禁止内网/云元数据地址。",
+      };
     }
     const initialParsed = new URL(rawUrl);
     const initialIsLoopback = isLoopbackPluginUrl(rawUrl);
@@ -3452,7 +3539,15 @@ export class PluginService {
     try {
       for (let hop = 0; hop <= MAX_REMOTE_REDIRECTS; hop += 1) {
         if (!isSafePluginUrl(currentUrl, initialIsLoopback)) {
-          return { ok: false, error: "安全限制：Registry URL 必须为 https:// 或本地回环 http:// 地址。" };
+          return {
+            ok: false,
+            error: "安全限制：Registry URL 必须为公网 https:// 或本地回环地址，禁止内网/云元数据地址。",
+          };
+        }
+
+        const dnsCheck = await this.verifyRemoteHostDnsSafe(currentUrl, initialIsLoopback);
+        if (!dnsCheck.ok) {
+          return { ok: false, error: dnsCheck.error };
         }
 
         const response = await this.fetchImpl(currentUrl, {
@@ -3612,13 +3707,21 @@ export class PluginService {
     if (!isSafePluginUrl(rawUrl, true)) {
       return {
         ok: false,
-        error: "安全限制：Registry URL 仅允许 https:// 或本地回环 http://127.0.0.1 / localhost 地址。",
+        error: "安全限制：Registry URL 仅允许公网 https:// 或本地回环 http://127.0.0.1 / localhost 地址。",
         snapshot: this.getSnapshot(input?.workspacePath),
       };
     }
 
+    const canonicalUrl = canonicalizePluginRegistryUrl(rawUrl);
     const existing = this.store.getPluginRegistries();
-    if (existing.some((item) => item.url === rawUrl)) {
+    if (existing.length >= MAX_PLUGIN_REGISTRIES) {
+      return {
+        ok: false,
+        error: `插件市场源数量已达上限（最多 ${MAX_PLUGIN_REGISTRIES} 个），请先移除不需要的源。`,
+        snapshot: this.getSnapshot(input?.workspacePath),
+      };
+    }
+    if (existing.some((item) => canonicalizePluginRegistryUrl(item.url) === canonicalUrl)) {
       return {
         ok: false,
         error: "该 Registry URL 已存在，无需重复添加。",
@@ -3626,9 +3729,9 @@ export class PluginService {
       };
     }
 
-    let defaultName = rawUrl;
+    let defaultName = canonicalUrl;
     try {
-      const parsedUrl = new URL(rawUrl);
+      const parsedUrl = new URL(canonicalUrl);
       defaultName = parsedUrl.hostname;
     } catch {
       // fallback
@@ -3639,7 +3742,7 @@ export class PluginService {
     const newRegistry: PluginRegistryConfig = {
       id: `reg_${randomUUID().slice(0, 10)}`,
       name: cleanName,
-      url: rawUrl,
+      url: canonicalUrl,
       enabled: true,
       addedAt: new Date().toISOString(),
     };
@@ -3648,11 +3751,19 @@ export class PluginService {
     const savedRegistry = fetchResult.updated;
     // Re-read after awaiting network fetch to avoid clobbering concurrent registry edits.
     const latest = this.store.getPluginRegistries();
-    if (latest.some((item) => item.url === rawUrl)) {
+    if (latest.some((item) => canonicalizePluginRegistryUrl(item.url) === canonicalUrl)) {
       this.remoteEntriesByRegistryId.delete(newRegistry.id);
       return {
         ok: false,
         error: "该 Registry URL 已存在，无需重复添加。",
+        snapshot: this.getSnapshot(input?.workspacePath),
+      };
+    }
+    if (latest.length >= MAX_PLUGIN_REGISTRIES) {
+      this.remoteEntriesByRegistryId.delete(newRegistry.id);
+      return {
+        ok: false,
+        error: `插件市场源数量已达上限（最多 ${MAX_PLUGIN_REGISTRIES} 个），请先移除不需要的源。`,
         snapshot: this.getSnapshot(input?.workspacePath),
       };
     }
@@ -3700,16 +3811,33 @@ export class PluginService {
     }
 
     const updatedById = new Map<string, PluginRegistryConfig>();
-    const errors: Array<{ registryId: string; error: string }> = [];
+    const enabledRegistries = initialRegistries.filter((reg) => reg.enabled);
+    const orderedErrors: Array<{ registryId: string; error: string } | null> = Array.from(
+      { length: enabledRegistries.length },
+      () => null,
+    );
 
-    for (const reg of initialRegistries) {
-      if (!reg.enabled) continue;
-      const res = await this.fetchAndCacheSingleRegistry(reg);
-      updatedById.set(reg.id, res.updated);
-      if (!res.ok) {
-        errors.push({ registryId: reg.id, error: res.error });
-      }
+    if (enabledRegistries.length > 0) {
+      let nextIdx = 0;
+      const workerCount = Math.min(MAX_CONCURRENT_REGISTRY_REFRESHES, enabledRegistries.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIdx < enabledRegistries.length) {
+          const currentIdx = nextIdx;
+          nextIdx += 1;
+          const reg = enabledRegistries[currentIdx];
+          const res = await this.fetchAndCacheSingleRegistry(reg);
+          updatedById.set(reg.id, res.updated);
+          if (!res.ok) {
+            orderedErrors[currentIdx] = { registryId: reg.id, error: res.error };
+          }
+        }
+      });
+      await Promise.all(workers);
     }
+
+    const errors = orderedErrors.filter(
+      (item): item is { registryId: string; error: string } => item !== null,
+    );
 
     // Re-read current registries after async fetches so concurrent adds/removes are preserved
     // and removed registries are never resurrected or left cached.

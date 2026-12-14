@@ -41,6 +41,8 @@ export interface AgentRunInput {
   config: AgentConfig;
   signal: AbortSignal;
   emit: (event: NormalizedAgentEvent) => void;
+  /** Optional pre-built spawn spec so callers that inspect `spec.preview` never build twice. */
+  precomputedSpec?: AgentSpawnSpec;
 }
 
 export interface AgentSpawnSpec {

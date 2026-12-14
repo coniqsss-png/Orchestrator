@@ -328,7 +328,7 @@ export class QoderAdapter implements AgentAdapter {
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
-    const spec = await this.buildSpawnSpec(input);
+    const spec = input.precomputedSpec ?? (await this.buildSpawnSpec(input));
     return spawnStreamingCli(this.id, spec, input);
   }
 }

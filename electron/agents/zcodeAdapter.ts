@@ -674,7 +674,7 @@ export class ZCodeAdapter implements AgentAdapter {
   }
 
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
-    const spec = await this.buildSpawnSpec(input);
+    const spec = input.precomputedSpec ?? (await this.buildSpawnSpec(input));
     try {
       return await spawnStreamingCli(this.id, spec, input);
     } finally {

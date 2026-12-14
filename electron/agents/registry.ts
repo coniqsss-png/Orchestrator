@@ -80,6 +80,7 @@ import {
   cleanupSpawnSpecFiles,
   terminateActiveStreamingClis,
   type AgentAdapter,
+  type AgentSpawnSpec,
   type NormalizedAgentEvent,
 } from "./types";
 import { ZCodeAdapter } from "./zcodeAdapter";
@@ -972,6 +973,7 @@ export class AgentOrchestrator {
       signal.addEventListener("abort", onAbort, { once: true });
     }
     const timer = setTimeout(() => controller.abort(), 35_000);
+    timer.unref?.();
 
     let collected = "";
     let toolCallAttempted = false;
@@ -1623,6 +1625,7 @@ export class AgentOrchestrator {
       }
     };
 
+    let pendingSpec: AgentSpawnSpec | null = null;
     try {
       const spec = await adapter.buildSpawnSpec({
         cwd,
@@ -1634,9 +1637,7 @@ export class AgentOrchestrator {
         sessionId: existingSessionId,
         config,
       });
-      // `buildSpawnSpec` above is only used for `commandPreview`; clean up any ephemeral per-run
-      // config files it created before `adapter.runTurn` allocates its own run files.
-      cleanupSpawnSpecFiles(spec);
+      pendingSpec = spec;
 
       const withPreview = this.store.updateTurn(
         threadId,
@@ -1650,9 +1651,14 @@ export class AgentOrchestrator {
         this.broadcast({ type: "turn-updated", threadId, turn: withPreview });
       }
 
-      let result = turnAbortController.signal.aborted
-        ? { exitCode: null, aborted: true, commandPreview: spec.preview }
-        : await adapter.runTurn({
+      let result;
+      if (turnAbortController.signal.aborted) {
+        cleanupSpawnSpecFiles(spec);
+        pendingSpec = null;
+        result = { exitCode: null, aborted: true, commandPreview: spec.preview };
+      } else {
+        try {
+          result = await adapter.runTurn({
             cwd,
             prompt: effectivePrompt,
             attachments,
@@ -1663,7 +1669,13 @@ export class AgentOrchestrator {
             config,
             signal: turnAbortController.signal,
             emit: applyEvent,
+            precomputedSpec: spec,
           });
+        } finally {
+          cleanupSpawnSpecFiles(spec);
+          if (pendingSpec === spec) pendingSpec = null;
+        }
+      }
 
       // Reactive overflow auto-compaction & safe recovery:
       // - Auto-retry ONLY when we can positively confirm ZERO side effects:
@@ -1769,7 +1781,7 @@ export class AgentOrchestrator {
               sessionId: undefined,
               config,
             });
-            cleanupSpawnSpecFiles(retrySpec);
+            pendingSpec = retrySpec;
             const resetTurn = this.store.updateTurn(
               threadId,
               assistantTurnId,
@@ -1793,9 +1805,13 @@ export class AgentOrchestrator {
             if (resetTurn) {
               this.broadcast({ type: "turn-updated", threadId, turn: resetTurn });
             }
-            result = turnAbortController.signal.aborted
-              ? { exitCode: null, aborted: true, commandPreview: retrySpec.preview }
-              : await adapter.runTurn({
+            if (turnAbortController.signal.aborted) {
+              cleanupSpawnSpecFiles(retrySpec);
+              pendingSpec = null;
+              result = { exitCode: null, aborted: true, commandPreview: retrySpec.preview };
+            } else {
+              try {
+                result = await adapter.runTurn({
                   cwd,
                   prompt: retryPrompt,
                   attachments,
@@ -1806,7 +1822,13 @@ export class AgentOrchestrator {
                   config,
                   signal: turnAbortController.signal,
                   emit: applyEvent,
+                  precomputedSpec: retrySpec,
                 });
+              } finally {
+                cleanupSpawnSpecFiles(retrySpec);
+                if (pendingSpec === retrySpec) pendingSpec = null;
+              }
+            }
           }
         }
       }
@@ -1967,6 +1989,22 @@ export class AgentOrchestrator {
           turn.error = message;
           turn.finishedAt = new Date().toISOString();
           turn.durationMs = Date.now() - startMs;
+          if (turn.toolCalls) {
+            turn.toolCalls = turn.toolCalls.map((item) =>
+              item.status === "running" ? { ...item, status: "error" } : item,
+            );
+          }
+          if (auxiliaryOverhead.totalTokens > 0 || auxiliaryOverhead.billableTokens > 0) {
+            turn.usage = {
+              ...(turn.usage ?? {}),
+              ...(auxiliaryOverhead.totalTokens > 0
+                ? { auxiliaryTotalTokens: auxiliaryOverhead.totalTokens }
+                : {}),
+              ...(auxiliaryOverhead.billableTokens > 0
+                ? { auxiliaryBillableTokens: auxiliaryOverhead.billableTokens }
+                : {}),
+            };
+          }
         },
         true,
       );
@@ -1975,6 +2013,10 @@ export class AgentOrchestrator {
       }
       return finalTurn;
     } finally {
+      if (pendingSpec) {
+        cleanupSpawnSpecFiles(pendingSpec);
+        pendingSpec = null;
+      }
       clearDeltaBroadcastTimer();
       hasPendingDeltaBroadcast = false;
       if (durationTimer) clearTimeout(durationTimer);

@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPluginManifestTemplate,
+  isLoopbackPluginUrl,
   isSafePluginUrl,
   isSafeRelativePluginPath,
   MAX_REMOTE_REGISTRY_BYTES,
@@ -21,6 +22,7 @@ import type { AgentId } from "../shared/types";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
 import {
+  MAX_PLUGIN_REGISTRIES,
   MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
   PluginService,
 } from "../electron/plugins/PluginService";
@@ -3550,5 +3552,214 @@ describe("PluginService scan, security containment, local import, marketplace & 
     } finally {
       openSyncSpy.mockRestore();
     }
+  });
+
+  it("blocks expanded loopback/private/IMDS/IPv6-mapped SSRF & DNS rebinding, enforces canonical URL dedupe and registry cap, and refreshes registries with bounded concurrency (B22)", async () => {
+    // 1. Expanded loopback classifier & private/metadata IP blocker
+    for (const loopbackUrl of [
+      "https://127.0.0.1/",
+      "https://127.0.0.2/admin",
+      "https://127.255.255.254/",
+      "https://localhost./",
+      "https://sub.localhost/api",
+      "https://[::1]/",
+      "https://[::ffff:127.0.0.1]/",
+      "https://[::ffff:127.0.0.2]/",
+      "http://127.0.0.1:4310/bridge",
+    ]) {
+      expect(isLoopbackPluginUrl(loopbackUrl), loopbackUrl).toBe(true);
+      expect(isSafePluginUrl(loopbackUrl, true), `allowLoopback=true ${loopbackUrl}`).toBe(true);
+      expect(isSafePluginUrl(loopbackUrl, false), `allowLoopback=false ${loopbackUrl}`).toBe(false);
+    }
+
+    for (const restrictedUrl of [
+      "https://0.0.0.0/",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://10.0.0.1/",
+      "https://172.16.0.1/",
+      "https://192.168.1.1/",
+      "https://100.64.0.1/",
+      "https://[fc00::1]/",
+      "https://[fd12:3456::1]/",
+      "https://[fe80::1]/",
+      "https://[::]/",
+      "https://[::ffff:10.0.0.1]/",
+      "https://[::ffff:169.254.169.254]/",
+      "https://metadata.google.internal/",
+    ]) {
+      expect(isSafePluginUrl(restrictedUrl, true), `blocked ${restrictedUrl}`).toBe(false);
+      expect(isSafePluginUrl(restrictedUrl, false), `blocked(false) ${restrictedUrl}`).toBe(false);
+    }
+
+    expect(isSafePluginUrl("https://plugins.example.com/registry.json", true)).toBe(true);
+    expect(isSafePluginUrl("https://plugins.example.com/registry.json", false)).toBe(true);
+
+    // 2. DNS-rebinding protection and 302 SSRF redirect blocking in both registry fetch & adapter probe
+    const root = makeTempDir("orch-plugin-b22-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+
+    let fetchCalls = 0;
+    const dnsRebindRecords = new Map<string, Array<{ address: string }>>([
+      ["rebind-loopback.example.com", [{ address: "127.0.0.2" }]],
+      ["rebind-imds.example.com", [{ address: "169.254.169.254" }]],
+      ["rebind-private.example.com", [{ address: "10.0.0.5" }]],
+      ["rebind-v6mapped.example.com", [{ address: "::ffff:192.168.1.1" }]],
+      ["public-redirect.example.com", [{ address: "93.184.216.34" }]],
+      ["public-ok.example.com", [{ address: "93.184.216.34" }]],
+    ]);
+
+    const redirectTargets = [
+      "https://127.0.0.2/secret",
+      "https://localhost./secret",
+      "https://[::ffff:127.0.0.1]/secret",
+      "https://169.254.169.254/latest/meta-data",
+      "https://10.0.0.1/internal",
+    ];
+    let redirectIdx = 0;
+
+    const guardedService = new PluginService(store, {
+      globalPluginsDir,
+      dnsLookupImpl: async (hostname) => dnsRebindRecords.get(hostname) ?? [{ address: "93.184.216.34" }],
+      fetchImpl: async (inputUrl) => {
+        fetchCalls += 1;
+        const urlStr = String(inputUrl);
+        if (urlStr.includes("public-redirect.example.com")) {
+          const target = redirectTargets[redirectIdx % redirectTargets.length]!;
+          redirectIdx += 1;
+          return new Response(null, { status: 302, headers: { location: target } });
+        }
+        return new Response(
+          JSON.stringify({ sdkVersion: PLUGIN_SDK_VERSION, name: "Public OK", plugins: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    // Direct restricted IPs rejected before storage/fetch
+    for (const badReg of [
+      "https://169.254.169.254/reg.json",
+      "https://0.0.0.0/reg.json",
+      "https://10.0.0.1/reg.json",
+      "https://[::ffff:10.0.0.1]/reg.json",
+    ]) {
+      const res = await guardedService.addPluginRegistry({ url: badReg });
+      expect(res.ok).toBe(false);
+    }
+    expect(fetchCalls).toBe(0);
+
+    // DNS rebinding hosts blocked BEFORE fetchImpl runs
+    for (const rebindHost of [
+      "rebind-loopback.example.com",
+      "rebind-imds.example.com",
+      "rebind-private.example.com",
+      "rebind-v6mapped.example.com",
+    ]) {
+      const regRes = await guardedService.addPluginRegistry({
+        url: `https://${rebindHost}/reg.json`,
+      });
+      expect(regRes.ok).toBe(true);
+      expect(regRes.fetchError).toContain("DNS 重绑定");
+      guardedService.removePluginRegistry(regRes.registry!.id);
+    }
+    expect(fetchCalls).toBe(0);
+
+    // 302 redirects to 127.0.0.2 / localhost. / [::ffff:127.0.0.1] / 169.254.169.254 / 10.0.0.1 all blocked
+    for (let i = 0; i < redirectTargets.length; i += 1) {
+      const res = await guardedService.addPluginRegistry({
+        url: `https://public-redirect.example.com/r-${i}.json`,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.fetchError).toContain("安全限制");
+      guardedService.removePluginRegistry(res.registry!.id);
+    }
+
+    // Adapter probe also blocks DNS rebinding before fetch
+    writePluginDir(globalPluginsDir, "b22-probe-plugin", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "b22-probe-plugin",
+      name: "B22 Probe",
+      version: "1.0.0",
+      description: "DNS rebinding probe test",
+      category: "adapter",
+      contributes: {
+        agentAdapters: [
+          {
+            id: "rebind-http",
+            name: "Rebind HTTP",
+            protocol: "http-bridge",
+            endpoint: "https://rebind-imds.example.com/v1/run",
+          },
+        ],
+      },
+    });
+    fetchCalls = 0;
+    const probeBlocked = await guardedService.probeExternalAdapter({
+      pluginId: "b22-probe-plugin",
+      adapterId: "rebind-http",
+      scope: "global",
+    });
+    expect(probeBlocked.ok).toBe(false);
+    expect(probeBlocked.reachable).toBe(false);
+    expect(probeBlocked.error).toContain("DNS 重绑定");
+    expect(fetchCalls).toBe(0);
+
+    // 3. Canonical URL deduplication + registry cap (MAX_PLUGIN_REGISTRIES = 20)
+    const firstCanonical = await guardedService.addPluginRegistry({
+      url: "https://PUBLIC-OK.EXAMPLE.COM:443/catalog.json#section",
+    });
+    expect(firstCanonical.ok).toBe(true);
+    expect(firstCanonical.registry?.url).toBe("https://public-ok.example.com/catalog.json");
+
+    const dupCanonical = await guardedService.addPluginRegistry({
+      url: "https://public-ok.example.com/catalog.json",
+    });
+    expect(dupCanonical.ok).toBe(false);
+    expect(dupCanonical.error).toContain("已存在");
+
+    for (let i = 1; i < MAX_PLUGIN_REGISTRIES; i += 1) {
+      const added = await guardedService.addPluginRegistry({
+        url: `https://public-ok.example.com/reg-${i}.json`,
+      });
+      expect(added.ok).toBe(true);
+    }
+    const overflowReg = await guardedService.addPluginRegistry({
+      url: "https://public-ok.example.com/reg-overflow.json",
+    });
+    expect(overflowReg.ok).toBe(false);
+    expect(overflowReg.error).toContain("上限");
+
+    // 4. Bounded concurrency (<= 3) in refreshPluginRegistries
+    const concRoot = makeTempDir("orch-plugin-b22-conc-");
+    const concStore = new LocalStore(path.join(concRoot, "state.json"));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const concService = new PluginService(concStore, {
+      globalPluginsDir: path.join(concRoot, "plugins"),
+      dnsLookupImpl: async () => [{ address: "93.184.216.34" }],
+      fetchImpl: async () => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 35));
+        inFlight -= 1;
+        return new Response(
+          JSON.stringify({ sdkVersion: PLUGIN_SDK_VERSION, name: "Concurrent Reg", plugins: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    for (let i = 0; i < 6; i += 1) {
+      const added = await concService.addPluginRegistry({
+        url: `https://public-ok.example.com/c-${i}.json`,
+      });
+      expect(added.ok).toBe(true);
+    }
+    inFlight = 0;
+    maxInFlight = 0;
+    const refreshed = await concService.refreshPluginRegistries();
+    expect(refreshed.ok).toBe(true);
+    expect(refreshed.errors).toEqual([]);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
   });
 });

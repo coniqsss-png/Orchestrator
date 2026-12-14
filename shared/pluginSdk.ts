@@ -582,20 +582,212 @@ export function isSafeRelativePluginPath(
   return true;
 }
 
+function normalizeHostForIpCheck(rawHost: string): string {
+  let host = rawHost.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx >= 0) {
+    host = host.slice(0, zoneIdx);
+  }
+  return host.replace(/\.+$/, "");
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (!host.includes(":")) return null;
+  let normalized = host;
+  const lastColon = normalized.lastIndexOf(":");
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const v4 = parseIpv4Octets(tail);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+
+  let tokens: string[];
+  if (halves.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing <= 0) return null;
+    tokens = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    tokens = left;
+  }
+
+  const groups: number[] = [];
+  for (const token of tokens) {
+    if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+    groups.push(Number.parseInt(token, 16));
+  }
+  return groups;
+}
+
+function isLoopbackIpv4(octets: [number, number, number, number]): boolean {
+  return octets[0] === 127;
+}
+
+function isPrivateOrRestrictedIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC-1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / internal
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud IMDS
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC-1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC-1918
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function extractMappedIpv4FromIpv6(groups: number[]): [number, number, number, number] | null {
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return [
+      (groups[6] >> 8) & 0xff,
+      groups[6] & 0xff,
+      (groups[7] >> 8) & 0xff,
+      groups[7] & 0xff,
+    ];
+  }
+  return null;
+}
+
+function isLoopbackIpv6(groups: number[]): boolean {
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1
+  ) {
+    return true;
+  }
+  const mappedV4 = extractMappedIpv4FromIpv6(groups);
+  if (mappedV4) {
+    return isLoopbackIpv4(mappedV4);
+  }
+  // Deprecated IPv4-compatible IPv6 ::127.x.x.x
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    ((groups[6] >> 8) & 0xff) === 127
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPrivateOrRestrictedIpv6(groups: number[]): boolean {
+  if (groups.every((g) => g === 0)) return true; // :: unspecified
+  if (isLoopbackIpv6(groups)) return true;
+  const mappedV4 = extractMappedIpv4FromIpv6(groups);
+  if (mappedV4) {
+    return isPrivateOrRestrictedIpv4(mappedV4);
+  }
+  // Deprecated IPv4-compatible IPv6 ::a.b.c.d
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    (groups[6] !== 0 || groups[7] > 1)
+  ) {
+    return true;
+  }
+  if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+export function isIpLiteralHost(rawHost: string): boolean {
+  const host = normalizeHostForIpCheck(rawHost);
+  if (!host) return false;
+  return parseIpv4Octets(host) !== null || parseIpv6Groups(host) !== null;
+}
+
+export function isLoopbackHost(rawHost: string): boolean {
+  const host = normalizeHostForIpCheck(rawHost);
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isLoopbackIpv4(v4);
+  const v6 = parseIpv6Groups(host);
+  if (v6) return isLoopbackIpv6(v6);
+  return false;
+}
+
+export function isPrivateOrRestrictedHost(rawHost: string): boolean {
+  const host = normalizeHostForIpCheck(rawHost);
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog"
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isPrivateOrRestrictedIpv4(v4);
+  const v6 = parseIpv6Groups(host);
+  if (v6) return isPrivateOrRestrictedIpv6(v6);
+  return false;
+}
+
 export function isLoopbackPluginUrl(rawUrl: unknown): boolean {
   if (typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048 || /[\s\0]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    return isLoopbackHost(parsed.hostname);
   } catch {
     return false;
   }
 }
 
-export function isSafePluginUrl(rawUrl: unknown, allowLoopbackHttp = true): rawUrl is string {
+export function isSafePluginUrl(rawUrl: unknown, allowLoopback = true): rawUrl is string {
   if (typeof rawUrl !== "string") return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048 || /[\s\0]/.test(trimmed)) return false;
@@ -606,11 +798,25 @@ export function isSafePluginUrl(rawUrl: unknown, allowLoopbackHttp = true): rawU
     return false;
   }
   if (parsed.username || parsed.password) return false;
-  if (parsed.protocol === "https:") return true;
-  if (allowLoopbackHttp && parsed.protocol === "http:") {
-    return isLoopbackPluginUrl(trimmed);
+  const loopback = isLoopbackHost(parsed.hostname);
+  const restricted = isPrivateOrRestrictedHost(parsed.hostname);
+  if (restricted && !loopback) {
+    return false;
   }
-  return false;
+  if (loopback) {
+    return allowLoopback && (parsed.protocol === "http:" || parsed.protocol === "https:");
+  }
+  return parsed.protocol === "https:";
+}
+
+export function canonicalizePluginRegistryUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl.trim();
+  }
 }
 
 export function getPluginExtensionPoints(manifest: PluginManifest): PluginExtensionPoint[] {
