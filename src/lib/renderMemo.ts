@@ -1,4 +1,10 @@
-import type { SessionUsageSnapshot, Thread, Turn, UsageStats } from "../../shared/types";
+import type {
+  SessionUsageSnapshot,
+  Thread,
+  Turn,
+  UsageStats,
+  Workspace,
+} from "../../shared/types";
 import type { VisualArtifact } from "../../shared/visualBlocks";
 
 type PropComparatorMap<T extends object> = {
@@ -239,5 +245,103 @@ export function areGitPanelPropsEqual<T extends { thread: Thread }>(
 ): boolean {
   return arePropsEqualWithOverrides(prev, next, {
     thread: areWorkbenchThreadsEqual,
+  } as PropComparatorMap<T>);
+}
+
+function areStringArraysEqual(
+  prev: readonly string[],
+  next: readonly string[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
+function areWorkspacesEqualForSidebar(
+  prev: readonly Workspace[],
+  next: readonly Workspace[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (a.id !== b.id || a.name !== b.name || a.path !== b.path) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areThreadMembersEqualForSidebar(
+  prev: Thread["members"],
+  next: Thread["members"],
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (
+      a.id !== b.id ||
+      a.agentId !== b.agentId ||
+      a.model !== b.model ||
+      a.handle !== b.handle
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Compares two Thread objects across every field observed by Sidebar (list grouping,
+ * ordering, titles, badges, group avatars, search topic, and turn count) so 60fps
+ * streaming `turn-updated` ticks that only mutate running turn text/thinking/toolCalls
+ * do not trigger full sidebar re-renders, timestamp sorting, or chat-history scans.
+ */
+export function areSidebarThreadEqual(prev: Thread, next: Thread): boolean {
+  if (prev === next) return true;
+  return (
+    prev.id === next.id &&
+    prev.workspaceId === next.workspaceId &&
+    prev.mode === next.mode &&
+    prev.title === next.title &&
+    prev.updatedAt === next.updatedAt &&
+    prev.worktreeBranch === next.worktreeBranch &&
+    prev.groupTopic === next.groupTopic &&
+    prev.turns.length === next.turns.length &&
+    areThreadMembersEqualForSidebar(prev.members, next.members)
+  );
+}
+
+export function areSidebarThreadsEqual(
+  prev: readonly Thread[],
+  next: readonly Thread[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!areSidebarThreadEqual(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+export function areSidebarPropsEqual<
+  T extends {
+    workspaces: Workspace[];
+    threads: Thread[];
+    activeRunThreadIds: string[];
+  },
+>(prev: T, next: T): boolean {
+  return arePropsEqualWithOverrides(prev, next, {
+    workspaces: areWorkspacesEqualForSidebar,
+    threads: areSidebarThreadsEqual,
+    activeRunThreadIds: areStringArraysEqual,
   } as PropComparatorMap<T>);
 }

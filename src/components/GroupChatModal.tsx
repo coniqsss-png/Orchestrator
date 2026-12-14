@@ -134,7 +134,17 @@ export function GroupChatModal({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const wasOpenRef = useRef(false);
+  const initializedTargetKeyRef = useRef<string | null>(null);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submittingRef.current = false;
+    };
+  }, []);
 
   const modeStripRef = useRef<HTMLDivElement>(null);
   const modeButtonRefs = useRef<Partial<Record<GroupChatMode, HTMLButtonElement | null>>>({});
@@ -146,11 +156,12 @@ export function GroupChatModal({
 
   useEffect(() => {
     if (!open) {
-      wasOpenRef.current = false;
+      initializedTargetKeyRef.current = null;
       return;
     }
-    if (!wasOpenRef.current) {
-      wasOpenRef.current = true;
+    const targetKey = editingThread?.id ? `edit:${editingThread.id}` : "__create__";
+    if (initializedTargetKeyRef.current !== targetKey) {
+      initializedTargetKeyRef.current = targetKey;
       setSelectedWorkspaceId(editingThread?.workspaceId || workspaceId || workspaces[0]?.id || "");
       setTitle(editingThread?.title ?? "");
       setGroupMode(editingThread?.groupMode ?? "free");
@@ -169,7 +180,12 @@ export function GroupChatModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isImeComposing(event) && !submitting) {
+      if (
+        event.key === "Escape" &&
+        !isImeComposing(event) &&
+        !submitting &&
+        !submittingRef.current
+      ) {
         onClose();
       }
     };
@@ -224,10 +240,13 @@ export function GroupChatModal({
     return groups;
   }, [readyCatalog, search]);
 
-  if (!presence.mounted) return null;
+  const selectedIds = useMemo(() => new Set(members.map((m) => m.id)), [members]);
+  const catalogByKey = useMemo(
+    () => new Map(catalog.map((item) => [item.participantKey, item])),
+    [catalog],
+  );
 
-  const selectedIds = new Set(members.map((m) => m.id));
-  const catalogByKey = new Map(catalog.map((item) => [item.participantKey, item]));
+  if (!presence.mounted) return null;
 
   const toggleMember = (item: MentionableModel) => {
     setErrorMessage(null);
@@ -274,20 +293,22 @@ export function GroupChatModal({
   const selectedWorkspace = workspaces.find((ws) => ws.id === effectiveWorkspaceId) ?? null;
 
   const handlePickNewWorkspace = async () => {
-    if (!onAddWorkspace || submitting) return;
+    if (!onAddWorkspace || submitting || submittingRef.current) return;
     setErrorMessage(null);
     try {
       const added = await onAddWorkspace();
-      if (added) {
+      if (added && mountedRef.current) {
         setSelectedWorkspaceId(added.id);
       }
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "添加工作区失败。");
+      if (mountedRef.current) {
+        setErrorMessage(error instanceof Error ? error.message : "添加工作区失败。");
+      }
     }
   };
 
   const handleSubmit = async () => {
-    if (submitting) return;
+    if (submittingRef.current || submitting) return;
     if (!effectiveWorkspaceId) {
       setErrorMessage("请先选择或添加一个本地工作区目录。");
       return;
@@ -300,6 +321,7 @@ export function GroupChatModal({
       ...m,
       role: m.role.trim(),
     }));
+    submittingRef.current = true;
     setErrorMessage(null);
     setSubmitting(true);
     try {
@@ -324,11 +346,18 @@ export function GroupChatModal({
           permissionMode,
         });
       }
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "保存群聊配置失败，请重试。");
+      if (mountedRef.current) {
+        setErrorMessage(error instanceof Error ? error.message : "保存群聊配置失败，请重试。");
+      }
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -350,7 +379,7 @@ export function GroupChatModal({
   return (
     <div
       onClick={() => {
-        if (!submitting) onClose();
+        if (!submitting && !submittingRef.current) onClose();
       }}
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/28 p-6 backdrop-blur-[3px]",

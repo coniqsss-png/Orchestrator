@@ -30,6 +30,7 @@ import type {
   PreviewWorkspaceState,
   Workspace,
 } from "../../shared/types";
+import { resolvePreviewAutoLoadTransition } from "../lib/previewAutoLoad";
 import { cn } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
 
@@ -231,6 +232,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [logsScrolledUp, setLogsScrolledUp] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [captureFlash, setCaptureFlash] = useState(false);
+  const [devActionBusy, setDevActionBusy] = useState(false);
 
   const asideRef = useRef<HTMLElement>(null);
   const livePanelWidthRef = useRef(panelWidth);
@@ -242,6 +244,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   const logsStickBottomRef = useRef(true);
   const logsScrollRafRef = useRef<number | null>(null);
   const lastAutoLoadedUrlRef = useRef<string | null>(null);
+  const devActionBusyRef = useRef(false);
+  const devActionSeqRef = useRef(0);
   const syncedTargetKeyRef = useRef<string>("");
   const pendingConsoleLogsRef = useRef<ConsoleEntry[]>([]);
   const consoleFlushTimerRef = useRef<number | null>(null);
@@ -277,6 +281,8 @@ export const PreviewPanel = memo(function PreviewPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      devActionSeqRef.current += 1;
+      devActionBusyRef.current = false;
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
       if (consoleFlushTimerRef.current !== null) {
@@ -378,6 +384,9 @@ export const PreviewPanel = memo(function PreviewPanel({
     setLoadError(null);
     setConsoleLogs([]);
     lastAutoLoadedUrlRef.current = null;
+    devActionSeqRef.current += 1;
+    devActionBusyRef.current = false;
+    setDevActionBusy(false);
     syncedTargetKeyRef.current = "";
     setSelectedTargetId("");
     setCustomCommand("");
@@ -408,7 +417,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     }
   }, [workspace.path, previewState, activeTarget, selectedTargetId]);
 
-  // Auto-load detected dev server URL when it starts up
+  // Auto-load detected dev server URL when it starts up (and reset tracking on stop/idle/clear)
   useEffect(() => {
     if (
       previewState?.workspacePath &&
@@ -416,18 +425,26 @@ export const PreviewPanel = memo(function PreviewPanel({
     ) {
       return;
     }
-    const detected = previewState?.detectedUrl;
-    if (!detected) return;
-    if (lastAutoLoadedUrlRef.current !== detected) {
-      lastAutoLoadedUrlRef.current = detected;
-      const validated = normalizeAndValidateUrl(detected);
-      if (validated.ok) {
-        navigateToValidatedUrl(validated.url);
-      } else {
-        setLoadError(validated.error);
-      }
+    const transition = resolvePreviewAutoLoadTransition(
+      lastAutoLoadedUrlRef.current,
+      previewState?.detectedUrl,
+      previewState?.devStatus,
+    );
+    lastAutoLoadedUrlRef.current = transition.nextLastAutoLoadedUrl;
+    if (!transition.urlToLoad) return;
+    const validated = normalizeAndValidateUrl(transition.urlToLoad);
+    if (validated.ok) {
+      navigateToValidatedUrl(validated.url);
+    } else {
+      setLoadError(validated.error);
     }
-  }, [workspace.path, previewState?.workspacePath, previewState?.detectedUrl, navigateToValidatedUrl]);
+  }, [
+    workspace.path,
+    previewState?.workspacePath,
+    previewState?.detectedUrl,
+    previewState?.devStatus,
+    navigateToValidatedUrl,
+  ]);
 
   // Open logs drawer automatically if dev server or build hits an error
   useEffect(() => {
@@ -738,7 +755,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   const handleStartServer = async () => {
-    if (!api) return;
+    if (!api || devActionBusyRef.current) return;
+    const actionId = ++devActionSeqRef.current;
+    devActionBusyRef.current = true;
+    setDevActionBusy(true);
     setLoadError(null);
     setShowLogs(true);
     setLogTab("server");
@@ -751,22 +771,42 @@ export const PreviewPanel = memo(function PreviewPanel({
         cwd: chosenCwd,
         command: chosenCommand,
       });
-      onUpdateState(next);
-    } catch (error) {
       if (mountedRef.current) {
+        onUpdateState(next);
+      }
+    } catch (error) {
+      if (mountedRef.current && devActionSeqRef.current === actionId) {
         setLoadError(formatPreviewError(error, "启动预览服务失败"));
+      }
+    } finally {
+      if (devActionSeqRef.current === actionId) {
+        devActionBusyRef.current = false;
+        if (mountedRef.current) setDevActionBusy(false);
       }
     }
   };
 
   const handleStopServer = async () => {
-    if (!api) return;
+    if (!api || devActionBusyRef.current) return;
+    const actionId = ++devActionSeqRef.current;
+    devActionBusyRef.current = true;
+    setDevActionBusy(true);
     try {
       const next = await api.stopPreviewServer(workspace.path);
-      onUpdateState(next);
-    } catch (error) {
+      if (devActionSeqRef.current === actionId) {
+        lastAutoLoadedUrlRef.current = null;
+      }
       if (mountedRef.current) {
+        onUpdateState(next);
+      }
+    } catch (error) {
+      if (mountedRef.current && devActionSeqRef.current === actionId) {
         setLoadError(formatPreviewError(error, "停止预览服务失败"));
+      }
+    } finally {
+      if (devActionSeqRef.current === actionId) {
+        devActionBusyRef.current = false;
+        if (mountedRef.current) setDevActionBusy(false);
       }
     }
   };
@@ -1083,10 +1123,11 @@ export const PreviewPanel = memo(function PreviewPanel({
           {devRunning ? (
             <button
               type="button"
+              disabled={devActionBusy}
               onClick={() => void handleStopServer()}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-50"
             >
-              {previewState?.devStatus === "starting" ? (
+              {previewState?.devStatus === "starting" || devActionBusy ? (
                 <Loader2 className="h-3 w-3 animate-spin text-brand-600" />
               ) : (
                 <Square className="h-2.5 w-2.5 fill-current text-rose-500" />
@@ -1097,11 +1138,15 @@ export const PreviewPanel = memo(function PreviewPanel({
             <button
               type="button"
               onClick={() => void handleStartServer()}
-              disabled={!customCommand.trim() && !activeTarget?.devCommand}
+              disabled={devActionBusy || (!customCommand.trim() && !activeTarget?.devCommand)}
               className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-brand-700 disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
             >
-              <Play className="h-3 w-3 fill-current" />
-              <span>启动预览</span>
+              {devActionBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Play className="h-3 w-3 fill-current" />
+              )}
+              <span>{devActionBusy ? "启动中…" : "启动预览"}</span>
             </button>
           )}
 
@@ -1219,11 +1264,12 @@ export const PreviewPanel = memo(function PreviewPanel({
             </button>
             <button
               type="button"
+              disabled={devActionBusy || (!customCommand.trim() && !activeTarget?.devCommand)}
               onClick={() => {
                 setShowCommandEditor(false);
                 void handleStartServer();
               }}
-              className="rounded-lg bg-brand-600 px-3 py-1 text-[11px] font-medium text-white shadow-card transition-colors hover:bg-brand-700"
+              className="rounded-lg bg-brand-600 px-3 py-1 text-[11px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:opacity-50"
             >
               用此命令启动
             </button>
@@ -1315,15 +1361,15 @@ export const PreviewPanel = memo(function PreviewPanel({
                   <button
                     type="button"
                     onClick={() => void handleStartServer()}
-                    disabled={devRunning}
+                    disabled={devRunning || devActionBusy}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:opacity-60"
                   >
-                    {devRunning ? (
+                    {devRunning || devActionBusy ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Play className="h-3.5 w-3.5 fill-current" />
                     )}
-                    <span>{devRunning ? "正在启动服务…" : "启动开发预览"}</span>
+                    <span>{devRunning || devActionBusy ? "正在启动服务…" : "启动开发预览"}</span>
                   </button>
                 )}
 

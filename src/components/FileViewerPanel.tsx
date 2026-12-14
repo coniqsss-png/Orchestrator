@@ -44,6 +44,8 @@ import {
   type HighlightToken,
 } from "../lib/syntaxHighlight";
 import {
+  MAX_AUTO_REFRESH_EXPANDED_DIRS,
+  collectDirectoriesToRefresh,
   isViewerTabDirty,
   isViewerTabEditable,
   shouldSilentRefreshTab,
@@ -750,7 +752,14 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         { silent: true, keepViewMode: true },
       );
     }
-    void loadDirectoryEntries(effectiveCwd);
+    const dirsToRefresh = collectDirectoriesToRefresh(
+      effectiveCwd,
+      expandedDirsRef.current,
+      MAX_AUTO_REFRESH_EXPANDED_DIRS,
+    );
+    for (const dir of dirsToRefresh) {
+      void loadDirectoryEntries(dir);
+    }
   }, [refreshSignal, api, effectiveCwd, getEditorState, openTarget, loadDirectoryEntries]);
 
   const isEditingActive = Boolean(activeTab && editingTabIds[activeTab.id]);
@@ -1212,12 +1221,11 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const handleRefreshTree = () => {
     if (!api || !effectiveCwd) return;
     const epoch = workspaceEpochRef.current;
-    const dirsToRefresh = new Set<string>([effectiveCwd]);
-    for (const [dir, isExp] of Object.entries(expandedDirsRef.current)) {
-      if (isExp && isPathWithinRoot(dir, effectiveCwd)) {
-        dirsToRefresh.add(dir);
-      }
-    }
+    const dirsToRefresh = collectDirectoriesToRefresh(
+      effectiveCwd,
+      expandedDirsRef.current,
+      64,
+    );
     for (const dir of dirsToRefresh) {
       void loadDirectoryEntries(dir);
     }

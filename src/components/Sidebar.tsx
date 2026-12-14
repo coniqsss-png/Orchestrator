@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   FolderOpen,
@@ -27,6 +27,7 @@ import {
 } from "../../shared/types";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { areSidebarPropsEqual } from "../lib/renderMemo";
 import { cn } from "../lib/utils";
 import { ModelLogoAvatar } from "./ModelLogo";
 
@@ -114,7 +115,8 @@ export const Sidebar = memo(function Sidebar({
   const renameFinalizedRef = useRef(false);
 
   const api = typeof window !== "undefined" ? window.orchestrator : undefined;
-  const lowerQuery = query.trim().toLowerCase();
+  const deferredQuery = useDeferredValue(query);
+  const lowerQuery = deferredQuery.trim().toLowerCase();
   const runningSet = useMemo(() => new Set(activeRunThreadIds), [activeRunThreadIds]);
   const enabledAgents = useMemo(
     () => AGENT_ORDER.filter((id) => detections[id]?.status !== "disabled"),
@@ -158,7 +160,7 @@ export const Sidebar = memo(function Sidebar({
             threadSnippetMap.has(thread.id)
           );
         })
-        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+        .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)),
     [threads, lowerQuery, workspaceById, threadSnippetMap],
   );
 
@@ -176,7 +178,7 @@ export const Sidebar = memo(function Sidebar({
         );
       });
       if (lowerQuery && matched.length === 0) continue;
-      matched.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+      matched.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
       groups.push({ workspace, sortedThreads: matched });
     }
     return groups;
@@ -918,4 +920,4 @@ export const Sidebar = memo(function Sidebar({
       </div>
     </aside>
   );
-});
+}, areSidebarPropsEqual);

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  MAX_AUTO_REFRESH_EXPANDED_DIRS,
   collectActiveWorkspacePaths,
+  collectDirectoriesToRefresh,
   FileEditorSessions,
   retainRecordKeys,
   shouldSilentRefreshTab,
@@ -487,6 +489,54 @@ describe("workbench editor sessions", () => {
       const filtered = retainRecordKeys(dirtyRecord, valid);
       expect(filtered).not.toBe(dirtyRecord);
       expect(filtered).toEqual({ "/a": "buf-a", "/b": "buf-b" });
+    });
+  });
+
+  describe("collectDirectoriesToRefresh (F14)", () => {
+    it("includes root plus expanded subdirectories bounded strictly to rootDir and ignores collapsed or outside dirs", () => {
+      const dirs = collectDirectoriesToRefresh("/repo/app", {
+        "/repo/app": true,
+        "/repo/app/": true,
+        "/repo/app/src": true,
+        "/repo/app/src/components": true,
+        "/repo/app/dist": false,
+        "/repo/app-other/src": true, // prefix trap outside rootDir
+        "/other/dir": true,
+      });
+
+      expect(dirs).toEqual([
+        "/repo/app",
+        "/repo/app/src",
+        "/repo/app/src/components",
+      ]);
+    });
+
+    it("orders shallowest subdirectories first and caps total refreshes at MAX_AUTO_REFRESH_EXPANDED_DIRS", () => {
+      const expanded: Record<string, boolean> = {
+        "/repo": true,
+        "/repo/a/b/c/deep-1": true,
+        "/repo/a/b/c/deep-2": true,
+      };
+      for (let i = 1; i <= 20; i += 1) {
+        expanded[`/repo/dir-${String(i).padStart(2, "0")}`] = true;
+      }
+
+      const dirs = collectDirectoriesToRefresh("/repo", expanded);
+      expect(dirs).toHaveLength(MAX_AUTO_REFRESH_EXPANDED_DIRS);
+      expect(dirs[0]).toBe("/repo");
+      // Shallow top-level dirs take priority over deeply nested dirs when capped
+      expect(dirs.slice(1)).toEqual(
+        Array.from({ length: MAX_AUTO_REFRESH_EXPANDED_DIRS - 1 }, (_, idx) =>
+          `/repo/dir-${String(idx + 1).padStart(2, "0")}`,
+        ),
+      );
+      expect(dirs).not.toContain("/repo/a/b/c/deep-1");
+    });
+
+    it("handles empty rootDir or zero cap safely", () => {
+      expect(collectDirectoriesToRefresh("", { "/repo/src": true })).toEqual([]);
+      expect(collectDirectoriesToRefresh("/repo", { "/repo/src": true }, 0)).toEqual([]);
+      expect(collectDirectoriesToRefresh("/repo", { "/repo/src": true }, 1)).toEqual(["/repo"]);
     });
   });
 });

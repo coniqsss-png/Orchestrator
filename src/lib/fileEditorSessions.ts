@@ -36,6 +36,55 @@ export interface ApplyLoadedTabOptions {
 
 const DEFAULT_MAX_OPEN_TABS = 12;
 
+export const MAX_AUTO_REFRESH_EXPANDED_DIRS = 16;
+
+function normalizeDirPathKey(dirPath: string): string {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return "";
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function isDirWithinRoot(dirPath: string, rootDir: string): boolean {
+  const normDir = normalizeDirPathKey(dirPath);
+  const normRoot = normalizeDirPathKey(rootDir);
+  if (!normDir || !normRoot) return false;
+  if (normRoot === "/") return normDir.startsWith("/");
+  return normDir === normRoot || normDir.startsWith(`${normRoot}/`);
+}
+
+/**
+ * Collects `rootDir` plus currently expanded subdirectories strictly bounded to
+ * `rootDir`, deduplicated and ordered shallowest-first (root always first), capped
+ * cleanly at `maxDirs` total entries (root + up to `maxDirs - 1` expanded subdirs).
+ */
+export function collectDirectoriesToRefresh(
+  rootDir: string,
+  expandedDirs: Readonly<Record<string, boolean>>,
+  maxDirs = MAX_AUTO_REFRESH_EXPANDED_DIRS,
+): string[] {
+  const normRoot = normalizeDirPathKey(rootDir);
+  if (!normRoot || maxDirs <= 0) return [];
+
+  const subdirs: Array<{ raw: string; norm: string; depth: number }> = [];
+  const seen = new Set<string>([normRoot]);
+  for (const [dir, isExpanded] of Object.entries(expandedDirs)) {
+    if (!isExpanded) continue;
+    const normDir = normalizeDirPathKey(dir);
+    if (!normDir || seen.has(normDir) || !isDirWithinRoot(normDir, normRoot)) continue;
+    seen.add(normDir);
+    subdirs.push({
+      raw: dir,
+      norm: normDir,
+      depth: normDir.split("/").length,
+    });
+  }
+
+  subdirs.sort((a, b) => a.depth - b.depth || a.norm.localeCompare(b.norm));
+  const limit = Math.max(0, maxDirs - 1);
+  return [rootDir, ...subdirs.slice(0, limit).map((item) => item.raw)];
+}
+
 export function isViewerTabEditable(tab: ViewerTab): boolean {
   return Boolean(
     tab.kind === "file" &&

@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { Thread, Turn, UsageStats } from "../shared/types";
+import type { Thread, Turn, UsageStats, Workspace } from "../shared/types";
 import type { VisualArtifact } from "../shared/visualBlocks";
 import {
   areCollaborationDrawerPropsEqual,
   areComposerPropsEqual,
   areComposerThreadsEqual,
   areGitPanelPropsEqual,
+  areSidebarPropsEqual,
+  areSidebarThreadEqual,
+  areSidebarThreadsEqual,
   areUsageStatsEqual,
   areWorkbenchPanelPropsEqual,
   areWorkbenchThreadsEqual,
@@ -343,6 +346,139 @@ describe("renderMemo comparators", () => {
           { thread: wtThread, visualArtifacts: [a2] },
         ),
       ).toBe(false);
+    });
+  });
+
+  describe("areSidebarThreadEqual, areSidebarThreadsEqual & areSidebarPropsEqual (F12)", () => {
+    function makeWorkspace(overrides?: Partial<Workspace>): Workspace {
+      return {
+        id: "ws-1",
+        name: "Orchestrator",
+        path: "/repo/orchestrator",
+        createdAt: "2026-01-01T00:00:00Z",
+        lastOpenedAt: "2026-01-01T00:00:00Z",
+        ...overrides,
+      };
+    }
+
+    it("skips Sidebar re-render during 60fps streaming turn-updated ticks when displayed thread metadata is unchanged", () => {
+      const ws = makeWorkspace();
+      const runningTurn = makeTurn({ id: "t1", status: "running", content: "streaming..." });
+      const prevThread = makeThread({
+        id: "thread-stream",
+        mode: "group",
+        groupTopic: "架构优化",
+        members: [
+          { id: "codex::gpt-5", handle: "codex/gpt-5", role: "前端", agentId: "codex", model: "gpt-5" },
+          { id: "claude::opus", handle: "claude/opus", role: "架构", agentId: "claude-code", model: "opus" },
+        ],
+        turns: [runningTurn],
+      });
+      const nextThread: Thread = {
+        ...prevThread,
+        turns: [
+          {
+            ...runningTurn,
+            content: "streaming... more 60fps tokens",
+            thinking: "deep thoughts...",
+            toolCalls: [{ id: "tc-1", name: "read_file", status: "done" }],
+            usage: { contextTokens: 20_000, outputTokens: 500 },
+          },
+        ],
+      };
+
+      expect(areSidebarThreadEqual(prevThread, nextThread)).toBe(true);
+      expect(areSidebarThreadsEqual([prevThread], [nextThread])).toBe(true);
+
+      const onSelect = () => {};
+      const detections = {} as Record<string, unknown>;
+      const prevProps = {
+        workspaces: [ws],
+        threads: [prevThread],
+        activeThreadId: "thread-stream",
+        activeRunThreadIds: ["thread-stream"],
+        detections,
+        scanning: false,
+        enabledPluginCount: 3,
+        pluginNeedsAttention: false,
+        onSelectThread: onSelect,
+      };
+      const nextProps = {
+        ...prevProps,
+        workspaces: [{ ...ws }],
+        threads: [nextThread],
+        activeRunThreadIds: ["thread-stream"],
+      };
+      expect(areSidebarPropsEqual(prevProps, nextProps)).toBe(true);
+    });
+
+    it("re-renders Sidebar whenever title, updatedAt, worktree, group members/topic, turn count, running state, or workspace changes", () => {
+      const ws = makeWorkspace();
+      const baseMember = {
+        id: "codex::gpt-5",
+        handle: "codex/gpt-5",
+        role: "架构",
+        agentId: "codex" as const,
+        model: "gpt-5",
+      };
+      const baseThread = makeThread({
+        id: "thread-1",
+        mode: "group",
+        groupTopic: "初始议题",
+        worktreeBranch: "feat/a",
+        members: [baseMember],
+      });
+
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, title: "重命名后" })).toBe(false);
+      expect(
+        areSidebarThreadEqual(baseThread, { ...baseThread, updatedAt: "2026-01-02T00:00:00Z" }),
+      ).toBe(false);
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, workspaceId: "ws-2" })).toBe(false);
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, mode: "chat" })).toBe(false);
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, worktreeBranch: "feat/b" })).toBe(
+        false,
+      );
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, groupTopic: "新议题" })).toBe(false);
+      expect(
+        areSidebarThreadEqual(baseThread, {
+          ...baseThread,
+          turns: [...baseThread.turns, makeTurn({ id: "t2" })],
+        }),
+      ).toBe(false);
+      expect(
+        areSidebarThreadEqual(baseThread, {
+          ...baseThread,
+          members: [{ ...baseMember, handle: "codex/gpt-5-mini" }],
+        }),
+      ).toBe(false);
+      expect(areSidebarThreadEqual(baseThread, { ...baseThread, members: [] })).toBe(false);
+
+      const baseProps = {
+        workspaces: [ws],
+        threads: [baseThread],
+        activeThreadId: "thread-1",
+        activeRunThreadIds: ["thread-1"],
+        scanning: false,
+        enabledPluginCount: 2,
+        pluginNeedsAttention: false,
+      };
+      expect(
+        areSidebarPropsEqual(baseProps, { ...baseProps, activeThreadId: "thread-2" }),
+      ).toBe(false);
+      expect(areSidebarPropsEqual(baseProps, { ...baseProps, activeRunThreadIds: [] })).toBe(false);
+      expect(
+        areSidebarPropsEqual(baseProps, {
+          ...baseProps,
+          workspaces: [{ ...ws, name: "Renamed Repo" }],
+        }),
+      ).toBe(false);
+      expect(
+        areSidebarPropsEqual(baseProps, { ...baseProps, enabledPluginCount: 3 }),
+      ).toBe(false);
+      expect(
+        areSidebarPropsEqual(baseProps, { ...baseProps, pluginNeedsAttention: true }),
+      ).toBe(false);
+      expect(areSidebarPropsEqual(baseProps, { ...baseProps, scanning: true })).toBe(false);
     });
   });
 });
