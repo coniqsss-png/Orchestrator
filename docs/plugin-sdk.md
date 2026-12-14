@@ -175,7 +175,47 @@ my-team-toolkit/
 
 ---
 
-## 五、安全边界
+## 五、交互式提问卡片协议（`ask-user`）与非敏感偏好注入
+
+### 1. 在插件中触发交互式提问卡片
+
+任何内置或第三方插件都可以在 `skills` 规则或 `slashCommands` 模板中引导 AI 输出 ```` ```ask-user ````（别名 `ask_user`、`questions`）JSON 代码块。前端会将其渲染为可点选、可多选、支持自定义输入的交互卡片，用户提交后自动格式化为结构化中文回复（群聊中自动带 `@memberHandle`）发送给 AI：
+
+````markdown
+```ask-user
+{
+  "title": "确认核心方案细节",
+  "subtitle": "勾选最贴合你预期的方向，或补充自定义想法",
+  "submitLabel": "确认并继续",
+  "questions": [
+    {
+      "id": "scope",
+      "question": "本次优先实现哪种方案？",
+      "description": "将决定改动范围与交付节奏",
+      "multiSelect": false,
+      "allowCustom": true,
+      "customPlaceholder": "或输入你的具体想法…",
+      "options": [
+        { "id": "mvp", "label": "极简可用版本", "description": "先打通主闭环", "recommended": true },
+        { "id": "full", "label": "完整进阶版本", "description": "一步到位含扩展能力" }
+      ]
+    }
+  ]
+}
+```
+````
+
+- **安全与容错边界**：单张卡片最多 8 个问题、每题最多 8 个选项、总大小上限 32 KiB；禁止 `__proto__`/`constructor`/`prototype` 键名；流式生成未闭合时显示占位卡片，闭合后若 JSON 非法则自动退化为普通代码块。
+
+### 2. 非敏感设置项自动注入提示词
+
+当启用插件在 `settingsSchema` 中定义了 **非敏感配置项**（`type` 为 `boolean` / `select` / `string` / `number`）时，`PluginService.getActiveRuleBlocks` 会自动把当前生效的配置（含 `defaultValue` 或用户保存值，`boolean` 格式化为 `开启`/`关闭`，`select` 附带选项标签）附加到 `<project_rules>` 中，用户在插件库修改配置后立即对下一轮对话生效。
+
+> **安全红线**：`type: "secret"` 字段**永远不会**被注入到任何规则块或模型提示词中，仅保存在 `0600` 权限的本地 `state.json` 供主进程 MCP/外部桥接器按需读取。
+
+---
+
+## 六、安全边界
 
 - **声明式扫描**：扫描目录时只做有界 JSON 解析与 schema 校验，绝不执行 `eval` / `require` / 任意脚本。
 - **导入与卸载隔离**：本地目录导入拒绝所有符号链接、单文件 > 1 MiB、总大小 > 5 MiB 与超深嵌套；卸载与打开目录严格限制在受管全局/工作区插件目录内。

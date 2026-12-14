@@ -6,6 +6,7 @@ import type {
   PluginSettingsMap,
 } from "./pluginSdk";
 
+export * from "./askUserBlock";
 export * from "./pluginSdk";
 
 export type AgentId =

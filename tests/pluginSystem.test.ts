@@ -75,13 +75,29 @@ afterEach(async () => {
 });
 
 describe("Plugin SDK manifest & URL validation", () => {
-  it("validates the built-in manifest template and all 5 curated marketplace entries across all 4 extension points", () => {
+  it("validates the built-in manifest template and all 10 curated marketplace entries across all 4 extension points", () => {
     const templateParsed = JSON.parse(createPluginManifestTemplate());
     const templateResult = validatePluginManifest(templateParsed);
     expect(templateResult.ok).toBe(true);
 
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries.length).toBe(5);
+    expect(entries.length).toBe(10);
+    // interactive-clarifier is featured FIRST in the Marketplace
+    expect(entries[0].id).toBe("interactive-clarifier");
+    expect(entries.map((e) => e.id)).toEqual(
+      expect.arrayContaining([
+        "interactive-clarifier",
+        "dev-plan-coach",
+        "bug-detective",
+        "test-craftsman",
+        "product-ux-critic",
+        "code-review-toolkit",
+        "architecture-adr-writer",
+        "release-changelog-assistant",
+        "github-linear-mcp-starter",
+        "custom-agent-adapter-template",
+      ]),
+    );
 
     const coveredExtensions = new Set<string>();
     for (const entry of entries) {
@@ -1052,5 +1068,94 @@ describe("PluginService scan, security containment, local import, marketplace & 
     ]);
     expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-a")).toBe(false);
     expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-b")).toBe(true);
+  });
+
+  it("installs all 10 built-in marketplace plugins cleanly, injects non-secret settings into rule blocks, and NEVER injects secret settings", () => {
+    const root = makeTempDir("orch-plugin-settings-inject-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // 1. Verify all 10 built-in marketplace entries install cleanly with bundled files
+    const entries = getBuiltinMarketplaceEntries();
+    expect(entries).toHaveLength(10);
+    for (const entry of entries) {
+      const installed = service.installMarketplacePlugin(entry.id, "global");
+      expect(installed.ok).toBe(true);
+      expect(installed.plugin?.id).toBe(entry.id);
+      for (const bundledFile of entry.files ?? []) {
+        expect(
+          fs.existsSync(path.join(globalPluginsDir, entry.id, bundledFile.relativePath)),
+        ).toBe(true);
+      }
+    }
+
+    // Isolate interactive-clarifier to verify non-secret settings injection + live update
+    for (const entry of entries) {
+      if (entry.id !== "interactive-clarifier") {
+        service.togglePlugin(entry.id, false);
+      }
+    }
+
+    const defaultRules = service.getActiveRuleBlocks();
+    expect(defaultRules).toContain("[Plugin: AI 需求访谈与提问助手");
+    expect(defaultRules).toContain("```ask-user");
+    expect(defaultRules).toContain("编码前先提问澄清: 开启");
+    expect(defaultRules).toContain("访谈风格: 精炼模式（2-4 问） (concise)");
+    expect(defaultRules).toContain("标注推荐选项: 开启");
+    expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
+      expect.arrayContaining(["clarify", "brainstorm", "prd-interview"]),
+    );
+
+    // Updating non-secret settings takes immediate effect in active rule blocks
+    const updatedClarifier = service.updatePluginSettings("interactive-clarifier", {
+      ASK_BEFORE_CODING: false,
+      INTERVIEW_STYLE: "brainstorm",
+      INCLUDE_RECOMMENDATION: false,
+    });
+    expect(updatedClarifier.ok).toBe(true);
+    const updatedRules = service.getActiveRuleBlocks();
+    expect(updatedRules).toContain("编码前先提问澄清: 关闭");
+    expect(updatedRules).toContain("访谈风格: 创意发散引导 (brainstorm)");
+    expect(updatedRules).toContain("标注推荐选项: 关闭");
+
+    // 2. CRITICAL SECURITY INVARIANT: `type: "secret"` fields NEVER appear in rule blocks or prompts
+    writePluginDir(globalPluginsDir, "mixed-secret-plugin", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "mixed-secret-plugin",
+      name: "Mixed Secret Plugin",
+      version: "1.0.0",
+      description: "Contains both secret and non-secret settings",
+      settingsSchema: [
+        { key: "PUBLIC_MODE", label: "公开模式", type: "string", defaultValue: "strict" },
+        { key: "TOP_SECRET_KEY", label: "机密密钥", type: "secret", required: true },
+        { key: "RETRY_LIMIT", label: "重试次数", type: "number", defaultValue: 3 },
+      ],
+      contributes: {
+        skills: [{ id: "mixed-rule", name: "Mixed Rule", content: "FOLLOW_MIXED_RULE" }],
+      },
+    });
+    service.togglePlugin("interactive-clarifier", false);
+    service.togglePlugin("github-linear-mcp-starter", true);
+    service.updatePluginSettings("github-linear-mcp-starter", {
+      GITHUB_TOKEN: "ghp_SUPER_SECRET_NEVER_PROMPT_123",
+      GITHUB_DEFAULT_OWNER: "acme-team",
+    });
+    service.updatePluginSettings("mixed-secret-plugin", {
+      PUBLIC_MODE: "audit-strict",
+      TOP_SECRET_KEY: "sk-ULTRA_SECRET_DO_NOT_LEAK_999",
+      RETRY_LIMIT: 5,
+    });
+
+    const combinedRules = service.getActiveRuleBlocks();
+    expect(combinedRules).toContain("FOLLOW_MIXED_RULE");
+    expect(combinedRules).toContain("公开模式: audit-strict");
+    expect(combinedRules).toContain("重试次数: 5");
+    expect(combinedRules).toContain("默认 GitHub 组织 / 用户名: acme-team");
+    // Secrets MUST NEVER leak (neither value nor secret field label)
+    expect(combinedRules).not.toContain("sk-ULTRA_SECRET_DO_NOT_LEAK_999");
+    expect(combinedRules).not.toContain("ghp_SUPER_SECRET_NEVER_PROMPT_123");
+    expect(combinedRules).not.toContain("机密密钥");
+    expect(combinedRules).not.toContain("GitHub Personal Access Token");
   });
 });

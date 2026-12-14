@@ -16,6 +16,431 @@ const BUILTIN_SEEDS: BuiltinMarketplaceSeed[] = [
   {
     manifest: {
       sdkVersion: PLUGIN_SDK_VERSION,
+      id: "interactive-clarifier",
+      name: "AI 需求访谈与提问助手",
+      version: "1.0.0",
+      description:
+        "让 AI 在需求模糊、存在架构权衡或需要发散创意时，通过交互式勾选/自定义提问卡片向你澄清细节，避免盲目开工。",
+      author: "Orchestrator Built-in",
+      category: "workflow",
+      tags: ["clarify", "interview", "ask-user", "brainstorm", "prd"],
+      settingsSchema: [
+        {
+          key: "ASK_BEFORE_CODING",
+          label: "编码前先提问澄清",
+          type: "boolean",
+          description: "遇到模糊需求或多种方案权衡时，先输出交互式提问卡片确认后再动代码",
+          defaultValue: true,
+        },
+        {
+          key: "INTERVIEW_STYLE",
+          label: "访谈风格",
+          type: "select",
+          description: "控制 AI 每轮提问的数量、深度与引导方式",
+          defaultValue: "concise",
+          options: [
+            { value: "concise", label: "精炼模式（2-4 问）" },
+            { value: "deep", label: "深度多轮访谈" },
+            { value: "brainstorm", label: "创意发散引导" },
+          ],
+        },
+        {
+          key: "INCLUDE_RECOMMENDATION",
+          label: "标注推荐选项",
+          type: "boolean",
+          description: "在每个问题的选项中用 recommended 标出最稳妥的推荐方案",
+          defaultValue: true,
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "clarify",
+            label: "项目细节澄清访谈",
+            description: "先不写代码，用交互式提问卡片快速澄清目标、边界与关键方案选择",
+            template:
+              "先不要直接修改代码。请阅读我接下来的需求，针对模糊点、关键设计权衡与缺失细节，使用 `ask-user` 交互式提问卡片向我提出 2–4 个高价值问题（附简短推荐理由），等我确认后再实施：\n",
+          },
+          {
+            trigger: "brainstorm",
+            label: "想法碰撞与方案发散",
+            description: "用交互式问题引导发散产品方向、交互形态与差异化亮点",
+            template:
+              "请以产品与架构共创伙伴的身份与我头脑风暴：先简要提炼你理解的核心机会，再用 `ask-user` 交互式提问卡片给出不同方向/风格/功能组合选项（支持多选和自定义补充），帮我一起收敛出最惊艳的方案：\n",
+          },
+          {
+            trigger: "prd-interview",
+            label: "PRD 需求深挖访谈",
+            description: "分轮次通过交互式卡片挖透用户场景、边界异常、数据与验收标准",
+            template:
+              "请对我即将描述的功能启动结构化 PRD 访谈：优先通过 `ask-user` 交互式提问卡片澄清目标用户、核心闭环、非目标边界、异常回退与验收标准；全部明确后再输出精简可落地的 PRD：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "interactive-clarifier-protocol",
+            name: "交互式需求访谈与 ask-user 卡片规范",
+            description: "教会 AI 何时发问、何时直接执行以及如何输出标准 ask-user JSON 卡片",
+            file: "rules/interactive-clarifier.md",
+          },
+        ],
+      },
+    },
+    files: [
+      {
+        relativePath: "rules/interactive-clarifier.md",
+        content: [
+          "# 交互式需求访谈与 `ask-user` 提问卡片规范",
+          "",
+          "## 何时使用交互式提问卡片",
+          "- 当用户目标模糊、存在 2 个以上高影响设计/架构/体验权衡、缺少关键业务细节，或用户主动发起头脑风暴/PRD 访谈时，优先使用 `ask-user` 代码块向用户发问，不要盲目猜测并大规模改代码。",
+          "- 当需求已经清晰具体、只需简单修复/查询/执行明确指令，或用户已关闭「编码前先提问澄清」时，直接高效执行，不要为了提问而提问。",
+          "",
+          "## 严格输出格式",
+          "在回复中输出如下 fenced JSON 代码块（语言标识必须为 `ask-user`，且内容为严格合法 JSON）：",
+          "",
+          "```ask-user",
+          "{",
+          '  "title": "确认核心方案细节",',
+          '  "subtitle": "选择最贴合你预期的方向，也可直接补充自定义想法",',
+          '  "submitLabel": "确认并继续",',
+          '  "questions": [',
+          "    {",
+          '      "id": "goal",',
+          '      "question": "本次优先聚焦哪个目标？",',
+          '      "description": "将直接决定实现范围与交互复杂度",',
+          '      "multiSelect": false,',
+          '      "allowCustom": true,',
+          '      "customPlaceholder": "或输入你的具体想法…",',
+          '      "options": [',
+          '        { "id": "mvp", "label": "极简可用版本", "description": "先打通核心闭环，保持界面干净克制", "recommended": true },',
+          '        { "id": "full", "label": "完整进阶功能", "description": "一步到位覆盖高级配置与批量能力" }',
+          "      ]",
+          "    }",
+          "  ]",
+          "}",
+          "```",
+          "",
+          "## 提问质量准则",
+          "- 单张卡片控制在 2–4 个高区分度问题（深度访谈可分多轮），每题 2–5 个互斥或可多选的清晰选项，绝不重复问代码库里自己能查到的事实。",
+          "- 开启「标注推荐选项」时，在每题最稳妥的选项上设置 `\"recommended\": true`；始终保持 `\"allowCustom\": true` 方便用户补充自由想法。",
+        ].join("\n"),
+      },
+    ],
+  },
+  {
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "dev-plan-coach",
+      name: "实施规划与拆解教练",
+      version: "1.0.0",
+      description:
+        "先拆解清晰可执行的小步实施计划、识别高风险依赖与可裁剪范围，减少返工与大范围误改。",
+      author: "Orchestrator Built-in",
+      category: "architecture",
+      tags: ["planning", "milestones", "risk", "scope"],
+      settingsSchema: [
+        {
+          key: "PLAN_BEFORE_EDIT",
+          label: "修改前先给实施计划",
+          type: "boolean",
+          description: "处理跨多文件改动前，先列出目标文件、步骤顺序与验证方式",
+          defaultValue: true,
+        },
+        {
+          key: "PLAN_GRANULARITY",
+          label: "规划粒度",
+          type: "select",
+          description: "选择实施步骤的详略程度",
+          defaultValue: "compact",
+          options: [
+            { value: "compact", label: "精炼分步（3-6 步）" },
+            { value: "detailed", label: "详尽里程碑（含文件与回滚点）" },
+          ],
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "plan-steps",
+            label: "拆解小步实施计划",
+            description: "输出按依赖排序的改动清单、接口契约与每步验证命令",
+            template:
+              "请先只规划不改代码，为以下需求输出按依赖顺序排列的实施计划：\n1. 改动文件清单与模块边界\n2. 关键接口/数据结构变更及兼容性\n3. 分步执行顺序与每步验收命令（typecheck / build / test）\n需求：\n",
+          },
+          {
+            trigger: "risk-check",
+            label: "改动风险与回归预检",
+            description: "前置识别并发竞态、数据迁移、破坏性变更与回滚难点",
+            template:
+              "请对以下拟定方案执行前置风险评估，列出：\n- P0/P1 潜在风险点（数据一致性、竞态、性能、向后兼容）\n- 对应缓解措施与最小安全回滚方案\n方案：\n",
+          },
+          {
+            trigger: "scope-cut",
+            label: "范围收敛与 MVP 裁剪",
+            description: "把庞大需求拆分为立即可交付的 MVP 与后续迭代项",
+            template:
+              "请帮我把以下需求做范围收敛，清晰划分为：\n- **Must Have（本次 MVP 最小闭环）**\n- **Should Have（低成本顺带收益）**\n- **Later（明确延期、不污染本次改动）**\n需求：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "dev-plan-coach-rules",
+            name: "小步规划与可控交付准则",
+            description: "在跨模块改动前先对齐计划、控制单次变更半径并绑定验证命令",
+            file: "rules/dev-plan-coach.md",
+          },
+        ],
+      },
+    },
+    files: [
+      {
+        relativePath: "rules/dev-plan-coach.md",
+        content: [
+          "# 小步规划与可控交付准则",
+          "",
+          "- 涉及 3 个以上文件或跨主进程/渲染层改动时，先给出清晰的改动清单、数据流与验收标准，再按最小可验证增量推进。",
+          "- 优先将复杂逻辑拆解为可独立单测的纯函数/服务模块，避免在一个步骤中混合重构与新功能。",
+          "- 若存在高风险范围扩张，主动提出可裁剪的 MVP 边界，确保每一步均可独立编译、测试和回滚。",
+        ].join("\n"),
+      },
+    ],
+  },
+  {
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "bug-detective",
+      name: "缺陷根因定位与复现助手",
+      version: "1.0.0",
+      description:
+        "以证据驱动方式定位 Bug 根因、先写最小复现测试再实施修复，并支持热点性能与内存泄漏排查。",
+      author: "Orchestrator Built-in",
+      category: "review",
+      tags: ["debugging", "root-cause", "repro", "performance"],
+      settingsSchema: [
+        {
+          key: "REQUIRE_REPRO_TEST",
+          label: "优先补最小复现测试",
+          type: "boolean",
+          description: "定位缺陷后优先构造可稳定复现的自动化测试，再验证修复转绿",
+          defaultValue: true,
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "debug",
+            label: "证据驱动根因定位",
+            description: "追踪调用链与状态变迁，定位真实根因而非表面症状",
+            template:
+              "请以证据驱动方式排查以下问题：\n1. 根据报错/现象追踪实际代码路径（引用精确文件与行号）\n2. 区分根因与表象，排除未验证的猜测\n3. 给出最小根治修复方案与回归验证方式\n问题描述：\n",
+          },
+          {
+            trigger: "repro-test",
+            label: "构造最小复现回归测试",
+            description: "针对缺陷编写精简、确定性的自动化复现用例并验证修复",
+            template:
+              "请针对以下缺陷先编写一个最小、无外部脆弱依赖的自动化复现测试（确认修复前必现失败），再实施最小修复并跑通测试：\n缺陷现象：\n",
+          },
+          {
+            trigger: "perf-audit",
+            label: "性能瓶颈与泄漏排查",
+            description: "检查 O(N²) 循环、重复深拷贝、无效重渲染与未释放句柄/定时器",
+            template:
+              "请对以下模块执行性能与资源生命周期排查，重点定位：\n- 高频热路径中的 O(N²) / 大对象深拷贝 / 阻塞同步 I/O\n- 未清理的事件监听器、定时器、子进程或内存 Map 增长\n- 给出可量化收益的最小优化改动\n目标模块：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "bug-detective-rules",
+            name: "证据驱动排错规范",
+            description: "先查证代码与复现路径，再做最小根因修复，禁止盲猜式打补丁",
+            file: "rules/bug-detective.md",
+          },
+        ],
+      },
+    },
+    files: [
+      {
+        relativePath: "rules/bug-detective.md",
+        content: [
+          "# 证据驱动排错规范",
+          "",
+          "- 修改任何代码前，先通过实际阅读调用链、日志或测试输出确认根因，不做未经证实的猜测式修补。",
+          "- 优先修复状态机、边界条件或生命周期根因，避免用宽泛 `try/catch` 或随意 `setTimeout` 掩盖问题。",
+          "- 开启「优先补最小复现测试」时，先补上可稳定复现原缺陷的回归测试，再确认修复后全量相关测试通过。",
+        ].join("\n"),
+      },
+    ],
+  },
+  {
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "test-craftsman",
+      name: "测试设计与边界用例专家",
+      version: "1.0.0",
+      description:
+        "围绕关键不变量、边界输入、并发竞态与错误回退设计高信噪比自动化测试，并识别脆弱/伪覆盖测试。",
+      author: "Orchestrator Built-in",
+      category: "review",
+      tags: ["testing", "edge-cases", "vitest", "pytest", "tdd"],
+      settingsSchema: [
+        {
+          key: "PREFERRED_TEST_RUNNER",
+          label: "偏好测试框架",
+          type: "select",
+          description: "默认按项目配置自动识别，也可固定指定测试运行器风格",
+          defaultValue: "auto",
+          options: [
+            { value: "auto", label: "自动检测" },
+            { value: "vitest", label: "Vitest" },
+            { value: "jest", label: "Jest" },
+            { value: "pytest", label: "Pytest" },
+            { value: "go-test", label: "Go Test" },
+          ],
+        },
+        {
+          key: "FOCUS_EDGE_CASES",
+          label: "重点覆盖极端边界与异常路径",
+          type: "boolean",
+          description: "在正常路径之外显式覆盖空值、超长输入、并发竞态与失败回滚",
+          defaultValue: true,
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "gen-tests",
+            label: "生成高价值单元测试",
+            description: "围绕行为契约与核心不变量编写清晰、确定性的单元测试",
+            template:
+              "请为以下模块/变更编写高质量单元测试：聚焦行为契约、边界条件、错误路径与状态不变量，避免脆弱的实现细节耦合，并实际运行测试确认全部通过：\n目标：\n",
+          },
+          {
+            trigger: "edge-cases",
+            label: "边界条件与异常矩阵分析",
+            description: "系统梳理空输入、Unicode/特殊字符、超限、并发与权限边界",
+            template:
+              "请为以下功能列出系统化的边界条件与异常测试矩阵（输入边界、编码/特殊字符、并发竞态、I/O 失败与安全越界），并标注当前代码尚未覆盖的高风险项：\n功能：\n",
+          },
+          {
+            trigger: "test-audit",
+            label: "测试质量与伪覆盖审查",
+            description: "识别过度 mock、永真断言、时序脆弱与缺失关键回归防护的测试",
+            template:
+              "请审查以下测试文件，指出过度 mock、缺乏有效断言、潜在 flaky 竞态以及缺失的核心回归场景，并给出精简改进方案：\n测试范围：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "test-craftsman-rules",
+            name: "高信噪比测试设计准则",
+            description: "优先验证真实行为契约、边界异常与确定性清理",
+            file: "rules/test-craftsman.md",
+          },
+        ],
+      },
+    },
+    files: [
+      {
+        relativePath: "rules/test-craftsman.md",
+        content: [
+          "# 高信噪比测试设计准则",
+          "",
+          "- 优先测试可观测行为契约与关键不变量，避免把断言绑死在内部私有实现细节上。",
+          "- 每个测试必须独立且确定：临时目录/子进程/监听端口必须在 `finally` 或 `afterEach` 中彻底清理，避免硬编码端口与脆弱 sleep。",
+          "- 开启「重点覆盖极端边界与异常路径」时，显式覆盖空输入、超界值、多字节 UTF-8、错误回滚与权限拒绝路径。",
+        ].join("\n"),
+      },
+    ],
+  },
+  {
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "product-ux-critic",
+      name: "产品体验与极简设计评审官",
+      version: "1.0.0",
+      description:
+        "从信息层级、视觉克制、键盘/IME 交互细节、文案清晰度与无障碍标准全方位打磨前端产品体验。",
+      author: "Orchestrator Built-in",
+      category: "utility",
+      tags: ["ux", "design", "copywriting", "a11y", "minimalist"],
+      settingsSchema: [
+        {
+          key: "DESIGN_TONE",
+          label: "界面设计基调",
+          type: "select",
+          description: "评审界面密度、留白与视觉装饰克制程度的标准",
+          defaultValue: "minimalist",
+          options: [
+            { value: "minimalist", label: "极简克制" },
+            { value: "balanced", label: "均衡现代" },
+            { value: "dense-pro", label: "专业高密度" },
+          ],
+        },
+        {
+          key: "COPY_LANGUAGE",
+          label: "界面文案语言",
+          type: "select",
+          description: "优化按钮、空状态、错误提示与引导文案时的目标语言",
+          defaultValue: "zh-CN",
+          options: [
+            { value: "zh-CN", label: "简体中文" },
+            { value: "en-US", label: "English" },
+            { value: "bilingual", label: "中英双语" },
+          ],
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "ux-review",
+            label: "交互体验与极简审美评审",
+            description: "审视视觉噪音、操作路径、状态反馈与微交互流畅度",
+            template:
+              "请从极简现代桌面产品体验视角评审以下页面/组件，按优先级指出：\n1. 视觉噪音、冗余边框/徽章或信息层级不清之处\n2. 关键交互断层（加载态、空状态、报错恢复、二次确认）\n3. 具体的最小精简与体验提升建议\n评审对象：\n",
+          },
+          {
+            trigger: "copy-polish",
+            label: "微文案与提示语润色",
+            description: "将生硬术语或模糊报错改写为简洁、可行动的自然产品文案",
+            template:
+              "请润色以下界面文案（标题、按钮、占位符、空状态与错误提示），要求简洁、直觉、动词明确、零冗余客套，并给出修改前后对比：\n待润色内容：\n",
+          },
+          {
+            trigger: "a11y-check",
+            label: "键盘导航与无障碍核查",
+            description: "检查 ARIA 语义、焦点管理、Escape/Enter/中文 IME 兼容与对比度",
+            template:
+              "请对以下前端组件执行键盘交互与无障碍核查：\n- `role` / `aria-*` 语义与可读标签\n- 弹窗焦点管理、`Escape` 关闭与中文输入法（IME composing）防误触\n- 文本对比度与可点击热区大小\n目标组件：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "product-ux-critic-rules",
+            name: "极简体验与交互细节准则",
+            description: "保持克制留白、明确主次操作、健壮的键盘/IME 与错误态反馈",
+            file: "rules/product-ux-critic.md",
+          },
+        ],
+      },
+    },
+    files: [
+      {
+        relativePath: "rules/product-ux-critic.md",
+        content: [
+          "# 极简体验与交互细节准则",
+          "",
+          "- 坚持克制的视觉层级：每个区域只保留 1 个主行动按钮，用柔和留白与字重对比替代多重边框、花哨渐变和冗余图标。",
+          "- 所有弹窗、输入框与快捷键必须正确处理 `Escape` 关闭、中文输入法组合态（IME composing）以及加载/空/错误/已保存反馈态。",
+          "- 界面文案保持短促、具体且面向行动，避免堆砌内部实现术语。",
+        ].join("\n"),
+      },
+    ],
+  },
+  {
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
       id: "code-review-toolkit",
       name: "代码审查工具箱",
       version: "1.0.0",

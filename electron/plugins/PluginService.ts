@@ -40,7 +40,7 @@ import { getBuiltinMarketplaceEntries } from "./builtinMarketplace";
 
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
-const MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS = 4_000;
+const MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS = 6_000;
 const MAX_SCAN_DIRS_PER_ROOT = 100;
 const MAX_IMPORT_DEPTH = 6;
 const MAX_IMPORT_FILES = 200;
@@ -208,6 +208,55 @@ function computeMcpStatuses(
       missingKeys,
     };
   });
+}
+
+function formatNonSecretPluginSettingsLines(
+  manifest: PluginManifest,
+  settings: PluginSettingsMap,
+  persistedSettings: PluginSettingsMap | undefined,
+  includeDefaults: boolean,
+): string[] {
+  const schema = manifest.settingsSchema ?? [];
+  if (schema.length === 0) return [];
+  const lines: string[] = [];
+
+  for (const field of schema) {
+    // CRITICAL SECURITY INVARIANT: secret fields must NEVER enter prompt or rule blocks.
+    if (field.type === "secret") continue;
+    if (FORBIDDEN_PLUGIN_OBJECT_KEYS.has(field.key)) continue;
+
+    let value: PluginSettingValue | undefined;
+    if (includeDefaults) {
+      value = hasOwn(settings, field.key) ? settings[field.key] : field.defaultValue;
+    } else if (persistedSettings && hasOwn(persistedSettings, field.key)) {
+      value = persistedSettings[field.key];
+    }
+
+    if (value === undefined || value === null) continue;
+
+    let formatted: string;
+    if (field.type === "boolean") {
+      if (typeof value !== "boolean") continue;
+      formatted = value ? "开启" : "关闭";
+    } else if (field.type === "number") {
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      formatted = String(value);
+    } else if (field.type === "select") {
+      if (typeof value !== "string" || !value.trim()) continue;
+      const trimmed = value.trim();
+      const option = field.options?.find((opt) => opt.value === trimmed);
+      formatted = option ? `${option.label} (${option.value})` : trimmed;
+    } else {
+      if (typeof value !== "string") continue;
+      const cleaned = value.replace(/[\r\n]+/g, " ").trim();
+      if (!cleaned) continue;
+      formatted = cleaned.length > 240 ? `${cleaned.slice(0, 239)}…` : cleaned;
+    }
+
+    lines.push(`- ${field.label}: ${formatted}`);
+  }
+
+  return lines;
 }
 
 function sanitizeSettingsAgainstSchema(
@@ -770,12 +819,30 @@ export class PluginService {
     maxTotalChars = MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS,
   ): string {
     const { active } = this.scanAll(workspacePath);
+    const persistedStates = this.store.getPluginStates();
     const blocks: string[] = [];
     let totalChars = 0;
     const cap = Math.max(256, Math.floor(maxTotalChars));
 
+    const tryPushBlock = (header: string, body: string): boolean => {
+      const block = `${header}\n${body}`;
+      const separatorLen = blocks.length > 0 ? 2 : 0;
+      if (totalChars + separatorLen + block.length <= cap) {
+        blocks.push(block);
+        totalChars += separatorLen + block.length;
+        return true;
+      }
+      const remaining = cap - totalChars - separatorLen;
+      if (remaining > header.length + 24) {
+        blocks.push(`${block.slice(0, remaining - 1).trimEnd()}…`);
+      }
+      return false;
+    };
+
     for (const plugin of active) {
       const skills = plugin.manifest.contributes.skills ?? [];
+      let matchedSkillCount = 0;
+
       for (const skill of skills) {
         if (skill.agents && skill.agents.length > 0 && agentId && !skill.agents.includes(agentId)) {
           continue;
@@ -796,18 +863,31 @@ export class PluginService {
         }
         if (parts.length === 0) continue;
 
+        matchedSkillCount += 1;
         const header = `[Plugin: ${plugin.manifest.name} · ${skill.name}]`;
-        const block = `${header}\n${parts.join("\n\n")}`;
-        const separatorLen = blocks.length > 0 ? 2 : 0;
-        if (totalChars + separatorLen + block.length <= cap) {
-          blocks.push(block);
-          totalChars += separatorLen + block.length;
-        } else {
-          const remaining = cap - totalChars - separatorLen;
-          if (remaining > header.length + 24) {
-            blocks.push(`${block.slice(0, remaining - 1).trimEnd()}…`);
-          }
+        if (!tryPushBlock(header, parts.join("\n\n"))) {
           return blocks.join("\n\n");
+        }
+      }
+
+      // Append non-secret plugin settings so user configuration takes immediate effect in prompts.
+      // Skip if this plugin declares skills exclusively targeting other agents.
+      const shouldIncludeSettings = matchedSkillCount > 0 || skills.length === 0;
+      if (shouldIncludeSettings) {
+        const persisted = hasOwn(persistedStates, plugin.id)
+          ? persistedStates[plugin.id]?.settings
+          : undefined;
+        const settingLines = formatNonSecretPluginSettingsLines(
+          plugin.manifest,
+          plugin.settings,
+          persisted,
+          matchedSkillCount > 0,
+        );
+        if (settingLines.length > 0) {
+          const header = `[Plugin: ${plugin.manifest.name} · 偏好设置]`;
+          if (!tryPushBlock(header, settingLines.join("\n"))) {
+            return blocks.join("\n\n");
+          }
         }
       }
     }
