@@ -21,7 +21,7 @@ import { PluginService } from "../electron/plugins/PluginService";
 import { LocalStore } from "../electron/store/LocalStore";
 
 const entries = getBuiltinMarketplaceEntries();
-const ALWAYS_ON_CORE_PACK_IDS = new Set(["interactive-clarifier", "code-review-toolkit"]);
+const ALWAYS_ON_CORE_PACK_IDS = new Set(["interactive-clarifier"]);
 const SKILL_LESS_PACK_IDS = new Set<string>([
   "github-linear-mcp-starter",
   "custom-agent-adapter-template",
@@ -34,7 +34,7 @@ const BANNED_OVERLY_GENERIC_KEYWORDS = new Set([
   "文件", "代码", "优化", "设计", "错误", "测试", "性能", "安全", "日志", "组件", "表单",
   "列表", "脚本", "缓存", "数据", "网络", "排查", "报错", "重构", "响应式",
   "bug", "debug", "refactor", "explain", "cache", "index", "layout", "code", "file", "error",
-  "test", "design",
+  "test", "design", "readme", "node.js", "nodejs", "vite", "vitest", "jest", "pytest", "类型检查",
 ]);
 
 const EVERYDAY_GENERIC_PROMPTS: readonly string[] = [
@@ -65,8 +65,29 @@ const EVERYDAY_GENERIC_PROMPTS: readonly string[] = [
   "clear the cache and retry",
   "帮我看下这个表单的数据",
   "帮我处理一下这个错误",
+  "只修改 src/i18n/index.ts 的导出顺序",
+  "检查 src\\i18n\\locales.ts 里的拼写",
+  "帮我看看这个项目的 Playwright 版本",
+  "请输出 `npx playwright --version` 和 `npx electron-builder --version` 的版本号",
+  "请把 README 中的 `/debug` 换成 `/diff`",
+  "只改文案，不要补测试",
+  "不要做代码审查，只改按钮文案",
+  "只改文档，不要使用 /debug",
   "核对 HSTS Preload 列表",
   "看一下这个项目用的 Electron 版本",
+  "只改文案，别动状态机",
+  "别动状态机和单元测试",
+  "无需单元测试，也不需要代码审查",
+  "检查这个文件的 UTF-8 BOM",
+  "Only change the label, don't touch the state machine.",
+  "看一下 Node.js 版本",
+  "README 里有个错别字",
+  "检查一下 lockfile 有没有变动",
+  "把报错里的时区换成中文",
+  "改个按钮文案，跑一下 Vitest 和类型检查",
+  "我没用过 Vite",
+  "把 React 页面里拼错的 useMemo 改一下",
+  "修好后跑一下测试、类型检查和构建",
 ];
 
 describe("Built-in marketplace catalog", () => {
@@ -172,7 +193,11 @@ describe("Built-in marketplace catalog", () => {
         }
 
         expect(skill.activation, id).toBe("on-demand");
-        expect(skill.slashTriggers, id).toEqual(slashCommands.map((cmd) => cmd.trigger));
+        const aliases = id === "code-review-toolkit" ? ["diff", "pr-review"] : [];
+        expect(skill.slashTriggers, id).toEqual([...slashCommands.map((cmd) => cmd.trigger), ...aliases]);
+        for (const field of manifest.settingsSchema ?? []) {
+          expect(field.defaultValue, id + "." + field.key).toBeUndefined();
+        }
         const keywords = skill.keywords ?? [];
         expect(keywords.length, id).toBeLessThanOrEqual(MAX_PLUGIN_SKILL_KEYWORDS);
         expect(keywords.some((kw) => HAS_CJK_REGEX.test(kw)), id).toBe(true);
@@ -205,7 +230,8 @@ describe("Built-in marketplace catalog", () => {
       expect(row, id).toContain(name);
       const documented = [...row.matchAll(/`\/([a-z0-9_-]+)`/g)].map((m) => m[1]);
       const commands = manifest.contributes.slashCommands ?? [];
-      expect(documented.sort(), id).toEqual(commands.map((cmd) => cmd.trigger).sort());
+      // The first two entries are also the shortcuts shown for each featured skill.
+      expect(documented, id).toEqual(commands.map((cmd) => cmd.trigger));
     }
   });
 });
@@ -243,12 +269,14 @@ describe("Built-in skills installed together", () => {
     const idle = service.resolveActiveRules();
     expect(ruleBudget?.activeAlwaysChars).toBe(idle.text.length);
     expect(idle.text.length).toBeGreaterThan(0);
-    expect(idle.text.length).toBeLessThanOrEqual(600);
+    expect(idle.text.length).toBeLessThanOrEqual(300);
     expect(ruleBudget?.truncatedPluginIds).toEqual([]);
     const skills = entries.flatMap((entry) => entry.manifest.contributes.skills ?? []);
     const onDemand = skills.filter((s) => s.activation === "on-demand");
     expect(ruleBudget?.activeOnDemandCount).toBe(onDemand.length);
-    expect(extractAskUserBlocksFromMarkdown(idle.text).length).toBeGreaterThan(0);
+    const [card] = extractAskUserBlocksFromMarkdown(idle.text);
+    expect(card.questions[0].options.map((option) => option.label)).toEqual(["个人", "团队"]);
+    expect(card.questions[0].allowCustom).not.toBe(false);
   });
 
   it("only injects the core rules on everyday prompts and no rules on an idle resumed turn", () => {
@@ -273,9 +301,40 @@ describe("Built-in skills installed together", () => {
     ["审核 electron-builder 的打包配置", "electron-packaging-updater"],
     ["排查中文输入法的组合态", "markdown-richtext-editor"],
     ["检查日志脱敏", "privacy-pii-compliance"],
+    ["请帮我重写 README", "tech-docs-diagrammer"],
+    ["只更新 README.md 里 `vite build` 这一行说明", "tech-docs-diagrammer"],
+    ["请分析 `vite build` 失败原因", "vite-monorepo-builder"],
+    ["修复 src/i18n/index.ts:42:1 - error TS2322: Type 'number' is not assignable to type 'string'.", "typescript-strict-guru"],
+    ["检查 Playwright 版本兼容问题", "playwright-e2e-tester"],
+    ["帮我审查一下当前未提交的改动", "code-review-toolkit"],
+    ["排查 Node.js 事件循环阻塞", "node-service-engineer"],
+    ["请做一次代码审查", "code-review-toolkit"],
+    ["审查当前改动", "code-review-toolkit"],
+    ["帮我 review 一下这次改动", "code-review-toolkit"],
+    ["别动状态机和单元测试，检查日志脱敏", "privacy-pii-compliance"],
+    ["Please add unit tests for the parser", "test-craftsman"],
+    ["类型检查失败，帮我找原因", "typescript-strict-guru"],
+    ["排查跨时区日期错位", "datetime-timezone-i18n"],
+    ["状态机没有更新", "state-machine-modeler"],
+    ["别让旧请求覆盖新消息", "concurrency-reliability-auditor"],
   ])("routes an ordinary request to a single specialist — %s", (promptText, owner) => {
     const result = service.resolveActiveRules({ promptText, onDemandOnly: true });
     expect(result.activatedSkills).toMatchObject([{ pluginId: owner, matchedBy: "keyword" }]);
+  });
+
+  it("binds review to the host diff command and its legacy alias, ignoring boilerplate in other host templates", () => {
+    const active = (promptText: string) => service.resolveActiveRules({ promptText, onDemandOnly: true })
+      .activatedSkills.map(({ pluginId, matchedToken }) => [pluginId, matchedToken]);
+    for (const { trigger, template } of createDefaultSlashCommands()) {
+      const expanded = template.replaceAll("{{first}}", "@alpha").replaceAll("{{second}}", "@beta");
+      const expected = trigger === "diff" ? [["code-review-toolkit", "/diff"]] : [];
+      expect(active("/" + trigger), trigger).toEqual(expected);
+      expect(active(expanded), trigger).toEqual(expected);
+      expect(active(expanded + "\n检查日志脱敏"), trigger).toEqual([
+        ...expected, ["privacy-pii-compliance", "日志脱敏"],
+      ]);
+    }
+    expect(active("/pr-review")).toEqual([["code-review-toolkit", "/pr-review"]]);
   });
 
   it("activates only the requested specialist for every raw and expanded command without truncation", () => {
@@ -295,12 +354,6 @@ describe("Built-in skills installed together", () => {
             .filter((s) => s.activation === "on-demand")
             .map((s) => [s.pluginId, s.skillId, s.matchedBy, s.matchedToken]);
           expect(actual, context).toEqual(expected);
-          if (!expected.length) continue;
-          for (const field of manifest.settingsSchema ?? []) {
-            if (field.defaultValue !== undefined) {
-              expect(resolved.text, context).toContain(`- ${field.label}:`);
-            }
-          }
         }
       }
     }

@@ -1453,11 +1453,13 @@ export const Composer = memo(function Composer({
               )}
             >
               <div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
-                <span>快捷指令配方</span>
+                <span>快捷指令</span>
                 <span className="tabular-nums">
                   {slashQuery.trim()
                     ? `${slashCandidates.length} / ${slashPool.length} 项匹配`
-                    : `${slashCandidates.length} 项指令`}
+                    : slashCandidates.length < slashPool.length
+                      ? `常用 ${slashCandidates.length} 项 · 可搜索全部 ${slashPool.length} 项`
+                      : `${slashCandidates.length} 项指令`}
                 </span>
               </div>
               <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">

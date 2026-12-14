@@ -1,10 +1,12 @@
 # Orchestrator 内置技能
 
-优先按工作任务安装一组。仓库内置 16 个主力技能、32 个专项技能，另保留代码审查、架构决策、发布检查和两个扩展示例。安装按工作区或全局生效，目录调整不会卸载或覆盖本地副本。
+插件市场默认展示 16 个主力技能。32 个专项技能、3 个通用审查与发布工具、2 个扩展示例可分组展开，也可直接搜索。按工作区或全局安装，目录更新不会覆盖已安装的本地副本。
 
-新会话仅在安装并启用后加载需求澄清和代码审查两项常驻规则。其他技能按指令或关键词激活。恢复原生会话时只追加命中的按需技能。输入框选择指令后，只有另外填写的内容会触发其他关键词。详见 [插件 SDK](./plugin-sdk.md)。
+输入 `/` 可查看常用指令，包括每个已启用主力技能的前两条。继续输入名称或触发词即可搜索全部可用指令。插件市场和「已安装」均支持按关键词或 `/指令` 查找所属插件。
 
-例如排查一次切换会话后消息被覆盖的问题，先用 `/race-audit` 还原回调顺序，再用 `/repro-test` 写出复现用例并验证修复。可以在回合中查看实际激活的技能。
+新版内置技能中，只有安装并启用的需求澄清助手常驻新会话。其余 50 个技能按指令或关键词激活，偏好仅在设置后附加。恢复原生会话时只追加命中的按需技能。详见 [插件 SDK](./plugin-sdk.md)。
+
+排错时，`/debug` 只读定位根因，`/fix` 修复并验证，`/repro-test` 先写失败用例再修复。可在回合中查看实际激活的技能。
 
 ## 主力组合
 
@@ -30,18 +32,18 @@
 
 | 插件 ID | 用途 | 指令 |
 | --- | --- | --- |
-| `electron-desktop-guardian` | Electron 安全与进程管理 | `/electron-sec` `/preload-audit` `/lifecycle-check` |
+| `electron-desktop-guardian` | Electron 安全与进程管理 | `/electron-sec` `/lifecycle-check` `/preload-audit` |
 | `react-perf-specialist` | React 渲染性能 | `/perf-react` `/memo-audit` `/bundle-diet` |
 | `markdown-richtext-editor` | Markdown 与输入编辑 | `/editor-ux` `/md-parser` `/paste-clean` |
-| `typescript-strict-guru` | TypeScript 类型与边界 | `/type-narrow` `/zod-boundary` `/eliminate-any` |
+| `typescript-strict-guru` | TypeScript 类型与边界 | `/type-narrow` `/eliminate-any` `/zod-boundary` |
 
 ### 接口与插件开发
 
 | 插件 ID | 用途 | 指令 |
 | --- | --- | --- |
 | `api-contract-architect` | API 与 IPC 契约 | `/api-design` `/ipc-contract` `/compat-check` |
-| `skill-plugin-author` | Orchestrator 插件开发 | `/create-skill` `/create-plugin` `/audit-plugin` |
-| `ai-agent-tool-designer` | Agent 工具与权限 | `/tool-schema` `/mcp-design` `/agent-guard` |
+| `skill-plugin-author` | Orchestrator 插件开发 | `/create-skill` `/audit-plugin` `/create-plugin` |
+| `ai-agent-tool-designer` | Agent 工具与权限 | `/tool-schema` `/agent-guard` `/mcp-design` |
 | `privacy-pii-compliance` | 隐私与日志脱敏 | `/pii-audit` `/log-redact` `/privacy-check` |
 
 ## 专项技能
@@ -100,9 +102,11 @@
 
 ## 通用审查与发布
 
+代码审查工具箱复用宿主的 `/diff` 审查当前改动。手动输入旧指令 `/pr-review` 仍可触发，菜单不再重复列出。`/review` 继续用于先修改、再由另一模型审查。
+
 | 插件 ID | 用途 | 指令 |
 | --- | --- | --- |
-| `code-review-toolkit` | 代码审查工具箱 | `/pr-review` `/security-audit` |
+| `code-review-toolkit` | 代码审查工具箱 | `/security-audit` |
 | `architecture-adr-writer` | 架构决策与方案设计 | `/adr` `/design-doc` |
 | `release-changelog-assistant` | 发布与变更日志 | `/changelog` `/release-check` |
 

@@ -380,6 +380,28 @@ describe("extractVisualArtifactsFromMarkdown, turns & shouldAutoPromptVisualHint
     expect(shouldAutoPromptVisualHint("explain what this planet variable means")).toBe(false);
   });
 
+  it.each([
+    "记录最小复现步骤",
+    "列出升级和验证步骤",
+    "检查页面色彩对比度",
+    "用三快照对比法定位内存泄漏",
+    "修复设计稿里的颜色",
+  ])("skips incidental visual terms in edit mode for %s", (prompt) => {
+    expect(shouldAutoPromptVisualHint(prompt, "edit")).toBe(false);
+    expect(shouldAutoPromptVisualHint(prompt, "plan")).toBe(true);
+  });
+
+  it.each([
+    "画一个安装步骤图",
+    "把验证步骤画成流程图",
+    "对比两个版本的色彩对比度",
+    "设计权限系统",
+    "解释服务架构",
+    "提出迁移方案",
+  ])("keeps visual and planning prompts in edit mode for %s", (prompt) => {
+    expect(shouldAutoPromptVisualHint(prompt, "edit")).toBe(true);
+  });
+
   it("registers /mindmap, /flow, and /plan-map built-in slash commands", () => {
     const defaults = createDefaultSlashCommands();
     const byId = new Map(defaults.map((c) => [c.id, c]));

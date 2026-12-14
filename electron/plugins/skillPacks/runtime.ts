@@ -8,24 +8,14 @@ export const RUNTIME_SKILLS = [
     description: "定位事件循环阻塞、流背压和进程退出问题。",
     tags: ["nodejs", "backend", "streams", "event-loop", "graceful-shutdown"],
     keywords: [
-      "node.js", "nodejs", "node stream", "backpressure", "sigterm",
-      "流背压", "优雅停机", "同步阻塞", "node 事件循环", "流式背压",
-    ],
-    settingsSchema: [
-      {
-        key: "NODE_RUNTIME_TARGET", label: "目标 Node.js 版本基线", type: "select",
-        options: [
-          { value: "node20", label: "Node.js 20 LTS" },
-          { value: "node22", label: "Node.js 22 LTS（推荐）" },
-          { value: "node18", label: "Node.js 18 兼容" },
-        ],
-      },
-      { key: "SHUTDOWN_TIMEOUT_MS", label: "关停等待上限 (ms)", type: "number", defaultValue: 10000 },
+      "node performance", "node stream", "node.js stream", "node.js 性能", "node.js 事件循环",
+      "node 事件循环", "backpressure", "sigterm", "流背压", "优雅停机",
+      "同步阻塞", "流式背压", "事件循环阻塞",
     ],
     commands: [
-      ["node-perf", "Node.js 事件循环与热路径诊断", "排查同步 I/O、CPU 密集阻塞、大 JSON 序列化、ReDoS 正则与 GC 压力"],
-      ["stream-audit", "Stream 背压与缓冲安全审计", "核查 `.pipe()` 漏错处理、无背压 `write()`、无界内存累积与文件描述符泄漏"],
-      ["graceful-shutdown", "优雅停机与信号排空设计", "设计 SIGTERM/SIGINT 处理：停接新流量、排空在途任务、关闭连接池与兜底退出"],
+      ["node-perf", "定位 Node.js 阻塞", "采样事件循环，区分同步 I/O、计算、序列化和垃圾回收开销"],
+      ["stream-audit", "检查流与背压", "核对读写背压、错误传递、缓冲上限和取消后的资源释放"],
+      ["graceful-shutdown", "验证优雅停机", "检查收到退出信号后停止接单、处理在途请求和超时清理的顺序"],
     ],
     rules: [
       "核对实际 Node 版本。用相同输入对比事件循环延迟、吞吐和峰值内存，区分同步 I/O、序列化和计算。",
@@ -44,18 +34,18 @@ export const RUNTIME_SKILLS = [
     ],
     settingsSchema: [
       {
-        key: "THREAT_FRAMEWORK", label: "威胁分析框架", type: "select", defaultValue: "stride",
+        key: "THREAT_FRAMEWORK", label: "威胁建模报告结构", type: "select",
         options: [
-          { value: "stride", label: "STRIDE 六维威胁建模（推荐）" },
-          { value: "owasp", label: "OWASP Top 10 / API Security 映射" },
-          { value: "attack-tree", label: "关键资产攻击路径树" },
+          { value: "stride", label: "按 STRIDE 分类" },
+          { value: "owasp", label: "映射到 OWASP 风险类别" },
+          { value: "attack-tree", label: "按关键资产整理威胁树" },
         ],
       },
     ],
     commands: [
-      ["threat-model", "STRIDE 威胁建模与信任边界分析", "识别核心资产、绘制 flowchart 信任边界图，并按风险排布可执行纵深防御清单"],
-      ["ssrf-check", "SSRF、重定向与外链请求安全审计", "排查用户可控 URL、内网回环/元数据地址访问、3xx 跳转绕过与 DNS 重绑定风险"],
-      ["authz-review", "认证与对象级鉴权（AuthN / AuthZ）审查", "排查 IDOR 越权、默认放行、客户端角色信任与批处理/异步接口鉴权遗漏"],
+      ["threat-model", "绘制信任边界", "用 flowchart 标明资产与信任边界，按影响列出防护和验证方法"],
+      ["ssrf-check", "检查外链访问", "核对服务端 URL 校验、解析与重定向时的访问限制"],
+      ["authz-review", "检查对象权限", "逐项核对身份、对象归属和拒绝路径，覆盖批量及异步操作"],
     ],
     rules: [
       "先列出实际数据类别、信任边界、调用方和敏感操作。对照代码确认身份、租户、资源归属及拒绝路径，含批处理和异步任务。",
@@ -72,19 +62,9 @@ export const RUNTIME_SKILLS = [
       "multi-agent", "red team", "红队", "群聊辩论", "交叉审查",
       "收敛决议", "多模型协作", "多模型对比",
     ],
-    settingsSchema: [
-      {
-        key: "COLLAB_PROTOCOL", label: "默认多模型协作范式", type: "select", defaultValue: "build-redteam",
-        options: [
-          { value: "build-redteam", label: "构建 + 红队质疑（推荐）" },
-          { value: "parallel-blind", label: "独立盲评 + 汇总收敛" },
-          { value: "role-panel", label: "多角色专家评审团" },
-        ],
-      },
-    ],
     commands: [
-      ["red-team", "方案反例审查", "{{first}} 请先提出方案和关键假设，完成后请 {{second}} 独立检查反例、风险及更简单的替代方案"],
-      ["synth-report", "汇总与决策", "核对已有回答和证据，给出共识、未决分歧、建议及验证步骤"],
+      ["red-team", "复核方案假设", "{{first}} 列出方案和假设，请 {{second}} 用反例独立复核并提出简化建议"],
+      ["synth-report", "汇总结论", "核对各方证据，区分共识与分歧，列出待验证项"],
     ],
     rules: [
       "根据真实可用的模型和权限分配工作。并行改动隔离写入范围，明确负责整合的人。需要独立只读对比时使用应用的 /compare。",
@@ -104,18 +84,18 @@ export const RUNTIME_SKILLS = [
     ],
     settingsSchema: [
       {
-        key: "EVAL_JUDGE_STRATEGY", label: "默认评测判定方式", type: "select", defaultValue: "hybrid",
+        key: "EVAL_JUDGE_STRATEGY", label: "评测判定方式", type: "select",
         options: [
-          { value: "deterministic", label: "纯确定性断言优先（Schema/正则/执行验证）" },
-          { value: "hybrid", label: "确定性断言 + 校准型 Judge 混合（推荐）" },
-          { value: "rubric-judge", label: "细粒度 Rubric 裁判为主（开放生成任务）" },
+          { value: "deterministic", label: "使用可重复执行的断言" },
+          { value: "hybrid", label: "结合断言和校准后的评分" },
+          { value: "rubric-judge", label: "对开放式答案按评分标准逐项打分" },
         ],
       },
     ],
     commands: [
-      ["prompt-eval", "Prompt 评测 Rubric 与黄金数据集设计", "先定界质量/延迟/成本目标，构建覆盖常规、边界与对抗样本的离线 Eval 体系"],
-      ["rag-audit", "RAG 检索召回与引用忠实度审计", "拆分检索阶段与生成阶段故障，治理切分失真、上下文污染与无依据幻觉"],
-      ["structured-output", "结构化输出 Schema 与容错解析设计", "设计紧凑强约束 JSON Schema、字段描述与运行时校验/修复降级链路"],
+      ["prompt-eval", "评测提示词", "用固定样本比较提示词版本的成功率、延迟与用量，列出退化案例"],
+      ["rag-audit", "排查检索与引用", "逐条核对召回片段和回答依据，区分检索遗漏与生成错误"],
+      ["structured-output", "验证结构化输出", "定义 JSON Schema，验证缺失字段、解析失败和重试上限"],
     ],
     rules: [
       "固定样本、预期结果、模型版本和预算。区分开发集与留出集，覆盖常见、边界、拒绝和工具失败。能自动判断的条件优先使用明确断言。",
@@ -132,20 +112,10 @@ export const RUNTIME_SKILLS = [
       "slo", "sli", "opentelemetry", "otel", "postmortem",
       "prometheus", "可观测性", "故障复盘", "告警降噪",
     ],
-    settingsSchema: [
-      {
-        key: "TELEMETRY_STACK", label: "主要可观测性体系", type: "select",
-        options: [
-          { value: "otel", label: "OpenTelemetry 标准体系（推荐）" },
-          { value: "prom-grafana", label: "Prometheus + Grafana + Loki" },
-          { value: "cloud-native", label: "云厂商托管（CloudWatch / Datadog / Sentry）" },
-        ],
-      },
-    ],
     commands: [
-      ["slo-design", "SLI/SLO 与错误预算告警设计", "按用户关键旅程定义 SLI/SLO、多窗口燃烧率告警与告警降噪治理方案"],
-      ["postmortem", "无指责故障复盘与时间线报告", "输出含 flowchart 故障时间线、根因与促成因素、检测盲区及可追踪改进项的复盘文档"],
-      ["log-audit", "结构化日志脱敏与 OTel 链路审计", "排查敏感信息泄露、高基数标签爆炸、缺失 traceId 关联与过度噪声日志"],
+      ["slo-design", "制定服务目标", "按关键操作定义 SLI、SLO、错误预算和告警阈值"],
+      ["postmortem", "编写故障复盘", "按时间线核对影响、根因、发现延迟和可验证的改进项"],
+      ["log-audit", "检查日志链路", "按 traceId 追踪一次请求，找出缺失记录、重复日志和高基数标签"],
     ],
     rules: [
       "从用户影响确定统计窗口、样本范围与服务指标。日志和追踪用关联标识串联，控制敏感字段和标签基数。",
@@ -162,20 +132,10 @@ export const RUNTIME_SKILLS = [
       "finops", "cloud cost", "token cost", "prompt caching", "autoscaling",
       "egress", "成本治理", "降本增效", "资源缩容",
     ],
-    settingsSchema: [
-      {
-        key: "FINOPS_FOCUS_AREA", label: "成本治理重点领域", type: "select", defaultValue: "fullstack",
-        options: [
-          { value: "fullstack", label: "云设施 + LLM Token 全栈 FinOps（推荐）" },
-          { value: "llm-tokens", label: "聚焦 LLM Token / Prompt 缓存与路由降本" },
-          { value: "cloud-infra", label: "聚焦云算力、数据库、跨区流量与存储治理" },
-        ],
-      },
-    ],
     commands: [
-      ["cost-audit", "云账单与 LLM Token 成本热点审计", "定位算力闲置、跨区流量、日志存储膨胀与 LLM 上下文重复计费的高杠杆优化项"],
-      ["cache-strategy", "多级缓存与精准失活降本架构设计", "统筹 CDN/应用内存/Redis/语义缓存分层，计算命中率收益并规避脏读与击穿风险"],
-      ["rightsize-plan", "资源规格校准、弹性缩容与生命周期治理", "制定数据库/容器 Rightsizing、非生产定时启停、弹性扩缩容与存储冷热分层计划"],
+      ["cost-audit", "分析成本来源", "按成功任务核算资源与 Token 消耗，定位重复计费和闲置成本"],
+      ["cache-strategy", "评估缓存收益", "按命中率和失效成本估算收益，验证过期数据与并发回源风险"],
+      ["rightsize-plan", "调整资源配额", "按负载峰值估算缩容空间，列出监测指标和恢复条件"],
     ],
     rules: [
       "确认样本时段、单位和数据来源，区分累计值与单轮增量、输入与缓存命中、真实账单与本地权重估算。缺少单价时只报告用量。",
@@ -192,20 +152,10 @@ export const RUNTIME_SKILLS = [
       "sdk design", "typed client", "async iterator", "auto pagination", "client library",
       "客户端sdk", "流式迭代", "分页封装", "第三方对接", "sdk 客户端",
     ],
-    settingsSchema: [
-      {
-        key: "SDK_TARGET_LANGUAGE", label: "主要 SDK 目标语言", type: "select",
-        options: [
-          { value: "typescript", label: "TypeScript / ESM（标准 Fetch，跨 Node/Edge/Browser）" },
-          { value: "python", label: "Python 3.11+（同步 + Async 双客户端 + Pydantic）" },
-          { value: "multi-lang", label: "多语言统一 OpenAPI 契约生成" },
-        ],
-      },
-    ],
     commands: [
-      ["sdk-design", "API SDK 人体工学与公共契约设计", "设计资源命名空间、初始化配置、单次请求覆写（超时/AbortSignal/幂等键）与错误层次"],
-      ["typed-client", "强类型流式响应与原生 Fetch 客户端实现", "实现跨运行时流式 AsyncIterable、安全 Abort 释放、超时合成与零泄漏解析"],
-      ["pagination-api", "强类型自动翻页（AsyncIterable）与游标封装", "同时提供单页元数据访问与 for-await 自动续页迭代器，防范死循环与并发漂移"],
+      ["sdk-design", "定义 SDK 接口", "用调用示例说明初始化、请求配置、超时、幂等和错误处理"],
+      ["typed-client", "实现流式客户端", "用 Fetch 实现类型安全的异步迭代，验证取消、超时和资源释放"],
+      ["pagination-api", "实现自动分页", "保留单页接口，用异步迭代验证游标重复、空页和中途取消"],
     ],
     rules: [
       "先查上游契约、限额和同步延迟要求，比较轮询与回调。隔离外部数据格式，区分鉴权、限流、网络、解析和业务错误。",
@@ -224,11 +174,11 @@ export const RUNTIME_SKILLS = [
     ],
     settingsSchema: [
       {
-        key: "STATUS_UPDATE_AUDIENCE", label: "故障通告默认受众", type: "select", defaultValue: "mixed",
+        key: "STATUS_UPDATE_AUDIENCE", label: "故障通报草稿受众", type: "select",
         options: [
-          { value: "internal-eng", label: "内部研发/值班频道（含指标与动作归属）" },
-          { value: "external-status", label: "对外客户状态页（清晰克制、无内部细节）" },
-          { value: "mixed", label: "同步产出内部指挥版 + 对外通告版（推荐）" },
+          { value: "internal-eng", label: "内部值班人员，附关键指标和分工" },
+          { value: "external-status", label: "客户状态页，说明影响和恢复进度" },
+          { value: "mixed", label: "分别起草内部和客户通报" },
         ],
       },
     ],
@@ -253,19 +203,10 @@ export const RUNTIME_SKILLS = [
       "approval gate", "智能体工作流", "大模型编排", "人工审批", "幻觉防护",
       "agent 工作流", "任务编排", "harness 设计",
     ],
-    settingsSchema: [
-      {
-        key: "DEFAULT_FAILURE_FALLBACK", label: "AI 输出异常或超时时的默认兜底策略", type: "select", defaultValue: "graceful-deterministic",
-        options: [
-          { value: "graceful-deterministic", label: "有限重试 + 降级至确定性规则/清晰人工接管（推荐）" },
-          { value: "strict-abort", label: "高合规场景立即 Fail-Closed 中止并提示人工处理" },
-        ],
-      },
-    ],
     commands: [
-      ["agent-workflow", "设计工作流", "按目标和约束列出最小可运行流程，明确工具权限、预算、停止与恢复条件"],
-      ["eval-rubric", "制定验收标准", "给出可观察的成功条件、阻断项及故障样例，说明如何与基线对比"],
-      ["human-loop", "人工接管", "按影响和已有授权标出需要人工决策的步骤，设计确认、拒绝和中断恢复"],
+      ["agent-workflow", "编排 Agent 任务", "从单步基线出发，明确每步权限、预算、验收、停止和恢复条件"],
+      ["eval-rubric", "制定任务验收标准", "为每个交付物列出通过条件、阻断项和可复现的失败样例"],
+      ["human-loop", "安排人工接管", "依据已有授权标出人工决策点，说明拒绝和中断后的恢复方式"],
     ],
     rules: [
       "以单步流程为基线，只有独立子任务或复核需求才拆分。每步写清输入、工具权限、交付物和成功条件。",
@@ -282,19 +223,10 @@ export const RUNTIME_SKILLS = [
       "aes-gcm", "argon2id", "envelope encryption", "timingsafeequal", "key rotation",
       "csprng", "信封加密", "密钥轮换", "密码哈希", "常量时间比较",
     ],
-    settingsSchema: [
-      {
-        key: "PASSWORD_HASH_ALGORITHM", label: "用户密码哈希推荐算法", type: "select",
-        options: [
-          { value: "argon2id", label: "Argon2id（OWASP 首选）" },
-          { value: "scrypt", label: "scrypt（Node.js 内置零外部依赖）" },
-        ],
-      },
-    ],
     commands: [
-      ["crypto-audit", "应用密码学实现、随机数与哈希安全深度审计", "揪出 AES-GCM IV 复用、ECB/无认证 CBC、Math.random、弱哈希与非恒定时间比较"],
-      ["secret-rotate", "零停机密钥与凭据轮换方案设计", "设计签发/验签双密钥窗、带 kid/版本前缀密文与自动化轮换演练步骤"],
-      ["envelope-enc", "数据库敏感字段信封加密（DEK / KEK）与盲索引设计", "设计主密钥托管、数据密钥信封封装、AAD 绑定防替换与可检索加密策略"],
+      ["crypto-audit", "检查密码库用法", "核对加密库、随机数、参数复用、密码哈希与错误处理"],
+      ["secret-rotate", "演练密钥轮换", "用测试密钥验证新旧版本并存、切换、撤销与回退"],
+      ["envelope-enc", "规划信封加密", "明确主密钥和数据密钥的职责，核对字段绑定、轮换和迁移"],
     ],
     rules: [
       "先画出密钥生命周期和读写边界。使用项目批准的成熟库，区分认证、口令存储和可逆加密，核查版本标识、随机数来源和错误处理。",

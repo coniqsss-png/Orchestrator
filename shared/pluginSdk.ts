@@ -336,6 +336,8 @@ export interface PluginSlashCommandItem {
   pluginId: string;
   pluginName: string;
   scope: PluginScope;
+  /** Older snapshots may not identify the command's installation source. */
+  source?: PluginSourceKind;
 }
 
 export interface PluginSkillActivationSummary {

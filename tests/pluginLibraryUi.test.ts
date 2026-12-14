@@ -7,6 +7,7 @@ import {
   PLUGIN_SDK_VERSION,
   createDefaultAgentConfigs,
   createDefaultPreferences,
+  createDefaultSlashCommands,
   createPluginManifestTemplate,
   type ActivatedSkillRecord,
   type AgentDetection,
@@ -41,6 +42,7 @@ import {
   applyEditableSkillDraft,
   buildCustomSkillPluginPayload,
   buildInstalledScopesByPluginId,
+  buildMarketplaceView,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createInitialCustomSkillDraft,
@@ -252,6 +254,60 @@ describe("mergeSlashCommands", () => {
 });
 
 describe("rankSlashCommands", () => {
+  const builtinCommands = getBuiltinMarketplaceEntries().flatMap((entry) =>
+    (entry.manifest.contributes.slashCommands ?? []).map((cmd): PluginSlashCommandItem => ({
+      ...cmd,
+      id: `plugin:${entry.id}:${cmd.trigger}`,
+      pluginId: entry.id,
+      pluginName: entry.name,
+      source: "marketplace",
+      scope: "global",
+    })),
+  );
+
+  it("shows frequent built-ins on bare slash but keeps every command searchable and usable by quick try", () => {
+    const commands = mergeSlashCommands(createDefaultSlashCommands(), builtinCommands);
+    const compact = {
+      id: "__builtin_compact__", trigger: "compact", label: "压缩", description: "", template: "/compact ",
+    };
+    expect(rankSlashCommands(commands, "")).toHaveLength(40);
+    const visible = rankSlashCommands([compact, ...commands], "/").map((cmd) => cmd.trigger);
+    expect(visible).toHaveLength(41);
+    expect(visible).toEqual(expect.arrayContaining([
+      "compact", "diff", "security-audit", "race-audit", "leak-check", "perf-react", "trace-flow", "repro-test",
+    ]));
+    expect(visible).not.toContain("pr-review");
+    expect(visible).not.toContain("csv-safe");
+    expect(visible).not.toContain("resilience-review");
+    for (const cmd of builtinCommands) {
+      const query = `/${cmd.trigger}`;
+      expect(rankSlashCommands(commands, query)[0].id).toBe(cmd.id);
+      expect(findSlashCommandByTrigger(commands, query)?.template).toBe(cmd.template);
+    }
+    const csv = builtinCommands.find((cmd) => cmd.trigger === "csv-safe")!;
+    for (const name of [csv.label, csv.pluginName]) {
+      expect(rankSlashCommands(commands, name).some((cmd) => cmd.id === csv.id)).toBe(true);
+    }
+  });
+
+  it("keeps overrides, local and remote commands visible without promoting a third built-in", () => {
+    const override = { id: "mine", trigger: "RACE-AUDIT", label: "我的审查", description: "", template: "custom" };
+    const external = (["local", "remote"] as const).map((source) => ({
+      ...builtinCommands[0], source, id: source, trigger: `from-${source}`,
+    }));
+    const legacy = { ...builtinCommands[0], id: "legacy", pluginId: "retired-pack", trigger: "old-trigger" };
+    const commands = mergeSlashCommands([override], [...builtinCommands, ...external, legacy]);
+    const visible = rankSlashCommands(commands, "").map((cmd) => cmd.id);
+    expect(visible).toEqual(expect.arrayContaining(["mine", "local", "remote"]));
+    expect(visible).not.toContain("legacy");
+    expect(rankSlashCommands(commands, "old-trigger")[0].id).toBe("legacy");
+    expect(findSlashCommandByTrigger(commands, "/race-audit")).toBe(override);
+    expect(
+      rankSlashCommands(commands, "race-audit").filter((cmd) => cmd.trigger.toLowerCase() === "race-audit"),
+    ).toEqual([override]);
+    expect(rankSlashCommands(commands, "").some((cmd) => cmd.trigger === "resilience-review")).toBe(false);
+  });
+
   const pool: ComposerSlashCommandItem[] = [
     {
       id: "desc_match",
@@ -778,6 +834,34 @@ describe("marketplace & installed filtering and scope mapping", () => {
     ).toEqual(["beta-mcp"]);
   });
 
+  it("finds each built-in command and its skill aliases in both library tabs", () => {
+    const catalog = getBuiltinMarketplaceEntries();
+    const installed = catalog.map(({ id, manifest }) => makeInstalledPlugin({ id, manifest }));
+    const findInMarket = (query: string) =>
+      filterMarketplaceEntries(catalog, { query, extensionPoint: "all" }).map((item) => item.id);
+    const findInInstalled = (query: string) =>
+      filterInstalledPlugins(installed, { query, scope: "all" }).map((item) => item.id);
+
+    for (const { id, manifest } of catalog) {
+      for (const cmd of manifest.contributes.slashCommands ?? []) {
+        const query = `/${cmd.trigger}`;
+        expect(findInMarket(query), query).toContain(id);
+        expect(findInInstalled(query), query).toContain(id);
+      }
+    }
+    for (const query of ["/diff", " ///PR-REVIEW "]) {
+      expect(findInMarket(query)).toEqual(["code-review-toolkit"]);
+      expect(findInInstalled(query)).toEqual(["code-review-toolkit"]);
+    }
+    for (const query of ["前端性能", "/单元测试"]) {
+      const expected = query === "前端性能" ? "react-perf-specialist" : "test-craftsman";
+      expect(findInMarket(query)).toContain(expected);
+      expect(findInInstalled(query)).toContain(expected);
+    }
+    expect(filterInstalledPlugins(installed, { query: "/diff", scope: "workspace" })).toEqual([]);
+    expect(filterMarketplaceEntries(catalog, { query: "/diff", extensionPoint: "mcpServers" })).toEqual([]);
+  });
+
   it("filters marketplace entries by extension point and maps installed scopes accurately", () => {
     const entries = [
       makeMarketplaceEntry({
@@ -897,17 +981,15 @@ describe("marketplace & installed filtering and scope mapping", () => {
       }).map((e) => e.id),
     ).toEqual(["react-perf-specialist"]);
 
-    // Slash trigger search works both with and without leading "/"
-    expect(
-      filterMarketplaceEntries(catalog, { query: "/perf-react", extensionPoint: "all" }).map(
-        (e) => e.id,
-      ),
-    ).toEqual(["react-perf-specialist"]);
-    expect(
-      filterMarketplaceEntries(catalog, { query: "渲染稳定法则", extensionPoint: "all" }).map(
-        (e) => e.id,
-      ),
-    ).toEqual(["react-perf-specialist"]);
+    const installed = catalog.map(({ id, manifest }) => makeInstalledPlugin({ id, manifest }));
+    for (const query of ["perf-react", "/PERF-REACT", "渲染体检", "重渲染热点", "渲染稳定法则"]) {
+      expect(
+        filterMarketplaceEntries(catalog, { query, extensionPoint: "all" }).map((e) => e.id),
+      ).toEqual(["react-perf-specialist"]);
+      expect(
+        filterInstalledPlugins(installed, { query, scope: "all" }).map((e) => e.id),
+      ).toEqual(["react-perf-specialist"]);
+    }
 
     // Pre-install preview extraction reads bundled rules/*.md and inline skill content cleanly
     const reactPreview = extractMarketplacePreview(reactPerf, 60);
@@ -1003,6 +1085,43 @@ describe("marketplace & installed filtering and scope mapping", () => {
     expect(firstPage.visibleItems[0].id).toBe("interactive-clarifier");
     expect(new Set(firstPage.visibleItems.slice(0, 16).map((entry) => entry.id))).toEqual(featured);
     expect(unfiltered).toHaveLength(marketplace.length);
+  });
+
+  it("collapses optional built-ins independently without hiding remote entries or filtered results", () => {
+    const catalog = getBuiltinMarketplaceEntries();
+    const remote = makeMarketplaceEntry({ source: "remote", id: "team-skills", registryId: "team" });
+    const entries = [...catalog, remote];
+    const options = { filtering: false, expanded: {}, limit: MARKETPLACE_PAGE_SIZE };
+    const closed = buildMarketplaceView(entries, options);
+    expect(closed.visibleCount).toBe(17);
+    expect(closed.rows.filter((row) => "manifest" in row)).toEqual([...catalog.slice(0, 16), remote]);
+    expect(closed.rows.filter((row) => "section" in row)).toEqual([
+      expect.objectContaining({ section: "specialist", count: 32, expanded: false }),
+      expect.objectContaining({ section: "general", count: 3, expanded: false }),
+      expect.objectContaining({ section: "examples", count: 2, expanded: false }),
+    ]);
+
+    const open = buildMarketplaceView(entries, { ...options, expanded: { examples: true } });
+    expect(open.visibleCount).toBe(19);
+    expect(open.rows).toContain(catalog.find((entry) => entry.category === "mcp"));
+    const all = buildMarketplaceView(entries, {
+      ...options,
+      expanded: { examples: true, specialist: true, general: true },
+    });
+    expect(all.visibleCount).toBe(entries.length);
+    expect(new Set(all.rows.filter((item) => "manifest" in item))).toEqual(new Set(entries));
+
+    for (const filter of [
+      { query: "/csv-safe" },
+      { query: "", category: "review" as const },
+      { query: "", installStatus: "not-installed" as const },
+    ]) {
+      const matches = filterMarketplaceEntries(entries, { ...filter, extensionPoint: "all" });
+      expect(matches.length).toBeGreaterThan(0);
+      expect(buildMarketplaceView(matches, { ...options, filtering: true }).rows).toEqual(matches);
+    }
+    expect(buildMarketplaceView([], options).rows).toEqual([]);
+    expect(buildMarketplaceView([remote], options).rows).toEqual([remote]);
   });
 
   it("formats quick-try slash triggers and extracts installed plugin capabilities accurately", () => {
@@ -1442,19 +1561,21 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
       manifestTemplate: createPluginManifestTemplate(),
     };
 
-    const html = renderToStaticMarkup(
-      createElement(PluginLibraryModal, {
-        open: true,
-        initialTab: "marketplace",
-        snapshot,
-        workspacePath: "/Users/tester/repo",
-        workspaceName: "repo",
-        onClose: () => {},
-        onSnapshotChange: () => {},
-        onRefresh: async () => snapshot,
-      }),
-    );
+    const renderMarket = (marketplace: PluginMarketplaceEntry[]) =>
+      renderToStaticMarkup(
+        createElement(PluginLibraryModal, {
+          open: true,
+          initialTab: "marketplace",
+          snapshot: { ...snapshot, marketplace },
+          workspacePath: "/Users/tester/repo",
+          workspaceName: "repo",
+          onClose: () => {},
+          onSnapshotChange: () => {},
+          onRefresh: async () => snapshot,
+        }),
+      );
 
+    const html = renderMarket(marketEntries);
     expect(html).toContain('aria-label="插件分类筛选"');
     expect(html).toContain("工作流");
     expect(html).toContain("代码审查");
@@ -1463,6 +1584,15 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(html).toContain("1 项配置");
     expect(html).toContain("预览");
     expect(html).toContain("一键安装");
+
+    const builtins = renderMarket(getBuiltinMarketplaceEntries());
+    expect(builtins).toContain("显示 16 / 53 项");
+    expect(builtins.match(/一键安装/g)).toHaveLength(16);
+    expect(builtins).toContain("专项技能");
+    expect(builtins).toContain("通用审查与发布");
+    expect(builtins).toContain("扩展示例");
+    expect(builtins).not.toContain("GitHub / Linear MCP 配置示例");
+    expect(renderMarket([])).toContain("没有找到匹配的插件");
   });
 
   it("renders InstalledCapabilitiesPanel with quick-try button, skill activation, MCP envKeys, and adapter specs", () => {

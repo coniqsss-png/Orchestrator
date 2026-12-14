@@ -1265,6 +1265,10 @@ export class LocalStore {
     this.save();
   }
 
+  getSlashCommands(): readonly SlashCommand[] {
+    return structuredClone(this.data.slashCommands);
+  }
+
   saveSlashCommands(commands: SlashCommand[]): void {
     if (!Array.isArray(commands)) return;
     this.data.slashCommands = sanitizeSlashCommandList(commands);

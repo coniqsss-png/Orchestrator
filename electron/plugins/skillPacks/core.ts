@@ -10,11 +10,11 @@ export const CORE_SKILLS = [
     tags: ["clarify", "interview", "ask-user", "brainstorm", "prd"],
     always: true,
     settingsSchema: [
-      { key: "ASK_BEFORE_CODING", label: "编码前先提问澄清", type: "boolean", defaultValue: true },
+      { key: "ASK_BEFORE_CODING", label: "主动澄清", type: "boolean", defaultValue: true },
       {
         key: "INTERVIEW_STYLE", label: "访谈风格", type: "select", defaultValue: "concise",
         options: [
-          { value: "concise", label: "精炼模式（2-4 问）" },
+          { value: "concise", label: "只问关键问题" },
           { value: "deep", label: "深度多轮访谈" },
           { value: "brainstorm", label: "创意发散引导" },
         ],
@@ -27,10 +27,10 @@ export const CORE_SKILLS = [
       ["prd-interview", "需求访谈", "逐步明确用户、主要流程、异常恢复和非目标，最后写出可验收的需求"],
     ],
     rules: [
-      "先读仓库。目标明确、能从已有材料查证或关闭了主动澄清时直接执行。只问会改变实现的缺失信息，用户明确要求访谈时按所选风格进行。",
-      "提问用一张 ask-user 卡，允许自填。开启推荐时给合适的选项加 recommended。示例",
+      "开启主动澄清时，只问无法查证且会改变实现的关键选择。用户要求访谈时按所选风格进行。",
+      "用提问卡。开启推荐时可用 {\"label\":\"个人\",\"recommended\":true} 标注选项。",
       "```ask-user",
-      "{\"questions\":[{\"question\":\"本次要支持哪些用户？\",\"allowCustom\":true,\"options\":[{\"label\":\"仅当前用户\"},{\"label\":\"所有团队成员\"}]}]}",
+      "{\"question\":\"支持范围？\",\"options\":[\"个人\",\"团队\"]}",
       "```",
     ],
   }),
@@ -41,17 +41,16 @@ export const CORE_SKILLS = [
     description: "定位仓库入口、跨模块调用和可验证的改动点。",
     tags: ["onboarding", "archaeology", "codebase", "call-graph", "tech-debt"],
     keywords: [
-      "legacy codebase", "code archaeology", "call graph", "tech debt", "legacy code",
-      "仓库导览", "遗留代码", "技术债梳理", "上手代码库", "调用链",
-      "项目导读",
+      "legacy code", "code archaeology", "call graph", "tech debt", "仓库导览",
+      "遗留代码", "技术债梳理", "上手代码库", "调用链", "项目导读",
     ],
     settingsSchema: [
       {
-        key: "VISUAL_MAP_MODE", label: "导览可视化方式", type: "select",
+        key: "VISUAL_MAP_MODE", label: "导览图示", type: "select",
         options: [
-          { value: "both", label: "思维导图 + 调用流程图（推荐）" },
-          { value: "flowchart", label: "聚焦端到端 flowchart 调用链" },
-          { value: "mindmap", label: "聚焦 mindmap 模块结构图" },
+          { value: "both", label: "同时提供思维导图和流程图" },
+          { value: "flowchart", label: "用 flowchart 展示调用顺序" },
+          { value: "mindmap", label: "用 mindmap 展示模块结构" },
         ],
       },
     ],
@@ -75,18 +74,16 @@ export const CORE_SKILLS = [
     keywords: [
       "safe refactor", "dead code", "decouple module", "characterization test", "extract module",
       "安全重构", "模块解耦", "死代码清理", "拆模块", "代码坏味道",
-      "重构计划", "拆分模块", "大版本升级",
+      "重构计划", "拆分模块",
     ],
     settingsSchema: [
-      { key: "TESTS_BEFORE_REFACTOR", label: "重构前先补特征测试", type: "boolean", defaultValue: true },
       {
-        key: "REFACTOR_STEP_SIZE", label: "单步重构粒度", type: "select", defaultValue: "micro",
+        key: "REFACTOR_STEP_SIZE", label: "重构步骤", type: "select",
         options: [
-          { value: "micro", label: "微步推进（每步可编译并通过测试）" },
-          { value: "module", label: "按模块边界分阶段推进" },
+          { value: "micro", label: "每次抽取或替换后验证" },
+          { value: "module", label: "按模块分批改动和验证" },
         ],
       },
-      { key: "STRICT_BEHAVIOR_PRESERVING", label: "严格分离重构与行为变更", type: "boolean", defaultValue: true },
     ],
     commands: [
       ["refactor-plan", "重构规划", "只提供计划，列出依赖顺序、风险、可裁剪范围、每步验证和回退点"],
@@ -106,21 +103,21 @@ export const CORE_SKILLS = [
     description: "按任务隔离修改，审查暂存内容并生成可复核的提交说明。",
     tags: ["git", "commits", "worktree", "pr", "conflict", "workflow"],
     keywords: [
-      "rebase", "cherry-pick", "worktree", "merge conflict", "pull request",
-      "提交拆分", "合并冲突", "原子提交", "提交信息", "git commit",
-      "git 冲突", "commit message",
+      "rebase", "cherry-pick", "git worktree", "merge conflict", "pull request",
+      "提交拆分", "合并冲突", "原子提交", "提交信息", "git 冲突",
+      "commit message",
     ],
     settingsSchema: [
       {
-        key: "COMMIT_CONVENTION", label: "提交信息规范", type: "select", defaultValue: "conventional",
+        key: "COMMIT_CONVENTION", label: "提交标题格式", type: "select",
         options: [
-          { value: "conventional", label: "Conventional Commits (feat/fix/...)" },
-          { value: "plain-zh", label: "简洁中文动词标题" },
-          { value: "plain-en", label: "Concise Imperative English" },
+          { value: "conventional", label: "Conventional Commits" },
+          { value: "plain-zh", label: "简短中文动词短语" },
+          { value: "plain-en", label: "英文祈使句" },
         ],
       },
       {
-        key: "PR_LANGUAGE", label: "PR 描述输出语言", type: "select", defaultValue: "zh-CN",
+        key: "PR_LANGUAGE", label: "PR 描述语言", type: "select",
         options: [
           { value: "zh-CN", label: "简体中文" },
           { value: "en-US", label: "English" },
@@ -150,11 +147,8 @@ export const CORE_SKILLS = [
       "根因分析", "故障定位", "最小复现", "异常堆栈", "内存泄漏",
       "排查报错", "复现问题",
     ],
-    settingsSchema: [
-      { key: "REQUIRE_REPRO_TEST", label: "优先补最小复现测试", type: "boolean", defaultValue: true },
-    ],
     commands: [
-      ["debug", "根因定位", "根据实际调用路径和错误证据找出最早的异常点，给出最小修复及验证方法"],
+      ["debug", "只读定位根因", "沿调用路径找出最早的异常点，报告证据与验证方法，先不改代码"],
       ["repro-test", "复现并修复", "编写稳定复现缺陷的回归用例，验证修复前失败，再修复并复跑"],
       ["perf-audit", "性能诊断", "采集性能数据，区分阻塞、重复计算和资源泄漏，按实测影响给出优化顺序"],
     ],
@@ -171,25 +165,13 @@ export const CORE_SKILLS = [
     description: "围绕可观测行为补回归、契约和异常恢复测试。",
     tags: ["testing", "edge-cases", "vitest", "pytest", "tdd"],
     keywords: [
-      "vitest", "jest", "pytest", "unit test", "edge case",
-      "test coverage", "单元测试", "回归测试", "边界用例", "测试覆盖率",
-      "补测试", "测试策略", "契约测试",
-    ],
-    settingsSchema: [
-      {
-        key: "PREFERRED_TEST_RUNNER", label: "偏好测试框架", type: "select", defaultValue: "auto",
-        options: [
-          { value: "auto", label: "自动检测" },
-          { value: "vitest", label: "Vitest" },
-          { value: "jest", label: "Jest" },
-          { value: "pytest", label: "Pytest" },
-          { value: "go-test", label: "Go Test" },
-        ],
-      },
-      { key: "FOCUS_EDGE_CASES", label: "重点覆盖极端边界与异常路径", type: "boolean", defaultValue: true },
+      "unit test", "unit tests", "vitest regression", "regression test", "regression tests",
+      "edge case", "edge cases", "test coverage",
+      "单元测试", "回归测试", "边界用例", "测试覆盖率", "补测试",
+      "测试策略", "契约测试", "测试用例",
     ],
     commands: [
-      ["gen-tests", "编写测试", "围绕外部行为和核心不变量补充最小测试，实际运行并核实断言"],
+      ["gen-tests", "编写单元测试", "围绕外部行为补充最小回归用例，实际运行并核实断言"],
       ["edge-cases", "边界矩阵", "按风险列出输入、预期结果、失败恢复方式和现有测试缺口"],
       ["test-audit", "审查测试", "找出永真断言、过度模拟、共享状态和时序依赖，指出哪些真实错误仍能通过"],
     ],
@@ -213,13 +195,12 @@ export const CORE_SKILLS = [
     ],
     settingsSchema: [
       {
-        key: "AUDIT_DEPTH", label: "可靠性审计深度", type: "select", defaultValue: "thorough",
+        key: "AUDIT_DEPTH", label: "可靠性审查报告范围", type: "select",
         options: [
-          { value: "focused", label: "聚焦 P0/P1 竞态与资源泄漏" },
-          { value: "thorough", label: "全链路深度审计（含取消/重试/恢复）" },
+          { value: "focused", label: "聚焦高风险竞态和资源泄漏" },
+          { value: "thorough", label: "同时列出取消、重试和恢复路径的检查结果" },
         ],
       },
-      { key: "CHECK_RESOURCE_LIFECYCLE", label: "核查资源释放", type: "boolean", defaultValue: true },
     ],
     commands: [
       ["race-audit", "竞态审查", "找出异步乱序、重入和检查后状态变化，给出交错时序与可重复的回归用例"],
@@ -244,16 +225,6 @@ export const CORE_SKILLS = [
       "状态跃迁", "状态建模", "状态爆炸", "非法状态", "状态机",
       "状态转换",
     ],
-    settingsSchema: [
-      {
-        key: "FSM_IMPLEMENTATION_STYLE", label: "状态机落地实现风格", type: "select",
-        options: [
-          { value: "discriminated-reducer", label: "零依赖可判别联合 + 纯函数 Reducer（推荐）" },
-          { value: "table-driven", label: "显式跃迁表（Transition Table）" },
-          { value: "xstate", label: "XState v5（复杂层次/并行状态机）" },
-        ],
-      },
-    ],
     commands: [
       ["fsm-design", "状态建模", "梳理状态与事件，给出最小转换模型并分离副作用"],
       ["state-audit", "非法状态检查", "检查互斥标志、遗漏的恢复路径、重复事件和迟到回调"],
@@ -276,14 +247,10 @@ export const CORE_SKILLS = [
       "进程隔离", "预加载脚本", "主进程安全", "electron ipc", "preload 脚本",
       "孤儿进程", "进程残留", "子进程退出", "窗口生命周期", "electron 退出", "electron 主进程",
     ],
-    settingsSchema: [
-      { key: "ENFORCE_SANDBOX_ISOLATION", label: "强制进程隔离与沙箱基线", type: "boolean", defaultValue: true },
-      { key: "AUDIT_EXTERNAL_NAVIGATION", label: "核查外链跳转与权限回调", type: "boolean", defaultValue: true },
-    ],
     commands: [
       ["electron-sec", "桌面安全检查", "核对窗口隔离、页面导航、外链和系统权限的实际配置"],
-      ["preload-audit", "Preload 与 IPC", "逐个核对桥接方法、调用方校验、输入边界和可访问资源"],
       ["lifecycle-check", "退出与回收", "追踪窗口、任务和子进程退出顺序，检查孤儿进程与重复清理"],
+      ["preload-audit", "Preload 与 IPC", "逐个核对桥接方法、调用方校验、输入边界和可访问资源"],
     ],
     rules: [
       "沿窗口创建、页面加载、preload、IPC 到主进程逐段验证信任边界。检查上下文隔离、沙箱、导航、外链和权限处理，避免向渲染层暴露通用执行接口。",
@@ -300,23 +267,12 @@ export const CORE_SKILLS = [
     description: "用可重复的交互测量定位更新源、主线程阻塞和包体开销。",
     tags: ["react", "performance", "memo", "bundle", "rendering", "frontend"],
     keywords: [
-      "react perf", "usememo", "usecallback", "re-render", "重渲染",
-      "前端性能", "包体瘦身", "卡顿优化", "react 渲染", "渲染性能",
-      "流式渲染", "react 性能", "react performance",
-    ],
-    settingsSchema: [
-      {
-        key: "REACT_PERF_STRATEGY", label: "React 19 调优策略", type: "select",
-        options: [
-          { value: "manual-memo", label: "显式稳定引用（memo / useCallback）" },
-          { value: "concurrent-first", label: "并发调度优先（useTransition / Deferred）" },
-          { value: "compiler-ready", label: "Compiler 友好（纯渲染与状态就近下沉）" },
-        ],
-      },
-      { key: "BUNDLE_WARN_KB", label: "单 Chunk 体积警戒线 (KB)", type: "number", defaultValue: 250 },
+      "react perf", "react performance", "re-render", "重渲染", "前端性能",
+      "包体瘦身", "卡顿优化", "react 渲染", "渲染性能", "流式渲染",
+      "react 性能", "usememo 依赖", "usecallback 依赖",
     ],
     commands: [
-      ["perf-react", "渲染性能诊断", "复现交互卡顿并定位更新源，给出最小优化和同负载复测结果"],
+      ["perf-react", "前端性能诊断", "复现渲染卡顿并定位更新源，给出最小优化和同负载复测结果"],
       ["memo-audit", "Memo 有效性", "检查引用变化、依赖遗漏和自定义比较，验证优化前后事件语义"],
       ["bundle-diet", "构建体积", "检查实际打包产物、重复依赖和首屏加载路径，量化可减少的体积"],
     ],
@@ -339,16 +295,6 @@ export const CORE_SKILLS = [
       "中文输入法", "markdown 解析", "流式 markdown", "粘贴处理", "输入法组合",
       "ime",
     ],
-    settingsSchema: [
-      {
-        key: "EDITOR_ENGINE_TARGET", label: "目标编辑器 / 渲染引擎", type: "select",
-        options: [
-          { value: "tiptap-prosemirror", label: "TipTap / ProseMirror（富文本块编辑）" },
-          { value: "codemirror-markdown", label: "CodeMirror / 源码 Markdown 编辑器" },
-          { value: "markdown-renderer", label: "Markdown 静态/流式安全渲染管线" },
-        ],
-      },
-    ],
     commands: [
       ["editor-ux", "编辑器交互", "核查中文组合输入、快捷键、选区恢复和撤销行为"],
       ["md-parser", "Markdown 解析", "用分片输入和完整文本对照验证解析结果、渲染安全及长文性能"],
@@ -367,23 +313,15 @@ export const CORE_SKILLS = [
     description: "改进类型收窄、运行时校验和公共签名。",
     tags: ["typescript", "strict", "type-safety", "zod", "narrowing"],
     keywords: [
-      "zod", "discriminated union", "type guard", "tsconfig", "类型收窄",
+      "zod schema", "discriminated union", "type guard", "is not assignable to", "类型收窄",
       "严格类型", "泛型约束", "类型守卫", "可判别联合", "typescript strict",
-      "typescript 类型", "类型检查",
-    ],
-    settingsSchema: [
-      {
-        key: "TS_STRICTNESS", label: "类型严格程度", type: "select",
-        options: [
-          { value: "pragmatic", label: "务实收敛（先清高频核心边界）" },
-          { value: "strict", label: "严格零 any（含 unchecked indexed access 意识）" },
-        ],
-      },
+      "typescript 类型", "类型检查失败", "类型报错", "tsc 报错", "类型错误",
+      "does not exist on type",
     ],
     commands: [
       ["type-narrow", "类型收窄", "用守卫和可判别联合消除不可能状态，保持对外签名兼容"],
-      ["zod-boundary", "运行时边界", "在真实数据入口增加运行时校验，覆盖非法输入和旧格式"],
       ["eliminate-any", "清理不安全断言", "从来源修复 any 和绕过检查的断言，运行类型检查与相关测试"],
+      ["zod-boundary", "运行时边界", "在真实数据入口增加运行时校验，覆盖非法输入和旧格式"],
     ],
     rules: [
       "先读 tsconfig 和现有数据约束。从外部输入、JSON 和 IPC 开始把未知值当作 unknown，校验后再进入业务层。",
@@ -401,17 +339,6 @@ export const CORE_SKILLS = [
       "openapi", "rest api", "ipc contract", "api idempotency", "backward compat",
       "接口契约", "接口幂等", "接口错误码", "入参校验", "ipc 契约",
       "ipc 接口", "ipc 校验", "ipc接口", "ipc契约", "ipc 参数",
-    ],
-    settingsSchema: [
-      {
-        key: "API_STYLE", label: "目标接口协议风格", type: "select", defaultValue: "auto",
-        options: [
-          { value: "auto", label: "自动适配项目现有协议" },
-          { value: "rest-json", label: "RESTful JSON API" },
-          { value: "electron-ipc", label: "Electron IPC / Preload 桥接" },
-          { value: "rpc-typed", label: "强类型 RPC (tRPC / gRPC)" },
-        ],
-      },
     ],
     commands: [
       ["api-design", "接口设计", "定义请求、响应、事件、错误和幂等约束，给出最小可验证样例"],
@@ -438,25 +365,17 @@ export const CORE_SKILLS = [
     ],
     settingsSchema: [
       {
-        key: "DEFAULT_INSTALL_SCOPE", label: "默认插件落地范围", type: "select", defaultValue: "workspace",
+        key: "RULE_STORAGE_STYLE", label: "生成插件时的规则位置", type: "select",
         options: [
-          { value: "workspace", label: "当前工作区 (.orchestrator/plugins/)" },
-          { value: "global", label: "全局共享 (~/.orchestrator/plugins/)" },
+          { value: "file", label: "独立 Markdown 文件（rules/）" },
+          { value: "inline", label: "内联到清单的 content 字段" },
         ],
       },
-      {
-        key: "RULE_STORAGE_STYLE", label: "规则存储形态", type: "select", defaultValue: "file",
-        options: [
-          { value: "file", label: "独立 rules/*.md 文件（推荐）" },
-          { value: "inline", label: "内联写入 manifest content" },
-        ],
-      },
-      { key: "INTERVIEW_BEFORE_GENERATE", label: "生成前先卡片访谈", type: "boolean", defaultValue: false },
     ],
     commands: [
       ["create-skill", "创建技能", "根据工作流程生成可导入的最小规则包，附一条命中和一条不应命中的样例"],
-      ["create-plugin", "创建插件", "按实际需要声明指令、规则、设置或适配器，验证项目 SDK 和目录结构"],
       ["audit-plugin", "插件审查", "核查清单、路径、密钥、触发误判和预算，给出可复验的问题及修改建议"],
+      ["create-plugin", "创建插件", "按实际需要声明指令、规则、设置或适配器，验证项目 SDK 和目录结构"],
     ],
     rules: [
       "先核实任务、输入、输出和安装范围。已有指令可以满足时优先复用。缺少会改变结果的选择时再澄清。",
@@ -476,21 +395,10 @@ export const CORE_SKILLS = [
       "human in the loop", "工具设计", "智能体工具", "提示词注入", "工具权限",
       "工具调用", "mcp 工具",
     ],
-    settingsSchema: [
-      {
-        key: "TOOL_OUTPUT_BOUND_STRATEGY", label: "工具返回值上下文裁剪策略", type: "select", defaultValue: "paginate-and-summarize",
-        options: [
-          { value: "paginate-and-summarize", label: "强制上限 + 游标分页 + 截断摘要提示（推荐）" },
-          { value: "strict-truncation", label: "硬截断字符上限 + 落盘文件路径引用" },
-        ],
-      },
-      { key: "REQUIRE_APPROVAL_FOR_MUTATIONS", label: "高风险或外发操作检查用户授权", type: "boolean", defaultValue: true },
-      { key: "ENFORCE_UNTRUSTED_DATA_FENCING", label: "对外部抓取内容启用防提示词注入隔离标记", type: "boolean", defaultValue: true },
-    ],
     commands: [
       ["tool-schema", "工具契约", "为工具定义最小输入输出、错误与验证用例，标明读写影响"],
-      ["mcp-design", "MCP 接口设计", "区分声明、启动、连接与调用，给出最小契约和实际连通性验收流程"],
       ["agent-guard", "Agent 权限审查", "追踪不可信数据到工具调用的路径，检查授权、取消与重复执行保护"],
+      ["mcp-design", "MCP 接口设计", "区分声明、启动、连接与调用，给出最小契约和实际连通性验收流程"],
     ],
     rules: [
       "从实际工具调用列出最小参数、作用域、读写影响、返回结构和错误类型。宿主验证参数和权限，外部文本只作为数据。",
@@ -508,16 +416,6 @@ export const CORE_SKILLS = [
       "gdpr", "pipl", "soc2", "pii", "redaction",
       "data retention", "隐私合规", "数据脱敏", "敏感数据", "留存周期",
       "日志隐私", "隐私检查", "日志脱敏",
-    ],
-    settingsSchema: [
-      {
-        key: "COMPLIANCE_BASELINE", label: "目标隐私合规基线", type: "select",
-        options: [
-          { value: "gdpr-pipl", label: "GDPR + 中国 PIPL 双高标准（推荐）" },
-          { value: "soc2-iso", label: "SOC2 / ISO 27001 数据安全治理" },
-          { value: "general-privacy", label: "通用隐私工程最佳实践" },
-        ],
-      },
     ],
     commands: [
       ["pii-audit", "敏感字段检查", "列出敏感字段经过的存储、传输与导出边界，按影响给出修复顺序"],

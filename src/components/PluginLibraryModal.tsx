@@ -73,6 +73,7 @@ import {
   applyEditableSkillDraft,
   buildCustomSkillPluginPayload,
   buildInstalledScopesByPluginId,
+  buildMarketplaceView,
   buildPluginSettingsPayload,
   createInitialCustomSkillDraft,
   createPluginSettingsDraft,
@@ -89,7 +90,6 @@ import {
   parseImportablePluginJson,
   parseSkillKeywordsInput,
   resolveStarterBundles,
-  sliceMarketplaceEntries,
   slugifyCustomSkillId,
   validatePluginSettingsDraft,
   type CustomSkillWizardDraft,
@@ -99,6 +99,7 @@ import {
   type MarketplaceCategoryFilter,
   type MarketplaceExtensionFilter,
   type MarketplaceInstallStatusFilter,
+  type MarketplaceSection,
   type PluginSettingsDraft,
   type ResolvedStarterBundle,
 } from "../lib/pluginUi";
@@ -1998,6 +1999,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [marketInstallStatus, setMarketInstallStatus] =
     useState<MarketplaceInstallStatusFilter>("all");
   const [marketVisibleCount, setMarketVisibleCount] = useState(MARKETPLACE_PAGE_SIZE);
+  const [expandedSections, setExpandedSections] = useState<Partial<Record<MarketplaceSection, boolean>>>({});
   const [installScope, setInstallScope] = useState<PluginScope>("global");
   const [bundlesPanelOpen, setBundlesPanelOpen] = useState(false);
   const [bundleInstallProgress, setBundleInstallProgress] = useState<{
@@ -2220,16 +2222,20 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     setMarketVisibleCount(MARKETPLACE_PAGE_SIZE);
   }, [deferredMarketQuery, marketCategory, marketExtension, marketInstallStatus]);
 
-  const marketplaceSlice = useMemo(
-    () => sliceMarketplaceEntries(filteredMarketplace, marketVisibleCount),
-    [filteredMarketplace, marketVisibleCount],
-  );
-
   const hasActiveMarketFilters = Boolean(
-    marketQuery.trim() ||
+    deferredMarketQuery.trim() ||
       marketCategory !== "all" ||
       marketExtension !== "all" ||
       marketInstallStatus !== "all",
+  );
+
+  const marketplaceView = useMemo(
+    () => buildMarketplaceView(filteredMarketplace, {
+      filtering: hasActiveMarketFilters,
+      expanded: expandedSections,
+      limit: marketVisibleCount,
+    }),
+    [filteredMarketplace, hasActiveMarketFilters, expandedSections, marketVisibleCount],
   );
 
   const handleResetMarketFilters = useCallback(() => {
@@ -3578,7 +3584,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               )}
                             </div>
 
-                            {canQuickTry && slashList.length > 0 && (
+                            {canQuickTry && !detailsOpen && slashList.length > 0 && (
                               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                 <span className="text-[11px] text-zinc-400">快捷试用</span>
                                 {slashList.slice(0, 3).map((cmd) => (
@@ -4057,9 +4063,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                       </button>
                     )}
                     <span className="text-zinc-400 tabular-nums">
-                      {marketplaceSlice.hasMore
-                        ? `已展示 ${marketplaceSlice.visibleCount} / ${filteredMarketplace.length} 项（共 ${marketplaceEntries.length} 项）`
-                        : `显示 ${filteredMarketplace.length} / ${marketplaceEntries.length} 项`}
+                      {marketplaceView.hasMore
+                        ? `已展示 ${marketplaceView.visibleCount} / ${marketplaceView.totalCount} 项（共 ${marketplaceEntries.length} 项）`
+                        : `显示 ${marketplaceView.visibleCount} / ${marketplaceEntries.length} 项`}
                     </span>
                   </div>
                 </div>
@@ -4286,7 +4292,26 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
               ) : (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    {marketplaceSlice.visibleItems.map((entry) => {
+                    {marketplaceView.rows.map((entry) => {
+                      if ("section" in entry) {
+                        const { section, expanded, label, count } = entry;
+                        return (
+                          <button
+                            key={section}
+                            type="button"
+                            aria-expanded={expanded}
+                            onClick={() =>
+                              setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }))
+                            }
+                            className="col-span-full flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3.5 py-2.5 text-[12.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                          >
+                            <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", expanded && "rotate-90")} />
+                            <span>{label}</span>
+                            <span className="text-zinc-400 tabular-nums">{count}</span>
+                            <span className="ml-auto text-[11.5px] text-zinc-500">{expanded ? "收起" : "展开"}</span>
+                          </button>
+                        );
+                      }
                       const entryKey = getMarketplaceEntryKey(entry);
                       const installedScopes =
                         installedScopesByPluginId.get(entry.id) ?? EMPTY_PLUGIN_SCOPES;
@@ -4309,7 +4334,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                         <div
                           key={entryKey}
                           style={
-                            marketplaceSlice.visibleCount > 12
+                            marketplaceView.visibleCount > 12
                               ? {
                                   contentVisibility: "auto",
                                   containIntrinsicSize: "auto 210px",
@@ -4330,7 +4355,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                                 )}
                               >
                                 {entry.source === "builtin"
-                                  ? "内置推荐"
+                                  ? "内置"
                                   : entry.registryName || "远程源"}
                               </span>
                               <span className="rounded-md bg-zinc-100/90 px-1.5 py-0.5 text-[10.5px] text-zinc-500">
@@ -4447,7 +4472,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                   })}
                   </div>
 
-                  {marketplaceSlice.hasMore && (
+                  {marketplaceView.hasMore && (
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <button
                         type="button"
@@ -4456,7 +4481,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-3.5 py-1.5 text-[12px] font-medium text-zinc-700 shadow-card transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950"
                       >
-                        <span>显示更多（剩余 {marketplaceSlice.remainingCount} 个）</span>
+                        <span>显示更多（剩余 {marketplaceView.remainingCount} 个）</span>
                       </button>
                       <button
                         type="button"

@@ -9,13 +9,18 @@ export const DELIVERY_SKILLS = [
     category: "review",
     description: "检查改动是否引入可复现的问题，标出位置、影响和验证缺口。",
     tags: ["code-review", "security", "quality"],
-    always: true,
+    keywords: [
+      "code review", "review this diff", "review the diff", "review changes", "review these changes",
+      "代码审查", "代码评审", "审查代码", "审查改动", "审查当前差异",
+      "审查一下改动", "审查当前改动", "审查这次改动", "审查未提交", "review 一下这次改动",
+      "审查一下当前未提交",
+    ],
+    aliases: ["diff", "pr-review"],
     commands: [
-      ["pr-review", "代码审查", "只读审查当前差异，优先列出有证据的回归和缺失的保护用例"],
       ["security-audit", "安全审查", "沿外部输入到敏感操作核对权限、校验和信息暴露，提出防护与验证建议"],
     ],
     rules: [
-      "审查时从实际差异和调用方定位行为变化，优先正确性、权限、兼容和资源释放。按严重程度给出文件位置、触发条件、影响和验证方式。没有发现时说明范围和未测项。",
+      "默认只读审查当前差异，明确要求修改时再动代码。从调用方核实行为变化，优先检查回归、权限、兼容和资源释放。按严重程度给出文件位置、触发条件、影响和缺失的验证用例。没有发现时说明范围和未测项。",
     ],
   }),
   defineSkill({
@@ -65,23 +70,13 @@ export const DELIVERY_SKILLS = [
     description: "检查构建的可复现性、发布条件和失败回滚。",
     tags: ["docker", "cicd", "github-actions", "containers", "deployment"],
     keywords: [
-      "docker", "dockerfile", "github actions", "gitlab ci", "ci/cd",
-      "容器镜像", "CI/CD 流水线", "多阶段构建", "部署回滚",
-    ],
-    settingsSchema: [
-      {
-        key: "CI_PLATFORM", label: "主要 CI/CD 平台", type: "select",
-        options: [
-          { value: "github-actions", label: "GitHub Actions" },
-          { value: "gitlab-ci", label: "GitLab CI" },
-          { value: "generic", label: "通用容器与脚本流水线" },
-        ],
-      },
+      "docker build", "dockerfile", "github actions", "gitlab ci", "ci/cd",
+      "容器镜像", "多阶段构建", "部署回滚",
     ],
     commands: [
-      ["dockerfile-audit", "Dockerfile 安全与镜像瘦身审计", "核查多阶段构建、非 root 用户、层缓存顺序、.dockerignore 与构建密钥泄露"],
-      ["ci-pipeline", "设计可复现 CI/CD 流水线", "编写含并发取消、依赖缓存、最小权限 Token、质量门禁与制品发布的 CI 配置"],
-      ["deploy-checklist", "生产部署与回滚就绪核查表", "检查健康探针、配置/密钥注入、迁移顺序、灰度观测指标与一键回滚门禁"],
+      ["dockerfile-audit", "检查 Dockerfile", "核对镜像分层、缓存、运行权限和构建密钥是否残留"],
+      ["ci-pipeline", "编写 CI 流水线", "按项目脚本配置测试、缓存、并发取消、最小权限和制品发布"],
+      ["deploy-checklist", "部署前检查", "核对配置、迁移顺序、健康检查、灰度指标和回滚条件"],
     ],
     rules: [
       "从现有工作流、锁文件和构建产物确认执行顺序。核对基础镜像、构建上下文、缓存失效条件、凭据边界和任务最小权限。",
@@ -95,23 +90,24 @@ export const DELIVERY_SKILLS = [
     description: "根据仓库中可核实的入口、配置和运行方式编写文档。",
     tags: ["docs", "readme", "runbook", "diagrams", "flowchart", "mindmap"],
     keywords: [
-      "readme", "runbook", "technical docs", "技术文档", "运维手册",
-      "排障文档", "架构图解", "流程图绘制", "架构图绘制",
+      "write a readme", "update readme", "runbook", "technical docs", "写 readme",
+      "写一份 readme", "生成 readme", "完善 readme", "更新 readme", "技术文档",
+      "运维手册", "排障文档", "架构图解", "流程图绘制", "架构图绘制",
     ],
     settingsSchema: [
       {
-        key: "DOCS_LANGUAGE", label: "文档目标语言", type: "select", defaultValue: "zh-CN",
+        key: "DOCS_LANGUAGE", label: "文档语言", type: "select",
         options: [
-          { value: "zh-CN", label: "简体中文（技术术语保留英文）" },
+          { value: "zh-CN", label: "简体中文" },
           { value: "en-US", label: "English" },
-          { value: "bilingual", label: "中英双语结构" },
+          { value: "bilingual", label: "中英双语" },
         ],
       },
     ],
     commands: [
-      ["readme-craft", "撰写高信噪比项目 README", "基于仓库实况提炼定位、3 分钟快速启动、架构图解、核心配置与开发命令"],
-      ["runbook-write", "编写生产排障与应急 Runbook", "输出面向值班工程师的告警症状、分步排查命令、止血回滚与升级路径"],
-      ["arch-diagram", "生成系统架构与方案对比图解", "用 Orchestrator 原生 flowchart / mindmap / compare 代码块清晰图解复杂设计"],
+      ["readme-craft", "编写 README", "用已验证的命令写清项目用途、安装、配置和首次运行"],
+      ["runbook-write", "编写排障手册", "按告警症状列出排查命令、预期结果、回滚和求助条件"],
+      ["arch-diagram", "绘制架构图", "核对仓库入口和调用关系，用 flowchart 标出模块边界与数据流"],
     ],
     rules: [
       "先确定读者任务。入口、依赖、命令和输出与实际仓库一致。能执行的示例先在隔离环境验证，未执行的步骤明确标注。",
@@ -125,23 +121,24 @@ export const DELIVERY_SKILLS = [
     description: "检查脚本兼容性、错误传播及非交互执行。",
     tags: ["bash", "shell", "cli", "makefile", "automation", "posix"],
     keywords: [
-      "bash", "shell script", "zsh", "makefile", "posix shell", "shell 脚本",
-      "shellcheck", "脚本安全", "命令行工具", "退出码", "自动化脚本",
+      "bash script", "shell script", "bash 脚本", "zsh 脚本", "makefile",
+      "posix shell", "shell 脚本", "shellcheck", "脚本安全", "命令行工具",
+      "自动化脚本",
     ],
     settingsSchema: [
       {
-        key: "SHELL_PORTABILITY", label: "目标 Shell 兼容基线", type: "select",
+        key: "SHELL_PORTABILITY", label: "新脚本兼容目标", type: "select",
         options: [
-          { value: "bash-portable", label: "跨 macOS / Linux 兼容 Bash（推荐）" },
-          { value: "posix-sh", label: "严格 POSIX /bin/sh（零 Bashism）" },
-          { value: "bash5", label: "现代 Linux Bash 5+" },
+          { value: "bash-portable", label: "macOS 和 Linux 的 Bash" },
+          { value: "posix-sh", label: "POSIX /bin/sh" },
+          { value: "bash5", label: "Linux Bash 5+" },
         ],
       },
     ],
     commands: [
-      ["bash-audit", "Bash / Shell 脚本安全与可移植性审计", "揪出未加引号变量拆词、命令注入、管道静默失败、GNU/BSD 差异与临时文件泄漏"],
-      ["cli-design", "现代 CLI 命令行接口与体验设计", "设计直观子命令、参数/环境变量优先级、退出码语义、--dry-run 与 --json 管道友好性"],
-      ["makefile-craft", "高质量 Makefile 自动化入口编写与重构", "规范 .PHONY、严格错误中止、自文档化 help 目标、变量覆盖与跨平台安全写法"],
+      ["bash-audit", "检查 Shell 脚本", "检查变量引用、管道错误、临时文件清理和跨平台差异"],
+      ["cli-design", "定义命令行接口", "用示例说明参数优先级、退出码、预演和 JSON 输出"],
+      ["makefile-craft", "整理 Makefile", "梳理目标依赖与变量覆盖，验证增量构建和失败退出"],
     ],
     rules: [
       "核对实际 shell、平台和工具版本，保留参数边界，覆盖空格、Unicode、连字符开头的路径和空输入。检查管道中途失败、取消与临时文件清理。",
@@ -155,23 +152,14 @@ export const DELIVERY_SKILLS = [
     description: "分析启动、热更新、循环依赖及构建缓存。",
     tags: ["vite", "monorepo", "pnpm", "turborepo", "build", "tree-shaking"],
     keywords: [
-      "vite", "monorepo", "turborepo", "tree-shaking", "circular dependency",
-      "构建加速", "循环依赖", "依赖图", "工作区构建",
-    ],
-    settingsSchema: [
-      {
-        key: "MONOREPO_TOOLING", label: "工作区编排工具栈", type: "select",
-        options: [
-          { value: "pnpm-turbo", label: "pnpm + Turborepo（推荐）" },
-          { value: "pnpm-workspaces", label: "纯 pnpm Workspaces" },
-          { value: "nx-rush", label: "Nx / Rush / Yarn Workspaces" },
-        ],
-      },
+      "vite build", "vite 构建", "vite 启动", "monorepo", "turborepo",
+      "tree-shaking", "circular dependency", "构建加速", "循环依赖", "依赖图",
+      "工作区构建",
     ],
     commands: [
-      ["mono-audit", "Monorepo 依赖卫生与任务缓存审计", "排查幽灵依赖、workspace:* 漏写、版本分裂、Turborepo 缓存失效与任务拓扑阻塞"],
-      ["vite-speed", "Vite 构建优化", "用同一入口测量启动、热更新和打包，定位重复依赖、导入开销及缓存失效"],
-      ["dep-graph", "模块依赖图测绘与循环依赖解耦", "用 flowchart 绘出包/模块单向依赖层级，揪出循环引用与跨层逆向导入"],
+      ["mono-audit", "检查工作区依赖", "核对包依赖声明、版本冲突、任务顺序和缓存失效条件"],
+      ["vite-speed", "诊断 Vite 性能", "实测启动、热更新和构建耗时，定位重复依赖与缓存失效"],
+      ["dep-graph", "绘制依赖图", "用 flowchart 标出循环依赖和跨层引用，给出拆分建议"],
     ],
     rules: [
       "从项目实际包管理器、构建脚本与依赖图开始。单包项目跳过工作区专用建议。区分冷启动、缓存命中和热更新。",
@@ -188,20 +176,10 @@ export const DELIVERY_SKILLS = [
       "regex", "redos", "codemod", "ts-morph", "jscodeshift",
       "正则表达式", "灾难回溯", "语法树迁移", "批量重构",
     ],
-    settingsSchema: [
-      {
-        key: "CODEMOD_ENGINE", label: "首选 AST 迁移工具", type: "select",
-        options: [
-          { value: "ts-morph", label: "ts-morph（TypeScript 类型感知重构，推荐）" },
-          { value: "jscodeshift", label: "jscodeshift（JS/TS 大规模快速转换）" },
-          { value: "ast-grep", label: "ast-grep (sg)（轻量跨语言结构搜索替换）" },
-        ],
-      },
-    ],
     commands: [
-      ["regex-safe", "正则审查", "核对输入上限与最坏耗时，给出行为等价且易验证的替代写法"],
-      ["codemod-plan", "大规模代码迁移 AST Codemod 方案设计", "规划 AST 节点匹配规则、边界特例清单、幂等保证、分批回滚与验证门禁"],
-      ["ast-rewrite", "编写幂等可测试的 AST 重写脚本", "产出保留注释格式、处理导入增删且支持 --dry-run 的可执行 AST 转换脚本与夹具测试"],
+      ["regex-safe", "检查正则性能", "验证最坏输入的耗时，用等价测试核对替代写法"],
+      ["codemod-plan", "规划批量迁移", "用正反样例明确 AST 匹配范围，列出分批验证和回退方式"],
+      ["ast-rewrite", "编写 AST 转换", "保留注释和导入，支持 --dry-run，用样例验证重复执行结果"],
     ],
     rules: [
       "先用代表性样本定义匹配和排除条件，限制不可信输入和计算时间。跨语法结构的替换优先用解析器。",
@@ -218,20 +196,10 @@ export const DELIVERY_SKILLS = [
       "open source", "security.md", "contributing", "deprecation", "开源治理",
       "开源协议", "贡献指南", "社区维护",
     ],
-    settingsSchema: [
-      {
-        key: "OSS_GOVERNANCE_STAGE", label: "开源项目成熟度阶段", type: "select",
-        options: [
-          { value: "new-launch", label: "首次开源发布（轻量合规必备项）" },
-          { value: "growing", label: "成长型开源项目（规范模板 + 稳定契约，推荐）" },
-          { value: "mature-lts", label: "成熟生态库（严格 SemVer + 废弃过渡周期）" },
-        ],
-      },
-    ],
     commands: [
-      ["oss-ready", "开源仓库发布前全面就绪体检", "核查敏感历史清理、LICENSE、SECURITY.md、Issue/PR 模板、可运行示例与 CI 门禁"],
-      ["semver-check", "公共 API 表面与 SemVer 破坏性变更核查", "比对公开导出、类型签名、CLI 参数与默认行为，判定 Major/Minor/Patch 并生成迁移指南"],
-      ["contrib-guide", "撰写高信噪比 CONTRIBUTING 与社区模板", "基于仓库真实构建测试命令编写 5 分钟可上手的贡献指南、Issue 表单与 PR 核对清单"],
+      ["oss-ready", "开源前检查", "检查历史敏感信息、许可证、漏洞反馈渠道、示例和 CI"],
+      ["semver-check", "检查版本兼容", "比对公开接口、类型和默认行为，给出 SemVer 版本建议与迁移说明"],
+      ["contrib-guide", "编写贡献指南", "用核实过的构建和测试命令编写 CONTRIBUTING 与提交清单"],
     ],
     rules: [
       "按实际发布范围比对导出、类型、默认参数、CLI 输出和落盘格式，在示例项目中验证升级。按影响说明兼容性和迁移步骤。",
@@ -249,19 +217,10 @@ export const DELIVERY_SKILLS = [
       "应用签名", "公证打包", "自动更新", "冷启动优化", "打包签名",
       "mac 打包",
     ],
-    settingsSchema: [
-      {
-        key: "TARGET_DESKTOP_OS", label: "目标分发桌面平台", type: "select",
-        options: [
-          { value: "macos-primary", label: "macOS 优先（DMG / ZIP + Hardened Runtime 公证）" },
-          { value: "cross-desktop", label: "全平台（macOS + Windows + Linux）" },
-        ],
-      },
-    ],
     commands: [
-      ["mac-sign", "macOS 签名检查", "按实际打包方式核对签名范围、嵌套组件及分发渠道要求，区分调试与正式分发"],
-      ["auto-update", "桌面端安全自动更新链路设计与审计", "保障 HTTPS 签名校验更新源、后台静默下载、不打断运行任务及失败安全回退"],
-      ["app-size", "安装体积与启动", "检查包内多余资源、原生依赖和首窗前的同步工作，比较产物大小和启动时间"],
+      ["mac-sign", "检查 macOS 签名", "按分发渠道核对应用签名、嵌套组件和公证结果"],
+      ["auto-update", "检查自动更新", "验证更新来源与签名，检查任务中断和升级失败后的恢复"],
+      ["app-size", "分析包体与启动", "测量包体和首窗耗时，定位冗余资源与同步阻塞"],
     ],
     rules: [
       "先读项目脚本，确认是自定义拷贝、Builder 还是 Forge。区分本地调试签名和正式分发要求，只在使用 ASAR 时检查解包。",
@@ -275,22 +234,22 @@ export const DELIVERY_SKILLS = [
     description: "核查锁文件、构建脚本和依赖升级的影响范围。",
     tags: ["supply-chain", "sbom", "lockfile", "cve", "typosquatting", "slsa"],
     keywords: [
-      "sbom", "cyclonedx", "spdx", "lockfile", "typosquatting",
+      "sbom", "cyclonedx", "spdx", "lockfile audit", "typosquatting",
       "slsa", "供应链安全", "依赖漏洞", "锁文件审计", "投毒防护",
     ],
     settingsSchema: [
       {
-        key: "SBOM_STANDARD_FORMAT", label: "默认 SBOM 输出标准格式", type: "select", defaultValue: "cyclonedx",
+        key: "SBOM_STANDARD_FORMAT", label: "软件物料清单格式", type: "select",
         options: [
-          { value: "cyclonedx", label: "CycloneDX（安全漏洞与 VEX 生态首选）" },
-          { value: "spdx", label: "SPDX（ISO 开源许可合规首选）" },
+          { value: "cyclonedx", label: "CycloneDX" },
+          { value: "spdx", label: "SPDX" },
         ],
       },
     ],
     commands: [
-      ["dep-audit", "依赖审查", "核对依赖版本、使用路径与受影响阶段，给出最小升级和验证步骤"],
-      ["sbom-check", "SBOM 物料清单、CI 溯源（SLSA）与开源协议核查", "设计自动化 CycloneDX/SPDX SBOM 产出、制品哈希校验与强传染协议告警"],
-      ["lockfile-sec", "锁文件防篡改、投毒与安装脚本安全审查", "排查锁文件指向异常镜像/Git URL、仿冒包名（Typosquatting）与恶意 postinstall"],
+      ["dep-audit", "审查依赖风险", "核对受影响版本和实际调用路径，给出最小升级与验证方法"],
+      ["sbom-check", "检查软件物料清单", "按选定格式核对 SBOM、制品哈希、依赖来源和许可证"],
+      ["lockfile-sec", "审查锁文件", "核查依赖来源、完整性、可疑包名和安装脚本变更"],
     ],
     rules: [
       "从锁文件与产物定位实际版本、依赖链、来源和构建阶段。区分打包依赖与开发期间的安装脚本，两者都要核实实际影响。",

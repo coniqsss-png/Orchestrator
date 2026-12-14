@@ -1354,7 +1354,7 @@ export function extractVisualArtifactsFromTurns(
 }
 
 const VISUAL_HINT_PATTERN =
-  /(?:方案|架构|设计|规划|拆解|对比|选型|思维导图|脑图|流程图|步骤|路线图|\broadmap\b|\barchitecture\b|\bdesign\b|\bplan(?:ning)?\b|\bmind[\s-]?map\b|\bflow[\s-]?chart\b|\bdiagram\b|\bworkflow\b|\bcompar(?:e|ison)\b|\btrade-?offs?\b)/i;
+  /(?:方案|架构|设计(?!稿)|规划|拆解|对比(?![度法])|选型|思维导图|脑图|流程图|步骤图|路线图|\broadmap\b|\barchitecture\b|\bdesign\b|\bplan(?:ning)?\b|\bmind[\s-]?map\b|\bflow[\s-]?chart\b|\bdiagram\b|\bworkflow\b|\bcompar(?:e|ison)\b|\btrade-?offs?\b)/i;
 
 export function shouldAutoPromptVisualHint(prompt: string, permissionMode?: string): boolean {
   if (permissionMode === "plan") return true;

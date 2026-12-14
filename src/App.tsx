@@ -3311,7 +3311,7 @@ export function App() {
         onClose={handleClosePluginLibrary}
         onSnapshotChange={handlePluginSnapshotChange}
         onRefresh={handleRefreshActivePlugins}
-        onInsertSlashCommand={handleInsertPluginSlashCommand}
+        onInsertSlashCommand={activeThread ? handleInsertPluginSlashCommand : undefined}
       />
 
       <GroupChatModal

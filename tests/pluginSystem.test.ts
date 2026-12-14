@@ -424,10 +424,12 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(
       fs.existsSync(path.join(globalPluginsDir, "code-review-toolkit", "rules", "code-review.md")),
     ).toBe(true);
-    expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
-      expect.arrayContaining(["pr-review", "security-audit"]),
-    );
-    expect(service.getActiveRuleBlocks()).toContain(`[Plugin: ${reviewInstall.plugin?.manifest.name}]`);
+    expect(service.getActiveSlashCommands()).toMatchObject([
+      { trigger: "security-audit", source: "marketplace" },
+    ]);
+    expect(service.getActiveRuleBlocks()).toBe("");
+    expect(service.getActiveRuleBlocks(undefined, undefined, { promptText: "/diff" }))
+      .toContain(`[Plugin: ${reviewInstall.plugin?.manifest.name}]`);
     // User-managed slashCommands in LocalStore remain completely separate
     expect(store.getData().slashCommands).toHaveLength(initialUserSlashCount);
 
@@ -1073,8 +1075,8 @@ describe("PluginService scan, security containment, local import, marketplace & 
     const defaultRules = service.getActiveRuleBlocks();
     expect(defaultRules).toContain(`[Plugin: ${clarifier.plugin?.manifest.name}]`);
     expect(defaultRules).toContain("```ask-user");
-    expect(defaultRules).toContain("编码前先提问澄清: 开启");
-    expect(defaultRules).toContain("访谈风格: 精炼模式（2-4 问） (concise)");
+    expect(defaultRules).toContain("主动澄清: 开启");
+    expect(defaultRules).toContain("访谈风格: 只问关键问题 (concise)");
     expect(defaultRules).toContain("标注推荐选项: 开启");
     expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
       expect.arrayContaining(["clarify", "brainstorm", "prd-interview"]),
@@ -1088,7 +1090,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
     });
     expect(updatedClarifier.ok).toBe(true);
     const updatedRules = service.getActiveRuleBlocks();
-    expect(updatedRules).toContain("编码前先提问澄清: 关闭");
+    expect(updatedRules).toContain("主动澄清: 关闭");
     expect(updatedRules).toContain("访谈风格: 创意发散引导 (brainstorm)");
     expect(updatedRules).toContain("标注推荐选项: 关闭");
 

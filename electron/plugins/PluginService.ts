@@ -54,7 +54,7 @@ import {
   type ReadPluginEditableSourceResult,
   type ResolveActiveRulesResult,
 } from "../../shared/pluginSdk";
-import type { AgentId } from "../../shared/types";
+import { createDefaultSlashCommands, type AgentId, type SlashCommand } from "../../shared/types";
 import { expandHomePath, findInPath, isExecutableFile } from "../agents/types";
 import { isPathInsideOrEqual, tryRealpath } from "../security/workspaceAccess";
 import type { LocalStore } from "../store/LocalStore";
@@ -434,9 +434,7 @@ function formatSkillBlock(pluginName: string, skillName: string, body: string) {
   };
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+const DEFAULT_SLASH_COMMANDS = createDefaultSlashCommands();
 
 // Composer inserts a single template at the start of the prompt. Compare the
 // complete text, including repeated @model placeholders, never just its title.
@@ -475,16 +473,39 @@ function expandedTemplateLength(prompt: string, rawTemplate: string): number {
   return offset;
 }
 
-function parseSkillPrompt(active: InstalledPluginRecord[], promptText?: string) {
+function parseSkillPrompt(
+  active: InstalledPluginRecord[],
+  hostCommands: readonly SlashCommand[],
+  promptText?: string,
+) {
   const commands = new Map<string, { order: number; owner?: string }>();
   const prompt = promptText?.trim().toLowerCase().replace(/\s+/g, " ");
   if (!prompt) return { commands, keywordText: "" };
 
   const known = new Set<string>();
-  let expanded: { trigger: string; owner: string } | undefined;
+  const overrides = new Set<string>();
+  let expanded: { trigger: string; owner?: string } | undefined;
   let prefixLength = 0;
+  // Composer lists saved commands before plugin commands. A user can edit a
+  // built-in in place, retaining its id and builtin flag but changing its intent.
+  for (const cmd of hostCommands) {
+    const trigger = cmd.trigger.trim().replace(/^\/+/, "").toLowerCase();
+    known.add(trigger);
+    const original = DEFAULT_SLASH_COMMANDS.find((item) => item.trigger === trigger);
+    if (!cmd.builtin || original?.id !== cmd.id || original.template.trim() !== cmd.template.trim()) {
+      overrides.add(trigger);
+    }
+    const length = expandedTemplateLength(prompt, cmd.template);
+    if (length > prefixLength) {
+      expanded = { trigger };
+      prefixLength = length;
+    }
+  }
+  const menuTriggers = new Set(known);
   for (const { manifest } of active) {
     for (const { trigger, template } of manifest.contributes.slashCommands ?? []) {
+      if (menuTriggers.has(trigger)) continue;
+      menuTriggers.add(trigger);
       known.add(trigger);
       const length = expandedTemplateLength(prompt, template);
       if (length > prefixLength) {
@@ -498,34 +519,69 @@ function parseSkillPrompt(active: InstalledPluginRecord[], promptText?: string) 
     }
   }
 
-  // Only the plugin that contributed this template owns its expansion.
-  // Typed slash aliases can still intentionally bind more than one plugin.
-  if (expanded) commands.set(expanded.trigger, { order: 0, owner: expanded.owner });
-  // Keep typed commands in request order. Paths, URLs and unknown commands
-  // remain user input; neither template prose nor command slugs are keywords.
-  const keywordText = prompt.slice(prefixLength).replace(
-    /(^|[^a-z0-9_./:-])\/([a-z0-9][a-z0-9_-]{0,63})(?=$|[^a-z0-9_/-])/g,
-    (match, before: string, trigger: string) => {
+  // Host commands can bind skills via slashTriggers, without a second menu entry.
+  // A personal command masks its template and suppresses same-name bindings.
+  if (expanded && !overrides.has(expanded.trigger)) {
+    commands.set(expanded.trigger, { order: 0, owner: expanded.owner });
+  }
+  // Ignore command examples, but keep diagnostic text inside code blocks.
+  const slash = /(^|[^a-z0-9_./:-])\/([a-z0-9][a-z0-9_-]{0,63})(?=$|[^a-z0-9_/-])/g;
+  const input = prompt.slice(prefixLength);
+  const documenting = /\breadme\b|文档|示例|使用说明/.test(input);
+  const userText = input.replace(/```.*?```|~~~.*?~~~|`[^`]+`/g, (code) => {
+    if (/^`[^`]+ --(?:version|help)`$/.test(code)) return " ";
+    if (documenting && /^`[\w.-]+ [^`]+`$/.test(code)) return " ";
+    return code.replace(slash, "$1 ");
+  });
+  // Neither the slug of a selected command nor a negated one is a keyword.
+  const keywordText = userText.replace(
+    slash,
+    (match, before: string, trigger: string, offset: number) => {
       if (!known.has(trigger)) return match;
-      commands.set(trigger, { order: commands.get(trigger)?.order ?? commands.size });
+      if (!overrides.has(trigger) && !isExcluded(userText, offset + before.length)) {
+        commands.set(trigger, { order: commands.get(trigger)?.order ?? commands.size });
+      }
       return before + " ";
     },
   );
   return { commands, keywordText };
 }
 
+// Match a direct exclusion and at most one preceding list item. Stop at a
+// clause break so "别动状态机和单元测试，检查日志脱敏" still activates the last skill.
+const ZH_ACTION = "(?:改动?|修改|更改|动|碰|调整|重构|添加|新增|补充?|写|跑|做|运行|执行|调用|使用|用)";
+const EXCLUDE_ZH = new RegExp(
+  // A bare 别 in the middle of a word (e.g. 识别状态机) is not a negative.
+  `(?:(?:不要|勿|无需|无须|不需要|不用|不必) *${ZH_ACTION}?|别 *${ZH_ACTION}|(?:^|[ ，。；请也先但])别) *` +
+  "(?:当前|已有|现有|原有|这个)?的? *(?:/?[\u4e00-\u9fffa-z0-9_-]{1,12} *(?:和|或|与|、) *)?$",
+);
+const EXCLUDE_EN = new RegExp(
+  "\\b(?:(?:do not|don['’]t|never|no need to) (?:touch|change|edit|modify|update|refactor|add|write|run|use|invoke|do)|no need for) " +
+  "(?:(?:/?[a-z0-9_-]+ ){1,4}(?:and|or) )?(?:(?:the|any|our|this|current|existing) ){0,2}$",
+);
+
+function isExcluded(text: string, offset: number): boolean {
+  const before = text.slice(Math.max(0, offset - 64), offset).replace(/["'“‘「*`]+$/, "");
+  return EXCLUDE_ZH.test(before) || EXCLUDE_EN.test(before);
+}
+
 function promptMatchesKeyword(promptLower: string, rawKeyword: string): boolean {
   const kw = rawKeyword.trim().toLowerCase();
-  if (!kw || !promptLower.includes(kw)) return false;
-  const startsAsciiAlnum = /^[a-z0-9]/.test(kw);
-  const endsAsciiAlnum = /[a-z0-9]$/.test(kw);
-  if (!startsAsciiAlnum && !endsAsciiAlnum) {
-    return true;
+  if (!kw) return false;
+  for (let i = promptLower.indexOf(kw); i >= 0; i = promptLower.indexOf(kw, i + 1)) {
+    const left = promptLower[i - 1] ?? "";
+    const right = promptLower[i + kw.length] ?? "";
+    // A directory or file in a compiler location (src/i18n/index.ts) isn't a request.
+    if (/[\\/]/.test(left) && /[\\/.]/.test(right)) continue;
+    // Keep ASCII identifier boundaries while allowing mixed Chinese and English.
+    if (/^[a-z0-9]/.test(kw) && /[a-z0-9_]/.test(left)) continue;
+    if (/[a-z0-9]$/.test(kw) && /[a-z0-9_]/.test(right)) continue;
+    // A version lookup ends at the version token. Keep "Playwright 版本兼容问题".
+    if (/^[a-z0-9_.-]+$/.test(kw) &&
+        /^ *(?:版本号?|--version|version)[?？。.!]*$/.test(promptLower.slice(i + kw.length))) continue;
+    if (!isExcluded(promptLower, i)) return true;
   }
-  const left = startsAsciiAlnum ? "(?:^|[^a-z0-9_])" : "";
-  const right = endsAsciiAlnum ? "(?=$|[^a-z0-9_])" : "";
-  const pattern = new RegExp(`${left}${escapeRegExp(kw)}${right}`, "i");
-  return pattern.test(promptLower);
+  return false;
 }
 
 function computeActiveRuleBudget(
@@ -1464,7 +1520,10 @@ export class PluginService {
   }
 
   getActiveSlashCommands(workspacePath?: string | null): PluginSlashCommandItem[] {
-    const { active } = this.scanAll(workspacePath);
+    return this.collectSlashCommands(this.scanAll(workspacePath).active);
+  }
+
+  private collectSlashCommands(active: readonly InstalledPluginRecord[]): PluginSlashCommandItem[] {
     const commands: PluginSlashCommandItem[] = [];
     const seenTriggers = new Set<string>();
 
@@ -1474,14 +1533,12 @@ export class PluginService {
         if (seenTriggers.has(triggerKey)) continue;
         seenTriggers.add(triggerKey);
         commands.push({
+          ...cmd,
           id: `plugin:${plugin.id}:${cmd.trigger}`,
-          trigger: cmd.trigger,
-          label: cmd.label,
-          description: cmd.description,
-          template: cmd.template,
           pluginId: plugin.id,
           pluginName: plugin.manifest.name,
           scope: plugin.scope,
+          source: plugin.source,
         });
       }
     }
@@ -1563,7 +1620,11 @@ export class PluginService {
       );
     };
 
-    const { commands, keywordText } = parseSkillPrompt(active, promptText);
+    const { commands, keywordText } = parseSkillPrompt(
+      active,
+      promptText ? this.store.getSlashCommands() : [],
+      promptText,
+    );
     const prepared: Array<{
       plugin: InstalledPluginRecord;
       body: string;
@@ -1863,27 +1924,11 @@ export class PluginService {
   ): PluginLibrarySnapshot {
     const { installed, active, loadErrors, alwaysRuleBlocksByKey } = scan;
 
-    const activeSlashCommands: PluginSlashCommandItem[] = [];
-    const seenTriggers = new Set<string>();
+    const activeSlashCommands = this.collectSlashCommands(active);
     const activeMcpServers: PluginMcpServerStatus[] = [];
     const declaredExternalAdapters: DeclaredExternalAdapterRecord[] = [];
 
     for (const plugin of active) {
-      for (const cmd of plugin.manifest.contributes.slashCommands ?? []) {
-        const triggerKey = cmd.trigger.toLowerCase();
-        if (seenTriggers.has(triggerKey)) continue;
-        seenTriggers.add(triggerKey);
-        activeSlashCommands.push({
-          id: `plugin:${plugin.id}:${cmd.trigger}`,
-          trigger: cmd.trigger,
-          label: cmd.label,
-          description: cmd.description,
-          template: cmd.template,
-          pluginId: plugin.id,
-          pluginName: plugin.manifest.name,
-          scope: plugin.scope,
-        });
-      }
       activeMcpServers.push(...plugin.mcpStatuses);
       for (const declaration of plugin.manifest.contributes.agentAdapters ?? []) {
         const specificKey = `${plugin.id}:${declaration.id}`;

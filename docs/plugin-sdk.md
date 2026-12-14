@@ -115,7 +115,7 @@ my-team-toolkit/
 | `contributes.skills[].file` | 仅允许插件目录内的安全相对 `.md` / `.txt` 路径；拒绝 `..`、绝对路径及指向外部的软链接 |
 | `contributes.skills[].activation` | 可选，`"always"`（默认，常驻注入）或 `"on-demand"`（按需激活，仅命中当前提示词时优先注入且不占用常驻预算） |
 | `contributes.skills[].keywords` | 可选，按需激活关键词数组（最多 16 项、每项 ≤ 40 字符，大小写不敏感匹配） |
-| `contributes.skills[].slashTriggers` | 可选，按需激活斜杠触发词数组（最多 16 项合法 slug；未填时自动绑定本插件声明的 `slashCommands` 触发词与完整展开模板） |
+| `contributes.skills[].slashTriggers` | 可选，最多 16 项合法 slug。省略时绑定本插件的 `slashCommands`。显式填写时可列出宿主指令及兼容别名，无需新增菜单项。 |
 | `contributes.mcpServers[]` | 禁止出现 `env` 硬编码对象；仅通过 `envKeys` 声明所需键名，值由用户在插件设置中配置 |
 | `contributes.agentAdapters[]` | `protocol` 为 `"cli-ndjson" \| "http-bridge" \| "mcp-agent"`；`http-bridge` 需提供 `https://` 或回环 `http://` 端点 |
 
@@ -218,7 +218,9 @@ my-team-toolkit/
 - **常驻 vs 按需激活**：
   - `activation: "always"`（或省略）：在每个新会话首轮注入 `<project_rules>`，受单轮 6,000 字符总预算限制；插件库快照会通过 `ruleBudget`（`activeAlwaysChars` / `activeOnDemandCount` / `maxTotalChars` / `truncatedPluginIds`）与每项插件的 `ruleCharCount` / `hasOnDemandSkills` 实时展示预算占用。
   - `activation: "on-demand"`：**平时零常驻消耗**；当用户消息命中 `keywords`（大小写不敏感）、显式 `/trigger`（`slashTriggers`）或点击 `/` 菜单展开本插件斜杠指令模板时，优先于常驻规则进入本轮提示词（已恢复的原生会话也会通过 `<active_skills>` 按需补充）。未触发的按需插件不会泄露任何规则文本或偏好设置页脚。
-- **匹配与预算顺序**：先按输入顺序加载显式指令绑定的规则，再加载关键词命中的规则，最后补充其他常驻规则。输入框展开指令后，宿主匹配消息开头最长的完整模板，支持 `{{first}}` 和 `{{second}}` 替换后的模型名。模板正文和已识别的斜杠指令不参与关键词匹配，用户追加的文字仍可命中其他技能。编辑模板正文可能使它退回普通文本匹配。
+- **匹配顺序**为显式指令、关键词、常驻规则。多条指令按输入顺序处理。用户自定义的同名指令优先，修改过模板的宿主指令也视为自定义指令。保留默认模板的 `/diff` 可激活声明了 `diff` 的审查规则。
+- **模板匹配**取消息开头最长的完整宿主或插件模板，支持替换过 `{{first}}`、`{{second}}` 的模型名。模板正文和已识别的指令不参与关键词匹配。用户追加的文字仍可触发其他技能。发送前改写正文可能使其退回普通文本匹配。
+- **排除与引用**适用于“别动状态机和单元测试”“不要用 /debug”等相邻短语，后文的肯定请求单独匹配。文档中引用指令时请用反引号。行内代码与围栏代码中的斜杠指令不会激活技能，报错正文仍可匹配关键词。路径片段、单纯查版本和部分命令示例会被忽略。
 - **非敏感偏好注入**：当启用插件在 `settingsSchema` 中定义了 **非敏感配置项**（`type` 为 `boolean` / `select` / `string` / `number`）时，`PluginService.getActiveRuleBlocks` 会自动把当前生效的配置（含 `defaultValue` 或用户保存值，`boolean` 格式化为 `开启`/`关闭`，`select` 附带选项标签）附加到对应规则之后，用户在插件库修改配置后立即对下一轮对话生效。
 
 > **安全红线**：`type: "secret"` 字段**永远不会**被注入到任何规则块或模型提示词中，仅保存在 `0600` 权限的本地 `state.json` 供主进程 MCP/外部桥接器按需读取。

@@ -37,6 +37,8 @@ export interface ComposerSlashCommandItem extends SlashCommand {
   pluginId?: string;
   pluginName?: string;
   pluginScope?: PluginScope;
+  /** Still available by name, exact trigger, and the plugin library's quick try. */
+  searchOnly?: boolean;
 }
 
 export type InstalledScopeFilter = "all" | PluginScope;
@@ -236,6 +238,8 @@ export const PLUGIN_STARTER_BUNDLES: readonly PluginStarterBundleDefinition[] = 
     ],
   },
 ] as const;
+
+const FEATURED_PLUGIN_IDS = new Set(PLUGIN_STARTER_BUNDLES.flatMap((bundle) => bundle.pluginIds));
 
 export const PLUGIN_ADAPTER_READONLY_LABELS: Record<"sandbox" | "cli-plan" | "none", string> = {
   sandbox: "沙箱只读",
@@ -633,9 +637,20 @@ export function mergeSlashCommands(
   }
 
   const extras: ComposerSlashCommandItem[] = [];
+  const commandCounts = new Map<string, number>();
   for (let i = 0; i < pluginCommands.length; i += 1) {
     const item = pluginCommands[i];
     const normalized = normalizeTrigger(item.trigger);
+    // Count before deduplication so a user override doesn't promote a third command.
+    let searchOnly = false;
+    if (item.source === "marketplace") {
+      const index = commandCounts.get(item.pluginId) ?? 0;
+      commandCounts.set(item.pluginId, index + 1);
+      searchOnly = !(
+        (FEATURED_PLUGIN_IDS.has(item.pluginId) && index < 2) ||
+        (item.pluginId === "code-review-toolkit" && normalized === "security-audit")
+      );
+    }
     if (!normalized || seenTriggers.has(normalized)) continue;
     seenTriggers.add(normalized);
     extras.push({
@@ -648,6 +663,7 @@ export function mergeSlashCommands(
       pluginId: item.pluginId,
       pluginName: item.pluginName,
       pluginScope: item.scope,
+      ...(searchOnly ? { searchOnly: true } : {}),
     });
   }
 
@@ -659,8 +675,7 @@ export function mergeSlashCommands(
 }
 
 /**
- * Filters and ranks slash commands for Composer's `/` popover so 70–85+ commands
- * stay crisp and predictable:
+ * A bare slash lists frequent built-ins and custom commands. Search ranks the full pool:
  *   0: exact trigger match (`trigger === q`)
  *   1: prefix trigger match (`trigger.startsWith(q)`)
  *   2: substring trigger match (`trigger.includes(q)`)
@@ -676,7 +691,7 @@ export function rankSlashCommands(
   const q = rawQuery.trim().toLowerCase();
   const normalizedQ = q.replace(/^\/+/, "");
   if (!normalizedQ) {
-    return pool.slice();
+    return pool.filter((cmd) => !cmd.searchOnly);
   }
 
   const scored: Array<{
@@ -912,67 +927,44 @@ export function computeSidebarPluginBadge(
   };
 }
 
+function matchesPluginSearch(
+  plugin: Pick<PluginManifest, "id" | "name" | "description" | "author" | "tags">,
+  contributes: PluginManifest["contributes"],
+  query: string,
+): boolean {
+  if (!query) return true;
+  const matches = (value?: string) => value?.toLowerCase().includes(query) ?? false;
+  return Boolean(
+    matches(plugin.id) ||
+    matches(plugin.name) ||
+    matches(plugin.description) ||
+    matches(plugin.author) ||
+    plugin.tags?.some(matches) ||
+    contributes.slashCommands?.some((cmd) =>
+      matches(cmd.trigger) || matches(cmd.label) || matches(cmd.description),
+    ) ||
+    contributes.skills?.some((skill) =>
+      matches(skill.name) || matches(skill.description) ||
+      skill.keywords?.some(matches) || skill.slashTriggers?.some(matches),
+    ) ||
+    contributes.mcpServers?.some((server) =>
+      matches(server.id) || matches(server.name) || matches(server.description),
+    ) ||
+    contributes.agentAdapters?.some((adapter) =>
+      matches(adapter.id) || matches(adapter.name) || matches(adapter.protocol),
+    ),
+  );
+}
+
 export function filterInstalledPlugins(
   installed: readonly InstalledPluginRecord[],
   filter: { query: string; scope: InstalledScopeFilter },
 ): InstalledPluginRecord[] {
-  const q = filter.query.trim().toLowerCase();
-  return installed.filter((plugin) => {
-    if (filter.scope !== "all" && plugin.scope !== filter.scope) {
-      return false;
-    }
-    if (!q) return true;
-    const { manifest } = plugin;
-    if (
-      manifest.name.toLowerCase().includes(q) ||
-      manifest.id.toLowerCase().includes(q) ||
-      manifest.description.toLowerCase().includes(q) ||
-      (manifest.author ?? "").toLowerCase().includes(q) ||
-      (manifest.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
-    ) {
-      return true;
-    }
-    if (
-      (manifest.contributes.slashCommands ?? []).some(
-        (cmd) =>
-          cmd.trigger.toLowerCase().includes(q) ||
-          cmd.label.toLowerCase().includes(q) ||
-          cmd.description.toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (manifest.contributes.skills ?? []).some(
-        (skill) =>
-          skill.name.toLowerCase().includes(q) ||
-          (skill.description ?? "").toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (manifest.contributes.mcpServers ?? []).some(
-        (server) =>
-          server.name.toLowerCase().includes(q) ||
-          server.id.toLowerCase().includes(q) ||
-          (server.description ?? "").toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (manifest.contributes.agentAdapters ?? []).some(
-        (adapter) =>
-          adapter.name.toLowerCase().includes(q) ||
-          adapter.id.toLowerCase().includes(q) ||
-          adapter.protocol.toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    return false;
-  });
+  const query = normalizeTrigger(filter.query);
+  return installed.filter(({ scope, manifest }) =>
+    (filter.scope === "all" || scope === filter.scope) &&
+    matchesPluginSearch(manifest, manifest.contributes, query),
+  );
 }
 
 export function getAvailableMarketplaceCategories(
@@ -1006,8 +998,7 @@ export function filterMarketplaceEntries(
     installedPluginIds?: ReadonlySet<string>;
   },
 ): PluginMarketplaceEntry[] {
-  const q = filter.query.trim().toLowerCase();
-  const qTrigger = q.replace(/^\/+/, "");
+  const query = normalizeTrigger(filter.query);
   const categoryFilter = filter.category ?? "all";
   const installStatus = filter.installStatus ?? "all";
   const installedIds = filter.installedPluginIds;
@@ -1029,63 +1020,11 @@ export function filterMarketplaceEntries(
     ) {
       return false;
     }
-    if (!q) return true;
-
-    if (
-      entry.name.toLowerCase().includes(q) ||
-      entry.id.toLowerCase().includes(q) ||
-      entry.description.toLowerCase().includes(q) ||
-      (entry.author ?? "").toLowerCase().includes(q) ||
-      (entry.registryName ?? "").toLowerCase().includes(q) ||
-      entry.tags.some((tag) => tag.toLowerCase().includes(q)) ||
-      (PLUGIN_CATEGORY_LABELS[entry.category] ?? "").toLowerCase().includes(q)
-    ) {
-      return true;
-    }
-
-    const { contributes } = entry.manifest;
-    if (
-      (contributes.slashCommands ?? []).some(
-        (cmd) =>
-          cmd.trigger.toLowerCase().includes(qTrigger || q) ||
-          `/${cmd.trigger.toLowerCase()}`.includes(q) ||
-          cmd.label.toLowerCase().includes(q) ||
-          cmd.description.toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (contributes.skills ?? []).some(
-        (skill) =>
-          skill.name.toLowerCase().includes(q) ||
-          (skill.description ?? "").toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (contributes.mcpServers ?? []).some(
-        (server) =>
-          server.name.toLowerCase().includes(q) ||
-          server.id.toLowerCase().includes(q) ||
-          (server.description ?? "").toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (contributes.agentAdapters ?? []).some(
-        (adapter) =>
-          adapter.name.toLowerCase().includes(q) ||
-          adapter.id.toLowerCase().includes(q) ||
-          adapter.protocol.toLowerCase().includes(q),
-      )
-    ) {
-      return true;
-    }
-
-    return false;
+    return (
+      matchesPluginSearch(entry, entry.manifest.contributes, query) ||
+      (entry.registryName ?? "").toLowerCase().includes(query) ||
+      (PLUGIN_CATEGORY_LABELS[entry.category] ?? "").toLowerCase().includes(query)
+    );
   });
 }
 
@@ -1272,6 +1211,80 @@ export function sliceMarketplaceEntries<T>(
     visibleCount,
     remainingCount,
     hasMore: remainingCount > 0,
+  };
+}
+
+const MARKETPLACE_SECTIONS = {
+  specialist: "专项技能",
+  general: "通用审查与发布",
+  examples: "扩展示例",
+} as const;
+const GENERAL_PLUGIN_IDS = new Set([
+  "code-review-toolkit",
+  "architecture-adr-writer",
+  "release-changelog-assistant",
+]);
+export type MarketplaceSection = keyof typeof MARKETPLACE_SECTIONS;
+
+interface MarketplaceSectionHeader {
+  section: MarketplaceSection;
+  label: string;
+  count: number;
+  expanded: boolean;
+}
+
+/** Only collapse the built-in catalog. Filters and remote registries always use the full list. */
+export function buildMarketplaceView(
+  entries: readonly PluginMarketplaceEntry[],
+  options: {
+    filtering: boolean;
+    expanded: Partial<Record<MarketplaceSection, boolean>>;
+    limit: number;
+  },
+) {
+  const main = entries.filter((entry) =>
+    entry.source === "builtin" && (options.filtering || FEATURED_PLUGIN_IDS.has(entry.id)),
+  );
+  const rows: Array<PluginMarketplaceEntry | MarketplaceSectionHeader> = [...main];
+  let visibleCount = main.length;
+  if (!options.filtering && main.length) {
+    const groups: Record<MarketplaceSection, PluginMarketplaceEntry[]> = {
+      specialist: [],
+      general: [],
+      examples: [],
+    };
+    for (const entry of entries) {
+      if (entry.source !== "builtin" || FEATURED_PLUGIN_IDS.has(entry.id)) continue;
+      if (entry.category === "mcp" || entry.category === "adapter") {
+        groups.examples.push(entry);
+      } else if (GENERAL_PLUGIN_IDS.has(entry.id)) {
+        groups.general.push(entry);
+      } else {
+        groups.specialist.push(entry);
+      }
+    }
+    for (const section of Object.keys(groups) as MarketplaceSection[]) {
+      const items = groups[section];
+      if (!items.length) continue;
+      const expanded = Boolean(options.expanded[section]);
+      rows.push({ section, label: MARKETPLACE_SECTIONS[section], count: items.length, expanded });
+      if (expanded) {
+        rows.push(...items);
+        visibleCount += items.length;
+      }
+    }
+  }
+
+  // Keep progressive rendering for large registries and catalogs without a featured set.
+  const remaining = main.length ? entries.filter((entry) => entry.source === "remote") : entries;
+  const page = sliceMarketplaceEntries(remaining, options.limit);
+  rows.push(...page.visibleItems);
+  return {
+    rows,
+    visibleCount: visibleCount + page.visibleCount,
+    totalCount: visibleCount + page.totalCount,
+    remainingCount: page.remainingCount,
+    hasMore: page.hasMore,
   };
 }
 
