@@ -138,8 +138,8 @@ export function parseDevinModelsJson(
 
   const families = Array.isArray(parsed?.families) ? parsed.families : [];
   const models: ModelOption[] = [];
-  const variantMap: DevinVariantMap = {};
-  const defaultUidMap: Record<string, string> = {};
+  const variantMap: DevinVariantMap = Object.create(null);
+  const defaultUidMap: Record<string, string> = Object.create(null);
   const seenIds = new Set<string>();
 
   for (const family of families) {
@@ -246,7 +246,9 @@ export function resolveDevinModelUid(
   const trimmed = model?.trim();
   if (!trimmed) return undefined;
 
-  const familyVariants = variantMap[trimmed];
+  const familyVariants = Object.prototype.hasOwnProperty.call(variantMap, trimmed)
+    ? variantMap[trimmed]
+    : undefined;
   if (familyVariants) {
     if (effort && familyVariants[effort]) {
       return familyVariants[effort];
@@ -267,7 +269,9 @@ export function resolveDevinModelUid(
     }
   }
 
-  return defaultUidMap[trimmed] ?? trimmed;
+  return Object.prototype.hasOwnProperty.call(defaultUidMap, trimmed)
+    ? defaultUidMap[trimmed]
+    : trimmed;
 }
 
 export function mapDevinPermissionArgs(mode: PermissionMode): string[] {
@@ -576,8 +580,8 @@ async function discoverDevinModels(
 export class DevinAdapter implements AgentAdapter {
   readonly id = "devin" as const;
   readonly readOnlyEnforcement = "none" as const;
-  private cachedVariantMap: DevinVariantMap = {};
-  private cachedDefaultUidMap: Record<string, string> = {};
+  private cachedVariantMap: DevinVariantMap = Object.create(null);
+  private cachedDefaultUidMap: Record<string, string> = Object.create(null);
 
   async detect(config: AgentConfig): Promise<AgentDetection> {
     const checkedAt = new Date().toISOString();
@@ -674,41 +678,61 @@ export class DevinAdapter implements AgentAdapter {
   async runTurn(input: AgentRunInput): Promise<AgentRunResult> {
     const spec = input.precomputedSpec ?? (await this.buildSpawnSpec(input));
     const exportIdx = spec.args.indexOf("--export");
-    const exportPath =
+    const candidateExportPath =
       exportIdx >= 0 && typeof spec.args[exportIdx + 1] === "string"
         ? spec.args[exportIdx + 1]
+        : undefined;
+    // Security invariant: only read and clean up private temp export files owned by this spec's
+    // cleanupFiles list; never touch or delete arbitrary user-supplied `--export` paths.
+    const ownedExportPath =
+      candidateExportPath &&
+      Array.isArray(spec.cleanupFiles) &&
+      spec.cleanupFiles.includes(candidateExportPath)
+        ? candidateExportPath
         : undefined;
 
     try {
       const result = await spawnStreamingCli(this.id, spec, input);
-      if (exportPath) {
+      if (ownedExportPath) {
+        const MAX_DEVIN_EXPORT_BYTES = 16 * 1024 * 1024;
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        let fd: number | undefined;
         try {
-          const MAX_DEVIN_EXPORT_BYTES = 16 * 1024 * 1024;
-          const lstat = fs.lstatSync(exportPath);
-          if (!lstat.isSymbolicLink() && lstat.isFile() && lstat.size <= MAX_DEVIN_EXPORT_BYTES) {
-            const raw = fs.readFileSync(exportPath, "utf8");
-            const exported = parseDevinExportJson(raw);
-            if (exported.sessionId) {
-              input.emit({ type: "session", sessionId: exported.sessionId });
+          fd = fs.openSync(ownedExportPath, openFlags);
+          const stat = fs.fstatSync(fd);
+          if (stat.isFile() && stat.size > 0 && stat.size <= MAX_DEVIN_EXPORT_BYTES) {
+            const buf = Buffer.alloc(stat.size + 1);
+            let offset = 0;
+            while (offset < buf.length) {
+              const n = fs.readSync(fd, buf, offset, buf.length - offset, offset);
+              if (n <= 0) break;
+              offset += n;
             }
-            if (exported.usage) {
-              input.emit({ type: "usage", usage: exported.usage });
+            if (offset > 0 && offset <= MAX_DEVIN_EXPORT_BYTES) {
+              const exported = parseDevinExportJson(buf.subarray(0, offset).toString("utf8"));
+              if (exported.sessionId) {
+                input.emit({ type: "session", sessionId: exported.sessionId });
+              }
+              if (exported.usage) {
+                input.emit({ type: "usage", usage: exported.usage });
+              }
             }
           }
         } catch {
-          // Ignore missing or unreadable export file so completed turn output is preserved
+          // Ignore missing, symlinked, or unreadable export file so completed turn output is preserved
+        } finally {
+          if (fd !== undefined) {
+            try {
+              fs.closeSync(fd);
+            } catch {
+              // ignore close error
+            }
+          }
         }
       }
       return result;
     } finally {
       cleanupSpawnSpecFiles(spec);
-      if (exportPath) {
-        try {
-          fs.rmSync(exportPath, { force: true });
-        } catch {
-          // ignore cleanup failure
-        }
-      }
     }
   }
 }

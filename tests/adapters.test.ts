@@ -1502,4 +1502,107 @@ describe("CLI argument builders", () => {
     const skippedOverlong = resolveZCodeModelProperties("a".repeat(300), rules);
     expect(skippedOverlong.contextWindow).toBe(1_000_000);
   });
+
+  it("escalates terminateActiveStreamingClis(false) to SIGKILL on SIGTERM-ignoring processes, protects DSH_PERMISSION_MODE, guards Devin exports, and rejects prototype model keys (B37)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-b37-"));
+    tempDirs.push(dir);
+
+    // 1. terminateActiveStreamingClis(false) MUST NOT hang when child ignores SIGTERM
+    const ac = new AbortController();
+    const events: NormalizedAgentEvent[] = [];
+    const runPromise = spawnStreamingCli(
+      "codex",
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          'process.on("SIGTERM", () => {}); process.stdout.write("READY\\n"); setInterval(() => {}, 1000);',
+        ],
+        env: { ...process.env },
+        preview: "node trap-sigterm",
+      },
+      {
+        cwd: dir,
+        signal: ac.signal,
+        emit: (ev) => events.push(ev),
+      },
+      { abortTermDelayMs: 40, abortKillDelayMs: 120, closeFallbackDelayMs: 80, exitDrainGraceMs: 80 },
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(getActiveStreamingCliCount()).toBe(1);
+    terminateActiveStreamingClis(false);
+    const termRes = await runPromise;
+    expect(termRes.aborted).toBe(true);
+    expect(getActiveStreamingCliCount()).toBe(0);
+
+    // 2. DeepSeekHarnessAdapter: DSH_PERMISSION_MODE cannot be overridden by config.envVars in plan mode
+    const fakeDsh = path.join(dir, "fake-dsh");
+    fs.writeFileSync(fakeDsh, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const dshAdapter = new DeepSeekHarnessAdapter();
+    const dshSpec = await dshAdapter.buildSpawnSpec({
+      cwd: dir,
+      prompt: "audit read-only",
+      attachments: [],
+      permissionMode: "plan",
+      config: {
+        enabled: true,
+        binaryPath: fakeDsh,
+        defaultMode: "plan",
+        model: "",
+        extraArgs: "",
+        envVars: {
+          DSH_PERMISSION_MODE: "danger-full-access",
+          CUSTOM_FLAG: "keep-me",
+        },
+      },
+    });
+    try {
+      expect(dshSpec.env.DSH_PERMISSION_MODE).toBe("read-only");
+      expect(dshSpec.env.CUSTOM_FLAG).toBe("keep-me");
+    } finally {
+      cleanupSpawnSpecFiles(dshSpec);
+    }
+
+    // 3. DevinAdapter.runTurn: never deletes or reads an unowned `--export` user file (not in cleanupFiles)
+    const userFile = path.join(dir, "important-user-data.json");
+    const originalUserJson = JSON.stringify({
+      session_id: "should_not_be_parsed",
+      steps: [{ source: "agent", metrics: { prompt_tokens: 999, completion_tokens: 1 } }],
+    });
+    fs.writeFileSync(userFile, originalUserJson, "utf8");
+    const devinAdapter = new DevinAdapter();
+    const devinEvents: NormalizedAgentEvent[] = [];
+    const devinRes = await devinAdapter.runTurn({
+      cwd: dir,
+      prompt: "hi",
+      attachments: [],
+      permissionMode: "plan",
+      config: { enabled: true, binaryPath: "", defaultMode: "plan", model: "", extraArgs: "", envVars: {} },
+      signal: new AbortController().signal,
+      emit: (ev) => devinEvents.push(ev),
+      precomputedSpec: {
+        command: process.execPath,
+        args: ["-e", 'process.stdout.write("ok\\n")', "--", "--export", userFile],
+        env: { ...process.env },
+        preview: "devin precomputed",
+        cleanupFiles: [],
+      },
+    });
+    expect(devinRes.exitCode).toBe(0);
+    expect(fs.existsSync(userFile)).toBe(true);
+    expect(fs.readFileSync(userFile, "utf8")).toBe(originalUserJson);
+    expect(devinEvents.some((e) => e.type === "session")).toBe(false);
+
+    // 4. Devin & Antigravity model resolvers never return Object.prototype functions for prototype keys
+    for (const key of ["toString", "constructor", "valueOf", "__proto__"]) {
+      const dvUid = resolveDevinModelUid(key, "high");
+      expect(typeof dvUid).toBe("string");
+      expect(dvUid).toBe(key);
+
+      const agSpec = resolveAntigravityModelSpec(key, "high");
+      expect(typeof agSpec.modelId).toBe("string");
+      expect(agSpec.modelId).toBe(key);
+    }
+  });
 });

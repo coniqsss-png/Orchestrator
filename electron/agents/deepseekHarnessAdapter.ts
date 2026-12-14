@@ -304,6 +304,8 @@ export function parseDesktopDshPatch(yaml: string): ParsedDesktopDshConfig {
   return result;
 }
 
+const MAX_DSH_PATCH_BYTES = 1024 * 1024;
+
 function loadDesktopDshConfig(config?: AgentConfig): ParsedDesktopDshConfig {
   const dshHome =
     config?.envVars?.DSH_HOME?.trim() ||
@@ -314,6 +316,10 @@ function loadDesktopDshConfig(config?: AgentConfig): ParsedDesktopDshConfig {
     return { customModels: [] };
   }
   try {
+    const stat = fs.statSync(desktopPatchPath);
+    if (!stat.isFile() || stat.size > MAX_DSH_PATCH_BYTES) {
+      return { customModels: [] };
+    }
     return parseDesktopDshPatch(fs.readFileSync(desktopPatchPath, "utf8"));
   } catch {
     return { customModels: [] };
@@ -653,9 +659,10 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
       env: {
         ...process.env,
         PATH: buildAugmentedPath(),
-        // dsh's default headless profile fails permissionPresets activation if DSH_PERMISSION_MODE is unset.
-        DSH_PERMISSION_MODE: preset,
         ...input.config.envVars,
+        // dsh's default headless profile fails permissionPresets activation if DSH_PERMISSION_MODE is unset.
+        // Placed AFTER user envVars so config.envVars cannot silently override `plan` read-only enforcement.
+        DSH_PERMISSION_MODE: preset,
       },
       preview: formatCommandPreview(binary, args),
       cleanupFiles: [patchFile],

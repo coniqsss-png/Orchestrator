@@ -581,6 +581,19 @@ export async function spawnStreamingCli(
           finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
         } else {
           killProcessTree("SIGTERM");
+          const forceKillDelayMs = Math.max(0, abortKillDelayMs - abortTermDelayMs);
+          forceKillTimer = setTimeout(() => {
+            if (settled) return;
+            killProcessTree("SIGKILL");
+            closeFallbackTimer = setTimeout(() => {
+              if (settled) return;
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+            }, closeFallbackDelayMs);
+            closeFallbackTimer.unref?.();
+          }, forceKillDelayMs);
+          forceKillTimer.unref?.();
         }
       },
     });
@@ -637,8 +650,20 @@ export async function spawnStreamingCli(
       child.stdin.on("error", () => {
         // Ignore EPIPE if child closes stdin or exits early
       });
-      child.stdin.write(spec.stdinText);
-      child.stdin.end();
+      try {
+        child.stdin.write(spec.stdinText);
+        child.stdin.end();
+      } catch (error) {
+        input.emit({
+          type: "error",
+          message: `写入进程标准输入失败 (${spec.command}): ${error instanceof Error ? error.message : String(error)}`,
+        });
+        killProcessTree("SIGTERM");
+        killProcessTree("SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(1);
+      }
     }
   });
 }

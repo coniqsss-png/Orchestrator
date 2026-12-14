@@ -737,6 +737,24 @@ function isPrivateOrRestrictedIpv6(groups: number[]): boolean {
   if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
   if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  // IPv6 transition & special-use/reserved SSRF ranges:
+  // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    if (
+      groups[2] === 0x0001 ||
+      (groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0)
+    ) {
+      return true;
+    }
+  }
+  // Discard-only 100::/64 (RFC 6666)
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+  // Teredo 2001:0000::/32 (RFC 4380) & Documentation 2001:db8::/32 (RFC 3849)
+  if (groups[0] === 0x2001 && (groups[1] === 0x0000 || groups[1] === 0x0db8)) return true;
+  // Benchmarking 2001:2::/48 (RFC 5180)
+  if (groups[0] === 0x2001 && groups[1] === 0x0002 && groups[2] === 0x0000) return true;
+  // 6to4 2002::/16 (RFC 3056, embeds arbitrary IPv4 in groups[1..2])
+  if (groups[0] === 0x2002) return true;
   return false;
 }
 
@@ -1010,7 +1028,15 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
               errors.push(`${prefix}.defaultValue must be a finite number`);
             }
           } else if (typeof field.defaultValue === "string" && field.defaultValue.length <= 512) {
-            defaultValue = field.defaultValue;
+            if (typedFieldType === "select" && options && options.length > 0) {
+              if (options.some((opt) => opt.value === field.defaultValue)) {
+                defaultValue = field.defaultValue;
+              } else {
+                errors.push(`${prefix}.defaultValue must match one of the declared option values`);
+              }
+            } else {
+              defaultValue = field.defaultValue;
+            }
           } else {
             errors.push(`${prefix}.defaultValue must be a string <= 512 characters`);
           }
@@ -1055,8 +1081,13 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
           }
           const rawTrigger = readBoundedString(item.trigger, `${prefix}.trigger`, 64, true, errors);
           const trigger = rawTrigger?.replace(/^\/+/, "").toLowerCase();
-          if (rawTrigger !== undefined && (!trigger || !PLUGIN_SLUG_REGEX.test(trigger))) {
-            errors.push(`${prefix}.trigger must match ^[a-z0-9][a-z0-9_-]{0,63}$`);
+          if (
+            rawTrigger !== undefined &&
+            (!trigger || !PLUGIN_SLUG_REGEX.test(trigger) || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(trigger))
+          ) {
+            errors.push(
+              `${prefix}.trigger must match ^[a-z0-9][a-z0-9_-]{0,63}$ and not be a reserved key`,
+            );
           }
           if (trigger && seenTriggers.has(trigger)) {
             errors.push(`${prefix}.trigger "${trigger}" is duplicated`);
@@ -1098,8 +1129,10 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
             continue;
           }
           const skillId = readBoundedString(item.id, `${prefix}.id`, 64, true, errors);
-          if (skillId && !PLUGIN_SLUG_REGEX.test(skillId)) {
-            errors.push(`${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$`);
+          if (skillId && (!PLUGIN_SLUG_REGEX.test(skillId) || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(skillId))) {
+            errors.push(
+              `${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$ and not be a reserved key`,
+            );
           }
           if (skillId && seenIds.has(skillId)) {
             errors.push(`${prefix}.id "${skillId}" is duplicated`);
@@ -1214,9 +1247,12 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
                   errors,
                 );
                 const trig = rawTrig?.replace(/^\/+/, "").toLowerCase();
-                if (rawTrig !== undefined && (!trig || !PLUGIN_SLUG_REGEX.test(trig))) {
+                if (
+                  rawTrig !== undefined &&
+                  (!trig || !PLUGIN_SLUG_REGEX.test(trig) || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(trig))
+                ) {
                   errors.push(
-                    `${prefix}.slashTriggers[${j}] must match ^[a-z0-9][a-z0-9_-]{0,63}$`,
+                    `${prefix}.slashTriggers[${j}] must match ^[a-z0-9][a-z0-9_-]{0,63}$ and not be a reserved key`,
                   );
                 } else if (trig && !seenSkillTriggers.has(trig)) {
                   seenSkillTriggers.add(trig);
@@ -1268,8 +1304,13 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
           }
 
           const serverId = readBoundedString(item.id, `${prefix}.id`, 64, true, errors);
-          if (serverId && !PLUGIN_SLUG_REGEX.test(serverId)) {
-            errors.push(`${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$`);
+          if (
+            serverId &&
+            (!PLUGIN_SLUG_REGEX.test(serverId) || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(serverId))
+          ) {
+            errors.push(
+              `${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$ and not be a reserved key`,
+            );
           }
           if (serverId && seenIds.has(serverId)) {
             errors.push(`${prefix}.id "${serverId}" is duplicated`);
@@ -1378,8 +1419,13 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
           }
 
           const adapterId = readBoundedString(item.id, `${prefix}.id`, 64, true, errors);
-          if (adapterId && !PLUGIN_SLUG_REGEX.test(adapterId)) {
-            errors.push(`${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$`);
+          if (
+            adapterId &&
+            (!PLUGIN_SLUG_REGEX.test(adapterId) || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(adapterId))
+          ) {
+            errors.push(
+              `${prefix}.id must match ^[a-z0-9][a-z0-9_-]{0,63}$ and not be a reserved key`,
+            );
           }
           if (adapterId && seenIds.has(adapterId)) {
             errors.push(`${prefix}.id "${adapterId}" is duplicated`);

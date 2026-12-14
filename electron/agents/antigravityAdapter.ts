@@ -262,8 +262,8 @@ export function parseAntigravityModelsOutput(
   }
 
   const models: ModelOption[] = [];
-  const variantMap: AntigravityVariantMap = {};
-  const defaultModelMap: Record<string, string> = {};
+  const variantMap: AntigravityVariantMap = Object.create(null);
+  const defaultModelMap: Record<string, string> = Object.create(null);
 
   for (const family of families) {
     const supportedEfforts = EFFORT_SORT_ORDER.filter((eff) => Boolean(family.efforts[eff]));
@@ -321,7 +321,9 @@ export function resolveAntigravityModelSpec(
     return { modelId: undefined, passEffortFlag: true };
   }
 
-  const familyVariants = variantMap[trimmed];
+  const familyVariants = Object.prototype.hasOwnProperty.call(variantMap, trimmed)
+    ? variantMap[trimmed]
+    : undefined;
   if (familyVariants) {
     if (effort && familyVariants[effort]) {
       return { modelId: familyVariants[effort], passEffortFlag: false };
@@ -345,7 +347,9 @@ export function resolveAntigravityModelSpec(
     }
   }
 
-  const mapped = defaultModelMap[trimmed] ?? trimmed;
+  const mapped = Object.prototype.hasOwnProperty.call(defaultModelMap, trimmed)
+    ? defaultModelMap[trimmed]
+    : trimmed;
   return {
     modelId: mapped,
     passEffortFlag: !EFFORT_SUFFIX_RE.test(mapped),
@@ -447,7 +451,7 @@ function resolveAntigravityBinary(config: AgentConfig): string | null {
 }
 
 function buildFallbackDefaultModelMap(): Record<string, string> {
-  const defaultModelMap: Record<string, string> = {};
+  const defaultModelMap: Record<string, string> = Object.create(null);
   for (const [familyId, variants] of Object.entries(FALLBACK_VARIANT_MAP)) {
     const preferred = variants.high ?? variants.medium ?? variants.low;
     if (preferred) defaultModelMap[familyId] = preferred;
@@ -498,7 +502,7 @@ async function discoverAntigravityModels(
   }
   return {
     models: fallbackModels,
-    variantMap: { ...FALLBACK_VARIANT_MAP },
+    variantMap: Object.assign(Object.create(null), FALLBACK_VARIANT_MAP) as AntigravityVariantMap,
     defaultModelMap: buildFallbackDefaultModelMap(),
   };
 }
@@ -506,7 +510,10 @@ async function discoverAntigravityModels(
 export class AntigravityAdapter implements AgentAdapter {
   readonly id = "antigravity" as const;
   readonly readOnlyEnforcement = "cli-plan" as const;
-  private cachedVariantMap: AntigravityVariantMap = { ...FALLBACK_VARIANT_MAP };
+  private cachedVariantMap: AntigravityVariantMap = Object.assign(
+    Object.create(null),
+    FALLBACK_VARIANT_MAP,
+  ) as AntigravityVariantMap;
   private cachedDefaultModelMap: Record<string, string> = buildFallbackDefaultModelMap();
 
   async detect(config: AgentConfig): Promise<AgentDetection> {

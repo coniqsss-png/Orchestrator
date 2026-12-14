@@ -49,9 +49,12 @@ function discoverCodexModels(config: AgentConfig): ModelOption[] {
     path.join(codexHome, "models_cache.codex_work_desktop.json"),
   ];
 
+  const MAX_CODEX_MODELS_CACHE_BYTES = 4 * 1024 * 1024;
   for (const cachePath of cacheCandidates) {
     try {
       if (!fs.existsSync(cachePath)) continue;
+      const stat = fs.statSync(cachePath);
+      if (!stat.isFile() || stat.size > MAX_CODEX_MODELS_CACHE_BYTES) continue;
       const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as {
         models?: Array<{
           slug?: string;

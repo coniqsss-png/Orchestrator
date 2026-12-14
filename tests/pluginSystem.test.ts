@@ -187,6 +187,100 @@ describe("Plugin SDK manifest & URL validation", () => {
       ).ok,
     ).toBe(false);
   });
+
+  it("blocks prototype keys across all contribution slugs, validates select defaultValue, and blocks IPv6 transition/reserved SSRF ranges (B38)", () => {
+    const res = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "b38-sec-test",
+      name: "B38 Security Test",
+      version: "1.0.0",
+      description: "Tests slug prototype guards and select defaults.",
+      settingsSchema: [
+        {
+          key: "MODE",
+          label: "Mode",
+          type: "select",
+          defaultValue: "undeclared-option",
+          options: [
+            { value: "fast", label: "Fast" },
+            { value: "safe", label: "Safe" },
+          ],
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          { trigger: "constructor", label: "Bad Cmd", description: "", template: "run" },
+        ],
+        skills: [
+          {
+            id: "prototype",
+            name: "Bad Skill",
+            content: "Rule",
+            activation: "on-demand",
+            slashTriggers: ["constructor"],
+          },
+        ],
+        mcpServers: [
+          { id: "constructor", name: "Bad MCP", transport: "stdio", command: "node" },
+        ],
+        agentAdapters: [
+          { id: "prototype", name: "Bad Adapter", protocol: "cli-ndjson", command: "node" },
+        ],
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.errors.some((e) => e.includes("defaultValue must match one of the declared option values"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("slashCommands[0].trigger"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("skills[0].id"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("skills[0].slashTriggers[0]"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("mcpServers[0].id"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("agentAdapters[0].id"))).toBe(true);
+    }
+
+    // Valid select defaultValue passes cleanly
+    const validSelect = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "b38-valid-select",
+      name: "B38 Valid Select",
+      version: "1.0.0",
+      description: "Valid select default.",
+      settingsSchema: [
+        {
+          key: "MODE",
+          label: "Mode",
+          type: "select",
+          defaultValue: "safe",
+          options: [
+            { value: "fast", label: "Fast" },
+            { value: "safe", label: "Safe" },
+          ],
+        },
+      ],
+      contributes: {
+        skills: [
+          { id: "valid-skill", name: "Valid Skill", content: "Always check." },
+        ],
+      },
+    });
+    expect(validSelect.ok).toBe(true);
+
+    // IPv6 transition & special-use/reserved SSRF addresses MUST be rejected
+    for (const unsafeUrl of [
+      "https://[64:ff9b::169.254.169.254]/latest/meta-data",
+      "https://[64:ff9b::a9fe:a9fe]/latest/meta-data",
+      "https://[64:ff9b:1::1]/registry.json",
+      "https://[2002:7f00:1::1]/registry.json",
+      "https://[2001:0000::1]/registry.json",
+      "https://[100::1]/registry.json",
+      "https://[2001:2::1]/registry.json",
+      "https://[2001:db8::1]/registry.json",
+    ]) {
+      expect(isSafePluginUrl(unsafeUrl, true), unsafeUrl).toBe(false);
+    }
+    // Public global unicast IPv6 remains allowed
+    expect(isSafePluginUrl("https://[2606:4700:4700::1111]/registry.json", false)).toBe(true);
+  });
 });
 
 describe("PluginService scan, security containment, local import, marketplace & runtime resolvers", () => {

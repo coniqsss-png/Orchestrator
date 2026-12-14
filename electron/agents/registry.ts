@@ -44,10 +44,7 @@ import {
 import {
   computeContextWindowTokens,
   computeEffectiveBillableTokens,
-  computeStepPromptTokens,
-  computeStepTotalTokens,
   computeTurnTotalTokens,
-  usesUncachedInputSemantics,
 } from "../../shared/usage";
 import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 import { readContainedWorkspaceFile } from "../files/workspaceRules";
@@ -57,8 +54,21 @@ import type { LocalStore, UserMessageSettings } from "../store/LocalStore";
 import { AntigravityAdapter } from "./antigravityAdapter";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter";
 import { CodexAdapter } from "./codexAdapter";
+import {
+  formatTokensCompact,
+  isContextOverflowError,
+  isStrictlyReadOnlyToolCall,
+  resolveAutoCompactCeiling,
+  STALE_CACHE_MIN_CONTEXT_TOKENS,
+  TurnCostGuard,
+} from "./costGuard";
 import { DeepSeekHarnessAdapter } from "./deepseekHarnessAdapter";
 import { DevinAdapter } from "./devinAdapter";
+import {
+  mergeIncomingUsage,
+  type AuxiliaryUsageOverhead,
+  type RawSessionSnapshot,
+} from "./usageMerge";
 import {
   buildCollabPrompt,
   buildCompactContextDigest,
@@ -260,33 +270,6 @@ function resolveRelayMode(thread: Thread): RelayMode {
   return thread.autoRelayEnabled === false ? "manual" : "auto";
 }
 
-function formatTokensCompact(value: number): string {
-  if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(1)}M`;
-  }
-  if (value >= 1_000) {
-    return `${Math.round(value / 1_000)}K`;
-  }
-  return String(value);
-}
-
-const STALE_CACHE_MIN_CONTEXT_TOKENS = 40_000;
-const DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT = 5;
-const DOOM_LOOP_REPEATED_CALL_LIMIT = 6;
-/**
- * Strict allowlist of pure read-only inspection tools.
- * Any tool outside this allowlist (shell/bash/command_execution/write/edit/mcp/unknown)
- * may cause side effects outside Git (or on disk) and MUST block automatic full-turn retries.
- */
-const STRICT_READ_ONLY_TOOL_NAME_RE =
-  /^(?:read|read_file|view|view_file|view_file_outline|view_code_item|cat|ls|list|list_dir|list_files|list_resources|read_resource|find|find_files|find_by_name|glob|grep|grep_search|search|search_files|ripgrep|rg|web_search|get_file|get_diagnostics|diagnostics|todo_read|todoread)$/i;
-
-function isStrictlyReadOnlyToolCall(toolCall: ToolCallItem): boolean {
-  const normalized = toolCall.name.trim().toLowerCase();
-  if (!normalized) return false;
-  return STRICT_READ_ONLY_TOOL_NAME_RE.test(normalized);
-}
-
 function isValidGitWorktreeDir(dirPath: string): boolean {
   const trimmed = dirPath.trim();
   if (!trimmed) return false;
@@ -343,281 +326,6 @@ interface AllocatedParallelWorktree {
   branch: string;
   baseBranch?: string;
   baseHead?: string;
-}
-
-interface AuxiliaryUsageOverhead {
-  totalTokens: number;
-  billableTokens: number;
-}
-
-type RawSessionSnapshot = NonNullable<UsageStats["sessionSnapshot"]>;
-
-function computeSessionSnapshotDelta(
-  current: RawSessionSnapshot,
-  baseline: SessionUsageSnapshot | undefined,
-  currentSessionId: string | undefined,
-  wasResumedSession: boolean,
-  agentId: AgentId,
-): UsageStats {
-  const uncached = usesUncachedInputSemantics(
-    {
-      inputTokens: current.inputTokens,
-      outputTokens: current.outputTokens,
-      cacheReadTokens: current.cacheReadTokens,
-      cacheWriteTokens: current.cacheWriteTokens,
-      totalTokens: current.totalTokens,
-    },
-    agentId,
-    false,
-  );
-
-  // Case 1: Brand-new native session (not `--resume`), baseline is genuinely 0
-  if (!wasResumedSession) {
-    const cumIn = current.inputTokens;
-    const cumOut = current.outputTokens;
-    const cumCr = current.cacheReadTokens;
-    const cumCw = current.cacheWriteTokens;
-    const cumTotal =
-      current.totalTokens ??
-      (cumIn !== undefined || cumOut !== undefined
-        ? (cumIn ?? 0) + (cumOut ?? 0) + (uncached ? (cumCr ?? 0) + (cumCw ?? 0) : 0)
-        : undefined);
-    return {
-      scope: "turn-cumulative",
-      ...(cumIn !== undefined ? { cumulativeInputTokens: cumIn } : {}),
-      ...(cumOut !== undefined ? { cumulativeOutputTokens: cumOut } : {}),
-      ...(cumCr !== undefined ? { cumulativeCacheReadTokens: cumCr } : {}),
-      ...(cumCw !== undefined ? { cumulativeCacheWriteTokens: cumCw } : {}),
-      ...(cumTotal !== undefined ? { cumulativeTotalTokens: cumTotal } : {}),
-      sessionSnapshot: current,
-    };
-  }
-
-  // Case 2: Resumed session with a reliable prior snapshot for the EXACT SAME native sessionId
-  if (baseline && currentSessionId && baseline.sessionId === currentSessionId) {
-    const isMonotonic =
-      (current.inputTokens === undefined ||
-        baseline.inputTokens === undefined ||
-        current.inputTokens >= baseline.inputTokens) &&
-      (current.outputTokens === undefined ||
-        baseline.outputTokens === undefined ||
-        current.outputTokens >= baseline.outputTokens) &&
-      (current.cacheReadTokens === undefined ||
-        baseline.cacheReadTokens === undefined ||
-        current.cacheReadTokens >= baseline.cacheReadTokens) &&
-      (current.cacheWriteTokens === undefined ||
-        baseline.cacheWriteTokens === undefined ||
-        current.cacheWriteTokens >= baseline.cacheWriteTokens) &&
-      (current.totalTokens === undefined ||
-        baseline.totalTokens === undefined ||
-        current.totalTokens >= baseline.totalTokens);
-
-    if (isMonotonic) {
-      const dIn =
-        current.inputTokens !== undefined && baseline.inputTokens !== undefined
-          ? current.inputTokens - baseline.inputTokens
-          : undefined;
-      const dOut =
-        current.outputTokens !== undefined && baseline.outputTokens !== undefined
-          ? current.outputTokens - baseline.outputTokens
-          : undefined;
-      const dCr =
-        current.cacheReadTokens !== undefined && baseline.cacheReadTokens !== undefined
-          ? current.cacheReadTokens - baseline.cacheReadTokens
-          : undefined;
-      const dCw =
-        current.cacheWriteTokens !== undefined && baseline.cacheWriteTokens !== undefined
-          ? current.cacheWriteTokens - baseline.cacheWriteTokens
-          : undefined;
-      const dTotal =
-        current.totalTokens !== undefined && baseline.totalTokens !== undefined
-          ? current.totalTokens - baseline.totalTokens
-          : dIn !== undefined || dOut !== undefined
-            ? (dIn ?? 0) + (dOut ?? 0) + (uncached ? (dCr ?? 0) + (dCw ?? 0) : 0)
-            : undefined;
-
-      if (dTotal !== undefined || dIn !== undefined || dOut !== undefined) {
-        return {
-          scope: "turn-cumulative",
-          ...(dIn !== undefined ? { cumulativeInputTokens: dIn } : {}),
-          ...(dOut !== undefined ? { cumulativeOutputTokens: dOut } : {}),
-          ...(dCr !== undefined ? { cumulativeCacheReadTokens: dCr } : {}),
-          ...(dCw !== undefined ? { cumulativeCacheWriteTokens: dCw } : {}),
-          ...(dTotal !== undefined ? { cumulativeTotalTokens: dTotal } : {}),
-          sessionSnapshot: current,
-        };
-      }
-    }
-  }
-
-  // Case 3: Resumed session with no reliable baseline -> mark turn consumption unknown, never double-count history
-  return {
-    scope: "session-cumulative",
-    turnUsageUnknown: true,
-    sessionSnapshot: current,
-  };
-}
-
-function mergeIncomingUsage(params: {
-  prev: UsageStats | undefined;
-  incoming: UsageStats;
-  agentId: AgentId;
-  sawRequestScopeUsage: boolean;
-  baselineSnapshot: SessionUsageSnapshot | undefined;
-  currentSessionId: string | undefined;
-  wasResumedSession: boolean;
-}): {
-  next: UsageStats;
-  sawRequestScopeUsage: boolean;
-  sessionSnapshot?: RawSessionSnapshot;
-} {
-  const {
-    prev,
-    incoming,
-    agentId,
-    sawRequestScopeUsage,
-    baselineSnapshot,
-    currentSessionId,
-    wasResumedSession,
-  } = params;
-
-  // 1. Conversation/session-cumulative snapshot (e.g. Antigravity `result.usage`, Devin `final_metrics`)
-  if (incoming.scope === "session-cumulative" && incoming.sessionSnapshot) {
-    const snap = incoming.sessionSnapshot;
-    if (sawRequestScopeUsage && prev) {
-      return {
-        next: { ...prev, sessionSnapshot: snap },
-        sawRequestScopeUsage: true,
-        sessionSnapshot: snap,
-      };
-    }
-    const resolved = computeSessionSnapshotDelta(
-      snap,
-      baselineSnapshot,
-      currentSessionId,
-      wasResumedSession,
-      agentId,
-    );
-    return {
-      next: resolved,
-      sawRequestScopeUsage: false,
-      sessionSnapshot: snap,
-    };
-  }
-
-  // 2. Authoritative turn-cumulative summary (Codex `turn.completed`, ZCode, Claude/Qoder `result`, Devin ATIF steps)
-  const isTurnCumulative =
-    incoming.scope === "turn-cumulative" ||
-    (incoming.scope === undefined &&
-      (incoming.cumulativeTotalTokens !== undefined || incoming.apiCalls !== undefined));
-
-  if (isTurnCumulative) {
-    if (sawRequestScopeUsage && prev) {
-      // Keep last individual request's trusted context occupancy & per-request cache coverage,
-      // while adopting authoritative turn-cumulative totals without zero-filling missing cache fields.
-      return {
-        next: {
-          ...prev,
-          scope: prev.scope ?? "request",
-          ...(prev.contextTokens !== undefined ? { contextTokens: prev.contextTokens } : {}),
-          cumulativeInputTokens: incoming.cumulativeInputTokens ?? prev.cumulativeInputTokens,
-          cumulativeOutputTokens: incoming.cumulativeOutputTokens ?? prev.cumulativeOutputTokens,
-          ...(incoming.cumulativeCacheReadTokens !== undefined ||
-          prev.cumulativeCacheReadTokens !== undefined
-            ? {
-                cumulativeCacheReadTokens:
-                  incoming.cumulativeCacheReadTokens ?? prev.cumulativeCacheReadTokens,
-              }
-            : {}),
-          ...(incoming.cumulativeCacheWriteTokens !== undefined ||
-          prev.cumulativeCacheWriteTokens !== undefined
-            ? {
-                cumulativeCacheWriteTokens:
-                  incoming.cumulativeCacheWriteTokens ?? prev.cumulativeCacheWriteTokens,
-              }
-            : {}),
-          cumulativeTotalTokens: incoming.cumulativeTotalTokens ?? prev.cumulativeTotalTokens,
-          ...(incoming.apiCalls !== undefined || prev.apiCalls !== undefined
-            ? { apiCalls: Math.max(incoming.apiCalls ?? 0, prev.apiCalls ?? 0) }
-            : {}),
-          ...(incoming.completedToolCalls !== undefined || prev.completedToolCalls !== undefined
-            ? { completedToolCalls: incoming.completedToolCalls ?? prev.completedToolCalls }
-            : {}),
-        },
-        sawRequestScopeUsage: true,
-      };
-    }
-    return {
-      next: incoming,
-      sawRequestScopeUsage: false,
-    };
-  }
-
-  // 3. Single LLM request (`scope: "request"` or legacy per-step usage)
-  const stepIn = incoming.inputTokens ?? 0;
-  const stepOut = incoming.outputTokens ?? 0;
-  const stepTotal = computeStepTotalTokens(incoming, agentId);
-  const stepContextTokens = incoming.contextTokens ?? (stepTotal > 0 ? stepTotal : undefined);
-  const stepPromptTokens = computeStepPromptTokens(incoming, agentId);
-  const hasStepCache =
-    incoming.cacheReadTokens !== undefined || incoming.cacheWriteTokens !== undefined;
-
-  const prevCalls = prev?.apiCalls ?? (prev && sawRequestScopeUsage ? 1 : 0);
-  const prevCumIn = prev?.cumulativeInputTokens ?? (sawRequestScopeUsage ? prev?.inputTokens ?? 0 : 0);
-  const prevCumOut =
-    prev?.cumulativeOutputTokens ?? (sawRequestScopeUsage ? prev?.outputTokens ?? 0 : 0);
-  const prevCumTotal =
-    prev?.cumulativeTotalTokens ??
-    (prev && sawRequestScopeUsage ? computeStepTotalTokens(prev, agentId) : 0);
-
-  // Never zero-fill unreported cache fields: keep undefined until explicitly reported by the CLI.
-  const nextCumCacheRead =
-    prev?.cumulativeCacheReadTokens !== undefined || incoming.cacheReadTokens !== undefined
-      ? (prev?.cumulativeCacheReadTokens ?? 0) + (incoming.cacheReadTokens ?? 0)
-      : undefined;
-  const nextCumCacheWrite =
-    prev?.cumulativeCacheWriteTokens !== undefined || incoming.cacheWriteTokens !== undefined
-      ? (prev?.cumulativeCacheWriteTokens ?? 0) + (incoming.cacheWriteTokens ?? 0)
-      : undefined;
-
-  const prevCacheCalls = prev?.cacheReportedCalls ?? 0;
-  const prevCachePrompt = prev?.cacheReportedPromptTokens ?? 0;
-  const prevCacheRead = prev?.cacheReportedReadTokens ?? 0;
-  const nextCacheCalls = hasStepCache ? prevCacheCalls + 1 : prevCacheCalls;
-  const nextCachePrompt = hasStepCache ? prevCachePrompt + stepPromptTokens : prevCachePrompt;
-  const nextCacheRead = hasStepCache
-    ? prevCacheRead + (incoming.cacheReadTokens ?? 0)
-    : prevCacheRead;
-
-  return {
-    next: {
-      scope: "request",
-      ...(stepContextTokens !== undefined ? { contextTokens: stepContextTokens } : {}),
-      ...(incoming.inputTokens !== undefined ? { inputTokens: incoming.inputTokens } : {}),
-      ...(incoming.outputTokens !== undefined ? { outputTokens: incoming.outputTokens } : {}),
-      totalTokens: stepTotal,
-      ...(incoming.cacheReadTokens !== undefined
-        ? { cacheReadTokens: incoming.cacheReadTokens }
-        : {}),
-      ...(incoming.cacheWriteTokens !== undefined
-        ? { cacheWriteTokens: incoming.cacheWriteTokens }
-        : {}),
-      cumulativeInputTokens: prevCumIn + stepIn,
-      cumulativeOutputTokens: prevCumOut + stepOut,
-      ...(nextCumCacheRead !== undefined ? { cumulativeCacheReadTokens: nextCumCacheRead } : {}),
-      ...(nextCumCacheWrite !== undefined ? { cumulativeCacheWriteTokens: nextCumCacheWrite } : {}),
-      cumulativeTotalTokens: prevCumTotal + stepTotal,
-      apiCalls: prevCalls + 1,
-      cacheReportedCalls: nextCacheCalls,
-      ...(nextCacheCalls > 0
-        ? {
-            cacheReportedPromptTokens: nextCachePrompt,
-            cacheReportedReadTokens: nextCacheRead,
-          }
-        : {}),
-    },
-    sawRequestScopeUsage: true,
-  };
 }
 
 interface PendingGroupSteer {
@@ -914,20 +622,11 @@ export class AgentOrchestrator {
     prefs: AppPreferences,
     participant: MentionableModel,
   ): number {
-    if (prefs.autoCompactThresholdTokens > 0) {
-      return prefs.autoCompactThresholdTokens;
-    }
-    const pct = prefs.autoCompactWindowPercent ?? 85;
-    if (pct <= 0) return 0;
-    const modelWindow = participant.contextWindow ?? 200_000;
-    return Math.round((modelWindow * Math.min(98, Math.max(50, pct))) / 100);
+    return resolveAutoCompactCeiling(prefs, participant.contextWindow);
   }
 
   private isContextOverflowError(text?: string): boolean {
-    if (!text) return false;
-    return /(?:context_length_exceeded|maximum context length|prompt is too long|input.*too long|context window.*exceeded|exceeds the model's maximum context|token limit exceeded|请求过长|上下文长度超限)/i.test(
-      text,
-    );
+    return isContextOverflowError(text);
   }
 
   /**
@@ -1356,25 +1055,13 @@ export class AgentOrchestrator {
     };
 
     let guardReason: string | null = null;
-    let consecutiveToolErrors = 0;
-    let lastToolSig = "";
-    let repeatedToolCount = 0;
-    let lastTextLineSig = "";
-    let repeatedTextLineCount = 0;
-    const seenToolIds = new Set<string>();
-    const settledToolIds = new Set<string>();
+    const turnCostGuard = new TurnCostGuard();
     let hasPendingDeltaBroadcast = false;
     let deltaBroadcastTimer: NodeJS.Timeout | undefined;
 
     const resetTurnTracking = () => {
       guardReason = null;
-      consecutiveToolErrors = 0;
-      lastToolSig = "";
-      repeatedToolCount = 0;
-      lastTextLineSig = "";
-      repeatedTextLineCount = 0;
-      seenToolIds.clear();
-      settledToolIds.clear();
+      turnCostGuard.reset();
       sawRequestScopeUsage = false;
       latestSessionSnapshot = undefined;
     };
@@ -1435,23 +1122,8 @@ export class AgentOrchestrator {
         // eliminates megabytes of dead state.json bloat and avoids structuredClone churn.
         return;
       }
-      if (event.type === "text_delta" && seenToolIds.size === 0) {
-        // Real-time doom-loop guard for plain-text streaming CLIs (e.g. Devin `--print`)
-        // that do not emit structured per-step tool/usage events until exit.
-        for (const rawLine of event.text.split(/\r?\n/)) {
-          const norm = rawLine.trim().replace(/\s+/g, " ");
-          if (norm.length < 24 || !/[A-Za-z0-9\u4e00-\u9fff]/.test(norm)) continue;
-          const sig = norm.slice(0, 140);
-          if (sig === lastTextLineSig) {
-            repeatedTextLineCount += 1;
-            if (repeatedTextLineCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
-              break;
-            }
-          } else {
-            lastTextLineSig = sig;
-            repeatedTextLineCount = 1;
-          }
-        }
+      if (event.type === "text_delta") {
+        turnCostGuard.observeTextDelta(event.text);
       }
 
       let mergedToolCall: ToolCallItem | undefined;
@@ -1543,33 +1215,7 @@ export class AgentOrchestrator {
       );
 
       if (mergedToolCall) {
-        seenToolIds.add(mergedToolCall.id);
-        // Evaluate identical-call doom loops using the merged tool call (after name/input/summary
-        // from earlier `running` frames are preserved on `tool_result` updates such as Claude/Qoder).
-        if (
-          (mergedToolCall.status === "done" || mergedToolCall.status === "error") &&
-          !settledToolIds.has(mergedToolCall.id)
-        ) {
-          settledToolIds.add(mergedToolCall.id);
-          const rawArg = (mergedToolCall.input ?? mergedToolCall.summary ?? "").trim();
-          if (rawArg.length > 0 && rawArg !== mergedToolCall.name) {
-            const sig = `${mergedToolCall.name}:${rawArg.slice(0, 160)}`;
-            if (sig === lastToolSig) {
-              repeatedToolCount += 1;
-            } else {
-              lastToolSig = sig;
-              repeatedToolCount = 1;
-            }
-          } else {
-            lastToolSig = "";
-            repeatedToolCount = 0;
-          }
-          if (mergedToolCall.status === "error") {
-            consecutiveToolErrors += 1;
-          } else {
-            consecutiveToolErrors = 0;
-          }
-        }
+        turnCostGuard.observeToolCall(mergedToolCall);
       }
 
       if (!mutated) return;
@@ -1579,37 +1225,14 @@ export class AgentOrchestrator {
       // - Uses billable-weighted effective tokens (cache read = 0.1x) so healthy 90%+ cache-hit
       //   coding/review tasks are never killed prematurely, and exempts Free-tier models.
       if (prefs.costGuardEnabled && !guardReason && !signal.aborted) {
-        const billableTokens = computeEffectiveBillableTokens(latestUsage, participant.agentId);
-        const apiSteps = latestUsage?.apiCalls ?? 0;
-        // Prefer exact LLM API step count when emitted; only fall back to tool count for CLIs
-        // (e.g. Codex) that emit usage once at turn.completed so parallel read_file bursts don't multiply steps.
-        const observedSteps = apiSteps > 0 ? apiSteps : seenToolIds.size;
-
-        if (consecutiveToolErrors >= DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT) {
-          triggerCostGuard(
-            `检测到工具连续失败 ${consecutiveToolErrors} 次，已触发防重试死循环熔断并暂停以防空转消耗。请检查权限模式或错误信息后再继续。`,
-          );
-        } else if (repeatedToolCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
-          triggerCostGuard(
-            `检测到模型连续 ${repeatedToolCount} 次重复调用相同工具操作，已触发防死循环熔断并暂停以防空转消耗。`,
-          );
-        } else if (repeatedTextLineCount >= DOOM_LOOP_REPEATED_CALL_LIMIT) {
-          triggerCostGuard(
-            `检测到模型连续 ${repeatedTextLineCount} 次输出完全相同的重复状态，已触发防死循环熔断并暂停以防空转消耗。`,
-          );
-        } else if (
-          !isFreeModel &&
-          !latestUsage?.turnUsageUnknown &&
-          prefs.maxCumulativeTokensPerTurn > 0 &&
-          billableTokens >= prefs.maxCumulativeTokensPerTurn
-        ) {
-          triggerCostGuard(
-            `单轮估算加权用量已达 ~${formatTokensCompact(billableTokens)} tokens（按缓存读 0.1x 本地固定权重折算，预警上限 ${formatTokensCompact(prefs.maxCumulativeTokensPerTurn)}，非官方订阅剩余额度），已暂停长任务。工作区修改已保留，可在「设置 → 防护与常规」调高或关闭上限。`,
-          );
-        } else if (prefs.maxStepsPerTurn > 0 && observedSteps >= prefs.maxStepsPerTurn) {
-          triggerCostGuard(
-            `单轮已执行 ${observedSteps} 步（安全网上限 ${prefs.maxStepsPerTurn} 步），已暂停以防失控循环。工作区修改已保留，可继续追问或在「设置 → 防护与常规」调高上限。`,
-          );
+        const nextGuardReason = turnCostGuard.evaluate({
+          prefs,
+          usage: latestUsage,
+          agentId: participant.agentId,
+          isFreeModel,
+        });
+        if (nextGuardReason) {
+          triggerCostGuard(nextGuardReason);
         }
       }
 
