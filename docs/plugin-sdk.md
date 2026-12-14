@@ -65,9 +65,12 @@ my-team-toolkit/
       {
         "id": "review-rules",
         "name": "审查准则",
-        "description": "从插件目录内加载的精简规则",
+        "description": "从插件目录内加载的按需激活规则（命中关键词或斜杠指令时优先注入）",
         "file": "rules/code-review.md",
-        "agents": ["codex", "claude-code"]
+        "agents": ["codex", "claude-code"],
+        "activation": "on-demand",
+        "keywords": ["code review", "PR", "审查"],
+        "slashTriggers": ["team-review"]
       }
     ],
     "mcpServers": [
@@ -110,6 +113,9 @@ my-team-toolkit/
 | `id` | 严格 slug：`^[a-z0-9][a-z0-9._-]{1,63}$`，禁止包含 `..` |
 | `version` | SemVer 字符串，如 `1.0.0`、`1.2.0-beta.1` |
 | `contributes.skills[].file` | 仅允许插件目录内的安全相对 `.md` / `.txt` 路径；拒绝 `..`、绝对路径及指向外部的软链接 |
+| `contributes.skills[].activation` | 可选，`"always"`（默认，常驻注入）或 `"on-demand"`（按需激活，仅命中当前提示词时优先注入且不占用常驻预算） |
+| `contributes.skills[].keywords` | 可选，按需激活关键词数组（最多 16 项、每项 ≤ 40 字符，大小写不敏感匹配） |
+| `contributes.skills[].slashTriggers` | 可选，按需激活斜杠触发词数组（最多 16 项合法 slug；未填时自动绑定本插件声明的 `slashCommands` 触发词与展开模板头） |
 | `contributes.mcpServers[]` | 禁止出现 `env` 硬编码对象；仅通过 `envKeys` 声明所需键名，值由用户在插件设置中配置 |
 | `contributes.agentAdapters[]` | `protocol` 为 `"cli-ndjson" \| "http-bridge" \| "mcp-agent"`；`http-bridge` 需提供 `https://` 或回环 `http://` 端点 |
 
@@ -207,9 +213,12 @@ my-team-toolkit/
 
 - **安全与容错边界**：单张卡片最多 8 个问题、每题最多 8 个选项、总大小上限 32 KiB；禁止 `__proto__`/`constructor`/`prototype` 键名；流式生成未闭合时显示占位卡片，闭合后若 JSON 非法则自动退化为普通代码块。
 
-### 2. 非敏感设置项自动注入提示词
+### 2. 智能技能激活（`always` / `on-demand`）与非敏感设置项注入
 
-当启用插件在 `settingsSchema` 中定义了 **非敏感配置项**（`type` 为 `boolean` / `select` / `string` / `number`）时，`PluginService.getActiveRuleBlocks` 会自动把当前生效的配置（含 `defaultValue` 或用户保存值，`boolean` 格式化为 `开启`/`关闭`，`select` 附带选项标签）附加到 `<project_rules>` 中，用户在插件库修改配置后立即对下一轮对话生效。
+- **常驻 vs 按需激活**：
+  - `activation: "always"`（或省略）：在每个新会话首轮注入 `<project_rules>`，受单轮 6,000 字符总预算限制；插件库快照会通过 `ruleBudget`（`activeAlwaysChars` / `activeOnDemandCount` / `maxTotalChars` / `truncatedPluginIds`）与每项插件的 `ruleCharCount` / `hasOnDemandSkills` 实时展示预算占用。
+  - `activation: "on-demand"`：**平时零常驻消耗**；当用户消息命中 `keywords`（大小写不敏感）、显式 `/trigger`（`slashTriggers`）或点击 `/` 菜单展开本插件斜杠指令模板时，优先于常驻规则进入本轮提示词（已恢复的原生会话也会通过 `<active_skills>` 按需补充）。未触发的按需插件不会泄露任何规则文本或偏好设置页脚。
+- **非敏感偏好注入**：当启用插件在 `settingsSchema` 中定义了 **非敏感配置项**（`type` 为 `boolean` / `select` / `string` / `number`）时，`PluginService.getActiveRuleBlocks` 会自动把当前生效的配置（含 `defaultValue` 或用户保存值，`boolean` 格式化为 `开启`/`关闭`，`select` 附带选项标签）附加到对应规则之后，用户在插件库修改配置后立即对下一轮对话生效。
 
 > **安全红线**：`type: "secret"` 字段**永远不会**被注入到任何规则块或模型提示词中，仅保存在 `0600` 权限的本地 `state.json` 供主进程 MCP/外部桥接器按需读取。
 

@@ -25,6 +25,10 @@ export const MAX_PLUGIN_MCP_SERVERS = 16;
 export const MAX_PLUGIN_AGENT_ADAPTERS = 8;
 export const MAX_PLUGIN_SETTINGS_FIELDS = 24;
 export const MAX_PLUGIN_TAGS = 12;
+export const MAX_PLUGIN_SKILL_KEYWORDS = 16;
+export const MAX_PLUGIN_SKILL_KEYWORD_CHARS = 40;
+export const MAX_PLUGIN_SKILL_SLASH_TRIGGERS = 16;
+export const DEFAULT_MAX_PLUGIN_RULE_CHARS = 6_000;
 export const MAX_PLUGIN_INLINE_RULE_CHARS = 16_000;
 export const MAX_PLUGIN_TEMPLATE_CHARS = 8_000;
 export const MAX_REMOTE_REGISTRY_BYTES = 2 * 1024 * 1024;
@@ -49,6 +53,7 @@ export type PluginExtensionPoint =
   | "mcpServers"
   | "agentAdapters";
 export type PluginSettingFieldType = "string" | "secret" | "boolean" | "number" | "select";
+export type PluginSkillActivation = "always" | "on-demand";
 export type PluginMcpTransport = "stdio" | "http" | "sse";
 export type PluginExternalAdapterProtocol = "cli-ndjson" | "http-bridge" | "mcp-agent";
 export type PluginSettingValue = string | number | boolean;
@@ -71,6 +76,8 @@ const VALID_SETTING_TYPES = new Set<PluginSettingFieldType>([
   "number",
   "select",
 ]);
+
+const VALID_SKILL_ACTIVATIONS = new Set<PluginSkillActivation>(["always", "on-demand"]);
 
 const VALID_MCP_TRANSPORTS = new Set<PluginMcpTransport>(["stdio", "http", "sse"]);
 
@@ -139,6 +146,16 @@ export interface PluginSkillContribution {
   file?: string;
   /** Optional list of built-in AgentIds this rule targets (omit to apply to all agents). */
   agents?: AgentId[];
+  /**
+   * Activation mode:
+   * - "always" (default when omitted): injected into `<project_rules>` on every new session.
+   * - "on-demand": injected only when the prompt matches `keywords`, `slashTriggers`, or this plugin's slash commands.
+   */
+  activation?: PluginSkillActivation;
+  /** Case-insensitive keywords/phrases that trigger an "on-demand" skill when matched in the prompt (max 16 items × 40 chars). */
+  keywords?: string[];
+  /** Slash command triggers (slug format, without leading `/`) that activate an "on-demand" skill (max 16 items). */
+  slashTriggers?: string[];
 }
 
 export interface PluginMcpServerContribution {
@@ -321,6 +338,22 @@ export interface PluginSlashCommandItem {
   scope: PluginScope;
 }
 
+export interface PluginSkillActivationSummary {
+  always: number;
+  onDemand: number;
+}
+
+export interface PluginRuleBudget {
+  /** Uncapped total characters across all currently active always-on skill rule blocks (and their non-secret settings footers). */
+  activeAlwaysChars: number;
+  /** Number of currently active "on-demand" skills (consume 0 always-on budget until matched by a prompt). */
+  activeOnDemandCount: number;
+  /** Maximum injected plugin rule characters per run. */
+  maxTotalChars: number;
+  /** Active plugin IDs whose always-on rules were partially truncated or omitted under `maxTotalChars`. */
+  truncatedPluginIds: string[];
+}
+
 export interface InstalledPluginRecord {
   id: string;
   manifest: PluginManifest;
@@ -337,6 +370,14 @@ export interface InstalledPluginRecord {
   mcpStatuses: PluginMcpServerStatus[];
   extensionPoints: PluginExtensionPoint[];
   canUninstall: boolean;
+  /** Total resolved rule characters across all skills (and non-secret settings) of this plugin. */
+  ruleCharCount?: number;
+  /** Resolved always-on rule characters contributed by this plugin when enabled. */
+  alwaysRuleCharCount?: number;
+  /** True when this plugin declares at least one "on-demand" skill. */
+  hasOnDemandSkills?: boolean;
+  /** Breakdown of "always" vs "on-demand" skills declared by this plugin. */
+  skillActivationSummary?: PluginSkillActivationSummary;
 }
 
 export interface PluginLoadError {
@@ -380,6 +421,8 @@ export interface PluginLibrarySnapshot {
   activeSlashCommands: PluginSlashCommandItem[];
   activeMcpServers: PluginMcpServerStatus[];
   declaredExternalAdapters: DeclaredExternalAdapterRecord[];
+  /** Prompt context-budget telemetry for active plugin rule blocks (populated by PluginService.getSnapshot). */
+  ruleBudget?: PluginRuleBudget;
   sdkVersion: typeof PLUGIN_SDK_VERSION;
   manifestFilename: typeof PLUGIN_MANIFEST_FILENAME;
   manifestTemplate: string;
@@ -833,6 +876,79 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
             }
           }
 
+          let activation: PluginSkillActivation | undefined;
+          if (item.activation !== undefined) {
+            if (
+              typeof item.activation === "string" &&
+              VALID_SKILL_ACTIVATIONS.has(item.activation as PluginSkillActivation)
+            ) {
+              activation = item.activation as PluginSkillActivation;
+            } else {
+              errors.push(`${prefix}.activation must be one of: always, on-demand`);
+            }
+          }
+
+          let keywords: string[] | undefined;
+          if (item.keywords !== undefined) {
+            if (!Array.isArray(item.keywords)) {
+              errors.push(`${prefix}.keywords must be an array of strings`);
+            } else if (item.keywords.length > MAX_PLUGIN_SKILL_KEYWORDS) {
+              errors.push(
+                `${prefix}.keywords must have at most ${MAX_PLUGIN_SKILL_KEYWORDS} items`,
+              );
+            } else {
+              const normalizedKeywords: string[] = [];
+              const seenKeywords = new Set<string>();
+              for (let j = 0; j < item.keywords.length; j += 1) {
+                const kw = readBoundedString(
+                  item.keywords[j],
+                  `${prefix}.keywords[${j}]`,
+                  MAX_PLUGIN_SKILL_KEYWORD_CHARS,
+                  true,
+                  errors,
+                );
+                if (kw && !seenKeywords.has(kw.toLowerCase())) {
+                  seenKeywords.add(kw.toLowerCase());
+                  normalizedKeywords.push(kw);
+                }
+              }
+              if (normalizedKeywords.length > 0) keywords = normalizedKeywords;
+            }
+          }
+
+          let slashTriggers: string[] | undefined;
+          if (item.slashTriggers !== undefined) {
+            if (!Array.isArray(item.slashTriggers)) {
+              errors.push(`${prefix}.slashTriggers must be an array of strings`);
+            } else if (item.slashTriggers.length > MAX_PLUGIN_SKILL_SLASH_TRIGGERS) {
+              errors.push(
+                `${prefix}.slashTriggers must have at most ${MAX_PLUGIN_SKILL_SLASH_TRIGGERS} items`,
+              );
+            } else {
+              const normalizedTriggers: string[] = [];
+              const seenSkillTriggers = new Set<string>();
+              for (let j = 0; j < item.slashTriggers.length; j += 1) {
+                const rawTrig = readBoundedString(
+                  item.slashTriggers[j],
+                  `${prefix}.slashTriggers[${j}]`,
+                  64,
+                  true,
+                  errors,
+                );
+                const trig = rawTrig?.replace(/^\/+/, "").toLowerCase();
+                if (rawTrig !== undefined && (!trig || !PLUGIN_SLUG_REGEX.test(trig))) {
+                  errors.push(
+                    `${prefix}.slashTriggers[${j}] must match ^[a-z0-9][a-z0-9_-]{0,63}$`,
+                  );
+                } else if (trig && !seenSkillTriggers.has(trig)) {
+                  seenSkillTriggers.add(trig);
+                  normalizedTriggers.push(trig);
+                }
+              }
+              if (normalizedTriggers.length > 0) slashTriggers = normalizedTriggers;
+            }
+          }
+
           if (skillId && skillName && (content || file)) {
             list.push({
               id: skillId,
@@ -841,6 +957,9 @@ export function validatePluginManifest(raw: unknown): PluginManifestValidationRe
               ...(content ? { content } : {}),
               ...(file ? { file } : {}),
               ...(agents ? { agents } : {}),
+              ...(activation ? { activation } : {}),
+              ...(keywords ? { keywords } : {}),
+              ...(slashTriggers ? { slashTriggers } : {}),
             });
           }
         }

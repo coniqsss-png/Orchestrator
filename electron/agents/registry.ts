@@ -753,14 +753,28 @@ export class AgentOrchestrator {
     workspaceRules: string | undefined,
     agentId: AgentId,
     workspaceRoot?: string,
+    promptText?: string,
   ): string {
     const baseRules = resolveEffectiveProjectRules(cwd, workspaceRules, agentId);
     const pluginRules = this.pluginService
-      ? this.pluginService.getActiveRuleBlocks(workspaceRoot ?? cwd, agentId)
+      ? this.pluginService.getActiveRuleBlocks(workspaceRoot ?? cwd, agentId, { promptText })
       : "";
     if (!baseRules) return pluginRules;
     if (!pluginRules) return baseRules;
     return `${baseRules}\n\n${pluginRules}`;
+  }
+
+  private resolveOnDemandSkillRulesForRun(
+    cwd: string,
+    agentId: AgentId,
+    workspaceRoot?: string,
+    promptText?: string,
+  ): string {
+    if (!this.pluginService || !promptText?.trim()) return "";
+    return this.pluginService.getActiveRuleBlocks(workspaceRoot ?? cwd, agentId, {
+      promptText,
+      onDemandOnly: true,
+    });
   }
 
   private broadcast(event: StreamEvent): void {
@@ -2558,14 +2572,27 @@ export class AgentOrchestrator {
             promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
           }
 
-          const projectRules = this.resolveEffectiveRulesForRun(
-            targetCwd,
-            workspaceRules,
-            target.agentId,
-            this.resolveWorkspaceRootForThread(latestThread, cwd),
-          );
+          const latestUserPrompt = getLatestUserPrompt(latestThread.turns);
+          const workspaceRoot = this.resolveWorkspaceRootForThread(latestThread, cwd);
+          const projectRules = !existingSessionId
+            ? this.resolveEffectiveRulesForRun(
+                targetCwd,
+                workspaceRules,
+                target.agentId,
+                workspaceRoot,
+                latestUserPrompt,
+              )
+            : "";
+          const onDemandSkillRules = existingSessionId
+            ? this.resolveOnDemandSkillRulesForRun(
+                targetCwd,
+                target.agentId,
+                workspaceRoot,
+                latestUserPrompt,
+              )
+            : "";
           const includeVisualHint = shouldAutoPromptVisualHint(
-            getLatestUserPrompt(latestThread.turns),
+            latestUserPrompt,
             effectivePermissionMode,
           );
 
@@ -2576,6 +2603,7 @@ export class AgentOrchestrator {
             deltaTurns: promptTurns,
             triggeredByHandle,
             projectRules,
+            onDemandSkillRules,
             parallelPeers: targets,
             parallelIsolatedWorktree: Boolean(allocatedWt),
             compactedSummary,
@@ -2777,13 +2805,6 @@ export class AgentOrchestrator {
             ? effectiveTurns.filter((t) => t.memberId !== currentKey)
             : effectiveTurns;
           const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-          const projectRules = this.resolveEffectiveRulesForRun(
-            cwd,
-            workspaceRules,
-            current.agentId,
-            this.resolveWorkspaceRootForThread(latestThread, cwd),
-          );
-
           const needsCollabEnvelope =
             isCollaborative ||
             hop > 0 ||
@@ -2791,6 +2812,10 @@ export class AgentOrchestrator {
             (promptTurns.length > 1 && !existingSessionId);
 
           const visualPromptSource = rawPrompt ?? getLatestUserPrompt(latestThread.turns);
+          const skillPromptSource = [visualPromptSource, extraRelayNote]
+            .filter((part): part is string => Boolean(part && part.trim()))
+            .join("\n");
+          const workspaceRoot = this.resolveWorkspaceRootForThread(latestThread, cwd);
           const includeVisualHint = shouldAutoPromptVisualHint(
             visualPromptSource,
             permissionMode,
@@ -2805,22 +2830,61 @@ export class AgentOrchestrator {
                 current.participantKey,
                 catalog,
               );
+            const isFirstCollabTurn = !existingSessionId || !hadPriorCollab;
+            const projectRules = isFirstCollabTurn
+              ? this.resolveEffectiveRulesForRun(
+                  cwd,
+                  workspaceRules,
+                  current.agentId,
+                  workspaceRoot,
+                  skillPromptSource,
+                )
+              : "";
+            const onDemandSkillRules = !isFirstCollabTurn
+              ? this.resolveOnDemandSkillRulesForRun(
+                  cwd,
+                  current.agentId,
+                  workspaceRoot,
+                  skillPromptSource,
+                )
+              : "";
             effectivePrompt = buildCollabPrompt({
               target: current,
               peers,
-              isFirstSessionTurn: !existingSessionId || !hadPriorCollab,
+              isFirstSessionTurn: isFirstCollabTurn,
               deltaTurns: promptTurns,
               triggeredByHandle,
               projectRules,
+              onDemandSkillRules,
               extraRelayNote,
               compactedSummary,
               includeVisualHint,
             });
           } else {
             const base = rawPrompt ?? promptTurns[promptTurns.length - 1]?.content ?? "";
+            const singleTurnPromptSource = base || skillPromptSource;
             const prefixBlocks: string[] = [];
-            if (!existingSessionId && projectRules) {
-              prefixBlocks.push(`<project_rules>\n${projectRules}\n</project_rules>`);
+            if (!existingSessionId) {
+              const projectRules = this.resolveEffectiveRulesForRun(
+                cwd,
+                workspaceRules,
+                current.agentId,
+                workspaceRoot,
+                singleTurnPromptSource,
+              );
+              if (projectRules) {
+                prefixBlocks.push(`<project_rules>\n${projectRules}\n</project_rules>`);
+              }
+            } else {
+              const onDemandSkillRules = this.resolveOnDemandSkillRulesForRun(
+                cwd,
+                current.agentId,
+                workspaceRoot,
+                singleTurnPromptSource,
+              );
+              if (onDemandSkillRules) {
+                prefixBlocks.push(`<active_skills>\n${onDemandSkillRules}\n</active_skills>`);
+              }
             }
             if (!existingSessionId && compactedSummary) {
               prefixBlocks.push(
@@ -2994,12 +3058,25 @@ export class AgentOrchestrator {
                   ? effectiveTurns.filter((t) => t.memberId !== worker.participantKey)
                   : effectiveTurns;
                 const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-                const workerProjectRules = this.resolveEffectiveRulesForRun(
-                  cwd,
-                  workspaceRules,
-                  worker.agentId,
-                  this.resolveWorkspaceRootForThread(workerThread, cwd),
-                );
+                const workerLatestPrompt = getLatestUserPrompt(workerThread.turns);
+                const workerWorkspaceRoot = this.resolveWorkspaceRootForThread(workerThread, cwd);
+                const workerProjectRules = !existingSessionId
+                  ? this.resolveEffectiveRulesForRun(
+                      cwd,
+                      workspaceRules,
+                      worker.agentId,
+                      workerWorkspaceRoot,
+                      workerLatestPrompt,
+                    )
+                  : "";
+                const workerOnDemandRules = existingSessionId
+                  ? this.resolveOnDemandSkillRulesForRun(
+                      cwd,
+                      worker.agentId,
+                      workerWorkspaceRoot,
+                      workerLatestPrompt,
+                    )
+                  : "";
                 const workerPrompt = buildCollabPrompt({
                   target: worker,
                   peers,
@@ -3007,11 +3084,12 @@ export class AgentOrchestrator {
                   deltaTurns: promptTurns,
                   triggeredByHandle: coordinator.handle,
                   projectRules: workerProjectRules,
+                  onDemandSkillRules: workerOnDemandRules,
                   compactedSummary,
                   extraRelayNote: `你正在执行 @${coordinator.handle} 拆分的多项子任务之一。请只专注完成分配给 @${worker.handle} 的那部分代码改动与验证，完成后直接汇报结果，不要再 @ 其他模型。`,
                   permissionMode,
                   includeVisualHint: shouldAutoPromptVisualHint(
-                    getLatestUserPrompt(workerThread.turns),
+                    workerLatestPrompt,
                     permissionMode,
                   ),
                 });
@@ -3417,12 +3495,23 @@ export class AgentOrchestrator {
                 ? effectiveTurns.filter((t) => t.memberId !== designatedReporter.participantKey)
                 : effectiveTurns;
               const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-              const reporterProjectRules = this.resolveEffectiveRulesForRun(
-                effectiveCwd,
-                workspace.rules,
-                designatedReporter.agentId,
-                workspace.path,
-              );
+              const reporterProjectRules = !existingSessionId
+                ? this.resolveEffectiveRulesForRun(
+                    effectiveCwd,
+                    workspace.rules,
+                    designatedReporter.agentId,
+                    workspace.path,
+                    promptText,
+                  )
+                : "";
+              const reporterOnDemandRules = existingSessionId
+                ? this.resolveOnDemandSkillRulesForRun(
+                    effectiveCwd,
+                    designatedReporter.agentId,
+                    workspace.path,
+                    promptText,
+                  )
+                : "";
 
               const peerHandles = parallelTargets
                 .filter((t) => t.participantKey !== designatedReporter.participantKey)
@@ -3435,6 +3524,7 @@ export class AgentOrchestrator {
                 deltaTurns: promptTurns,
                 triggeredByHandle: peerHandles.replace(/@/g, "") || undefined,
                 projectRules: reporterProjectRules,
+                onDemandSkillRules: reporterOnDemandRules,
                 compactedSummary,
                 extraRelayNote:
                   "并行参与的各模型均已执行完毕，请结合上方各模型的实际产出做核对与整合，直接向用户汇报最终完整结果（不要再 @ 其他模型）。",
@@ -3981,12 +4071,24 @@ export class AgentOrchestrator {
         ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
         : effectiveTurns;
       const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-      const projectRules = this.resolveEffectiveRulesForRun(
-        cwd,
-        workspaceRules,
-        participant.agentId,
-        this.resolveWorkspaceRootForThread(latestThread, cwd),
-      );
+      const groupWorkspaceRoot = this.resolveWorkspaceRootForThread(latestThread, cwd);
+      const projectRules = !existingSessionId
+        ? this.resolveEffectiveRulesForRun(
+            cwd,
+            workspaceRules,
+            participant.agentId,
+            groupWorkspaceRoot,
+            latestUserPrompt,
+          )
+        : "";
+      const onDemandSkillRules = existingSessionId
+        ? this.resolveOnDemandSkillRulesForRun(
+            cwd,
+            participant.agentId,
+            groupWorkspaceRoot,
+            latestUserPrompt,
+          )
+        : "";
 
       const effectivePrompt = buildGroupChatPrompt({
         groupTitle,
@@ -3999,6 +4101,7 @@ export class AgentOrchestrator {
         deltaTurns: promptTurns,
         triggeredByHandle,
         projectRules,
+        onDemandSkillRules,
         compactedSummary,
         floorNote,
         parallelPeers: parallelParticipants,
@@ -4460,12 +4563,24 @@ export class AgentOrchestrator {
                   ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
                   : effectiveTurns;
                 const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-                const projectRules = this.resolveEffectiveRulesForRun(
-                  cwd,
-                  workspaceRules,
-                  participant.agentId,
-                  this.resolveWorkspaceRootForThread(latestThread, cwd),
-                );
+                const seqWorkspaceRoot = this.resolveWorkspaceRootForThread(latestThread, cwd);
+                const projectRules = !existingSessionId
+                  ? this.resolveEffectiveRulesForRun(
+                      cwd,
+                      workspaceRules,
+                      participant.agentId,
+                      seqWorkspaceRoot,
+                      groupVisualPrompt,
+                    )
+                  : "";
+                const onDemandSkillRules = existingSessionId
+                  ? this.resolveOnDemandSkillRulesForRun(
+                      cwd,
+                      participant.agentId,
+                      seqWorkspaceRoot,
+                      groupVisualPrompt,
+                    )
+                  : "";
 
                 const effectivePrompt = buildGroupChatPrompt({
                   groupTitle: latestThread.title,
@@ -4478,6 +4593,7 @@ export class AgentOrchestrator {
                   deltaTurns: promptTurns,
                   triggeredByHandle,
                   projectRules,
+                  onDemandSkillRules,
                   compactedSummary,
                   floorNote,
                   includeVisualHint: includeGroupVisualHint,

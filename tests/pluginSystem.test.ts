@@ -17,6 +17,7 @@ import {
   type ExternalPluginHostContext,
   type PluginManifest,
 } from "../shared/pluginSdk";
+import type { AgentId } from "../shared/types";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
 import { PluginService } from "../electron/plugins/PluginService";
@@ -1157,5 +1158,381 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(combinedRules).not.toContain("ghp_SUPER_SECRET_NEVER_PROMPT_123");
     expect(combinedRules).not.toContain("机密密钥");
     expect(combinedRules).not.toContain("GitHub Personal Access Token");
+  });
+
+  it("validates skill activation, keywords, and slashTriggers strictly in validatePluginManifest (BS1)", () => {
+    const valid = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "smart-skill-valid",
+      name: "Smart Skill Valid",
+      version: "1.0.0",
+      description: "Valid on-demand skill metadata",
+      contributes: {
+        skills: [
+          {
+            id: "perf-skill",
+            name: "Perf Skill",
+            content: "Profile before optimizing.",
+            activation: "on-demand",
+            keywords: ["React", "react", "useMemo", "性能优化"],
+            slashTriggers: ["/Perf-React", "perf-react", "memo-audit"],
+          },
+          {
+            id: "always-skill",
+            name: "Always Skill",
+            content: "Keep diffs minimal.",
+            activation: "always",
+          },
+        ],
+      },
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      const perf = valid.manifest.contributes.skills?.[0];
+      expect(perf?.activation).toBe("on-demand");
+      expect(perf?.keywords).toEqual(["React", "useMemo", "性能优化"]);
+      expect(perf?.slashTriggers).toEqual(["perf-react", "memo-audit"]);
+    }
+
+    const invalid = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "smart-skill-invalid",
+      name: "Smart Skill Invalid",
+      version: "1.0.0",
+      description: "Invalid activation metadata",
+      contributes: {
+        skills: [
+          {
+            id: "bad-activation",
+            name: "Bad Activation",
+            content: "Rule",
+            activation: "sometimes",
+            keywords: Array.from({ length: 17 }, (_, i) => `kw-${i}`),
+            slashTriggers: ["/", "bad trigger!", "../escape"],
+          },
+          {
+            id: "oversized-keyword",
+            name: "Oversized Keyword",
+            content: "Rule",
+            activation: "on-demand",
+            keywords: ["a".repeat(41), "   "],
+            slashTriggers: Array.from({ length: 17 }, (_, i) => `trig-${i}`),
+          },
+        ],
+      },
+    });
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.errors.some((e) => e.includes(".activation"))).toBe(true);
+      expect(invalid.errors.some((e) => e.includes(".keywords"))).toBe(true);
+      expect(invalid.errors.some((e) => e.includes(".slashTriggers"))).toBe(true);
+    }
+  });
+
+  it("activates on-demand skills by keyword/slash/template, prioritizes them over always under budget cap, blocks untriggered setting & secret leakage, and reports ruleBudget telemetry (BS1)", async () => {
+    const root = makeTempDir("orch-plugin-smart-activation-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // Large always-on plugin (~3,600 chars) + second large always-on plugin (~3,600 chars) to exceed 6,000 cap
+    writePluginDir(globalPluginsDir, "alpha-always", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "alpha-always",
+      name: "Alpha Always Pack",
+      version: "1.0.0",
+      description: "First always-on rule pack",
+      contributes: {
+        skills: [
+          {
+            id: "alpha-rule",
+            name: "Alpha Always Rule",
+            activation: "always",
+            content: `ALPHA_ALWAYS_MARKER ${"A".repeat(3500)}`,
+          },
+        ],
+      },
+    });
+
+    writePluginDir(globalPluginsDir, "zeta-always", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "zeta-always",
+      name: "Zeta Always Pack",
+      version: "1.0.0",
+      description: "Second always-on rule pack that overflows 6000 cap",
+      contributes: {
+        skills: [
+          {
+            id: "zeta-rule",
+            name: "Zeta Always Rule",
+            content: `ZETA_ALWAYS_MARKER ${"Z".repeat(3500)}`,
+          },
+        ],
+      },
+    });
+
+    // On-demand plugin with keywords, slash command, non-secret setting, and secret setting
+    writePluginDir(globalPluginsDir, "db-migration-ondemand", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "db-migration-ondemand",
+      name: "DB Migration On-Demand",
+      version: "1.0.0",
+      description: "Zero-downtime DB migration guard",
+      settingsSchema: [
+        {
+          key: "LOCK_TIMEOUT_MS",
+          label: "锁等待超时(ms)",
+          type: "number",
+          defaultValue: 2000,
+        },
+        {
+          key: "DB_ADMIN_SECRET",
+          label: "数据库管理密钥",
+          type: "secret",
+          required: false,
+        },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "db-migrate",
+            label: "零停机迁移审查",
+            description: "检查 DDL 锁表与回滚脚本",
+            template: "{{first}} 请审查以下数据库变更的零停机迁移安全性：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "migration-guard",
+            name: "零停机迁移准则",
+            activation: "on-demand",
+            keywords: ["API", "migration", "零停机"],
+            slashTriggers: ["db-migrate", "ddl-check"],
+            content: "ON_DEMAND_MIGRATION_RULE_BODY: 禁止长锁表 DDL，先加可空列再双写回填。",
+          },
+        ],
+      },
+    });
+
+    service.updatePluginSettings("db-migration-ondemand", {
+      LOCK_TIMEOUT_MS: 1500,
+      DB_ADMIN_SECRET: "pg_super_secret_token_never_leak",
+    });
+
+    // 1. Snapshot telemetry: ruleBudget & per-plugin metrics
+    const snapshot = service.getSnapshot(workspaceDir);
+    expect(snapshot.ruleBudget).toBeDefined();
+    expect(snapshot.ruleBudget!.maxTotalChars).toBe(6_000);
+    expect(snapshot.ruleBudget!.activeOnDemandCount).toBe(1);
+    expect(snapshot.ruleBudget!.activeAlwaysChars).toBeGreaterThan(7_000);
+    expect(snapshot.ruleBudget!.truncatedPluginIds).toEqual(["zeta-always"]);
+    expect(snapshot.ruleBudget!.truncatedPluginIds).not.toContain("db-migration-ondemand");
+
+    const onDemandRec = snapshot.installed.find((p) => p.id === "db-migration-ondemand");
+    expect(onDemandRec?.hasOnDemandSkills).toBe(true);
+    expect(onDemandRec?.alwaysRuleCharCount).toBe(0);
+    expect(onDemandRec?.ruleCharCount).toBeGreaterThan(0);
+    expect(onDemandRec?.skillActivationSummary).toEqual({ always: 0, onDemand: 1 });
+
+    const alphaRec = snapshot.installed.find((p) => p.id === "alpha-always");
+    expect(alphaRec?.hasOnDemandSkills).toBe(false);
+    expect(alphaRec?.alwaysRuleCharCount).toBeGreaterThan(3_500);
+    expect(alphaRec?.skillActivationSummary).toEqual({ always: 1, onDemand: 0 });
+
+    // 2. Unrelated prompt (including ASCII false-positive traps like "capital" for "API" and URL "/ddl-check")
+    // MUST NOT inject on-demand skill OR its `[Plugin: ... · 偏好设置]` footer
+    const unrelatedRules = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "Explain capital allocation and check https://example.com/ddl-check",
+    });
+    expect(unrelatedRules).toContain("ALPHA_ALWAYS_MARKER");
+    expect(unrelatedRules).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+    expect(unrelatedRules).not.toContain("DB Migration On-Demand");
+    expect(unrelatedRules).not.toContain("锁等待超时(ms)");
+    expect(unrelatedRules).not.toContain("pg_super_secret_token_never_leak");
+
+    // Empty/omitted prompt also never activates on-demand skills
+    const emptyPromptRules = service.getActiveRuleBlocks(workspaceDir, "codex");
+    expect(emptyPromptRules).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+    expect(emptyPromptRules).not.toContain("锁等待超时(ms)");
+
+    // 3. Keyword match (case-insensitive, works across English + CJK boundaries) prioritizes on-demand FIRST under tight budget cap!
+    const keywordTightRules = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "请帮我评估这张表的零停机变更方案",
+      maxTotalChars: 600,
+    });
+    expect(keywordTightRules).toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+    expect(keywordTightRules).toContain("锁等待超时(ms): 1500");
+    expect(keywordTightRules).not.toContain("pg_super_secret_token_never_leak");
+    expect(keywordTightRules).not.toContain("数据库管理密钥");
+    expect(keywordTightRules.indexOf("ON_DEMAND_MIGRATION_RULE_BODY")).toBeLessThan(
+      keywordTightRules.indexOf("ALPHA_ALWAYS_MARKER"),
+    );
+
+    // ASCII word-boundary keyword match ("API" in "设计API接口" matches)
+    const asciiKeywordRules = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "帮我设计API接口版本策略",
+    });
+    expect(asciiKeywordRules).toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+
+    // 4. Explicit `/trigger` activation (boundary-safe: `/ddl-check` matches, `/ddl-check-v2` does NOT)
+    const slashTriggered = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "请用 /ddl-check 审计 002_add_idx.sql",
+    });
+    expect(slashTriggered).toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+    const slashNonMatch = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "请看 /ddl-check-v2 和 src/ddl-check/index.ts",
+    });
+    expect(slashNonMatch).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+
+    // 5. Auto-match expanded plugin slash command template (as expanded by Composer with `@GPT-6.1-Sol` replacing `{{first}}`)
+    const templateExpandedRules = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "@GPT-6.1-Sol 请审查以下数据库变更的零停机迁移安全性：\nALTER TABLE users ADD COLUMN bio TEXT;",
+    });
+    expect(templateExpandedRules).toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+
+    // 5b. On-demand skill omitting `slashTriggers` auto-binds to its plugin's contributed slashCommands,
+    // and a mixed (always + on-demand) plugin never duplicates its `[Plugin: ... · 偏好设置]` footer.
+    writePluginDir(globalPluginsDir, "mixed-auto-bind", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "mixed-auto-bind",
+      name: "Mixed Auto Bind",
+      version: "1.0.0",
+      description: "Always + on-demand skill with auto-bound slash command",
+      settingsSchema: [
+        { key: "STYLE", label: "风格", type: "string", defaultValue: "terse" },
+      ],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "auto-audit",
+            label: "自动审计",
+            description: "触发按需审计规则",
+            template: "请执行自动安全与边界审计清单：\n",
+          },
+        ],
+        skills: [
+          {
+            id: "base-always",
+            name: "基础常驻",
+            activation: "always",
+            content: "MIXED_ALWAYS_BODY",
+          },
+          {
+            id: "deep-audit",
+            name: "深度审计",
+            activation: "on-demand",
+            content: "MIXED_ONDEMAND_AUTO_BIND_BODY",
+          },
+        ],
+      },
+    });
+    service.togglePlugin("alpha-always", false);
+    service.togglePlugin("zeta-always", false);
+    const autoBindBySlash = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "请执行自动安全与边界审计清单：\nsrc/index.ts",
+    });
+    expect(autoBindBySlash).toContain("MIXED_ONDEMAND_AUTO_BIND_BODY");
+    expect(autoBindBySlash).toContain("MIXED_ALWAYS_BODY");
+    expect(autoBindBySlash.match(/\[Plugin: Mixed Auto Bind · 偏好设置\]/g)).toHaveLength(1);
+    const autoBindUnrelated = service.getActiveRuleBlocks(workspaceDir, "codex", {
+      promptText: "简单问好",
+    });
+    expect(autoBindUnrelated).toContain("MIXED_ALWAYS_BODY");
+    expect(autoBindUnrelated).not.toContain("MIXED_ONDEMAND_AUTO_BIND_BODY");
+    expect(autoBindUnrelated.match(/\[Plugin: Mixed Auto Bind · 偏好设置\]/g)).toHaveLength(1);
+    service.togglePlugin("mixed-auto-bind", false);
+    service.togglePlugin("alpha-always", true);
+    service.togglePlugin("zeta-always", true);
+
+    // 6. AgentOrchestrator end-to-end: Turn 1 (unrelated) omits on-demand; Turn 2 (resumed session + keyword) injects `<active_skills>` without repeating `<project_rules>`!
+    const ws = store.addWorkspace(workspaceDir);
+    const thread = store.createThread(ws.id, "codex");
+    const orchestrator = new AgentOrchestrator(store, undefined, service);
+    const capturedPrompts: string[] = [];
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, {
+        id: AgentId;
+        detect: () => Promise<unknown>;
+        buildSpawnSpec: () => Promise<unknown>;
+        runTurn: (input: { prompt: string; emit: (ev: unknown) => void }) => Promise<unknown>;
+      }>;
+      detections: Record<AgentId, {
+        id: AgentId;
+        status: "ready" | "missing";
+        binaryPath: string | null;
+        runnerCommand: string | null;
+        version: string | null;
+        detail: string;
+        checkedAt: string;
+        models: Array<{ id: string; name: string; agentId: AgentId; supportedEfforts: [] }>;
+      }>;
+    };
+    internals.detections.codex = {
+      id: "codex",
+      status: "ready",
+      binaryPath: "/codex",
+      runnerCommand: "/codex",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "2026-12-14T00:00:00.000Z",
+      models: [{ id: "gpt-test", name: "GPT-Test", agentId: "codex", supportedEfforts: [] }],
+    };
+    internals.adapters.codex = {
+      id: "codex",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        capturedPrompts.push(input.prompt);
+        input.emit({ type: "session", sessionId: "sess_codex_bs1" });
+        input.emit({ type: "text_replace", text: "收到。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    store.updateThreadSettings(thread.id, { model: "gpt-test" });
+
+    const waitFinish = () =>
+      new Promise<void>((resolve) => {
+        const unsub = orchestrator.subscribe((ev) => {
+          if (ev.type === "turn-finished" && ev.threadId === thread.id) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+    // Turn 1: unrelated prompt -> `<project_rules>` has always rules, NO on-demand skill
+    const t1Done = waitFinish();
+    expect(
+      (await orchestrator.sendMessage({ threadId: thread.id, prompt: "先看一下目录结构" })).ok,
+    ).toBe(true);
+    await t1Done;
+    expect(capturedPrompts[0]).toContain("<project_rules>");
+    expect(capturedPrompts[0]).toContain("ALPHA_ALWAYS_MARKER");
+    expect(capturedPrompts[0]).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+
+    // Turn 2 (resumed native session): triggers on-demand via keyword -> `<active_skills>` injects ONLY matched on-demand skill + non-secret settings (no `<project_rules>` repetition, no secret!)
+    const t2Done = waitFinish();
+    expect(
+      (await orchestrator.sendMessage({ threadId: thread.id, prompt: "帮我检查 database migration SQL" })).ok,
+    ).toBe(true);
+    await t2Done;
+    expect(capturedPrompts[1]).not.toContain("<project_rules>");
+    expect(capturedPrompts[1]).toContain("<active_skills>");
+    expect(capturedPrompts[1]).toContain("ON_DEMAND_MIGRATION_RULE_BODY");
+    expect(capturedPrompts[1]).toContain("锁等待超时(ms): 1500");
+    expect(capturedPrompts[1]).not.toContain("pg_super_secret_token_never_leak");
+
+    // Turn 3 (resumed native session, unrelated): NEITHER `<project_rules>` NOR `<active_skills>`
+    const t3Done = waitFinish();
+    expect(
+      (await orchestrator.sendMessage({ threadId: thread.id, prompt: "好的，谢谢" })).ok,
+    ).toBe(true);
+    await t3Done;
+    expect(capturedPrompts[2]).not.toContain("<project_rules>");
+    expect(capturedPrompts[2]).not.toContain("<active_skills>");
+    expect(capturedPrompts[2]).not.toContain("ON_DEMAND_MIGRATION_RULE_BODY");
   });
 });

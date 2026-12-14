@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   createPluginManifestTemplate,
+  DEFAULT_MAX_PLUGIN_RULE_CHARS,
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
   getPluginExtensionPoints,
   isLoopbackPluginUrl,
@@ -27,9 +28,11 @@ import {
   type PluginMarketplaceEntry,
   type PluginMcpServerStatus,
   type PluginRegistryConfig,
+  type PluginRuleBudget,
   type PluginScope,
   type PluginSettingsMap,
   type PluginSettingValue,
+  type PluginSkillContribution,
   type PluginSlashCommandItem,
   type PluginSourceKind,
 } from "../../shared/pluginSdk";
@@ -40,7 +43,7 @@ import { getBuiltinMarketplaceEntries } from "./builtinMarketplace";
 
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
-const MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS = 6_000;
+const MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS = DEFAULT_MAX_PLUGIN_RULE_CHARS;
 const MAX_SCAN_DIRS_PER_ROOT = 100;
 const MAX_IMPORT_DEPTH = 6;
 const MAX_IMPORT_FILES = 200;
@@ -65,9 +68,19 @@ export interface PluginServiceOptions {
   remoteFetchTimeoutMs?: number;
 }
 
+export interface ActiveRuleBlocksOptions {
+  /** User/run prompt text used to activate matching "on-demand" skills. */
+  promptText?: string;
+  /** Maximum injected plugin rule characters (default 6000). */
+  maxTotalChars?: number;
+  /** When true, emit ONLY prompt-matched "on-demand" skills (used on resumed native sessions to avoid re-injecting always-on rules). */
+  onDemandOnly?: boolean;
+}
+
 interface ScannedRootResult {
   plugins: InstalledPluginRecord[];
   errors: PluginLoadError[];
+  alwaysRuleBlocksByKey: Map<string, string[]>;
 }
 
 function hasOwn(obj: Record<string, unknown>, key: string): boolean {
@@ -257,6 +270,159 @@ function formatNonSecretPluginSettingsLines(
   }
 
   return lines;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function promptMatchesSlashTrigger(promptLower: string, triggerLower: string): boolean {
+  if (!triggerLower) return false;
+  // Require non-path/non-identifier boundary before `/` (avoid matching URLs or file paths)
+  // and non-slug/non-path boundary after trigger (avoid `/perf` matching `/perf-react` or `/perf/a`).
+  const pattern = new RegExp(
+    `(?:^|[^a-z0-9_./:-])\\/${escapeRegExp(triggerLower)}(?=$|[^a-z0-9_/-])`,
+    "i",
+  );
+  return pattern.test(promptLower);
+}
+
+function extractSlashTemplateHeaderAnchors(template: string): {
+  includesAnchors: string[];
+  prefixAnchor?: string;
+} {
+  const firstLine = template
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return { includesAnchors: [] };
+
+  const normalizedFirstLine = firstLine.replace(/\s+/g, " ").toLowerCase();
+  const hasPlaceholder = /\{\{(?:first|second)\}\}/i.test(firstLine);
+  const prefixAnchor =
+    !hasPlaceholder && normalizedFirstLine.length >= 6 ? normalizedFirstLine : undefined;
+
+  const includesAnchors = firstLine
+    .split(/\{\{(?:first|second)\}\}/gi)
+    .map((seg) => seg.replace(/\s+/g, " ").trim().toLowerCase())
+    .filter((seg) => seg.length >= 8);
+
+  return { includesAnchors, prefixAnchor };
+}
+
+function promptMatchesKeyword(promptLower: string, rawKeyword: string): boolean {
+  const kw = rawKeyword.trim().toLowerCase();
+  if (!kw) return false;
+  const startsAsciiAlnum = /^[a-z0-9]/.test(kw);
+  const endsAsciiAlnum = /[a-z0-9]$/.test(kw);
+  if (!startsAsciiAlnum && !endsAsciiAlnum) {
+    return promptLower.includes(kw);
+  }
+  const left = startsAsciiAlnum ? "(?:^|[^a-z0-9_])" : "";
+  const right = endsAsciiAlnum ? "(?=$|[^a-z0-9_])" : "";
+  const pattern = new RegExp(`${left}${escapeRegExp(kw)}${right}`, "i");
+  return pattern.test(promptLower);
+}
+
+function matchesOnDemandSkill(
+  plugin: InstalledPluginRecord,
+  skill: PluginSkillContribution,
+  promptText: string | undefined,
+): boolean {
+  if (!promptText || !promptText.trim()) return false;
+  const promptLower = promptText.toLowerCase();
+  const promptNormalizedWs = promptLower.replace(/\s+/g, " ").trim();
+
+  const pluginCommands = plugin.manifest.contributes.slashCommands ?? [];
+  const explicitTriggers = (skill.slashTriggers ?? []).map((t) => t.toLowerCase());
+  const boundTriggers =
+    explicitTriggers.length > 0
+      ? explicitTriggers
+      : pluginCommands.map((cmd) => cmd.trigger.toLowerCase());
+
+  // 1. Explicit `/trigger` reference in prompt
+  for (const trigger of boundTriggers) {
+    if (promptMatchesSlashTrigger(promptLower, trigger)) {
+      return true;
+    }
+  }
+
+  // 2. Expanded slash command template header (Composer replaces `/trigger` with `cmd.template`)
+  const boundTriggerSet = new Set(boundTriggers);
+  for (const cmd of pluginCommands) {
+    if (!boundTriggerSet.has(cmd.trigger.toLowerCase())) continue;
+    const { includesAnchors, prefixAnchor } = extractSlashTemplateHeaderAnchors(cmd.template);
+    if (prefixAnchor && promptNormalizedWs.startsWith(prefixAnchor)) {
+      return true;
+    }
+    for (const anchor of includesAnchors) {
+      if (promptNormalizedWs.includes(anchor)) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Case-insensitive keywords match
+  for (const keyword of skill.keywords ?? []) {
+    if (promptMatchesKeyword(promptLower, keyword)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function computeActiveRuleBudget(
+  active: InstalledPluginRecord[],
+  alwaysRuleBlocksByKey: Map<string, string[]>,
+  maxTotalChars: number,
+): PluginRuleBudget {
+  const cap = Math.max(256, Math.floor(maxTotalChars));
+  let activeAlwaysChars = 0;
+  let activeOnDemandCount = 0;
+  let usedChars = 0;
+  let totalBlocks = 0;
+  let capReached = false;
+  const truncatedPluginIds: string[] = [];
+  const truncatedSet = new Set<string>();
+
+  for (const plugin of active) {
+    for (const skill of plugin.manifest.contributes.skills ?? []) {
+      if (skill.activation === "on-demand") {
+        activeOnDemandCount += 1;
+      }
+    }
+    const pluginKey = `${plugin.scope}:${plugin.id}`;
+    const pluginBlocks = alwaysRuleBlocksByKey.get(pluginKey) ?? [];
+    for (const block of pluginBlocks) {
+      const sep = totalBlocks > 0 ? 2 : 0;
+      activeAlwaysChars += sep + block.length;
+      totalBlocks += 1;
+
+      if (capReached) {
+        if (!truncatedSet.has(plugin.id)) {
+          truncatedSet.add(plugin.id);
+          truncatedPluginIds.push(plugin.id);
+        }
+      } else if (usedChars + sep + block.length <= cap) {
+        usedChars += sep + block.length;
+      } else {
+        capReached = true;
+        usedChars = cap;
+        if (!truncatedSet.has(plugin.id)) {
+          truncatedSet.add(plugin.id);
+          truncatedPluginIds.push(plugin.id);
+        }
+      }
+    }
+  }
+
+  return {
+    activeAlwaysChars,
+    activeOnDemandCount,
+    maxTotalChars: cap,
+    truncatedPluginIds,
+  };
 }
 
 function sanitizeSettingsAgainstSchema(
@@ -590,6 +756,7 @@ export class PluginService {
   ): ScannedRootResult {
     const plugins: InstalledPluginRecord[] = [];
     const errors: PluginLoadError[] = [];
+    const alwaysRuleBlocksByKey = new Map<string, string[]>();
     const persistedStates = this.store.getPluginStates();
 
     let entries: fs.Dirent[];
@@ -598,7 +765,7 @@ export class PluginService {
         .readdirSync(rootRealDir, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
     } catch {
-      return { plugins, errors };
+      return { plugins, errors, alwaysRuleBlocksByKey };
     }
 
     let scannedCount = 0;
@@ -695,8 +862,22 @@ export class PluginService {
       const source: PluginSourceKind = persisted?.source ?? "local";
       const warnings: string[] = [];
 
-      // Validate file-backed skills fail-closed (never leak external files or crash scan)
-      for (const skill of manifest.contributes.skills ?? []) {
+      // Validate file-backed skills fail-closed and compute resolved rule char metrics in one pass.
+      const declaredSkills = manifest.contributes.skills ?? [];
+      let ruleCharCount = 0;
+      let alwaysRuleCharCount = 0;
+      let alwaysSkillCount = 0;
+      let onDemandSkillCount = 0;
+      let anyPopulatedSkillCount = 0;
+      let alwaysPopulatedSkillCount = 0;
+      let allRuleBlockCount = 0;
+      const alwaysRuleBlocks: string[] = [];
+
+      for (const skill of declaredSkills) {
+        const parts: string[] = [];
+        if (skill.content?.trim()) {
+          parts.push(skill.content.trim());
+        }
         if (skill.file) {
           const check = readContainedRegularFileUtf8(
             realPluginDir,
@@ -705,9 +886,58 @@ export class PluginService {
           );
           if (!check.ok) {
             warnings.push(`技能「${skill.name}」规则文件不可用：${check.error}`);
+          } else if (check.content.trim()) {
+            parts.push(check.content.trim());
+          }
+        }
+
+        const isOnDemand = skill.activation === "on-demand";
+        if (isOnDemand) {
+          onDemandSkillCount += 1;
+        } else {
+          alwaysSkillCount += 1;
+        }
+
+        if (parts.length > 0) {
+          anyPopulatedSkillCount += 1;
+          const block = `[Plugin: ${manifest.name} · ${skill.name}]\n${parts.join("\n\n")}`;
+          ruleCharCount += (allRuleBlockCount > 0 ? 2 : 0) + block.length;
+          allRuleBlockCount += 1;
+          if (!isOnDemand) {
+            alwaysPopulatedSkillCount += 1;
+            alwaysRuleCharCount += (alwaysRuleBlocks.length > 0 ? 2 : 0) + block.length;
+            alwaysRuleBlocks.push(block);
           }
         }
       }
+
+      if (anyPopulatedSkillCount > 0 || declaredSkills.length === 0) {
+        const settingLines = formatNonSecretPluginSettingsLines(
+          manifest,
+          settings,
+          persisted?.settings,
+          anyPopulatedSkillCount > 0,
+        );
+        if (settingLines.length > 0) {
+          const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${settingLines.join("\n")}`;
+          ruleCharCount += (allRuleBlockCount > 0 ? 2 : 0) + settingsBlock.length;
+          allRuleBlockCount += 1;
+        }
+      }
+      if (alwaysPopulatedSkillCount > 0 || declaredSkills.length === 0) {
+        const alwaysSettingLines = formatNonSecretPluginSettingsLines(
+          manifest,
+          settings,
+          persisted?.settings,
+          alwaysPopulatedSkillCount > 0,
+        );
+        if (alwaysSettingLines.length > 0) {
+          const settingsBlock = `[Plugin: ${manifest.name} · 偏好设置]\n${alwaysSettingLines.join("\n")}`;
+          alwaysRuleCharCount += (alwaysRuleBlocks.length > 0 ? 2 : 0) + settingsBlock.length;
+          alwaysRuleBlocks.push(settingsBlock);
+        }
+      }
+      alwaysRuleBlocksByKey.set(`${scope}:${manifest.id}`, alwaysRuleBlocks);
 
       const mcpStatuses = computeMcpStatuses(manifest, settings);
       for (const status of mcpStatuses) {
@@ -736,11 +966,18 @@ export class PluginService {
         mcpStatuses,
         extensionPoints: getPluginExtensionPoints(manifest),
         canUninstall,
+        ruleCharCount,
+        alwaysRuleCharCount,
+        hasOnDemandSkills: onDemandSkillCount > 0,
+        skillActivationSummary: {
+          always: alwaysSkillCount,
+          onDemand: onDemandSkillCount,
+        },
       });
     }
 
     plugins.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name, "zh-CN"));
-    return { plugins, errors };
+    return { plugins, errors, alwaysRuleBlocksByKey };
   }
 
   /**
@@ -751,20 +988,32 @@ export class PluginService {
     installed: InstalledPluginRecord[];
     active: InstalledPluginRecord[];
     loadErrors: PluginLoadError[];
+    alwaysRuleBlocksByKey: Map<string, string[]>;
   } {
     const loadErrors: PluginLoadError[] = [];
+    const alwaysRuleBlocksByKey = new Map<string, string[]>();
     const globalDir = this.resolveSafeGlobalPluginsDir(false);
     const globalResult = globalDir.ok
       ? this.scanPluginsRoot(globalDir.realDir, "global")
-      : { plugins: [], errors: [] };
+      : { plugins: [], errors: [], alwaysRuleBlocksByKey: new Map<string, string[]>() };
     loadErrors.push(...globalResult.errors);
+    for (const [k, v] of globalResult.alwaysRuleBlocksByKey) {
+      alwaysRuleBlocksByKey.set(k, v);
+    }
 
-    let workspaceResult: ScannedRootResult = { plugins: [], errors: [] };
+    let workspaceResult: ScannedRootResult = {
+      plugins: [],
+      errors: [],
+      alwaysRuleBlocksByKey: new Map<string, string[]>(),
+    };
     if (workspacePath && workspacePath.trim()) {
       const wsDir = this.resolveSafeWorkspacePluginsDir(workspacePath, false);
       if (wsDir.ok) {
         workspaceResult = this.scanPluginsRoot(wsDir.realDir, "workspace");
         loadErrors.push(...workspaceResult.errors);
+        for (const [k, v] of workspaceResult.alwaysRuleBlocksByKey) {
+          alwaysRuleBlocksByKey.set(k, v);
+        }
       } else if (wsDir.error.startsWith("安全限制")) {
         loadErrors.push({ dirName: ".orchestrator/plugins", scope: "workspace", message: wsDir.error });
       }
@@ -785,7 +1034,7 @@ export class PluginService {
     const installed = [...workspaceRecords, ...globalRecords];
     const active = installed.filter((record) => record.enabled && !record.shadowedByWorkspace);
 
-    return { installed, active, loadErrors };
+    return { installed, active, loadErrors, alwaysRuleBlocksByKey };
   }
 
   getActiveSlashCommands(workspacePath?: string | null): PluginSlashCommandItem[] {
@@ -816,8 +1065,16 @@ export class PluginService {
   getActiveRuleBlocks(
     workspacePath?: string | null,
     agentId?: AgentId,
-    maxTotalChars = MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS,
+    maxTotalCharsOrOptions?: number | ActiveRuleBlocksOptions,
   ): string {
+    const options: ActiveRuleBlocksOptions =
+      typeof maxTotalCharsOrOptions === "number"
+        ? { maxTotalChars: maxTotalCharsOrOptions }
+        : (maxTotalCharsOrOptions ?? {});
+    const promptText = options.promptText;
+    const maxTotalChars = options.maxTotalChars ?? MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS;
+    const onDemandOnly = Boolean(options.onDemandOnly);
+
     const { active } = this.scanAll(workspacePath);
     const persistedStates = this.store.getPluginStates();
     const blocks: string[] = [];
@@ -835,59 +1092,126 @@ export class PluginService {
       const remaining = cap - totalChars - separatorLen;
       if (remaining > header.length + 24) {
         blocks.push(`${block.slice(0, remaining - 1).trimEnd()}…`);
+        totalChars = cap;
       }
       return false;
     };
 
+    const loadSkillBody = (
+      plugin: InstalledPluginRecord,
+      skill: PluginSkillContribution,
+    ): string => {
+      const parts: string[] = [];
+      if (skill.content?.trim()) {
+        parts.push(skill.content.trim());
+      }
+      if (skill.file) {
+        const readRes = readContainedRegularFileUtf8(
+          plugin.installDir,
+          skill.file,
+          MAX_SKILL_FILE_BYTES,
+        );
+        if (readRes.ok && readRes.content.trim()) {
+          parts.push(readRes.content.trim());
+        }
+      }
+      return parts.join("\n\n");
+    };
+
+    const pushPluginSettings = (
+      plugin: InstalledPluginRecord,
+      includeDefaults: boolean,
+    ): boolean => {
+      const persisted = hasOwn(persistedStates, plugin.id)
+        ? persistedStates[plugin.id]?.settings
+        : undefined;
+      const settingLines = formatNonSecretPluginSettingsLines(
+        plugin.manifest,
+        plugin.settings,
+        persisted,
+        includeDefaults,
+      );
+      if (settingLines.length === 0) return true;
+      return tryPushBlock(
+        `[Plugin: ${plugin.manifest.name} · 偏好设置]`,
+        settingLines.join("\n"),
+      );
+    };
+
+    interface PreparedPluginBlocks {
+      plugin: InstalledPluginRecord;
+      declaredSkillCount: number;
+      matchedOnDemand: Array<{ skill: PluginSkillContribution; body: string }>;
+      alwaysSkills: Array<{ skill: PluginSkillContribution; body: string }>;
+    }
+
+    const prepared: PreparedPluginBlocks[] = [];
     for (const plugin of active) {
       const skills = plugin.manifest.contributes.skills ?? [];
-      let matchedSkillCount = 0;
+      const matchedOnDemand: Array<{ skill: PluginSkillContribution; body: string }> = [];
+      const alwaysSkills: Array<{ skill: PluginSkillContribution; body: string }> = [];
 
       for (const skill of skills) {
         if (skill.agents && skill.agents.length > 0 && agentId && !skill.agents.includes(agentId)) {
           continue;
         }
-        const parts: string[] = [];
-        if (skill.content?.trim()) {
-          parts.push(skill.content.trim());
-        }
-        if (skill.file) {
-          const readRes = readContainedRegularFileUtf8(
-            plugin.installDir,
-            skill.file,
-            MAX_SKILL_FILE_BYTES,
-          );
-          if (readRes.ok && readRes.content.trim()) {
-            parts.push(readRes.content.trim());
-          }
-        }
-        if (parts.length === 0) continue;
-
-        matchedSkillCount += 1;
-        const header = `[Plugin: ${plugin.manifest.name} · ${skill.name}]`;
-        if (!tryPushBlock(header, parts.join("\n\n"))) {
-          return blocks.join("\n\n");
+        const isOnDemand = skill.activation === "on-demand";
+        if (isOnDemand) {
+          if (!matchesOnDemandSkill(plugin, skill, promptText)) continue;
+          const body = loadSkillBody(plugin, skill);
+          if (body) matchedOnDemand.push({ skill, body });
+        } else if (!onDemandOnly) {
+          const body = loadSkillBody(plugin, skill);
+          if (body) alwaysSkills.push({ skill, body });
         }
       }
 
-      // Append non-secret plugin settings so user configuration takes immediate effect in prompts.
-      // Skip if this plugin declares skills exclusively targeting other agents.
-      const shouldIncludeSettings = matchedSkillCount > 0 || skills.length === 0;
-      if (shouldIncludeSettings) {
-        const persisted = hasOwn(persistedStates, plugin.id)
-          ? persistedStates[plugin.id]?.settings
-          : undefined;
-        const settingLines = formatNonSecretPluginSettingsLines(
-          plugin.manifest,
-          plugin.settings,
-          persisted,
-          matchedSkillCount > 0,
-        );
-        if (settingLines.length > 0) {
-          const header = `[Plugin: ${plugin.manifest.name} · 偏好设置]`;
-          if (!tryPushBlock(header, settingLines.join("\n"))) {
-            return blocks.join("\n\n");
-          }
+      prepared.push({
+        plugin,
+        declaredSkillCount: skills.length,
+        matchedOnDemand,
+        alwaysSkills,
+      });
+    }
+
+    const settingsEmitted = new Set<string>();
+
+    // Pass 1: Prioritize prompt-matched "on-demand" skills FIRST under the character budget,
+    // immediately followed by that triggered plugin's non-secret preferences.
+    for (const entry of prepared) {
+      if (entry.matchedOnDemand.length === 0) continue;
+      for (const { skill, body } of entry.matchedOnDemand) {
+        const header = `[Plugin: ${entry.plugin.manifest.name} · ${skill.name}]`;
+        if (!tryPushBlock(header, body)) {
+          return blocks.join("\n\n");
+        }
+      }
+      settingsEmitted.add(entry.plugin.id);
+      if (!pushPluginSettings(entry.plugin, true)) {
+        return blocks.join("\n\n");
+      }
+    }
+
+    if (onDemandOnly) {
+      return blocks.join("\n\n");
+    }
+
+    // Pass 2: Append "always" skills and non-secret settings for active always-on / skill-free plugins.
+    // Untriggered on-demand plugins (declaredSkillCount > 0, alwaysSkills.length === 0, matchedOnDemand.length === 0)
+    // emit NEITHER skill blocks NOR `[Plugin: ... · 偏好设置]`.
+    for (const entry of prepared) {
+      for (const { skill, body } of entry.alwaysSkills) {
+        const header = `[Plugin: ${entry.plugin.manifest.name} · ${skill.name}]`;
+        if (!tryPushBlock(header, body)) {
+          return blocks.join("\n\n");
+        }
+      }
+      if (
+        !settingsEmitted.has(entry.plugin.id) &&
+        (entry.alwaysSkills.length > 0 || entry.declaredSkillCount === 0)
+      ) {
+        if (!pushPluginSettings(entry.plugin, entry.alwaysSkills.length > 0)) {
+          return blocks.join("\n\n");
         }
       }
     }
@@ -1034,7 +1358,7 @@ export class PluginService {
 
   getSnapshot(workspacePath?: string | null): PluginLibrarySnapshot {
     const normalizedWs = workspacePath?.trim() ? path.resolve(workspacePath.trim()) : null;
-    const { installed, active, loadErrors } = this.scanAll(normalizedWs);
+    const { installed, active, loadErrors, alwaysRuleBlocksByKey } = this.scanAll(normalizedWs);
 
     const activeSlashCommands: PluginSlashCommandItem[] = [];
     const seenTriggers = new Set<string>();
@@ -1075,6 +1399,12 @@ export class PluginService {
       }
     }
 
+    const ruleBudget = computeActiveRuleBudget(
+      active,
+      alwaysRuleBlocksByKey,
+      MAX_PLUGIN_RULE_BLOCK_TOTAL_CHARS,
+    );
+
     return {
       globalPluginsDir: this.globalPluginsDir,
       workspacePluginsDir: this.getWorkspacePluginsDir(normalizedWs),
@@ -1086,6 +1416,7 @@ export class PluginService {
       activeSlashCommands,
       activeMcpServers,
       declaredExternalAdapters,
+      ruleBudget,
       sdkVersion: PLUGIN_SDK_VERSION,
       manifestFilename: PLUGIN_MANIFEST_FILENAME,
       manifestTemplate: createPluginManifestTemplate(),

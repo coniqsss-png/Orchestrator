@@ -478,6 +478,7 @@ export function buildCollabPrompt(input: {
   deltaTurns: Turn[];
   triggeredByHandle?: string;
   projectRules?: string;
+  onDemandSkillRules?: string;
   parallelPeers?: MentionableModel[];
   parallelIsolatedWorktree?: boolean;
   extraRelayNote?: string;
@@ -492,6 +493,7 @@ export function buildCollabPrompt(input: {
     deltaTurns,
     triggeredByHandle,
     projectRules,
+    onDemandSkillRules,
     parallelPeers,
     parallelIsolatedWorktree,
     extraRelayNote,
@@ -511,6 +513,10 @@ export function buildCollabPrompt(input: {
   const rulesBlock =
     isFirstSessionTurn && projectRules?.trim()
       ? `<project_rules>\n${projectRules.trim()}\n</project_rules>\n\n`
+      : "";
+  const onDemandBlock =
+    !isFirstSessionTurn && onDemandSkillRules?.trim()
+      ? `<active_skills>\n${onDemandSkillRules.trim()}\n</active_skills>\n\n`
       : "";
   const compactedBlock =
     isFirstSessionTurn && compactedSummary?.trim()
@@ -550,7 +556,7 @@ export function buildCollabPrompt(input: {
     ]
       .filter(Boolean)
       .join("\n");
-    return `${rulesBlock}${compactedBlock}${parallelHeader}\n\n${visualHintBlock}以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
+    return `${rulesBlock}${onDemandBlock}${compactedBlock}${parallelHeader}\n\n${visualHintBlock}以下是最新对话：\n\n${deltaText}${extraNoteBlock}`;
   }
 
   if (isFirstSessionTurn) {
@@ -581,7 +587,7 @@ export function buildCollabPrompt(input: {
     ? `[增量同步 · @${triggeredByHandle} 刚 @了你，以下是自你上次发言后的新消息]`
     : "[增量同步 · 以下是自你上次发言后的新消息]";
 
-  return `${header}\n\n${visualHintBlock}${deltaText}${extraNoteBlock}`;
+  return `${onDemandBlock}${header}\n\n${visualHintBlock}${deltaText}${extraNoteBlock}`;
 }
 
 const BROADCAST_ALL_RE =
@@ -879,6 +885,7 @@ export function buildGroupChatPrompt(input: {
   deltaTurns: Turn[];
   triggeredByHandle?: string;
   projectRules?: string;
+  onDemandSkillRules?: string;
   compactedSummary?: string;
   floorNote?: string;
   parallelPeers?: MentionableModel[];
@@ -896,6 +903,7 @@ export function buildGroupChatPrompt(input: {
     deltaTurns,
     triggeredByHandle,
     projectRules,
+    onDemandSkillRules,
     compactedSummary,
     floorNote,
     parallelPeers,
@@ -916,6 +924,10 @@ export function buildGroupChatPrompt(input: {
   const rulesBlock =
     isFirstSessionTurn && projectRules?.trim()
       ? `<project_rules>\n${projectRules.trim()}\n</project_rules>\n\n`
+      : "";
+  const onDemandBlock =
+    !isFirstSessionTurn && onDemandSkillRules?.trim()
+      ? `<active_skills>\n${onDemandSkillRules.trim()}\n</active_skills>\n\n`
       : "";
   const compactedBlock =
     isFirstSessionTurn && compactedSummary?.trim()
@@ -983,5 +995,5 @@ export function buildGroupChatPrompt(input: {
         ? `[群聊新消息 · @${triggeredByHandle} 刚发言并点名了你]`
         : "[群聊新消息 · 以下是自你上次发言后的群内对话]";
 
-  return `${header}\n\n${visualHintBlock}${deltaText}${floorNoteBlock}`;
+  return `${onDemandBlock}${header}\n\n${visualHintBlock}${deltaText}${floorNoteBlock}`;
 }
