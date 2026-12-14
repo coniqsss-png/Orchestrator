@@ -177,6 +177,32 @@ const EXPECTED_ROUND7_CATEGORIES: Record<string, string> = {
   "slack-notion-mcp-starter": "mcp",
 };
 
+const EXPECTED_ROUND8_SKILL_PACKS: Record<string, readonly string[]> = {
+  "nextjs-seo-web-vitals": ["seo-audit", "og-meta", "sitemap-check"],
+  "svelte-solid-modern-ui": ["svelte-review", "signals-audit", "hydration-fix"],
+  "dotnet-csharp-engineer": ["dotnet-audit", "efcore-perf", "async-cs"],
+  "kotlin-android-craftsman": ["compose-review", "android-perf", "coroutine-audit"],
+  "grpc-protobuf-architect": ["proto-review", "grpc-design", "wire-compat"],
+  "terraform-aws-cloud-sec": ["iam-audit", "vpc-review", "s3-lockdown"],
+  "webrtc-audio-video-pro": ["webrtc-debug", "ice-turn", "media-track"],
+  "pdf-excel-doc-exporter": ["pdf-layout", "csv-safe", "export-stream"],
+  "saas-multitenant-architect": ["tenant-audit", "rls-check", "quota-design"],
+  "interview-career-tech-coach": ["mock-interview", "resume-tech", "rfc-defend"],
+};
+
+const EXPECTED_ROUND8_CATEGORIES: Record<string, string> = {
+  "nextjs-seo-web-vitals": "utility",
+  "svelte-solid-modern-ui": "architecture",
+  "dotnet-csharp-engineer": "architecture",
+  "kotlin-android-craftsman": "architecture",
+  "grpc-protobuf-architect": "architecture",
+  "terraform-aws-cloud-sec": "release",
+  "webrtc-audio-video-pro": "architecture",
+  "pdf-excel-doc-exporter": "utility",
+  "saas-multitenant-architect": "architecture",
+  "interview-career-tech-coach": "workflow",
+};
+
 const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND1_SKILL_PACKS,
   ...EXPECTED_ROUND2_SKILL_PACKS,
@@ -185,6 +211,7 @@ const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND5_SKILL_PACKS,
   ...EXPECTED_ROUND6_SKILL_PACKS,
   ...EXPECTED_ROUND7_SKILL_PACKS,
+  ...EXPECTED_ROUND8_SKILL_PACKS,
 };
 
 const ALWAYS_ON_CORE_PACK_IDS = new Set<string>([
@@ -218,10 +245,10 @@ afterEach(() => {
   }
 });
 
-describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
-  it("contains all 80 curated entries with interactive-clarifier first and all 70 engineering/specialist packs registered", () => {
+describe("Built-in Marketplace Skills Catalog (all 90 packs)", () => {
+  it("contains all 90 curated entries with interactive-clarifier first and all 80 engineering/specialist packs registered", () => {
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(80);
+    expect(entries).toHaveLength(90);
     expect(entries[0]?.id).toBe("interactive-clarifier");
 
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -240,6 +267,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
       ...EXPECTED_ROUND5_CATEGORIES,
       ...EXPECTED_ROUND6_CATEGORIES,
       ...EXPECTED_ROUND7_CATEGORIES,
+      ...EXPECTED_ROUND8_CATEGORIES,
     })) {
       const entry = byId.get(packId);
       expect(entry?.category, `unexpected category for "${packId}"`).toBe(expectedCategory);
@@ -247,7 +275,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
     }
   });
 
-  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 80 packs and core defaults", () => {
+  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 90 packs and core defaults", () => {
     const entries = getBuiltinMarketplaceEntries();
     const seenIds = new Set<string>();
     const seenTriggers = new Map<string, string>();
@@ -294,8 +322,8 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
       }
     }
 
-    // 23 core marketplace triggers + 24 R1 + 30 R2 + 29 R3 + 30 R4 + 30 R5 + 30 R6 + 35 R7 = 231 unique triggers
-    expect(seenTriggers.size).toBe(231);
+    // 23 core marketplace triggers + 24 R1 + 30 R2 + 29 R3 + 30 R4 + 30 R5 + 30 R6 + 35 R7 + 30 R8 = 261 unique triggers
+    expect(seenTriggers.size).toBe(261);
   });
 
   it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds and includes native Orchestrator guidance", () => {
@@ -341,7 +369,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
         expect(bundledContent!.trim().length).toBeGreaterThan(80);
       }
 
-      // Deep quality checks for all 28 curated skill packs (Round 1 + Round 2 + Round 3)
+      // Deep quality checks for all 80 curated engineering/specialist skill packs (Rounds 1–8)
       if (entry.id in ALL_CURATED_SKILL_PACKS) {
         const skills = entry.manifest.contributes.skills ?? [];
         expect(skills.length).toBeGreaterThanOrEqual(1);
@@ -449,9 +477,17 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
 
     const slackNotionGuide = byId.get("slack-notion-mcp-starter")?.files?.[0]?.content ?? "";
     expect(slackNotionGuide).toContain("ask-user");
+
+    // Round 8 native Orchestrator block/domain guidance checks
+    const multitenantGuide = byId.get("saas-multitenant-architect")?.files?.[0]?.content ?? "";
+    expect(multitenantGuide).toContain("flowchart");
+
+    const interviewCoachGuide = byId.get("interview-career-tech-coach")?.files?.[0]?.content ?? "";
+    expect(interviewCoachGuide).toContain("ask-user");
+    expect(interviewCoachGuide).toContain("compare");
   });
 
-  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 80 packs", () => {
+  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 90 packs", () => {
     const entries = getBuiltinMarketplaceEntries();
     const validTypes = new Set(["string", "secret", "boolean", "number", "select"]);
 
@@ -571,7 +607,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
     ]);
   });
 
-  it("enforces smart on-demand activation tiering across all 80 packs (3 always-on core, 75 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
+  it("enforces smart on-demand activation tiering across all 90 packs (3 always-on core, 85 on-demand specialist with bilingual keywords & slashTriggers, 2 skill-less)", () => {
     const entries = getBuiltinMarketplaceEntries();
     let alwaysPackCount = 0;
     let onDemandPackCount = 0;
@@ -638,11 +674,11 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
     }
 
     expect(alwaysPackCount).toBe(3);
-    expect(onDemandPackCount).toBe(75);
+    expect(onDemandPackCount).toBe(85);
     expect(skillLessPackCount).toBe(2);
   });
 
-  describe("PluginService live lifecycle (all 80 built-in packs)", () => {
+  describe("PluginService live lifecycle (all 90 built-in packs)", () => {
     let suiteRoot = "";
     let globalPluginsDir = "";
     let service: PluginService;
@@ -656,7 +692,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
     }> = [];
 
     beforeAll(() => {
-      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all80-"));
+      suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orch-builtin-skills-all90-"));
       globalPluginsDir = path.join(suiteRoot, "global-plugins");
       const store = new LocalStore(path.join(suiteRoot, "state.json"));
       service = new PluginService(store, { globalPluginsDir });
@@ -666,7 +702,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
           result: service.installMarketplacePlugin(entry.id, "global"),
         });
       }
-    }, 35_000);
+    }, 40_000);
 
     afterAll(() => {
       if (suiteRoot && fs.existsSync(suiteRoot)) {
@@ -675,7 +711,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
     });
 
     it(
-      "installs all 80 built-in plugins cleanly with materialized files, all 231 triggers, and always-on budget <= 4000 with 0 truncation",
+      "installs all 90 built-in plugins cleanly with materialized files, all 261 triggers, and always-on budget <= 4000 with 0 truncation",
       () => {
         for (const { entry, result: installRes } of installResults) {
           expect(installRes.ok, `install failed for "${entry.id}": ${installRes.error ?? ""}`).toBe(
@@ -697,18 +733,18 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
         }
 
         const allEnabledSnapshot = service.getSnapshot();
-        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(231);
+        expect(allEnabledSnapshot.activeSlashCommands).toHaveLength(261);
         expect(allEnabledSnapshot.ruleBudget).toBeDefined();
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeGreaterThan(0);
         expect(allEnabledSnapshot.ruleBudget!.activeAlwaysChars).toBeLessThanOrEqual(4_000);
-        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(75);
+        expect(allEnabledSnapshot.ruleBudget!.activeOnDemandCount).toBe(85);
         expect(allEnabledSnapshot.ruleBudget!.truncatedPluginIds).toEqual([]);
       },
-      30_000,
+      35_000,
     );
 
     it(
-      "injects only the 3 always-on core packs on casual prompt and activates all 75 on-demand packs via slashTriggers with non-secret defaults",
+      "injects only the 3 always-on core packs on casual prompt and activates all 85 on-demand packs via slashTriggers with non-secret defaults",
       () => {
         const casualRuleBlock = service.getActiveRuleBlocks(undefined, undefined, {
           promptText: "你好",
@@ -721,7 +757,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
           ).toContain(`[Plugin: ${coreEntry.name}`);
         }
 
-        expect(onDemandEntries).toHaveLength(75);
+        expect(onDemandEntries).toHaveLength(85);
         for (const entry of onDemandEntries) {
           expect(
             casualRuleBlock,
@@ -753,11 +789,11 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
           }
         }
       },
-      35_000,
+      40_000,
     );
 
     it(
-      "activates all 75 on-demand packs via both English and Chinese keywords",
+      "activates all 85 on-demand packs via both English and Chinese keywords",
       () => {
         for (const entry of onDemandEntries) {
           const skill = entry.manifest.contributes.skills![0];
@@ -781,11 +817,11 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
           ).toContain(`[Plugin: ${entry.name} · ${skill.name}]`);
         }
       },
-      35_000,
+      40_000,
     );
 
     it(
-      "uninstalls all 80 built-in plugins cleanly",
+      "uninstalls all 90 built-in plugins cleanly",
       () => {
         for (const entry of entries) {
           const uninstallRes = service.uninstallPlugin(entry.id, "global");
@@ -794,7 +830,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
         }
         expect(service.getSnapshot().installed).toEqual([]);
       },
-      35_000,
+      40_000,
     );
   });
 
@@ -807,7 +843,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
       const service = new PluginService(store, { globalPluginsDir });
       const entries = getBuiltinMarketplaceEntries();
 
-      // Verify representative on-demand packs across Round 1–7 emit empty rules on "你好" and exact triggers when isolated
+      // Verify representative on-demand packs across Round 1–8 emit empty rules on "你好" and exact triggers when isolated
       const isolatedSampleIds = [
         "react-perf-specialist",
         "security-threat-modeler",
@@ -816,6 +852,7 @@ describe("Built-in Marketplace Skills Catalog (all 80 packs)", () => {
         "devils-advocate-challenger",
         "auth-oauth-jwt-guardian",
         "incident-warroom-commander",
+        "saas-multitenant-architect",
       ] as const;
 
       for (const packId of isolatedSampleIds) {

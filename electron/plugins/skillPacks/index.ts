@@ -10,16 +10,19 @@ import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrate
 import { DATA_ML_AND_NETWORK_SKILL_SEEDS } from "./dataMlAndNetworkSkills";
 import { DESIGN_AND_TUTOR_SKILL_SEEDS } from "./designAndTutorSkills";
 import { DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS } from "./desktopReleaseAndStorybookSkills";
+import { DOTNET_AND_ANDROID_SKILL_SEEDS } from "./dotnetAndAndroidSkills";
 import { E2E_AND_NEXTJS_SKILL_SEEDS } from "./e2eAndNextjsSkills";
 import { ENTERPRISE_RUNTIME_SKILL_SEEDS } from "./enterpriseRuntimeSkills";
 import { FORMS_AND_DATA_GRID_SKILL_SEEDS } from "./formsAndDataGridSkills";
 import { FRONTEND_AND_DESIGN_SKILL_SEEDS } from "./frontendAndDesignSkills";
+import { GRPC_AND_AWS_SECURITY_SKILL_SEEDS } from "./grpcAndAwsSecuritySkills";
 import { INCIDENT_AND_TEAM_MCP_SKILL_SEEDS } from "./incidentAndTeamMcpSkills";
 import { INFRA_AND_SECURITY_SKILL_SEEDS } from "./infraAndSecuritySkills";
 import { LANGUAGES_AND_RUNTIME_SKILL_SEEDS } from "./languagesAndRuntimeSkills";
 import { MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS } from "./mediaAndBatchSchedulerSkills";
 import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntimeSkills";
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
+import { MULTITENANT_AND_CAREER_SKILL_SEEDS } from "./multitenantAndCareerSkills";
 import { OSS_AND_CHALLENGER_SKILL_SEEDS } from "./ossAndChallengerSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS } from "./productCopyAndFinopsSkills";
@@ -27,12 +30,14 @@ import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefacto
 import { RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS } from "./resilienceAndEdgeCacheSkills";
 import { ROLLOUT_AND_ONBOARDING_SKILL_SEEDS } from "./rolloutAndOnboardingSkills";
 import { SEARCH_AND_GRAPHICS_SKILL_SEEDS } from "./searchAndGraphicsSkills";
+import { SEO_AND_REACTIVE_UI_SKILL_SEEDS } from "./seoAndReactiveUiSkills";
 import { SHELL_AND_PAYMENT_SKILL_SEEDS } from "./shellAndPaymentSkills";
 import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
 import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
 import type { BuiltinMarketplaceSeed } from "./types";
 import { VUE_AND_CLOUD_INFRA_SKILL_SEEDS } from "./vueAndCloudInfraSkills";
 import { WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS } from "./webDebugAndCodemodSkills";
+import { WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS } from "./webrtcAndDocExportSkills";
 import { WORKFLOW_AND_AUTHORING_SKILL_SEEDS } from "./workflowAndAuthoringSkills";
 
 export type { BuiltinMarketplaceSeed } from "./types";
@@ -49,16 +54,19 @@ export {
   DATA_ML_AND_NETWORK_SKILL_SEEDS,
   DESIGN_AND_TUTOR_SKILL_SEEDS,
   DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS,
+  DOTNET_AND_ANDROID_SKILL_SEEDS,
   E2E_AND_NEXTJS_SKILL_SEEDS,
   ENTERPRISE_RUNTIME_SKILL_SEEDS,
   FORMS_AND_DATA_GRID_SKILL_SEEDS,
   FRONTEND_AND_DESIGN_SKILL_SEEDS,
+  GRPC_AND_AWS_SECURITY_SKILL_SEEDS,
   INCIDENT_AND_TEAM_MCP_SKILL_SEEDS,
   INFRA_AND_SECURITY_SKILL_SEEDS,
   LANGUAGES_AND_RUNTIME_SKILL_SEEDS,
   MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS,
   MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS,
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
+  MULTITENANT_AND_CAREER_SKILL_SEEDS,
   OSS_AND_CHALLENGER_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
   PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
@@ -66,11 +74,13 @@ export {
   RESILIENCE_AND_EDGE_CACHE_SKILL_SEEDS,
   ROLLOUT_AND_ONBOARDING_SKILL_SEEDS,
   SEARCH_AND_GRAPHICS_SKILL_SEEDS,
+  SEO_AND_REACTIVE_UI_SKILL_SEEDS,
   SHELL_AND_PAYMENT_SKILL_SEEDS,
   SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   SYSTEMS_LANGUAGES_SKILL_SEEDS,
   VUE_AND_CLOUD_INFRA_SKILL_SEEDS,
   WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS,
+  WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS,
   WORKFLOW_AND_AUTHORING_SKILL_SEEDS,
 };
 
@@ -122,4 +132,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS,
   ...CLI_DX_AND_SDK_CLIENT_SKILL_SEEDS,
   ...INCIDENT_AND_TEAM_MCP_SKILL_SEEDS,
+  // Batch 8 (10 specialist Next.js SEO, Svelte/Solid, .NET/C#, Kotlin/Android, gRPC/Protobuf, AWS Cloud Sec, WebRTC, PDF/Excel Export, Multi-tenant SaaS & Career Interview packs)
+  ...SEO_AND_REACTIVE_UI_SKILL_SEEDS,
+  ...DOTNET_AND_ANDROID_SKILL_SEEDS,
+  ...GRPC_AND_AWS_SECURITY_SKILL_SEEDS,
+  ...WEBRTC_AND_DOC_EXPORT_SKILL_SEEDS,
+  ...MULTITENANT_AND_CAREER_SKILL_SEEDS,
 ];
