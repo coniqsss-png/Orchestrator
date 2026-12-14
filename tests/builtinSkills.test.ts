@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
@@ -254,6 +255,88 @@ const SKILL_LESS_PACK_IDS = new Set<string>([
 
 const HAS_CJK_REGEX = /[\u4e00-\u9fff]/;
 const IS_ENGLISH_KEYWORD_REGEX = /^[a-z0-9][a-z0-9 .+/#_-]*$/i;
+
+const BANNED_OVERLY_GENERIC_KEYWORDS = new Set<string>([
+  "文件",
+  "代码",
+  "优化",
+  "设计",
+  "错误",
+  "测试",
+  "性能",
+  "安全",
+  "日志",
+  "组件",
+  "表单",
+  "列表",
+  "脚本",
+  "缓存",
+  "数据",
+  "网络",
+  "排查",
+  "报错",
+  "重构",
+  "响应式",
+  "bug",
+  "debug",
+  "refactor",
+  "explain",
+  "cache",
+  "index",
+  "layout",
+  "code",
+  "file",
+  "error",
+  "test",
+  "design",
+]);
+
+const EVERYDAY_GENERIC_PROMPTS: readonly string[] = [
+  "你好",
+  "谢谢",
+  "继续",
+  "帮我看下这个文件",
+  "帮我修改一下这个函数",
+  "帮我总结一下这段代码",
+  "这里有个小问题帮我看下",
+  "ok",
+  "hello",
+  "please help check this code",
+  "帮我改一下这个 bug",
+  "帮我优化下这段逻辑",
+  "请解释一下这个模块",
+  "怎么实现这个功能",
+  "what does this function do?",
+  "can you fix this error?",
+  "help me refactor this",
+  "update this config",
+  "write a quick script",
+  "这个接口返回报错了",
+  "帮我排查下性能问题",
+  "help me debug this issue",
+  "fix the layout on mobile",
+  "please explain how index.ts works",
+  "clear the cache and retry",
+  "帮我看下这个表单的数据",
+  "帮我处理一下这个错误",
+];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function keywordMatchesText(textLower: string, rawKeyword: string): boolean {
+  const kw = rawKeyword.trim().toLowerCase();
+  if (!kw) return false;
+  const startsAsciiAlnum = /^[a-z0-9]/.test(kw);
+  const endsAsciiAlnum = /[a-z0-9]$/.test(kw);
+  if (!startsAsciiAlnum && !endsAsciiAlnum) {
+    return textLower.includes(kw);
+  }
+  const left = startsAsciiAlnum ? "(?:^|[^a-z0-9_])" : "";
+  const right = endsAsciiAlnum ? "(?=$|[^a-z0-9_])" : "";
+  return new RegExp(`${left}${escapeRegExp(kw)}${right}`, "i").test(textLower);
+}
 
 const tempDirs: string[] = [];
 
@@ -742,6 +825,86 @@ describe("Built-in Marketplace Skills Catalog (all 100 packs)", () => {
     expect(skillLessPackCount).toBe(2);
   });
 
+  it("enforces high-signal keyword precision with zero generic stop-words and zero cross-pack ambiguity across all 95 on-demand packs", () => {
+    const entries = getBuiltinMarketplaceEntries();
+    const onDemandEntries = entries.filter(
+      (entry) => !ALWAYS_ON_CORE_PACK_IDS.has(entry.id) && !SKILL_LESS_PACK_IDS.has(entry.id),
+    );
+    expect(onDemandEntries).toHaveLength(95);
+
+    const seenKeywords = new Map<string, string>();
+    for (const entry of onDemandEntries) {
+      const keywords = entry.manifest.contributes.skills?.[0]?.keywords ?? [];
+      for (const rawKw of keywords) {
+        const kw = rawKw.trim().toLowerCase();
+        expect(
+          BANNED_OVERLY_GENERIC_KEYWORDS.has(kw),
+          `overly generic keyword "${rawKw}" found in "${entry.id}"`,
+        ).toBe(false);
+        expect(
+          seenKeywords.has(kw),
+          `duplicate keyword "${rawKw}" in "${entry.id}" (already owned by "${seenKeywords.get(kw)}")`,
+        ).toBe(false);
+        seenKeywords.set(kw, entry.id);
+      }
+    }
+
+    // Ensure no single keyword triggers multiple unrelated packs via substring/word overlap
+    for (const [kw, ownerId] of seenKeywords.entries()) {
+      const matchedPackIds = onDemandEntries
+        .filter((entry) =>
+          (entry.manifest.contributes.skills?.[0]?.keywords ?? []).some((candidate) =>
+            keywordMatchesText(kw, candidate),
+          ),
+        )
+        .map((entry) => entry.id);
+      expect(
+        matchedPackIds,
+        `keyword "${kw}" (owned by "${ownerId}") unexpectedly matches multiple packs: ${matchedPackIds.join(", ")}`,
+      ).toEqual([ownerId]);
+    }
+  });
+
+  it("keeps docs/skills-catalog.md strictly in sync with all 100 built-in marketplace packs and their triggers", () => {
+    const catalogPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "docs",
+      "skills-catalog.md",
+    );
+    expect(fs.existsSync(catalogPath), "missing docs/skills-catalog.md").toBe(true);
+    const doc = fs.readFileSync(catalogPath, "utf8");
+    const entries = getBuiltinMarketplaceEntries();
+
+    expect(doc).toContain(`**${entries.length} 个官方技能与插件套件**`);
+    expect(doc).toContain("**290 个无冲突斜杠指令**");
+
+    const rowMap = new Map<string, string>();
+    for (const line of doc.split(/\r?\n/)) {
+      const match = line.match(/^\|\s*`([a-z0-9-]+)`\s*\|/);
+      if (match) {
+        expect(
+          rowMap.has(match[1]),
+          `duplicate pack row "${match[1]}" in docs/skills-catalog.md`,
+        ).toBe(false);
+        rowMap.set(match[1], line);
+      }
+    }
+
+    expect(rowMap.size).toBe(entries.length);
+    for (const entry of entries) {
+      const row = rowMap.get(entry.id);
+      expect(row, `built-in pack "${entry.id}" missing from docs/skills-catalog.md`).toBeDefined();
+      expect(row).toContain(entry.name);
+      for (const cmd of entry.manifest.contributes.slashCommands ?? []) {
+        expect(
+          row,
+          `slash trigger "/${cmd.trigger}" for "${entry.id}" missing from docs/skills-catalog.md`,
+        ).toContain(`\`/${cmd.trigger}\``);
+      }
+    }
+  });
+
   describe("PluginService live lifecycle (all 100 built-in packs)", () => {
     let suiteRoot = "";
     let globalPluginsDir = "";
@@ -882,6 +1045,32 @@ describe("Built-in Marketplace Skills Catalog (all 100 packs)", () => {
         }
       },
       45_000,
+    );
+
+    it(
+      "triggers ZERO false-positive on-demand packs across realistic everyday generic prompts",
+      () => {
+        for (const promptText of EVERYDAY_GENERIC_PROMPTS) {
+          const resolved = service.resolveActiveRules({ promptText });
+          const falsePositives = resolved.activatedSkills.filter(
+            (item) => item.matchedBy !== "always",
+          );
+          expect(
+            falsePositives,
+            `everyday prompt "${promptText}" falsely activated on-demand skills: ${falsePositives
+              .map((s) => `${s.pluginId}[${s.matchedBy}:${s.matchedToken ?? ""}]`)
+              .join(", ")}`,
+          ).toEqual([]);
+
+          const alwaysIds = new Set(
+            resolved.activatedSkills
+              .filter((item) => item.matchedBy === "always")
+              .map((item) => item.pluginId),
+          );
+          expect(alwaysIds).toEqual(ALWAYS_ON_CORE_PACK_IDS);
+        }
+      },
+      30_000,
     );
 
     it(

@@ -73,10 +73,10 @@ export const INCIDENT_AND_TEAM_MCP_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
             file: "rules/incident-warroom-commander.md",
             activation: "on-demand",
             keywords: [
-              "incident",
+              "production incident",
               "warroom",
               "sev1",
-              "rollback",
+              "emergency rollback",
               "status page",
               "blast radius",
               "线上故障",

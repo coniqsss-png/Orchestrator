@@ -174,11 +174,11 @@ export const COLLABORATION_AND_STRATEGY_SKILL_SEEDS: BuiltinMarketplaceSeed[] = 
             keywords: [
               "mvp",
               "indie hacker",
-              "pricing",
+              "pricing tier",
               "icp",
               "go-to-market",
               "独立开发",
-              "冷启动",
+              "产品冷启动",
               "定价策略",
               "商业模式",
               "产品验证",

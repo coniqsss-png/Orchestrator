@@ -187,7 +187,7 @@ export const EDITOR_AND_DATETIME_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
               "dst",
               "daylight saving",
               "intl datetimeformat",
-              "calendar",
+              "calendar recurrence",
               "时区",
               "夏令时",
               "日期计算",

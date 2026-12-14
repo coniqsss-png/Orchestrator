@@ -189,7 +189,7 @@ export const LANGUAGES_AND_RUNTIME_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
               "node.js",
               "nodejs",
               "event loop",
-              "stream",
+              "node stream",
               "backpressure",
               "sigterm",
               "事件循环",

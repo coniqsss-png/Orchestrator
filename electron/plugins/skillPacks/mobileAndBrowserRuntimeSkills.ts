@@ -184,7 +184,7 @@ export const MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS: BuiltinMarketplaceSeed[] = 
               "manifest v3",
               "chrome extension",
               "webassembly",
-              "wasm",
+              "wasm bridge",
               "service worker",
               "content script",
               "浏览器扩展",

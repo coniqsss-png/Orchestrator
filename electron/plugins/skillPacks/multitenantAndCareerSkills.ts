@@ -74,7 +74,7 @@ export const MULTITENANT_AND_CAREER_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
             activation: "on-demand",
             keywords: [
               "multi-tenant",
-              "saas",
+              "b2b saas",
               "rls",
               "row level security",
               "noisy neighbor",

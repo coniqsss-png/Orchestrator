@@ -79,7 +79,7 @@ export const ASYNC_QUEUE_AND_PRIVACY_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
               "sqs",
               "rabbitmq",
               "dlq",
-              "outbox",
+              "transactional outbox",
               "消息队列",
               "死信队列",
               "异步任务",

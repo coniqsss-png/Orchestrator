@@ -187,7 +187,7 @@ export const AUTH_AND_REALTIME_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
               "event-stream",
               "heartbeat",
               "reconnect",
-              "crdt",
+              "realtime crdt",
               "实时推送",
               "断线重连",
               "乐观更新",

@@ -82,7 +82,7 @@ export const LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS: BuiltinMarketplaceSeed[] = 
               "offline sync",
               "indexeddb",
               "opfs",
-              "crdt",
+              "offline crdt",
               "outbox queue",
               "离线同步",
               "本地存储",

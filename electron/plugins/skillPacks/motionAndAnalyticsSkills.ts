@@ -73,7 +73,7 @@ export const MOTION_AND_ANALYTICS_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
             file: "rules/css-motion-microinteraction.md",
             activation: "on-demand",
             keywords: [
-              "animation",
+              "css animation",
               "prefers-reduced-motion",
               "keyframe",
               "microinteraction",
@@ -187,10 +187,10 @@ export const MOTION_AND_ANALYTICS_SKILL_SEEDS: BuiltinMarketplaceSeed[] = [
             file: "rules/sql-analytics-modeler.md",
             activation: "on-demand",
             keywords: [
-              "sql",
+              "analytics sql",
               "funnel",
               "cohort",
-              "retention",
+              "cohort retention",
               "cte",
               "bigquery",
               "漏斗分析",
