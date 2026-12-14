@@ -1,0 +1,610 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AGENT_ORDER,
+  PLUGIN_MANIFEST_FILENAME,
+  PLUGIN_SDK_VERSION,
+  createPluginManifestTemplate,
+  type AgentDetection,
+  type AgentId,
+  type InstalledPluginRecord,
+  type PluginLibrarySnapshot,
+  type PluginMarketplaceEntry,
+  type PluginSettingField,
+  type PluginSlashCommandItem,
+  type SlashCommand,
+} from "../shared/types";
+import { PluginLibraryModal } from "../src/components/PluginLibraryModal";
+import { Sidebar } from "../src/components/Sidebar";
+import {
+  buildPluginSettingsPayload,
+  computeSidebarPluginBadge,
+  createPluginSettingsDraft,
+  filterInstalledPlugins,
+  filterMarketplaceEntries,
+  getMarketplaceInstalledScopes,
+  getPluginMissingRequiredKeys,
+  isMarketplaceEntryInstalledInScope,
+  isPluginSettingsDirty,
+  mergeSlashCommands,
+  validatePluginSettingsDraft,
+} from "../src/lib/pluginUi";
+
+vi.mock("../src/components/ModelLogo", () => ({
+  ModelLogoAvatar: () => null,
+  ModelLogoIcon: () => null,
+}));
+
+function makeInstalledPlugin(
+  overrides: Partial<InstalledPluginRecord> = {},
+): InstalledPluginRecord {
+  return {
+    id: "team-toolkit",
+    scope: "global",
+    installDir: "/Users/tester/.orchestrator/plugins/team-toolkit",
+    enabled: true,
+    source: "local",
+    settings: {},
+    warnings: [],
+    mcpStatuses: [],
+    extensionPoints: ["slashCommands"],
+    canUninstall: true,
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "team-toolkit",
+      name: "Team Toolkit",
+      version: "1.2.0",
+      description: "Team review workflows and custom rules",
+      author: "Core Platform",
+      tags: ["review", "team"],
+      settingsSchema: [],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "team-review",
+            label: "团队审查",
+            description: "按团队标准做 Review",
+            template: "请审查当前改动：\n",
+          },
+        ],
+      },
+    },
+    ...overrides,
+  };
+}
+
+function makeMarketplaceEntry(
+  overrides: Partial<PluginMarketplaceEntry> = {},
+): PluginMarketplaceEntry {
+  const id = overrides.id ?? "release-copilot";
+  return {
+    id,
+    name: overrides.name ?? "Release Copilot",
+    version: overrides.version ?? "1.0.0",
+    description: overrides.description ?? "Generate release notes and check breaking changes",
+    author: "Orchestrator",
+    category: "release",
+    tags: ["release", "changelog"],
+    source: "builtin",
+    extensionPoints: ["slashCommands", "skills"],
+    manifest: {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id,
+      name: overrides.name ?? "Release Copilot",
+      version: overrides.version ?? "1.0.0",
+      description: overrides.description ?? "Generate release notes and check breaking changes",
+      contributes: {},
+    },
+    ...overrides,
+  };
+}
+
+function makeDetections(): Record<AgentId, AgentDetection> {
+  const result = {} as Record<AgentId, AgentDetection>;
+  for (const id of AGENT_ORDER) {
+    result[id] = {
+      id,
+      status: id === "codex" ? "ready" : "missing",
+      binaryPath: id === "codex" ? "/usr/local/bin/codex" : null,
+      runnerCommand: id === "codex" ? "codex" : null,
+      version: id === "codex" ? "1.0.0" : null,
+      detail: "",
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: [],
+    };
+  }
+  return result;
+}
+
+describe("mergeSlashCommands", () => {
+  const userCommands: SlashCommand[] = [
+    {
+      id: "cmd_review",
+      trigger: "review",
+      label: "修改并自动审查",
+      description: "用户内置审查指令",
+      template: "review template",
+      builtin: true,
+    },
+    {
+      id: "cmd_fix",
+      trigger: "fix",
+      label: "修复 Bug",
+      description: "用户修复指令",
+      template: "fix template",
+      builtin: true,
+    },
+  ];
+
+  const pluginCommands: PluginSlashCommandItem[] = [
+    {
+      id: "plugin:p1:review",
+      trigger: "REVIEW",
+      label: "插件同名冲突指令",
+      description: "应被用户指令覆盖",
+      template: "plugin review template",
+      pluginId: "p1",
+      pluginName: "Review Pack",
+      scope: "global",
+    },
+    {
+      id: "plugin:p1:ship",
+      trigger: "/ship",
+      label: "发布前检查",
+      description: "检查版本与变更日志",
+      template: "ship template",
+      pluginId: "p1",
+      pluginName: "Release Pack",
+      scope: "workspace",
+    },
+    {
+      id: "plugin:p2:ship",
+      trigger: "ship",
+      label: "重复插件指令",
+      description: "不应重复出现",
+      template: "duplicate ship template",
+      pluginId: "p2",
+      pluginName: "Other Pack",
+      scope: "global",
+    },
+  ];
+
+  it("returns exact userCommands reference when plugin commands are empty", () => {
+    expect(mergeSlashCommands(userCommands, [])).toBe(userCommands);
+    expect(mergeSlashCommands(userCommands, null)).toBe(userCommands);
+    expect(mergeSlashCommands(userCommands, undefined)).toBe(userCommands);
+  });
+
+  it("returns exact userCommands reference when every plugin command collides with user triggers", () => {
+    const onlyColliding = [pluginCommands[0]];
+    expect(mergeSlashCommands(userCommands, onlyColliding)).toBe(userCommands);
+  });
+
+  it("enforces user trigger precedence, deduplicates plugin triggers, and never mutates userCommands", () => {
+    const snapshotBefore = userCommands.map((c) => ({ ...c }));
+    const merged = mergeSlashCommands(userCommands, pluginCommands);
+
+    expect(userCommands).toEqual(snapshotBefore);
+    expect(merged).not.toBe(userCommands);
+    expect(merged).toHaveLength(3);
+    expect(merged[0].id).toBe("cmd_review");
+    expect(merged[1].id).toBe("cmd_fix");
+    expect(merged[2]).toEqual({
+      id: "plugin:p1:ship",
+      trigger: "ship",
+      label: "发布前检查",
+      description: "检查版本与变更日志",
+      template: "ship template",
+      builtin: false,
+      pluginId: "p1",
+      pluginName: "Release Pack",
+      pluginScope: "workspace",
+    });
+
+    // Toggling the plugin off removes its command cleanly and restores reference stability
+    const afterToggleOff = mergeSlashCommands(userCommands, []);
+    expect(afterToggleOff).toBe(userCommands);
+    expect(afterToggleOff.some((cmd) => cmd.trigger === "ship")).toBe(false);
+  });
+});
+
+describe("computeSidebarPluginBadge & getPluginMissingRequiredKeys", () => {
+  it("returns zeroed badge for null snapshot", () => {
+    expect(computeSidebarPluginBadge(null)).toEqual({
+      enabledCount: 0,
+      installedCount: 0,
+      hasAttention: false,
+      attentionCount: 0,
+    });
+  });
+
+  it("excludes shadowed global plugins and flags missing required settings or MCP keys only for enabled plugins", () => {
+    const shadowedGlobal = makeInstalledPlugin({
+      id: "dup-plugin",
+      scope: "global",
+      enabled: true,
+      shadowedByWorkspace: true,
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        id: "dup-plugin",
+        settingsSchema: [{ key: "SECRET_KEY", label: "Secret", type: "secret", required: true }],
+      },
+    });
+
+    const activeWorkspace = makeInstalledPlugin({
+      id: "dup-plugin",
+      scope: "workspace",
+      enabled: true,
+      shadowsGlobal: true,
+      settings: { SECRET_KEY: "configured-value" },
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        id: "dup-plugin",
+        settingsSchema: [{ key: "SECRET_KEY", label: "Secret", type: "secret", required: true }],
+      },
+    });
+
+    const disabledMissing = makeInstalledPlugin({
+      id: "disabled-mcp",
+      enabled: false,
+      mcpStatuses: [
+        {
+          pluginId: "disabled-mcp",
+          pluginName: "Disabled MCP",
+          server: { id: "gh", name: "GitHub", transport: "stdio", command: "npx", envKeys: ["GH_TOKEN"] },
+          configured: false,
+          missingKeys: ["GH_TOKEN"],
+        },
+      ],
+    });
+
+    const enabledMissingMcp = makeInstalledPlugin({
+      id: "active-mcp",
+      enabled: true,
+      mcpStatuses: [
+        {
+          pluginId: "active-mcp",
+          pluginName: "Active MCP",
+          server: { id: "gh", name: "GitHub", transport: "stdio", command: "npx", envKeys: ["GH_TOKEN"] },
+          configured: false,
+          missingKeys: ["GH_TOKEN"],
+        },
+      ],
+    });
+
+    const snapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/tmp/global",
+      workspacePluginsDir: "/tmp/ws/.orchestrator/plugins",
+      workspacePath: "/tmp/ws",
+      installed: [shadowedGlobal, activeWorkspace, disabledMissing, enabledMissingMcp],
+      loadErrors: [],
+      marketplace: [],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+
+    expect(getPluginMissingRequiredKeys(activeWorkspace)).toEqual([]);
+    expect(getPluginMissingRequiredKeys(enabledMissingMcp)).toEqual(["GH_TOKEN"]);
+    expect(computeSidebarPluginBadge(snapshot)).toEqual({
+      installedCount: 3,
+      enabledCount: 2,
+      hasAttention: true,
+      attentionCount: 1,
+    });
+
+    // When active-mcp is configured, hasAttention flips to false
+    const cleanSnapshot: PluginLibrarySnapshot = {
+      ...snapshot,
+      installed: [
+        shadowedGlobal,
+        activeWorkspace,
+        disabledMissing,
+        {
+          ...enabledMissingMcp,
+          mcpStatuses: [
+            {
+              ...enabledMissingMcp.mcpStatuses[0],
+              configured: true,
+              missingKeys: [],
+            },
+          ],
+        },
+      ],
+    };
+    expect(computeSidebarPluginBadge(cleanSnapshot)).toEqual({
+      installedCount: 3,
+      enabledCount: 2,
+      hasAttention: false,
+      attentionCount: 0,
+    });
+  });
+});
+
+describe("marketplace & installed filtering and scope mapping", () => {
+  const installedList = [
+    makeInstalledPlugin({ id: "alpha-review", scope: "global" }),
+    makeInstalledPlugin({
+      id: "beta-mcp",
+      scope: "workspace",
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        id: "beta-mcp",
+        name: "GitHub MCP Bridge",
+        description: "Repository tools",
+        contributes: {
+          mcpServers: [
+            { id: "gh", name: "GitHub Server", transport: "stdio", command: "npx" },
+          ],
+        },
+      },
+    }),
+  ];
+
+  it("filters installed plugins by scope and rich text across manifest fields", () => {
+    expect(filterInstalledPlugins(installedList, { query: "", scope: "all" })).toHaveLength(2);
+    expect(filterInstalledPlugins(installedList, { query: "", scope: "workspace" })).toHaveLength(1);
+    expect(
+      filterInstalledPlugins(installedList, { query: "team-review", scope: "all" }).map((p) => p.id),
+    ).toEqual(["alpha-review"]);
+    expect(
+      filterInstalledPlugins(installedList, { query: "github server", scope: "all" }).map((p) => p.id),
+    ).toEqual(["beta-mcp"]);
+  });
+
+  it("filters marketplace entries by extension point and maps installed scopes accurately", () => {
+    const entries = [
+      makeMarketplaceEntry({
+        id: "alpha-review",
+        name: "Alpha Review",
+        extensionPoints: ["slashCommands"],
+        installedScopes: ["global"],
+      }),
+      makeMarketplaceEntry({
+        id: "adapter-bridge",
+        name: "Custom Adapter",
+        category: "adapter",
+        source: "remote",
+        registryName: "Corp Registry",
+        extensionPoints: ["agentAdapters", "mcpServers"],
+      }),
+    ];
+
+    expect(
+      filterMarketplaceEntries(entries, { query: "", extensionPoint: "agentAdapters" }).map((e) => e.id),
+    ).toEqual(["adapter-bridge"]);
+    expect(
+      filterMarketplaceEntries(entries, { query: "corp registry", extensionPoint: "all" }).map((e) => e.id),
+    ).toEqual(["adapter-bridge"]);
+
+    expect(getMarketplaceInstalledScopes(entries[0], installedList)).toEqual(["global"]);
+    expect(isMarketplaceEntryInstalledInScope(entries[0], "global", installedList)).toBe(true);
+    expect(isMarketplaceEntryInstalledInScope(entries[0], "workspace", installedList)).toBe(false);
+  });
+});
+
+describe("plugin settings form helpers", () => {
+  const schema: PluginSettingField[] = [
+    { key: "API_TOKEN", label: "API Token", type: "secret", required: true },
+    { key: "TIMEOUT_MS", label: "Timeout", type: "number", defaultValue: 5000 },
+    { key: "STRICT_MODE", label: "Strict", type: "boolean", defaultValue: true },
+    {
+      key: "REGION",
+      label: "Region",
+      type: "select",
+      options: [
+        { label: "US", value: "us" },
+        { label: "EU", value: "eu" },
+      ],
+      defaultValue: "us",
+    },
+    { key: "BASE_URL", label: "Base URL", type: "string" },
+    { key: "__proto__", label: "Blocked", type: "string" },
+  ];
+
+  it("creates drafts with schema defaults and persisted overrides while ignoring forbidden keys", () => {
+    const draft = createPluginSettingsDraft(schema, {
+      API_TOKEN: "tok_123",
+      TIMEOUT_MS: 0,
+      STRICT_MODE: false,
+    });
+    expect(draft).toEqual({
+      API_TOKEN: "tok_123",
+      TIMEOUT_MS: "0",
+      STRICT_MODE: false,
+      REGION: "us",
+      BASE_URL: "",
+    });
+    expect(Object.prototype.hasOwnProperty.call(draft, "__proto__")).toBe(false);
+  });
+
+  it("validates required fields, invalid numbers, invalid select options, and allows empty optional numbers", () => {
+    const errors = validatePluginSettingsDraft(schema, {
+      API_TOKEN: "   ",
+      TIMEOUT_MS: "not-a-num",
+      STRICT_MODE: false,
+      REGION: "ap",
+      BASE_URL: "",
+    });
+    expect(errors).toEqual({
+      API_TOKEN: "请填写必填项",
+      TIMEOUT_MS: "请输入有效数字",
+      REGION: "请选择有效选项",
+    });
+
+    const clearedValid = validatePluginSettingsDraft(schema, {
+      API_TOKEN: "tok_ok",
+      TIMEOUT_MS: "",
+      STRICT_MODE: true,
+      REGION: "",
+      BASE_URL: "",
+    });
+    expect(clearedValid).toEqual({});
+  });
+
+  it("preserves empty string when clearing optional number fields (never coerces to 0) and tracks dirty state", () => {
+    const persisted = {
+      API_TOKEN: "tok_123",
+      TIMEOUT_MS: 5000,
+      STRICT_MODE: true,
+      REGION: "us",
+    };
+    const untouched = createPluginSettingsDraft(schema, persisted);
+    expect(isPluginSettingsDirty(schema, untouched, persisted)).toBe(false);
+
+    // Trailing spaces around identical numeric value do not count as dirty
+    expect(
+      isPluginSettingsDirty(schema, { ...untouched, TIMEOUT_MS: " 5000 " }, persisted),
+    ).toBe(false);
+
+    // Clearing TIMEOUT_MS marks form dirty and sends "" in payload so backend deletes it
+    const clearedDraft = { ...untouched, TIMEOUT_MS: "" };
+    expect(isPluginSettingsDirty(schema, clearedDraft, persisted)).toBe(true);
+
+    const payload = buildPluginSettingsPayload(schema, clearedDraft);
+    expect(payload).toEqual({
+      API_TOKEN: "tok_123",
+      TIMEOUT_MS: "",
+      STRICT_MODE: true,
+      REGION: "us",
+      BASE_URL: "",
+    });
+  });
+});
+
+describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
+  it("renders PluginLibraryModal dialog markup with tabs, cards, and load errors when open", () => {
+    const plugin = makeInstalledPlugin({
+      mcpStatuses: [
+        {
+          pluginId: "team-toolkit",
+          pluginName: "Team Toolkit",
+          server: { id: "gh", name: "GitHub", transport: "stdio", command: "npx", envKeys: ["TOKEN"] },
+          configured: false,
+          missingKeys: ["TOKEN"],
+        },
+      ],
+      manifest: {
+        ...makeInstalledPlugin().manifest,
+        contributes: {
+          ...makeInstalledPlugin().manifest.contributes,
+          mcpServers: [
+            { id: "gh", name: "GitHub", transport: "stdio", command: "npx", envKeys: ["TOKEN"] },
+          ],
+          agentAdapters: [
+            { id: "ext-cli", name: "External CLI", protocol: "cli-ndjson", command: "my-agent" },
+          ],
+        },
+      },
+    });
+
+    const snapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed: [plugin],
+      loadErrors: [
+        {
+          dirName: "broken-plugin",
+          scope: "workspace",
+          message: "orchestrator.plugin.json 不是合法 JSON。",
+        },
+      ],
+      marketplace: [makeMarketplaceEntry()],
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: plugin.mcpStatuses,
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain('aria-labelledby="plugin-library-title"');
+    expect(html).toContain("插件库");
+    expect(html).toContain("已安装");
+    expect(html).toContain("插件市场");
+    expect(html).toContain("外接插件");
+    expect(html).toContain("Team Toolkit");
+    expect(html).toContain('role="switch"');
+    expect(html).toContain("指令 · 1");
+    expect(html).toContain("MCP · 1 (待配置)");
+    expect(html).toContain("适配器 · 1 (预留)");
+    expect(html).toContain("broken-plugin");
+
+    const closedHtml = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: false,
+        snapshot,
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+    expect(closedHtml).toBe("");
+  });
+
+  it("renders Sidebar plugin library entry with enabled count and conditional attention dot", () => {
+    const baseProps = {
+      workspaces: [],
+      threads: [],
+      activeThreadId: null,
+      activeRunThreadIds: [],
+      detections: makeDetections(),
+      scanning: false,
+      onSelectThread: () => {},
+      onCreateThread: () => {},
+      onOpenCreateGroup: () => {},
+      onCreateWorktreeThread: () => {},
+      onDeleteThread: () => {},
+      onRenameThread: () => {},
+      onAddWorkspace: () => {},
+      onRemoveWorkspace: () => {},
+      onRescanAgents: () => {},
+      onOpenPluginLibrary: () => {},
+      onOpenSettings: () => {},
+      onCollapse: () => {},
+    };
+
+    const activeHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        ...baseProps,
+        enabledPluginCount: 2,
+        pluginNeedsAttention: true,
+      }),
+    );
+    expect(activeHtml).toContain("插件库");
+    expect(activeHtml).toContain("2 已启用");
+    expect(activeHtml).toContain("bg-amber-500");
+
+    const quietHtml = renderToStaticMarkup(
+      createElement(Sidebar, {
+        ...baseProps,
+        enabledPluginCount: 0,
+        pluginNeedsAttention: false,
+      }),
+    );
+    expect(quietHtml).toContain("插件库");
+    expect(quietHtml).not.toContain("0 已启用");
+    expect(quietHtml).not.toContain("bg-amber-500");
+  });
+});

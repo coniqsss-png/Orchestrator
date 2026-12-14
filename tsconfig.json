@@ -25,6 +25,7 @@
     "shared/**/*",
     "tests/contextIndicator.test.ts",
     "tests/errorBoundary.test.ts",
-    "tests/pendingRelayCard.test.ts"
+    "tests/pendingRelayCard.test.ts",
+    "tests/pluginLibraryUi.test.ts"
   ]
 }

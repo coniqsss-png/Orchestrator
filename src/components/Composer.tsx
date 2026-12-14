@@ -53,12 +53,12 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type RelayMode,
-  type SlashCommand,
   type Thread,
   type ThreadMember,
   type Workspace,
 } from "../../shared/types";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
+import type { ComposerSlashCommandItem } from "../lib/pluginUi";
 import {
   insertTokenAtCursor,
   isImeComposing,
@@ -92,7 +92,7 @@ interface ComposerProps {
   gitBranch?: string;
   gitChangeCount?: number;
   relayMode: RelayMode;
-  slashCommands: SlashCommand[];
+  slashCommands: ComposerSlashCommandItem[];
   detections: Record<AgentId, AgentDetection>;
   isRunning: boolean;
   centered?: boolean;
@@ -737,7 +737,7 @@ export const Composer = memo(function Composer({
   const slashCandidates = useMemo(() => {
     if (slashQuery === null) return [];
     const q = slashQuery.trim().toLowerCase();
-    const builtinCompact: SlashCommand = {
+    const builtinCompact: ComposerSlashCommandItem = {
       id: "__builtin_compact__",
       trigger: "compact",
       label: "智能压缩当前上下文",
@@ -752,7 +752,8 @@ export const Composer = memo(function Composer({
       return (
         cmd.trigger.toLowerCase().includes(q) ||
         cmd.label.toLowerCase().includes(q) ||
-        cmd.description.toLowerCase().includes(q)
+        cmd.description.toLowerCase().includes(q) ||
+        (cmd.pluginName?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [slashQuery, slashCommands, thread.turns.length, isGroupChat]);
@@ -930,7 +931,7 @@ export const Composer = memo(function Composer({
     }
   };
 
-  const applySlashCommand = (cmd: SlashCommand) => {
+  const applySlashCommand = (cmd: ComposerSlashCommandItem) => {
     if (cmd.id === "__builtin_compact__") {
       setText("/compact ");
       setSlashQuery(null);
@@ -1522,12 +1523,19 @@ export const Composer = memo(function Composer({
                       idx === slashIndex ? "bg-zinc-100/90" : "hover:bg-zinc-100/70",
                     )}
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-[12px] font-medium text-zinc-900">
                           /{cmd.trigger}
                         </span>
-                        <span className="text-[12.5px] font-normal text-zinc-600">{cmd.label}</span>
+                        <span className="truncate text-[12.5px] font-normal text-zinc-600">
+                          {cmd.label}
+                        </span>
+                        {cmd.pluginName && (
+                          <span className="ml-auto shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500">
+                            {cmd.pluginName}
+                          </span>
+                        )}
                       </div>
                       {cmd.description && (
                         <div className="mt-0.5 truncate text-[11px] text-zinc-400">
@@ -1540,7 +1548,7 @@ export const Composer = memo(function Composer({
               </div>
               <div className="flex shrink-0 items-center justify-between border-t border-zinc-100 px-3.5 py-2 text-[11px] text-zinc-400">
                 <span>↑↓ 选择 · Enter 展开</span>
-                <span>设置中可自定义</span>
+                <span>设置 / 插件库中可管理</span>
               </div>
             </div>
           )}

@@ -14,6 +14,7 @@ import {
   PanelLeft,
   PanelRight,
   Play,
+  Puzzle,
   Search,
   Settings,
   SlidersHorizontal,
@@ -40,6 +41,8 @@ import {
   type ImageAttachment,
   type ParallelWriteMode,
   type PermissionMode,
+  type PluginLibrarySnapshot,
+  type PluginSlashCommandItem,
   type PreviewWorkspaceState,
   type ReasoningEffort,
   type RelayMode,
@@ -78,10 +81,12 @@ import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn, type ReplyToPreview } from "./components/MessageTurn";
 import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
 import { PendingRelayCard } from "./components/PendingRelayCard";
+import { PluginLibraryModal } from "./components/PluginLibraryModal";
 import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
 import { isImeComposing } from "./lib/keyboard";
 import { useAnimatedPresence } from "./lib/motion";
+import { computeSidebarPluginBadge, mergeSlashCommands } from "./lib/pluginUi";
 import { areVisualArtifactArraysEqual } from "./lib/renderMemo";
 import { cn } from "./lib/utils";
 
@@ -89,6 +94,7 @@ const TERMINAL_BUFFER_MAX = 80_000;
 const WEEKDAYS_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const DEFAULT_PREFERENCES = createDefaultPreferences();
 const DEFAULT_SLASH_COMMANDS = createDefaultSlashCommands();
+const EMPTY_PLUGIN_SLASH_COMMANDS: readonly PluginSlashCommandItem[] = [];
 
 function getWeekdayGreeting(): string {
   const day = WEEKDAYS_CN[new Date().getDay()] ?? "今天";
@@ -153,6 +159,9 @@ export function App() {
   const [terminalBuffers, setTerminalBuffers] = useState<Record<string, string>>({});
   const [terminalRunningByPath, setTerminalRunningByPath] = useState<Record<string, boolean>>({});
   const [showSettings, setShowSettings] = useState(false);
+  const [showPluginLibrary, setShowPluginLibrary] = useState(false);
+  const [pluginSnapshot, setPluginSnapshot] = useState<PluginLibrarySnapshot | null>(null);
+  const [pluginLoading, setPluginLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [repoSearchFocusTick, setRepoSearchFocusTick] = useState(0);
@@ -220,8 +229,36 @@ export function App() {
   const seenVisualThreadIdRef = useRef<string | null>(null);
   const pendingTurnUpdatesRef = useRef<Map<string, { threadId: string; turn: Turn }>>(new Map());
   const pendingTerminalChunksRef = useRef<Map<string, string>>(new Map());
+  const pluginSnapshotSeqRef = useRef(0);
 
   const api = window.orchestrator;
+
+  const fetchPluginSnapshot = useCallback(
+    async (targetWorkspacePath?: string): Promise<PluginLibrarySnapshot | null> => {
+      if (!api) return null;
+      const seq = ++pluginSnapshotSeqRef.current;
+      setPluginLoading(true);
+      try {
+        const next = await api.pluginsGetSnapshot(targetWorkspacePath);
+        if (seq !== pluginSnapshotSeqRef.current) return null;
+        setPluginSnapshot(next);
+        return next;
+      } catch {
+        return null;
+      } finally {
+        if (seq === pluginSnapshotSeqRef.current) {
+          setPluginLoading(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    return () => {
+      pluginSnapshotSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!api) return;
@@ -418,6 +455,14 @@ export function App() {
 
       if (event.type === "detections-updated") {
         setState((prev) => (prev ? { ...prev, agentDetections: event.detections } : prev));
+        return;
+      }
+
+      if (event.type === "plugins-updated") {
+        const currentWsPath = activeWorkspaceRef.current?.path;
+        if (!event.workspacePath || event.workspacePath === currentWsPath) {
+          void fetchPluginSnapshot(currentWsPath);
+        }
       }
     });
 
@@ -429,7 +474,7 @@ export function App() {
       pendingTurnUpdatesRef.current.clear();
       pendingTerminalChunksRef.current.clear();
     };
-  }, [api, initRetryTick]);
+  }, [api, initRetryTick, fetchPluginSnapshot]);
 
   const activeThread = useMemo(
     () => state?.threads.find((thread) => thread.id === activeThreadId) ?? null,
@@ -468,6 +513,44 @@ export function App() {
 
   const collapsedNavPresence = useAnimatedPresence(!sidebarOpen, 130);
   const headerMenuPresence = useAnimatedPresence(headerMenuOpen, 130);
+
+  // Load / reload Plugin Library snapshot whenever active workspace changes
+  useEffect(() => {
+    if (!api) return;
+    void fetchPluginSnapshot(activeWorkspace?.path);
+  }, [api, activeWorkspace?.path, fetchPluginSnapshot]);
+
+  const userSlashCommands = state?.slashCommands ?? DEFAULT_SLASH_COMMANDS;
+  const mergedSlashCommands = useMemo(
+    () =>
+      mergeSlashCommands(
+        userSlashCommands,
+        pluginSnapshot?.activeSlashCommands ?? EMPTY_PLUGIN_SLASH_COMMANDS,
+      ),
+    [userSlashCommands, pluginSnapshot?.activeSlashCommands],
+  );
+  const sidebarPluginBadge = useMemo(
+    () => computeSidebarPluginBadge(pluginSnapshot),
+    [pluginSnapshot],
+  );
+
+  const handleOpenPluginLibrary = useCallback(() => {
+    setShowSettings(false);
+    setShowPluginLibrary(true);
+  }, []);
+
+  const handleClosePluginLibrary = useCallback(() => {
+    setShowPluginLibrary(false);
+  }, []);
+
+  const handlePluginSnapshotChange = useCallback((next: PluginLibrarySnapshot) => {
+    pluginSnapshotSeqRef.current += 1;
+    setPluginSnapshot(next);
+  }, []);
+
+  const handleRefreshActivePlugins = useCallback(async () => {
+    return fetchPluginSnapshot(activeWorkspaceRef.current?.path);
+  }, [fetchPluginSnapshot]);
   const groupRosterPresence = useAnimatedPresence(groupRosterOpen, 130);
   const showWorkbench = Boolean(activeThread && activeWorkspace && workbenchOpen);
   const workbenchPresence = useAnimatedPresence(showWorkbench, 180);
@@ -1325,14 +1408,19 @@ export function App() {
   // macOS keyboard shortcuts:
   // Cmd+B (Sidebar), Cmd+\ (Workbench), Cmd+Shift+E (Files), Cmd+Shift+F (Repo Search),
   // Cmd+Shift+M (Visual Canvas), Cmd+Shift+P (Preview), Cmd+Shift+G (Changes), Cmd+Shift+T (Terminal),
-  // Cmd+N (New Thread), Cmd+, (Settings)
+  // Cmd+Shift+X (Plugin Library), Cmd+N (New Thread), Cmd+, (Settings)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.metaKey || event.altKey || event.ctrlKey) return;
       const key = event.key.toLowerCase();
       if (event.key === "," && !event.shiftKey) {
         event.preventDefault();
+        if (!showSettings) setShowPluginLibrary(false);
         setShowSettings((prev) => !prev);
+      } else if (key === "x" && event.shiftKey) {
+        event.preventDefault();
+        if (!showPluginLibrary) setShowSettings(false);
+        setShowPluginLibrary((prev) => !prev);
       } else if (key === "b" && !event.shiftKey) {
         event.preventDefault();
         setSidebarOpen((prev) => !prev);
@@ -1359,7 +1447,13 @@ export function App() {
       } else if (key === "t" && event.shiftKey) {
         event.preventDefault();
         openOrToggleWorkbenchTab("terminal");
-      } else if (key === "n" && !event.shiftKey && !showSettings && !groupModal.open) {
+      } else if (
+        key === "n" &&
+        !event.shiftKey &&
+        !showSettings &&
+        !showPluginLibrary &&
+        !groupModal.open
+      ) {
         const wsId = activeWorkspace?.id ?? state?.workspaces[0]?.id;
         if (wsId) {
           event.preventDefault();
@@ -1373,6 +1467,7 @@ export function App() {
     activeWorkspace?.id,
     state?.workspaces,
     showSettings,
+    showPluginLibrary,
     groupModal.open,
     handleCreateThread,
     openOrToggleWorkbenchTab,
@@ -1920,7 +2015,6 @@ export function App() {
   const terminalOutput = effectiveCwd ? terminalBuffers[effectiveCwd] ?? "" : "";
   const terminalRunning = effectiveCwd ? Boolean(terminalRunningByPath[effectiveCwd]) : false;
   const preferences = state.preferences ?? DEFAULT_PREFERENCES;
-  const slashCommands = state.slashCommands ?? DEFAULT_SLASH_COMMANDS;
   const isEmptyThread = activeThread ? activeThread.turns.length === 0 : false;
   const weekdayGreeting = getWeekdayGreeting();
   const editingGroupThread = groupModal.editingThreadId
@@ -2011,6 +2105,9 @@ export function App() {
             onAddWorkspace={handleAddWorkspace}
             onRemoveWorkspace={handleRemoveWorkspace}
             onRescanAgents={handleRescanAgents}
+            enabledPluginCount={sidebarPluginBadge.enabledCount}
+            pluginNeedsAttention={sidebarPluginBadge.hasAttention}
+            onOpenPluginLibrary={handleOpenPluginLibrary}
             onOpenSettings={handleOpenSettings}
             onCollapse={handleCollapseSidebar}
           />
@@ -2408,6 +2505,28 @@ export function App() {
                         type="button"
                         onClick={() => {
                           setHeaderMenuOpen(false);
+                          setShowPluginLibrary(true);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Puzzle className="h-3.5 w-3.5 text-zinc-400" />
+                          <span>插件库</span>
+                          {sidebarPluginBadge.hasAttention ? (
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                          ) : sidebarPluginBadge.enabledCount > 0 ? (
+                            <span className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                              {sidebarPluginBadge.enabledCount}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="font-mono text-[10px] text-zinc-400">⌘⇧X</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
                           setShowSettings(true);
                         }}
                         className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
@@ -2523,7 +2642,7 @@ export function App() {
                     gitBranch={gitBranch}
                     gitChangeCount={gitChangeCount}
                     relayMode={relayMode}
-                    slashCommands={slashCommands}
+                    slashCommands={mergedSlashCommands}
                     detections={state.agentDetections}
                     isRunning={isRunning}
                     draftCommand={draftCommand}
@@ -2848,7 +2967,7 @@ export function App() {
                   gitBranch={gitBranch}
                   gitChangeCount={gitChangeCount}
                   relayMode={relayMode}
-                  slashCommands={slashCommands}
+                  slashCommands={mergedSlashCommands}
                   detections={state.agentDetections}
                   isRunning={isRunning}
                   draftCommand={draftCommand}
@@ -3065,13 +3184,24 @@ export function App() {
         configs={state.agentConfigs}
         detections={state.agentDetections}
         preferences={preferences}
-        slashCommands={slashCommands}
+        slashCommands={userSlashCommands}
         scanning={scanning}
         onClose={handleCloseSettings}
         onRescan={handleRescanAgents}
         onSaveConfig={handleSaveAgentConfig}
         onUpdatePreferences={handleUpdatePreferences}
         onSaveSlashCommands={handleSaveSlashCommands}
+      />
+
+      <PluginLibraryModal
+        open={showPluginLibrary}
+        snapshot={pluginSnapshot}
+        workspacePath={activeWorkspace?.path}
+        workspaceName={activeWorkspace?.name}
+        loading={pluginLoading}
+        onClose={handleClosePluginLibrary}
+        onSnapshotChange={handlePluginSnapshotChange}
+        onRefresh={handleRefreshActivePlugins}
       />
 
       <GroupChatModal

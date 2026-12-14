@@ -8,6 +8,7 @@ import {
   PanelLeft,
   Pencil,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
   Settings,
@@ -45,6 +46,9 @@ interface SidebarProps {
   onAddWorkspace: () => void;
   onRemoveWorkspace: (workspaceId: string) => void;
   onRescanAgents: () => void;
+  enabledPluginCount?: number;
+  pluginNeedsAttention?: boolean;
+  onOpenPluginLibrary?: () => void;
   onOpenSettings: () => void;
   onCollapse: () => void;
 }
@@ -86,6 +90,9 @@ export const Sidebar = memo(function Sidebar({
   onAddWorkspace,
   onRemoveWorkspace,
   onRescanAgents,
+  enabledPluginCount = 0,
+  pluginNeedsAttention = false,
+  onOpenPluginLibrary,
   onOpenSettings,
   onCollapse,
 }: SidebarProps) {
@@ -106,7 +113,7 @@ export const Sidebar = memo(function Sidebar({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const renameFinalizedRef = useRef(false);
 
-  const api = window.orchestrator;
+  const api = typeof window !== "undefined" ? window.orchestrator : undefined;
   const lowerQuery = query.trim().toLowerCase();
   const runningSet = useMemo(() => new Set(activeRunThreadIds), [activeRunThreadIds]);
   const enabledAgents = useMemo(
@@ -838,45 +845,76 @@ export const Sidebar = memo(function Sidebar({
         )}
       </div>
 
-      {/* Bottom Quiet Status & Settings Footer (single unified Settings entry in Sidebar) */}
-      <div className="flex items-center justify-between gap-1 border-t border-zinc-200/60 px-2.5 py-2">
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title="工作台设置与本机智能体管理 (⌘,)"
-          className="group flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-zinc-700 transition-colors duration-150 hover:bg-black/[0.05] hover:text-zinc-950"
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <div className="flex items-center -space-x-1">
-              {enabledAgents
-                .filter((id) => detections[id].status === "ready")
-                .slice(0, 4)
-                .map((id) => (
-                  <ModelLogoAvatar
-                    key={id}
-                    agentId={id}
-                    size="sm"
-                    shape="circle"
-                    title={`${AGENT_DESCRIPTORS[id].name}：已就绪`}
-                    className="ring-1 ring-sidebar"
-                  />
-                ))}
-            </div>
-            <span className="truncate font-normal text-zinc-600 tabular-nums transition-colors group-hover:text-zinc-900">
-              {readyCount}/{enabledAgents.length} 就绪
+      {/* Bottom Quiet Status, Plugin Library & Settings Footer */}
+      <div className="space-y-0.5 border-t border-zinc-200/60 px-2.5 py-2">
+        {onOpenPluginLibrary && (
+          <button
+            type="button"
+            onClick={onOpenPluginLibrary}
+            title="插件库：扩展指令、规则技能与外接能力 (⌘⇧X)"
+            className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-zinc-700 transition-colors duration-150 hover:bg-black/[0.05] hover:text-zinc-950"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Puzzle className="h-3.5 w-3.5 shrink-0 text-zinc-400 transition-colors group-hover:text-zinc-700" />
+              <span className="truncate font-normal text-zinc-600 transition-colors group-hover:text-zinc-900">
+                插件库
+              </span>
             </span>
-          </span>
-          <Settings className="h-3.5 w-3.5 shrink-0 text-zinc-400 transition-colors group-hover:text-zinc-700" />
-        </button>
+            <span className="flex shrink-0 items-center gap-1.5">
+              {pluginNeedsAttention && (
+                <span
+                  title="有已启用插件缺少必填配置或环境变量"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                />
+              )}
+              {enabledPluginCount > 0 && (
+                <span className="text-[11px] font-normal text-zinc-400 tabular-nums transition-colors group-hover:text-zinc-600">
+                  {enabledPluginCount} 已启用
+                </span>
+              )}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={onRescanAgents}
-          title="重新检测本机智能体"
-          className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900"
-        >
-          <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
-        </button>
+        <div className="flex items-center justify-between gap-1">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="工作台设置与本机智能体管理 (⌘,)"
+            className="group flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-zinc-700 transition-colors duration-150 hover:bg-black/[0.05] hover:text-zinc-950"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <div className="flex items-center -space-x-1">
+                {enabledAgents
+                  .filter((id) => detections[id].status === "ready")
+                  .slice(0, 4)
+                  .map((id) => (
+                    <ModelLogoAvatar
+                      key={id}
+                      agentId={id}
+                      size="sm"
+                      shape="circle"
+                      title={`${AGENT_DESCRIPTORS[id].name}：已就绪`}
+                      className="ring-1 ring-sidebar"
+                    />
+                  ))}
+              </div>
+              <span className="truncate font-normal text-zinc-600 tabular-nums transition-colors group-hover:text-zinc-900">
+                {readyCount}/{enabledAgents.length} 就绪
+              </span>
+            </span>
+            <Settings className="h-3.5 w-3.5 shrink-0 text-zinc-400 transition-colors group-hover:text-zinc-700" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onRescanAgents}
+            title="重新检测本机智能体"
+            className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition-colors duration-150 hover:bg-black/[0.06] hover:text-zinc-900"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
+          </button>
+        </div>
       </div>
     </aside>
   );

@@ -1223,6 +1223,7 @@ export function AgentSettingsModal({
                     <span>⌘⇧G · 代码变更 / Diff</span>
                     <span>⌘⇧T · 内置终端</span>
                     <span>⌘N · 新建会话</span>
+                    <span>⌘⇧X · 打开插件库</span>
                     <span>⌘, · 打开设置</span>
                   </div>
                 </div>

@@ -1,0 +1,2109 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileCode2,
+  FolderInput,
+  FolderOpen,
+  Globe,
+  Plug,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  PLUGIN_MANIFEST_FILENAME,
+  PLUGIN_SDK_VERSION,
+  createPluginManifestTemplate,
+  isSafePluginUrl,
+  type InstalledPluginRecord,
+  type PluginLibrarySnapshot,
+  type PluginMarketplaceEntry,
+  type PluginScope,
+  type PluginSettingField,
+} from "../../shared/types";
+import { isImeComposing } from "../lib/keyboard";
+import { useAnimatedPresence } from "../lib/motion";
+import {
+  PLUGIN_ADAPTER_PROTOCOL_LABELS,
+  PLUGIN_CATEGORY_LABELS,
+  PLUGIN_EXTENSION_LABELS,
+  PLUGIN_SCOPE_LABELS,
+  buildPluginSettingsPayload,
+  createPluginSettingsDraft,
+  filterInstalledPlugins,
+  filterMarketplaceEntries,
+  getMarketplaceInstalledScopes,
+  getPluginMissingRequiredKeys,
+  isPluginSettingsDirty,
+  validatePluginSettingsDraft,
+  type InstalledScopeFilter,
+  type MarketplaceExtensionFilter,
+  type PluginSettingsDraft,
+} from "../lib/pluginUi";
+import { cn, copyToClipboard, formatRelativeTime } from "../lib/utils";
+import { CollapsibleSection } from "./CollapsibleSection";
+
+export type PluginLibraryTab = "installed" | "marketplace" | "external";
+
+export interface PluginLibraryModalProps {
+  open: boolean;
+  snapshot: PluginLibrarySnapshot | null;
+  workspacePath?: string;
+  workspaceName?: string;
+  loading?: boolean;
+  onClose: () => void;
+  onSnapshotChange: (snapshot: PluginLibrarySnapshot) => void;
+  onRefresh: () => Promise<PluginLibrarySnapshot | null>;
+}
+
+interface InlineBanner {
+  tone: "error" | "success" | "info";
+  message: string;
+  actionTab?: PluginLibraryTab;
+  actionLabel?: string;
+}
+
+const TABS: readonly PluginLibraryTab[] = ["installed", "marketplace", "external"] as const;
+
+const MARKETPLACE_FILTER_CHIPS: ReadonlyArray<{
+  id: MarketplaceExtensionFilter;
+  label: string;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "slashCommands", label: "快捷指令" },
+  { id: "skills", label: "规则技能" },
+  { id: "mcpServers", label: "MCP" },
+  { id: "agentAdapters", label: "适配器" },
+];
+
+const EXTENSION_OVERVIEW_CARDS = [
+  {
+    key: "slashCommands",
+    title: "快捷指令 · slashCommands",
+    status: "已实时接入",
+    statusTone: "emerald",
+    description:
+      "启用后立即注入输入框 `/` 菜单，并附带插件来源标识；用户自定义同名指令始终优先，停用即移除。",
+    icon: Terminal,
+  },
+  {
+    key: "skills",
+    title: "规则 / 技能 · skills",
+    status: "已实时接入",
+    statusTone: "emerald",
+    description:
+      "支持内联文本或插件目录内相对 `.md` / `.txt` 文件，按目标智能体热注入 `<project_rules>` 上下文。",
+    icon: Sparkles,
+  },
+  {
+    key: "mcpServers",
+    title: "外接 MCP 服务 · mcpServers",
+    status: "声明与密钥配置就绪",
+    statusTone: "amber",
+    description:
+      "支持 `stdio` / `http` / `sse` 服务声明与 `envKeys` 校验；密钥仅保存在本地 `0600` 状态文件，严禁写入清单。",
+    icon: Server,
+  },
+  {
+    key: "agentAdapters",
+    title: "自定义 Agent 适配器 · agentAdapters",
+    status: "外接接口预留",
+    statusTone: "zinc",
+    description:
+      "支持 `cli-ndjson` / `http-bridge` / `mcp-agent` 声明，预留 `ExternalPluginAdapterBridge` 宿主工厂对接扩展。",
+    icon: Cpu,
+  },
+] as const;
+
+function getPluginRecordKey(plugin: Pick<InstalledPluginRecord, "id" | "scope">): string {
+  return `${plugin.scope}:${plugin.id}`;
+}
+
+function getMarketplaceEntryKey(entry: PluginMarketplaceEntry): string {
+  return `${entry.source}:${entry.registryId ?? "builtin"}:${entry.id}`;
+}
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message.trim() ? error.message : fallback;
+}
+
+interface PluginSettingsFormProps {
+  plugin: InstalledPluginRecord;
+  busy: boolean;
+  savedFlash: boolean;
+  onSave: (plugin: InstalledPluginRecord, draft: PluginSettingsDraft) => Promise<boolean>;
+}
+
+const PluginSettingsForm = memo(function PluginSettingsForm({
+  plugin,
+  busy,
+  savedFlash,
+  onSave,
+}: PluginSettingsFormProps) {
+  const schema = plugin.manifest.settingsSchema ?? [];
+  const persistedDraft = useMemo(
+    () => createPluginSettingsDraft(schema, plugin.settings),
+    [schema, plugin.settings],
+  );
+  const persistedSignature = useMemo(() => JSON.stringify(persistedDraft), [persistedDraft]);
+  const [draft, setDraft] = useState<PluginSettingsDraft>(persistedDraft);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+
+  const prevPersistedSignatureRef = useRef(persistedSignature);
+
+  // Sync draft only when actual persisted values or schema change (preserves unsaved edits across unrelated rescans/toggles)
+  useEffect(() => {
+    if (prevPersistedSignatureRef.current === persistedSignature) return;
+    prevPersistedSignatureRef.current = persistedSignature;
+    setDraft(persistedDraft);
+    setFieldErrors({});
+  }, [persistedSignature, persistedDraft]);
+
+  const dirty = useMemo(
+    () => isPluginSettingsDirty(schema, draft, plugin.settings),
+    [schema, draft, plugin.settings],
+  );
+
+  const handleFieldChange = (field: PluginSettingField, value: string | boolean) => {
+    setDraft((prev) => ({ ...prev, [field.key]: value }));
+    setFieldErrors((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, field.key)) return prev;
+      const next = { ...prev };
+      delete next[field.key];
+      return next;
+    });
+  };
+
+  const handleSubmit = async () => {
+    const errors = validatePluginSettingsDraft(schema, draft);
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      return;
+    }
+    setFieldErrors({});
+    await onSave(plugin, draft);
+  };
+
+  const handleReset = () => {
+    setDraft(createPluginSettingsDraft(schema, plugin.settings));
+    setFieldErrors({});
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-zinc-200/75 bg-zinc-50/75 p-3.5">
+      <div className="space-y-3">
+        {schema.map((field) => {
+          const val = Object.prototype.hasOwnProperty.call(draft, field.key)
+            ? draft[field.key]
+            : field.type === "boolean"
+              ? false
+              : "";
+          const errorMsg = Object.prototype.hasOwnProperty.call(fieldErrors, field.key)
+            ? fieldErrors[field.key]
+            : undefined;
+          const isSecretRevealed = Boolean(revealedSecrets[field.key]);
+          const inputId = `plugin-setting-${plugin.scope}-${plugin.id}-${field.key}`;
+
+          return (
+            <div key={field.key} className="space-y-1">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor={inputId}
+                  className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-700"
+                >
+                  <span>{field.label}</span>
+                  {field.required && <span className="text-brand-600">*</span>}
+                  <span className="font-mono text-[10.5px] font-normal text-zinc-400">
+                    {field.key}
+                  </span>
+                </label>
+
+                {field.type === "boolean" && (
+                  <button
+                    id={inputId}
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(val)}
+                    disabled={busy}
+                    onClick={() => handleFieldChange(field, !Boolean(val))}
+                    className={cn(
+                      "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors",
+                      val ? "bg-brand-600" : "bg-zinc-300",
+                      busy && "opacity-60",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-card transition-transform",
+                        val ? "translate-x-4.5" : "translate-x-1",
+                      )}
+                    />
+                  </button>
+                )}
+              </div>
+
+              {field.description && (
+                <p className="text-[11px] leading-relaxed text-zinc-500">{field.description}</p>
+              )}
+
+              {field.type === "select" && (
+                <select
+                  id={inputId}
+                  value={typeof val === "string" ? val : ""}
+                  disabled={busy}
+                  onChange={(event) => handleFieldChange(field, event.target.value)}
+                  className={cn(
+                    "field h-8.5 w-full bg-white px-2.5 text-[12.5px] text-zinc-800",
+                    errorMsg && "border-rose-300",
+                  )}
+                >
+                  {!field.required && <option value="">（未设置）</option>}
+                  {(field.options ?? []).map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {field.type === "secret" && (
+                <div className="relative">
+                  <input
+                    id={inputId}
+                    type={isSecretRevealed ? "text" : "password"}
+                    value={typeof val === "string" ? val : ""}
+                    disabled={busy}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={field.placeholder ?? "输入密钥…"}
+                    onChange={(event) => handleFieldChange(field, event.target.value)}
+                    className={cn(
+                      "field h-8.5 w-full bg-white pr-9 pl-2.5 font-mono text-[12px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400",
+                      errorMsg && "border-rose-300",
+                    )}
+                  />
+                  <button
+                    type="button"
+                    aria-label={isSecretRevealed ? "隐藏密钥" : "显示密钥"}
+                    title={isSecretRevealed ? "隐藏密钥" : "显示密钥"}
+                    onClick={() =>
+                      setRevealedSecrets((prev) => ({
+                        ...prev,
+                        [field.key]: !prev[field.key],
+                      }))
+                    }
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-md p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
+                  >
+                    {isSecretRevealed ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {field.type === "number" && (
+                <input
+                  id={inputId}
+                  type="text"
+                  inputMode="decimal"
+                  value={typeof val === "string" ? val : ""}
+                  disabled={busy}
+                  placeholder={field.placeholder ?? "留空可清除该数值项"}
+                  onChange={(event) => handleFieldChange(field, event.target.value)}
+                  className={cn(
+                    "field h-8.5 w-full bg-white px-2.5 font-mono text-[12px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400",
+                    errorMsg && "border-rose-300",
+                  )}
+                />
+              )}
+
+              {field.type === "string" && (
+                <input
+                  id={inputId}
+                  type="text"
+                  value={typeof val === "string" ? val : ""}
+                  disabled={busy}
+                  placeholder={field.placeholder ?? ""}
+                  onChange={(event) => handleFieldChange(field, event.target.value)}
+                  className={cn(
+                    "field h-8.5 w-full bg-white px-2.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400",
+                    errorMsg && "border-rose-300",
+                  )}
+                />
+              )}
+
+              {errorMsg && <div className="text-[11px] text-rose-600">{errorMsg}</div>}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/70 pt-3">
+        <span className="text-[11px] text-zinc-400">
+          密钥与配置仅保存在本地 0600 权限状态文件中，不会写入插件目录。
+        </span>
+        <div className="flex items-center gap-2">
+          {savedFlash && !dirty && (
+            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-emerald-600">
+              <Check className="h-3.5 w-3.5" />
+              <span>已保存</span>
+            </span>
+          )}
+          {dirty && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleReset}
+              className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+            >
+              重置
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={() => void handleSubmit()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-1 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+          >
+            <span>保存配置</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const PluginLibraryModal = memo(function PluginLibraryModal({
+  open,
+  snapshot,
+  workspacePath,
+  workspaceName,
+  loading = false,
+  onClose,
+  onSnapshotChange,
+  onRefresh,
+}: PluginLibraryModalProps) {
+  const presence = useAnimatedPresence(open, 150);
+  const [activeTab, setActiveTab] = useState<PluginLibraryTab>("installed");
+  const [banner, setBanner] = useState<InlineBanner | null>(null);
+  const [rescanning, setRescanning] = useState(false);
+  const [mutatingKey, setMutatingKey] = useState<string | null>(null);
+
+  // Tab 1: Installed state
+  const [installedQuery, setInstalledQuery] = useState("");
+  const [installedScope, setInstalledScope] = useState<InstalledScopeFilter>("all");
+  const [expandedSettingsKeys, setExpandedSettingsKeys] = useState<Record<string, boolean>>({});
+  const [confirmUninstallKey, setConfirmUninstallKey] = useState<string | null>(null);
+  const [savedPluginKey, setSavedPluginKey] = useState<string | null>(null);
+  const [loadErrorsOpen, setLoadErrorsOpen] = useState(true);
+
+  // Tab 2: Marketplace & Registries state
+  const [marketQuery, setMarketQuery] = useState("");
+  const [marketExtension, setMarketExtension] = useState<MarketplaceExtensionFilter>("all");
+  const [installScope, setInstallScope] = useState<PluginScope>("global");
+  const [registryPanelOpen, setRegistryPanelOpen] = useState(false);
+  const [registryNameDraft, setRegistryNameDraft] = useState("");
+  const [registryUrlDraft, setRegistryUrlDraft] = useState("");
+  const [refreshingRegistries, setRefreshingRegistries] = useState(false);
+
+  // Tab 3: External import & SDK template state
+  const [importScope, setImportScope] = useState<PluginScope>("global");
+  const [importingLocal, setImportingLocal] = useState(false);
+  const [copiedTemplate, setCopiedTemplate] = useState(false);
+
+  const mountedRef = useRef(true);
+  const wasOpenRef = useRef(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  const savedTimerRef = useRef<number | null>(null);
+
+  // Sliding 3-tab pill measurement
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const tabButtonRefs = useRef<Partial<Record<PluginLibraryTab, HTMLButtonElement | null>>>({});
+  const [tabPill, setTabPill] = useState<{
+    left: number;
+    width: number;
+    animated: boolean;
+  } | null>(null);
+
+  const busy = rescanning || importingLocal || refreshingRegistries || mutatingKey !== null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Reset transient confirmations & refresh snapshot whenever modal opens
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setConfirmUninstallKey(null);
+      setBanner(null);
+      setTabPill(null);
+      if (!workspacePath) {
+        setInstalledScope("all");
+        setInstallScope("global");
+        setImportScope("global");
+      }
+      void onRefresh();
+    }
+  }, [open, workspacePath, onRefresh]);
+
+  // If workspace becomes unavailable while modal is open, reset workspace-only scope filters
+  useEffect(() => {
+    if (!workspacePath) {
+      setInstalledScope((prev) => (prev === "workspace" ? "all" : prev));
+      setInstallScope((prev) => (prev === "workspace" ? "global" : prev));
+      setImportScope((prev) => (prev === "workspace" ? "global" : prev));
+    }
+  }, [workspacePath]);
+
+  // Escape to close (guarded against IME composition & active mutations)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isImeComposing(event) && !busy) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busy, onClose]);
+
+  const installedPlugins = snapshot?.installed ?? [];
+  const loadErrors = snapshot?.loadErrors ?? [];
+  const marketplaceEntries = snapshot?.marketplace ?? [];
+  const registries = snapshot?.registries ?? [];
+  const declaredExternalAdapters = snapshot?.declaredExternalAdapters ?? [];
+
+  const activeInstalledCount = useMemo(
+    () => installedPlugins.filter((plugin) => !plugin.shadowedByWorkspace).length,
+    [installedPlugins],
+  );
+
+  const measureTabPill = useCallback(() => {
+    const activeBtn = tabButtonRefs.current[activeTab];
+    if (!activeBtn) return;
+    const nextLeft = activeBtn.offsetLeft;
+    const nextWidth = activeBtn.offsetWidth;
+    if (nextWidth <= 0) return;
+    setTabPill((prev) => {
+      if (prev && prev.left === nextLeft && prev.width === nextWidth) return prev;
+      return { left: nextLeft, width: nextWidth, animated: Boolean(prev) };
+    });
+  }, [activeTab]);
+
+  useLayoutEffect(() => {
+    if (!presence.mounted) return;
+    measureTabPill();
+  }, [presence.mounted, measureTabPill, activeInstalledCount]);
+
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!presence.mounted || !strip || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measureTabPill());
+    ro.observe(strip);
+    return () => ro.disconnect();
+  }, [presence.mounted, measureTabPill]);
+
+  const filteredInstalled = useMemo(
+    () =>
+      filterInstalledPlugins(installedPlugins, {
+        query: installedQuery,
+        scope: installedScope,
+      }),
+    [installedPlugins, installedQuery, installedScope],
+  );
+
+  const filteredMarketplace = useMemo(
+    () =>
+      filterMarketplaceEntries(marketplaceEntries, {
+        query: marketQuery,
+        extensionPoint: marketExtension,
+      }),
+    [marketplaceEntries, marketQuery, marketExtension],
+  );
+
+  const manifestTemplate = useMemo(
+    () => snapshot?.manifestTemplate || createPluginManifestTemplate(),
+    [snapshot?.manifestTemplate],
+  );
+
+  const handleRescan = async () => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    setRescanning(true);
+    setBanner(null);
+    try {
+      const next = await api.pluginsRescan(workspacePath);
+      if (!mountedRef.current) return;
+      onSnapshotChange(next);
+      setBanner({
+        tone: "info",
+        message: `已完成插件扫描：发现 ${next.installed.filter((p) => !p.shadowedByWorkspace).length} 个已安装插件${next.loadErrors.length > 0 ? `，${next.loadErrors.length} 个目录存在清单错误` : ""}。`,
+      });
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "重新扫描插件失败。") });
+    } finally {
+      if (mountedRef.current) setRescanning(false);
+    }
+  };
+
+  const handleTogglePlugin = async (plugin: InstalledPluginRecord) => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    const recordKey = getPluginRecordKey(plugin);
+    setMutatingKey(recordKey);
+    setBanner(null);
+    try {
+      const res = await api.pluginsToggle({
+        pluginId: plugin.id,
+        enabled: !plugin.enabled,
+        workspacePath,
+      });
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "切换插件状态失败。" });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "切换插件状态失败。") });
+    } finally {
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleSavePluginSettings = useCallback(
+    async (plugin: InstalledPluginRecord, draft: PluginSettingsDraft): Promise<boolean> => {
+      const api = window.orchestrator;
+      if (!api) return false;
+      const schema = plugin.manifest.settingsSchema ?? [];
+      const payload = buildPluginSettingsPayload(schema, draft);
+      const recordKey = getPluginRecordKey(plugin);
+      setMutatingKey(recordKey);
+      setBanner(null);
+      try {
+        const res = await api.pluginsUpdateSettings({
+          pluginId: plugin.id,
+          settings: payload,
+          workspacePath,
+        });
+        if (!mountedRef.current) return false;
+        onSnapshotChange(res.snapshot);
+        if (!res.ok) {
+          setBanner({ tone: "error", message: res.error ?? "保存插件配置失败。" });
+          return false;
+        }
+        setSavedPluginKey(recordKey);
+        if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setSavedPluginKey(null);
+          savedTimerRef.current = null;
+        }, 1800);
+        return true;
+      } catch (error) {
+        if (!mountedRef.current) return false;
+        setBanner({ tone: "error", message: getErrorMessage(error, "保存插件配置失败。") });
+        return false;
+      } finally {
+        if (mountedRef.current) setMutatingKey(null);
+      }
+    },
+    [workspacePath, onSnapshotChange],
+  );
+
+  const handleUninstallPlugin = async (plugin: InstalledPluginRecord) => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    const recordKey = getPluginRecordKey(plugin);
+    setMutatingKey(recordKey);
+    setBanner(null);
+    try {
+      const res = await api.pluginsUninstall({
+        pluginId: plugin.id,
+        scope: plugin.scope,
+        workspacePath,
+      });
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      setConfirmUninstallKey(null);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "卸载插件失败。" });
+      } else {
+        setBanner({
+          tone: "success",
+          message: `已卸载${PLUGIN_SCOPE_LABELS[plugin.scope]}插件「${plugin.manifest.name}」。`,
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "卸载插件失败。") });
+    } finally {
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleOpenPluginDir = async (scope: PluginScope, pluginId?: string) => {
+    const api = window.orchestrator;
+    if (!api) return;
+    try {
+      const res = await api.pluginsOpenDir({ scope, pluginId, workspacePath });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "打开插件目录失败。" });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "打开插件目录失败。") });
+    }
+  };
+
+  const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    const entryKey = getMarketplaceEntryKey(entry);
+    setMutatingKey(entryKey);
+    setBanner(null);
+    try {
+      const res = await api.pluginsInstallMarketplace({
+        pluginId: entry.id,
+        scope: installScope,
+        workspacePath,
+        registryId: entry.registryId,
+      });
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "安装插件失败。" });
+      } else {
+        setBanner({
+          tone: "success",
+          message: `已安装「${entry.name}」到${PLUGIN_SCOPE_LABELS[installScope]}插件目录并立即生效。`,
+          actionTab: "installed",
+          actionLabel: "去管理",
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "安装插件失败。") });
+    } finally {
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleAddRegistry = async () => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    const url = registryUrlDraft.trim();
+    if (!url) {
+      setBanner({ tone: "error", message: "请输入远程插件源 URL（支持 https:// 或本机回环地址）。" });
+      return;
+    }
+    if (!isSafePluginUrl(url)) {
+      setBanner({
+        tone: "error",
+        message: "无效的插件源 URL：仅支持 https:// 或本机 localhost / 127.0.0.1 地址。",
+      });
+      return;
+    }
+    setMutatingKey("registry:add");
+    setBanner(null);
+    try {
+      const res = await api.pluginsAddRegistry({
+        name: registryNameDraft.trim() || undefined,
+        url,
+        workspacePath,
+      });
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "添加远程插件源失败。" });
+      } else {
+        setRegistryNameDraft("");
+        setRegistryUrlDraft("");
+        if (res.fetchError) {
+          setBanner({
+            tone: "info",
+            message: `已保存插件源「${res.registry?.name ?? url}」，但首次拉取失败：${res.fetchError}`,
+          });
+        } else {
+          setBanner({
+            tone: "success",
+            message: `已添加并同步远程插件源「${res.registry?.name ?? url}」。`,
+          });
+        }
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "添加远程插件源失败。") });
+    } finally {
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleRemoveRegistry = async (registryId: string, registryName: string) => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    setMutatingKey(`registry:${registryId}`);
+    setBanner(null);
+    try {
+      const res = await api.pluginsRemoveRegistry({ registryId, workspacePath });
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "移除远程插件源失败。" });
+      } else {
+        setBanner({ tone: "info", message: `已移除远程插件源「${registryName}」。` });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "移除远程插件源失败。") });
+    } finally {
+      if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleRefreshRegistries = async () => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    setRefreshingRegistries(true);
+    setBanner(null);
+    try {
+      const res = await api.pluginsRefreshRegistries(workspacePath);
+      if (!mountedRef.current) return;
+      onSnapshotChange(res.snapshot);
+      if (res.errors.length > 0) {
+        setBanner({
+          tone: "error",
+          message: `部分远程插件源同步失败（${res.errors.length} 个）：${res.errors[0].error}`,
+        });
+      } else {
+        setBanner({ tone: "success", message: "远程插件源已全部同步更新。" });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "刷新远程插件源失败。") });
+    } finally {
+      if (mountedRef.current) setRefreshingRegistries(false);
+    }
+  };
+
+  const handlePickAndImport = async () => {
+    const api = window.orchestrator;
+    if (!api || busy) return;
+    setImportingLocal(true);
+    setBanner(null);
+    try {
+      const res = await api.pluginsPickAndImport({
+        scope: importScope,
+        workspacePath,
+      });
+      if (!mountedRef.current) return;
+      if (res.canceled) return;
+      onSnapshotChange(res.snapshot);
+      if (!res.ok) {
+        setBanner({ tone: "error", message: res.error ?? "导入本地插件目录失败。" });
+      } else {
+        setBanner({
+          tone: "success",
+          message: `已导入本地插件「${res.plugin?.manifest.name ?? "新插件"}」到${PLUGIN_SCOPE_LABELS[importScope]}目录。`,
+          actionTab: "installed",
+          actionLabel: "查看已安装",
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setBanner({ tone: "error", message: getErrorMessage(error, "导入本地插件目录失败。") });
+    } finally {
+      if (mountedRef.current) setImportingLocal(false);
+    }
+  };
+
+  const handleCopyTemplate = async () => {
+    const ok = await copyToClipboard(manifestTemplate);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setBanner({ tone: "error", message: "复制失败，请手动选中清单内容复制。" });
+      return;
+    }
+    setCopiedTemplate(true);
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedTemplate(false);
+      copiedTimerRef.current = null;
+    }, 1800);
+  };
+
+  if (!presence.mounted) return null;
+
+  return (
+    <div
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+      className={cn(
+        "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/28 p-6 backdrop-blur-[3px]",
+        presence.stage === "enter"
+          ? "animate-backdrop-in"
+          : "pointer-events-none animate-backdrop-out",
+      )}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="plugin-library-title"
+        onClick={(event) => event.stopPropagation()}
+        className={cn(
+          "gpu-layer flex h-[min(86vh,720px)] w-[min(94vw,920px)] flex-col overflow-hidden rounded-2xl border border-zinc-200/75 bg-white shadow-modal",
+          presence.stage === "enter" ? "animate-modal-in" : "animate-modal-out",
+        )}
+      >
+        {/* Minimalist Top Header with Sliding 3-Tab Pill */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-700">
+              <Puzzle className="h-3.5 w-3.5" />
+            </div>
+            <div className="flex min-w-0 items-baseline gap-2">
+              <h2
+                id="plugin-library-title"
+                className="text-[15px] font-semibold tracking-[-0.015em] text-zinc-900"
+              >
+                插件库
+              </h2>
+              <span
+                title={workspacePath || "当前未选中项目工作区，仅展示全局插件"}
+                className="max-w-[200px] truncate rounded-md bg-zinc-100/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500"
+              >
+                {workspacePath && workspaceName ? `工作区 · ${workspaceName}` : "全局模式"}
+              </span>
+            </div>
+          </div>
+
+          {/* Sliding 3-Tab Switcher */}
+          <div
+            ref={tabStripRef}
+            role="tablist"
+            aria-label="插件库分区"
+            className="relative inline-grid grid-cols-3 rounded-[10px] bg-zinc-100/90 p-0.5"
+          >
+            {tabPill && (
+              <div
+                aria-hidden="true"
+                style={{
+                  width: `${tabPill.width}px`,
+                  transform: `translate3d(${tabPill.left}px, 0, 0)`,
+                }}
+                className={cn(
+                  "workbench-tab-pill pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-[8px] bg-white shadow-card",
+                  tabPill.animated &&
+                    "transition-[transform,width] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]",
+                )}
+              />
+            )}
+            {TABS.map((tab) => {
+              const active = activeTab === tab;
+              const label =
+                tab === "installed" ? "已安装" : tab === "marketplace" ? "插件市场" : "外接插件";
+              return (
+                <button
+                  key={tab}
+                  ref={(el) => {
+                    tabButtonRefs.current[tab] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(tab)}
+                  className={cn(
+                    "relative z-10 inline-flex items-center justify-center gap-1.5 rounded-[8px] px-3.5 py-1.5 text-[12px] font-medium transition-colors duration-150",
+                    active ? "text-zinc-900" : "text-zinc-500 hover:text-zinc-900",
+                  )}
+                >
+                  <span>{label}</span>
+                  {tab === "installed" && activeInstalledCount > 0 && (
+                    <span
+                      className={cn(
+                        "rounded-full px-1.5 py-0 text-[10px] tabular-nums",
+                        active ? "bg-zinc-100 text-zinc-700" : "bg-zinc-200/70 text-zinc-500",
+                      )}
+                    >
+                      {activeInstalledCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRescan()}
+              title="重新扫描全局与当前工作区插件目录"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1.5 text-[12px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", (rescanning || loading) && "animate-spin")} />
+              <span>重新扫描</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onClose}
+              aria-label="关闭插件库"
+              title="关闭 (Esc)"
+              className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Inline Dismissible Status / Error Banner */}
+        {banner && (
+          <div
+            role={banner.tone === "error" ? "alert" : "status"}
+            className={cn(
+              "flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-[12px]",
+              banner.tone === "error" && "border-rose-200/70 bg-rose-50/90 text-rose-700",
+              banner.tone === "success" && "border-emerald-200/70 bg-emerald-50/85 text-emerald-700",
+              banner.tone === "info" && "border-zinc-200/70 bg-zinc-50 text-zinc-600",
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {banner.tone === "error" ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Check className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="truncate">{banner.message}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {banner.actionTab && banner.actionLabel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(banner.actionTab!);
+                    setBanner(null);
+                  }}
+                  className="rounded-md bg-white/85 px-2 py-0.5 text-[11.5px] font-medium text-zinc-800 ring-1 ring-zinc-200/80 transition-colors hover:bg-white"
+                >
+                  {banner.actionLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={() => setBanner(null)}
+                className="rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Scrollable Tab Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto bg-zinc-50/45 px-5 py-4">
+          {/* TAB 1: INSTALLED PLUGINS */}
+          {activeTab === "installed" && (
+            <div className="animate-tab-in space-y-4">
+              {/* Search & Scope Filter Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={installedQuery}
+                    onChange={(event) => setInstalledQuery(event.target.value)}
+                    placeholder="搜索已安装插件、/指令、技能或 MCP 服务…"
+                    className="field h-9 w-full bg-white pr-8 pl-8.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400"
+                  />
+                  {installedQuery && (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setInstalledQuery("")}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-white p-0.5 text-[12px]">
+                  {(
+                    [
+                      { id: "all", label: "全部", disabled: false },
+                      { id: "global", label: "全局", disabled: false },
+                      {
+                        id: "workspace",
+                        label: "当前工作区",
+                        disabled: !workspacePath,
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const active = installedScope === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        disabled={item.disabled}
+                        title={item.disabled ? "打开项目工作区后可筛选工作区插件" : undefined}
+                        onClick={() => setInstalledScope(item.id)}
+                        className={cn(
+                          "rounded-md px-2.5 py-1 font-medium transition-colors",
+                          active
+                            ? "bg-zinc-900 text-white"
+                            : "text-zinc-500 hover:text-zinc-900 disabled:opacity-40",
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Load Errors Card */}
+              {loadErrors.length > 0 && (
+                <div className="rounded-xl border border-amber-200/80 bg-amber-50/70 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLoadErrorsOpen((prev) => !prev)}
+                      className="flex items-center gap-2 text-left text-[12.5px] font-medium text-amber-900"
+                    >
+                      {loadErrorsOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-amber-700" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-amber-700" />
+                      )}
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                      <span>发现 {loadErrors.length} 个插件目录未能加载</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleOpenPluginDir(
+                          loadErrors[0].scope === "workspace" && workspacePath
+                            ? "workspace"
+                            : "global",
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-md bg-white/85 px-2 py-0.5 text-[11.5px] font-medium text-amber-900 ring-1 ring-amber-200/90 transition-colors hover:bg-white"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      <span>打开插件目录</span>
+                    </button>
+                  </div>
+                  <CollapsibleSection open={loadErrorsOpen}>
+                    <div className="mt-2.5 space-y-1.5">
+                      {loadErrors.map((err, idx) => (
+                        <div
+                          key={`${err.scope}:${err.dirName}:${idx}`}
+                          className="rounded-lg bg-white/85 px-3 py-2 text-[11.5px] text-amber-900 ring-1 ring-amber-200/60"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-medium">{err.dirName}</span>
+                            <span className="rounded bg-amber-100/90 px-1.5 py-0 text-[10px] font-medium text-amber-800">
+                              {PLUGIN_SCOPE_LABELS[err.scope]}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-amber-800/90">{err.message}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </CollapsibleSection>
+                </div>
+              )}
+
+              {/* Installed Plugin List or Empty State */}
+              {filteredInstalled.length === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200/90 bg-white px-6 py-12 text-center">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-zinc-100 text-zinc-500">
+                    <Puzzle className="h-5 w-5" />
+                  </div>
+                  {installedPlugins.length > 0 ? (
+                    <>
+                      <h3 className="mt-3 text-[13.5px] font-semibold text-zinc-900">
+                        没有匹配的已安装插件
+                      </h3>
+                      <p className="mt-1 text-[12px] text-zinc-500">
+                        尝试更换搜索关键词，或切换回「全部」作用域查看。
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInstalledQuery("");
+                          setInstalledScope("all");
+                        }}
+                        className="mt-4 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                      >
+                        清除筛选条件
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <h3 className="mt-3 text-[14px] font-semibold text-zinc-900">
+                        尚未安装任何插件
+                      </h3>
+                      <p className="mt-1.5 max-w-[420px] text-[12.5px] leading-relaxed text-zinc-500">
+                        插件可为工作台扩展 `/` 快捷指令、智能体规则技能、外接 MCP 服务与自定义适配器，启用后即时生效。
+                      </p>
+                      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("marketplace")}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-card transition-colors hover:bg-brand-700"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>浏览插件市场</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("external")}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-[12.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                        >
+                          <FolderInput className="h-3.5 w-3.5" />
+                          <span>导入本地插件</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredInstalled.map((plugin) => {
+                    const recordKey = getPluginRecordKey(plugin);
+                    const { manifest } = plugin;
+                    const slashCount = manifest.contributes.slashCommands?.length ?? 0;
+                    const skillCount = manifest.contributes.skills?.length ?? 0;
+                    const mcpCount = manifest.contributes.mcpServers?.length ?? 0;
+                    const adapterCount = manifest.contributes.agentAdapters?.length ?? 0;
+                    const schema = manifest.settingsSchema ?? [];
+                    const hasSchema = schema.length > 0;
+                    const missingKeys = getPluginMissingRequiredKeys(plugin);
+                    const unconfiguredMcpCount = plugin.mcpStatuses.filter(
+                      (mcp) => !mcp.configured || mcp.missingKeys.length > 0,
+                    ).length;
+                    const settingsOpen = Boolean(expandedSettingsKeys[recordKey]);
+                    const isConfirmingUninstall = confirmUninstallKey === recordKey;
+                    const isCardBusy = mutatingKey === recordKey;
+
+                    return (
+                      <div
+                        key={recordKey}
+                        className={cn(
+                          "rounded-xl border bg-white p-4 shadow-card transition-colors",
+                          plugin.shadowedByWorkspace
+                            ? "border-zinc-200/70 bg-zinc-50/70 opacity-85"
+                            : "border-zinc-200/80",
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-zinc-900">
+                                {manifest.name}
+                              </h3>
+                              <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500">
+                                v{manifest.version}
+                              </span>
+                              <span
+                                className={cn(
+                                  "rounded-md px-1.5 py-0.5 text-[10.5px] font-medium",
+                                  plugin.scope === "workspace"
+                                    ? "bg-brand-50 text-brand-700 ring-1 ring-brand-100 ring-inset"
+                                    : "bg-zinc-100 text-zinc-600",
+                                )}
+                              >
+                                {PLUGIN_SCOPE_LABELS[plugin.scope]}
+                              </span>
+                              {plugin.shadowsGlobal && (
+                                <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600">
+                                  优先覆盖全局版本
+                                </span>
+                              )}
+                              {plugin.shadowedByWorkspace && (
+                                <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/70 ring-inset">
+                                  已被当前工作区版本覆盖
+                                </span>
+                              )}
+                              {plugin.enabled &&
+                                !plugin.shadowedByWorkspace &&
+                                missingKeys.length > 0 && (
+                                  <span
+                                    title={`缺少必填配置：${missingKeys.join(", ")}`}
+                                    className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/70 ring-inset"
+                                  >
+                                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                    <span>需配置 {missingKeys.length} 项</span>
+                                  </span>
+                                )}
+                            </div>
+
+                            <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-500">
+                              {manifest.description}
+                            </p>
+
+                            {/* Non-zero Extension Point Pills */}
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                              {slashCount > 0 && (
+                                <span
+                                  title={(manifest.contributes.slashCommands ?? [])
+                                    .map((cmd) => `/${cmd.trigger}`)
+                                    .join("  ")}
+                                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-zinc-50/90 px-2 py-0.5 text-[11px] font-medium text-zinc-700"
+                                >
+                                  <Terminal className="h-3 w-3 text-zinc-400" />
+                                  <span>指令 · {slashCount}</span>
+                                </span>
+                              )}
+                              {skillCount > 0 && (
+                                <span
+                                  title={(manifest.contributes.skills ?? [])
+                                    .map((skill) => skill.name)
+                                    .join("、")}
+                                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-zinc-50/90 px-2 py-0.5 text-[11px] font-medium text-zinc-700"
+                                >
+                                  <Sparkles className="h-3 w-3 text-zinc-400" />
+                                  <span>规则/技能 · {skillCount}</span>
+                                </span>
+                              )}
+                              {mcpCount > 0 && (
+                                <span
+                                  title={plugin.mcpStatuses
+                                    .map((m) =>
+                                      m.configured
+                                        ? `${m.server.name} (${m.server.transport})：已就绪`
+                                        : `${m.server.name} (${m.server.transport})：缺 ${m.missingKeys.join(", ")}`,
+                                    )
+                                    .join("\n")}
+                                  className={cn(
+                                    "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                                    unconfiguredMcpCount > 0
+                                      ? "border-amber-200/80 bg-amber-50/80 text-amber-800"
+                                      : "border-emerald-200/70 bg-emerald-50/70 text-emerald-700",
+                                  )}
+                                >
+                                  <span
+                                    className={cn(
+                                      "h-1.5 w-1.5 rounded-full",
+                                      unconfiguredMcpCount > 0 ? "bg-amber-500" : "bg-emerald-500",
+                                    )}
+                                  />
+                                  <span>
+                                    MCP · {mcpCount}
+                                    {unconfiguredMcpCount > 0 ? " (待配置)" : " (已就绪)"}
+                                  </span>
+                                </span>
+                              )}
+                              {adapterCount > 0 && (
+                                <span
+                                  title={(manifest.contributes.agentAdapters ?? [])
+                                    .map(
+                                      (a) =>
+                                        `${a.name} (${PLUGIN_ADAPTER_PROTOCOL_LABELS[a.protocol] ?? a.protocol})`,
+                                    )
+                                    .join("、")}
+                                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-zinc-50/90 px-2 py-0.5 text-[11px] font-medium text-zinc-600"
+                                >
+                                  <Cpu className="h-3 w-3 text-zinc-400" />
+                                  <span>适配器 · {adapterCount} (预留)</span>
+                                </span>
+                              )}
+                              {manifest.author && (
+                                <span className="ml-1 text-[11px] text-zinc-400">
+                                  by {manifest.author}
+                                </span>
+                              )}
+                              {manifest.homepage && isSafePluginUrl(manifest.homepage, false) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void window.orchestrator?.openExternalUrl(manifest.homepage!)
+                                  }
+                                  className="inline-flex items-center gap-0.5 text-[11px] text-zinc-400 transition-colors hover:text-zinc-700"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  <span>主页</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {plugin.warnings.length > 0 && (
+                              <div className="mt-2 rounded-lg bg-amber-50/80 px-2.5 py-1.5 text-[11.5px] text-amber-800 ring-1 ring-amber-200/70 ring-inset">
+                                {plugin.warnings.join("；")}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Enable / Disable Switch */}
+                          <div className="flex shrink-0 flex-col items-end gap-1">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-label={`${plugin.enabled ? "停用" : "启用"} ${manifest.name}`}
+                              aria-checked={plugin.enabled}
+                              disabled={busy}
+                              onClick={() => void handleTogglePlugin(plugin)}
+                              className={cn(
+                                "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors",
+                                plugin.enabled ? "bg-brand-600" : "bg-zinc-300",
+                                busy && "opacity-60",
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "inline-block h-4 w-4 transform rounded-full bg-white shadow-card transition-transform",
+                                  plugin.enabled ? "translate-x-6" : "translate-x-1",
+                                )}
+                              />
+                            </button>
+                            <span className="text-[10.5px] text-zinc-400">
+                              {isCardBusy ? "处理中…" : plugin.enabled ? "已启用" : "已停用"}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Card Footer Actions */}
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-2.5">
+                          <span
+                            title={plugin.installDir}
+                            className="max-w-[300px] truncate font-mono text-[10.5px] text-zinc-400"
+                          >
+                            {plugin.id}
+                          </span>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {hasSchema && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedSettingsKeys((prev) => ({
+                                    ...prev,
+                                    [recordKey]: !prev[recordKey],
+                                  }))
+                                }
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                                  settingsOpen
+                                    ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                                    : "border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
+                                )}
+                              >
+                                <SlidersHorizontal className="h-3 w-3" />
+                                <span>{settingsOpen ? "收起配置" : "配置"}</span>
+                                {missingKeys.length > 0 && !settingsOpen && (
+                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                )}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenPluginDir(plugin.scope, plugin.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              <span>打开目录</span>
+                            </button>
+
+                            {plugin.canUninstall &&
+                              (isConfirmingUninstall ? (
+                                <div className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-1.5 py-0.5 ring-1 ring-rose-200/80 ring-inset">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleUninstallPlugin(plugin)}
+                                    className="rounded-md bg-rose-600 px-2 py-0.5 text-[11.5px] font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-50"
+                                  >
+                                    确认卸载
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => setConfirmUninstallKey(null)}
+                                    className="rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-white hover:text-zinc-900"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmUninstallKey(recordKey)}
+                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>卸载</span>
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+
+                        {/* Expandable Schema-Driven Settings Form */}
+                        {hasSchema && (
+                          <CollapsibleSection open={settingsOpen} unmountOnExit>
+                            <PluginSettingsForm
+                              plugin={plugin}
+                              busy={busy}
+                              savedFlash={savedPluginKey === recordKey}
+                              onSave={handleSavePluginSettings}
+                            />
+                          </CollapsibleSection>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: PLUGIN MARKETPLACE & REMOTE REGISTRIES */}
+          {activeTab === "marketplace" && (
+            <div className="animate-tab-in space-y-4">
+              {/* Search & Install Scope Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={marketQuery}
+                    onChange={(event) => setMarketQuery(event.target.value)}
+                    placeholder="搜索内置推荐与远程插件源…"
+                    className="field h-9 w-full bg-white pr-8 pl-8.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400"
+                  />
+                  {marketQuery && (
+                    <button
+                      type="button"
+                      aria-label="清空市场搜索"
+                      onClick={() => setMarketQuery("")}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Target Install Scope Picker */}
+                <div className="flex items-center gap-1.5 text-[12px]">
+                  <span className="text-zinc-500">安装至</span>
+                  <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-white p-0.5">
+                    {(["global", "workspace"] as const).map((scope) => {
+                      const active = installScope === scope;
+                      const disabled = scope === "workspace" && !workspacePath;
+                      return (
+                        <button
+                          key={scope}
+                          type="button"
+                          disabled={disabled}
+                          title={disabled ? "打开项目工作区后可安装到工作区级目录" : undefined}
+                          onClick={() => setInstallScope(scope)}
+                          className={cn(
+                            "rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors",
+                            active
+                              ? "bg-zinc-900 text-white"
+                              : "text-zinc-500 hover:text-zinc-900 disabled:opacity-40",
+                          )}
+                        >
+                          {PLUGIN_SCOPE_LABELS[scope]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Extension Filter Chips & Remote Registry Manager Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {MARKETPLACE_FILTER_CHIPS.map((chip) => {
+                    const active = marketExtension === chip.id;
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setMarketExtension(chip.id)}
+                        className={cn(
+                          "rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                          active
+                            ? "border-zinc-900 bg-zinc-900 text-white"
+                            : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                        )}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setRegistryPanelOpen((prev) => !prev)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                    registryPanelOpen
+                      ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                      : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                  )}
+                >
+                  <Globe className="h-3.5 w-3.5 text-zinc-400" />
+                  <span>远程插件源</span>
+                  {registries.length > 0 && (
+                    <span className="rounded-full bg-zinc-200/80 px-1.5 py-0 text-[10px] text-zinc-700 tabular-nums">
+                      {registries.length}
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={cn(
+                      "h-3 w-3 transition-transform duration-200",
+                      registryPanelOpen && "rotate-180",
+                    )}
+                  />
+                </button>
+              </div>
+
+              {/* Collapsible Remote Registry URL Manager */}
+              <CollapsibleSection open={registryPanelOpen}>
+                <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[13px] font-semibold text-zinc-900">
+                        远程插件源（Registry URL）
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-zinc-500">
+                        接入团队内部或社区 HTTPS 插件索引 JSON（本地开发支持 127.0.0.1 / localhost）。
+                      </p>
+                    </div>
+                    {registries.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRefreshRegistries()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={cn("h-3 w-3", refreshingRegistries && "animate-spin")}
+                        />
+                        <span>刷新全部</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={registryNameDraft}
+                      disabled={busy}
+                      onChange={(event) => setRegistryNameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !isImeComposing(event)) {
+                          event.preventDefault();
+                          void handleAddRegistry();
+                        }
+                      }}
+                      placeholder="名称（可选，如团队源）"
+                      className="field h-8.5 w-44 bg-zinc-50/70 px-2.5 text-[12px] text-zinc-900 placeholder:text-zinc-400"
+                    />
+                    <input
+                      type="url"
+                      value={registryUrlDraft}
+                      disabled={busy}
+                      onChange={(event) => setRegistryUrlDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !isImeComposing(event)) {
+                          event.preventDefault();
+                          void handleAddRegistry();
+                        }
+                      }}
+                      placeholder="https://example.com/orchestrator-registry.json"
+                      className="field h-8.5 min-w-[240px] flex-1 bg-zinc-50/70 px-2.5 font-mono text-[12px] text-zinc-900 placeholder:font-sans placeholder:text-zinc-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !registryUrlDraft.trim()}
+                      onClick={() => void handleAddRegistry()}
+                      className="inline-flex h-8.5 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>添加源</span>
+                    </button>
+                  </div>
+
+                  {registries.length > 0 && (
+                    <div className="mt-3 space-y-1.5 border-t border-zinc-100 pt-3">
+                      {registries.map((registry) => (
+                        <div
+                          key={registry.id}
+                          className="flex items-start justify-between gap-3 rounded-lg border border-zinc-200/70 bg-zinc-50/60 px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[12.5px] font-medium text-zinc-900">
+                                {registry.name}
+                              </span>
+                              {registry.lastFetchedAt && (() => {
+                                const rel = formatRelativeTime(registry.lastFetchedAt);
+                                return (
+                                  <span className="text-[11px] text-zinc-400">
+                                    {rel === "刚刚" || rel.includes("/")
+                                      ? `更新于 ${rel}`
+                                      : `更新于 ${rel}前`}
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                              {registry.url}
+                            </div>
+                            {registry.lastError && (
+                              <div className="mt-1 text-[11px] text-rose-600">
+                                拉取失败：{registry.lastError}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRemoveRegistry(registry.id, registry.name)}
+                            className="shrink-0 rounded-md px-2 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                          >
+                            移除
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </CollapsibleSection>
+
+              {/* 2-Column Marketplace Grid */}
+              {filteredMarketplace.length === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200/90 bg-white px-6 py-12 text-center">
+                  <Search className="h-5 w-5 text-zinc-400" />
+                  <h3 className="mt-3 text-[13.5px] font-semibold text-zinc-900">
+                    没有找到匹配的插件
+                  </h3>
+                  <p className="mt-1 text-[12px] text-zinc-500">
+                    可以尝试清除筛选，或在上方添加团队远程插件源。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarketQuery("");
+                      setMarketExtension("all");
+                    }}
+                    className="mt-4 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                  >
+                    重置筛选
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {filteredMarketplace.map((entry) => {
+                    const entryKey = getMarketplaceEntryKey(entry);
+                    const installedScopes = getMarketplaceInstalledScopes(entry, installedPlugins);
+                    const installedInTarget = installedScopes.includes(installScope);
+                    const isInstalling = mutatingKey === entryKey;
+
+                    return (
+                      <div
+                        key={entryKey}
+                        className="flex flex-col justify-between rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card transition-colors hover:border-zinc-300/90"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "rounded-md px-1.5 py-0.5 text-[10.5px] font-medium",
+                                  entry.source === "builtin"
+                                    ? "bg-brand-50 text-brand-700 ring-1 ring-brand-100 ring-inset"
+                                    : "bg-zinc-100 text-zinc-600",
+                                )}
+                              >
+                                {entry.source === "builtin"
+                                  ? "内置推荐"
+                                  : entry.registryName || "远程源"}
+                              </span>
+                              <span className="rounded-md bg-zinc-100/90 px-1.5 py-0.5 text-[10.5px] text-zinc-500">
+                                {PLUGIN_CATEGORY_LABELS[entry.category] ?? entry.category}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[10.5px] text-zinc-400">
+                              v{entry.version}
+                            </span>
+                          </div>
+
+                          <h3 className="mt-2.5 text-[14px] font-semibold tracking-[-0.01em] text-zinc-900">
+                            {entry.name}
+                          </h3>
+                          <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-zinc-500">
+                            {entry.description}
+                          </p>
+
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                            {entry.extensionPoints.map((point) => (
+                              <span
+                                key={point}
+                                className="rounded-md border border-zinc-200/80 bg-zinc-50/90 px-2 py-0.5 text-[10.5px] font-medium text-zinc-600"
+                              >
+                                {PLUGIN_EXTENSION_LABELS[point]}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-zinc-100 pt-3">
+                          <div className="min-w-0 truncate text-[11px] text-zinc-400">
+                            {installedScopes.length > 0 ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                                <Check className="h-3 w-3" />
+                                <span>
+                                  已安装（
+                                  {installedScopes
+                                    .map((scope) => PLUGIN_SCOPE_LABELS[scope])
+                                    .join(" / ")}
+                                  ）
+                                </span>
+                              </span>
+                            ) : (
+                              <span>{entry.author ? `by ${entry.author}` : entry.id}</span>
+                            )}
+                          </div>
+
+                          {installedInTarget ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInstalledQuery(entry.id);
+                                setInstalledScope("all");
+                                setActiveTab("installed");
+                              }}
+                              className="shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                            >
+                              已安装 · 去管理
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleInstallMarketplace(entry)}
+                              className="shrink-0 rounded-lg bg-zinc-900 px-3 py-1 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                            >
+                              {isInstalling
+                                ? "安装中…"
+                                : installedScopes.length > 0
+                                  ? `安装到${PLUGIN_SCOPE_LABELS[installScope]}`
+                                  : "一键安装"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: EXTERNAL PLUGINS, LOCAL IMPORT & SDK TEMPLATE */}
+          {activeTab === "external" && (
+            <div className="animate-tab-in space-y-4">
+              {/* Local Folder Import & Managed Directories */}
+              <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold text-zinc-900">
+                      <FolderInput className="h-4 w-4 text-brand-600" />
+                      <span>导入本地外接插件</span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">
+                      选择包含 <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-700">{PLUGIN_MANIFEST_FILENAME}</code> 的本地目录，校验清单与路径安全后自动复制到受管插件目录。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-0.5">
+                      {(["global", "workspace"] as const).map((scope) => {
+                        const active = importScope === scope;
+                        const disabled = scope === "workspace" && !workspacePath;
+                        return (
+                          <button
+                            key={scope}
+                            type="button"
+                            disabled={disabled}
+                            title={disabled ? "打开项目工作区后可导入到工作区目录" : undefined}
+                            onClick={() => setImportScope(scope)}
+                            className={cn(
+                              "rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                              active
+                                ? "bg-white text-zinc-900 shadow-card"
+                                : "text-zinc-500 hover:text-zinc-900 disabled:opacity-40",
+                            )}
+                          >
+                            {PLUGIN_SCOPE_LABELS[scope]}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handlePickAndImport()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:opacity-50"
+                    >
+                      <FolderInput className="h-3.5 w-3.5" />
+                      <span>{importingLocal ? "导入中…" : "选择插件目录并导入"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Managed Scan Directories */}
+                <div className="mt-3.5 grid grid-cols-1 gap-2 border-t border-zinc-100 pt-3 sm:grid-cols-2">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/70 bg-zinc-50/70 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-zinc-500">全局插件目录</div>
+                      <div
+                        title={snapshot?.globalPluginsDir}
+                        className="mt-0.5 truncate font-mono text-[11px] text-zinc-700"
+                      >
+                        {snapshot?.globalPluginsDir ?? "~/.orchestrator/plugins"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenPluginDir("global")}
+                      title="在 Finder 中打开全局插件目录"
+                      className="shrink-0 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+                    >
+                      打开
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/70 bg-zinc-50/70 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-zinc-500">
+                        当前工作区插件目录（优先覆盖同名全局插件）
+                      </div>
+                      <div
+                        title={snapshot?.workspacePluginsDir ?? undefined}
+                        className="mt-0.5 truncate font-mono text-[11px] text-zinc-700"
+                      >
+                        {snapshot?.workspacePluginsDir ??
+                          (workspacePath
+                            ? `${workspacePath}/.orchestrator/plugins`
+                            : "未打开工作区")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!workspacePath}
+                      onClick={() => void handleOpenPluginDir("workspace")}
+                      title={
+                        workspacePath
+                          ? "在 Finder 中打开当前工作区插件目录"
+                          : "打开工作区后可用"
+                      }
+                      className="shrink-0 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-40"
+                    >
+                      打开
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 Extension Points Overview (2x2 Grid) */}
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="text-[12.5px] font-semibold text-zinc-800">
+                    Plugin SDK v{snapshot?.sdkVersion ?? PLUGIN_SDK_VERSION} · 四大扩展点
+                  </h3>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    参考文档：docs/plugin-sdk.md
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {EXTENSION_OVERVIEW_CARDS.map((card) => {
+                    const Icon = card.icon;
+                    return (
+                      <div
+                        key={card.key}
+                        className="rounded-xl border border-zinc-200/80 bg-white p-3.5 shadow-card"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-900">
+                            <Icon className="h-3.5 w-3.5 text-zinc-500" />
+                            <span>{card.title}</span>
+                          </div>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium",
+                              card.statusTone === "emerald" && "bg-emerald-50 text-emerald-700",
+                              card.statusTone === "amber" && "bg-amber-50 text-amber-700",
+                              card.statusTone === "zinc" && "bg-zinc-100 text-zinc-600",
+                            )}
+                          >
+                            {card.status}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-[11.5px] leading-relaxed text-zinc-500">
+                          {card.description}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Declared External Adapters Status */}
+              <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-900">
+                    <Plug className="h-3.5 w-3.5 text-zinc-500" />
+                    <span>外接 Agent 适配器声明状态</span>
+                  </div>
+                  <span className="text-[11px] text-zinc-400 tabular-nums">
+                    {declaredExternalAdapters.length} 项声明
+                  </span>
+                </div>
+                {declaredExternalAdapters.length === 0 ? (
+                  <p className="mt-1.5 text-[12px] text-zinc-500">
+                    当前暂无已启用插件声明外部 Agent 适配器。后续外接运行器可通过清单{" "}
+                    <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-700">
+                      contributes.agentAdapters
+                    </code>{" "}
+                    与宿主 SDK 接口无缝挂载。
+                  </p>
+                ) : (
+                  <div className="mt-2.5 space-y-2">
+                    {declaredExternalAdapters.map((item) => (
+                      <div
+                        key={`${item.scope}:${item.pluginId}:${item.declaration.id}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200/75 bg-zinc-50/70 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[12.5px] font-medium text-zinc-900">
+                              {item.declaration.name}
+                            </span>
+                            <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-500 ring-1 ring-zinc-200/80">
+                              {PLUGIN_ADAPTER_PROTOCOL_LABELS[item.declaration.protocol] ??
+                                item.declaration.protocol}
+                            </span>
+                            <span className="text-[11px] text-zinc-400">
+                              来自 {item.pluginName} · {PLUGIN_SCOPE_LABELS[item.scope]}
+                            </span>
+                          </div>
+                          {item.declaration.description && (
+                            <div className="mt-0.5 text-[11.5px] text-zinc-500">
+                              {item.declaration.description}
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-md px-2 py-0.5 text-[10.5px] font-medium",
+                            item.runtimeRegistered
+                              ? "bg-emerald-50 text-emerald-700"
+                              : "bg-zinc-200/70 text-zinc-600",
+                          )}
+                        >
+                          {item.runtimeRegistered ? "已注册运行" : "已声明 · 预留接口"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Interactive Manifest Template Viewer */}
+              <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white shadow-card">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/80 px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <FileCode2 className="h-3.5 w-3.5 text-zinc-500" />
+                    <span className="font-mono text-[12px] font-medium text-zinc-800">
+                      {snapshot?.manifestFilename ?? PLUGIN_MANIFEST_FILENAME}
+                    </span>
+                    <span className="rounded bg-zinc-200/70 px-1.5 py-0 text-[10px] font-medium text-zinc-600">
+                      标准清单模板
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTemplate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-950"
+                  >
+                    {copiedTemplate ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-600" />
+                        <span className="text-emerald-700">已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>复制模板</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="max-h-72 overflow-auto bg-zinc-50/40 p-4 font-mono text-[11.5px] leading-relaxed text-zinc-700">
+                  <code>{manifestTemplate}</code>
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
