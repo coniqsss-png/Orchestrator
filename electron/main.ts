@@ -503,29 +503,18 @@ function registerIpcHandlers(): void {
       const force = Boolean(options?.force);
       const keepWorktrees = Boolean(options?.keepWorktrees);
 
-      const mutatingThread = threads.find((item) => orchestrator.isThreadMutationPending(item.id));
-      if (mutatingThread) {
+      const lockResult = orchestrator.tryAcquireThreadsForRemoval(
+        threads.map((item) => item.id),
+        "workspace",
+      );
+      if (!lockResult.ok) {
         return {
           ok: false,
-          error: "该工作区下有会话正在合并或整理状态，请稍候再移除工作区。",
+          error: lockResult.error,
           state: buildStateSnapshot(),
         };
       }
-
-      const lockedThreadIds: string[] = [];
-      for (const thread of threads) {
-        if (!orchestrator.tryBeginThreadMutation(thread.id)) {
-          for (const lockedId of lockedThreadIds) {
-            orchestrator.endThreadMutation(lockedId);
-          }
-          return {
-            ok: false,
-            error: "该工作区下有会话正在合并或整理状态，请稍候再移除工作区。",
-            state: buildStateSnapshot(),
-          };
-        }
-        lockedThreadIds.push(thread.id);
-      }
+      const lockedThreadIds = lockResult.lockedThreadIds;
 
       try {
       if (!keepWorktrees) {
@@ -715,43 +704,37 @@ function registerIpcHandlers(): void {
         return { ok: false, error: "当前会话未绑定 Worktree。", state: buildStateSnapshot() };
       }
       const force = Boolean(options?.force);
-      if (!force) {
-        const safety = await gitService.inspectWorktreeSafety(
-          workspace.path,
-          thread.worktreePath,
-          thread.worktreeBranch,
-          {
-            baseBranch: thread.worktreeBaseBranch,
-            baseHead: thread.worktreeBaseHead,
-          },
-        );
-        if (safety.hasPotentialDataLoss) {
-          return {
-            ok: false,
-            requiresForce: true,
-            safety,
-            error:
-              safety.warning ??
-              "该 Worktree 包含未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
-            state: buildStateSnapshot(),
-          };
-        }
-      }
-      if (orchestrator.isThreadMutationPending(threadId)) {
+      const lockResult = orchestrator.tryAcquireThreadsForRemoval([threadId], "worktree");
+      if (!lockResult.ok) {
         return {
           ok: false,
-          error: "当前会话正在合并或整理状态，请稍候再清理 Worktree。",
-          state: buildStateSnapshot(),
-        };
-      }
-      if (!orchestrator.tryBeginThreadMutation(threadId)) {
-        return {
-          ok: false,
-          error: "当前会话正在合并或整理状态，请稍候再清理 Worktree。",
+          error: lockResult.error,
           state: buildStateSnapshot(),
         };
       }
       try {
+        if (!force) {
+          const safety = await gitService.inspectWorktreeSafety(
+            workspace.path,
+            thread.worktreePath,
+            thread.worktreeBranch,
+            {
+              baseBranch: thread.worktreeBaseBranch,
+              baseHead: thread.worktreeBaseHead,
+            },
+          );
+          if (safety.hasPotentialDataLoss) {
+            return {
+              ok: false,
+              requiresForce: true,
+              safety,
+              error:
+                safety.warning ??
+                "该 Worktree 包含未提交改动、未跟踪文件或未合入提交，默认已拦截清理。",
+              state: buildStateSnapshot(),
+            };
+          }
+        }
         orchestrator.abortThread(threadId);
         terminalService.dispose(thread.worktreePath);
         await previewService.stopWorkspace(thread.worktreePath);
@@ -828,17 +811,11 @@ function registerIpcHandlers(): void {
       const force = Boolean(options?.force);
       const keepWorktrees = Boolean(options?.keepWorktrees);
 
-      if (orchestrator.isThreadMutationPending(threadId)) {
+      const lockResult = orchestrator.tryAcquireThreadsForRemoval([threadId], "thread");
+      if (!lockResult.ok) {
         return {
           ok: false,
-          error: "当前会话正在合并或整理状态，请稍候再删除。",
-          state: buildStateSnapshot(),
-        };
-      }
-      if (!orchestrator.tryBeginThreadMutation(threadId)) {
-        return {
-          ok: false,
-          error: "当前会话正在合并或整理状态，请稍候再删除。",
+          error: lockResult.error,
           state: buildStateSnapshot(),
         };
       }

@@ -2168,4 +2168,504 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(codexCalls[0].permissionMode).toBe("edit");
     expect(codexCalls[0].prompt).toContain("改由 Codex 接棒");
   });
+
+  it("pauses context-overflow auto-rerun when Git origin (HEAD/branch) changes even if working tree hash is identical or when origin is missing (B31)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-b31-origin-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(makeTempDir("orch-b31-wt-"));
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(thread.id, "codex", "sess_overflow_origin", "codex::gpt-6.1-sol");
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+
+    let runCount = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        runCount += 1;
+        // Create an empty commit: working tree SHA stays identical, ONLY HEAD SHA changes!
+        execFileSync("git", ["commit", "--allow-empty", "-m", "cli empty commit"], {
+          cwd: repo,
+          stdio: "ignore",
+        });
+        input.emit({ type: "error", message: "context_length_exceeded: maximum context length" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const done1 = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "检查仓库状态",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done1;
+
+    // MUST pause (1 attempt, never auto-rerun) because HEAD origin changed even though tree hash matched
+    expect(runCount).toBe(1);
+    const paused1 = store.getThread(thread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(paused1.status).toBe("aborted");
+    expect(paused1.guardTriggered).toBe(true);
+    expect(paused1.error).toContain("未自动重跑");
+
+    // Case 2: missing pre-run origin (e.g. unborn HEAD / transient getCheckpointOrigin failure) also fails closed
+    const missingOriginGit = new GitService(makeTempDir("orch-b31-noorig-wt-"));
+    missingOriginGit.getCheckpointOrigin = async () => undefined;
+    const orchNoOrigin = new AgentOrchestrator(store, missingOriginGit);
+    const internals2 = orchNoOrigin as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals2.detections = structuredClone(detections);
+    let runCount2 = 0;
+    internals2.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals2.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        runCount2 += 1;
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const thread2 = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(thread2.id, "codex", "sess_no_origin", "codex::gpt-6.1-sol");
+    const done2 = waitForTurnFinished(orchNoOrigin, thread2.id);
+    await orchNoOrigin.sendMessage({
+      threadId: thread2.id,
+      prompt: "检查仓库状态",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done2;
+
+    expect(runCount2).toBe(1);
+    const paused2 = store.getThread(thread2.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(paused2.status).toBe("aborted");
+    expect(paused2.guardTriggered).toBe(true);
+    expect(paused2.error).toContain("未自动重跑");
+  });
+
+  it("preserves completed turn status, cursor, activity, and session usage baseline when finishCheckpoint throws transiently (B31)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-b31-cp-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const flakyGit = new GitService(makeTempDir("orch-b31-cp-wt-"));
+    let captureCount = 0;
+    const origCapture = flakyGit.captureCheckpointTree.bind(flakyGit);
+    flakyGit.captureCheckpointTree = async (cwd: string) => {
+      captureCount += 1;
+      if (captureCount === 2) {
+        throw new Error("fatal: Unable to create '.git/index.lock': File exists.");
+      }
+      return origCapture(cwd);
+    };
+
+    const orchestrator = new AgentOrchestrator(store, flakyGit);
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        input.emit({ type: "session", sessionId: "codex_sess_ok" });
+        input.emit({
+          type: "usage",
+          usage: {
+            scope: "session-cumulative",
+            sessionSnapshot: { inputTokens: 1_500, outputTokens: 300, totalTokens: 1_800 },
+          },
+        });
+        input.emit({ type: "text_replace", text: "任务已完成且所有单测通过。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "执行修复",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done;
+
+    const updated = store.getThread(thread.id)!;
+    const assistantTurn = updated.turns.find((t) => t.role === "assistant")!;
+    expect(assistantTurn.status).toBe("completed");
+    expect(assistantTurn.content).toContain("任务已完成");
+    expect(assistantTurn.checkpoint?.beforeTree).toBeTruthy();
+    expect(assistantTurn.checkpoint?.afterTree).toBeUndefined();
+    expect(updated.memberCursors?.["codex::gpt-6.1-sol"]).toBe(updated.turns.length);
+    expect(updated.memberLastActiveAt?.["codex::gpt-6.1-sol"]).toBeTruthy();
+    expect(updated.memberSessionUsageSnapshots?.["codex::gpt-6.1-sol"]?.totalTokens).toBe(1_800);
+  });
+
+  it("serializes confirmPendingRelay, preflights buildSpawnSpec with temp cleanup, and preserves pendingRelay on config or persistence failure (B31)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-b31-relay-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const orchestrator = new AgentOrchestrator(store);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "plan",
+      relayMode: "confirm",
+    });
+    store.appendTurn(thread.id, {
+      id: "turn_u1",
+      role: "user",
+      content: "交接实现",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:00.000Z",
+    });
+    const pendingRelay = {
+      fromHandle: "GPT-6.1-Sol",
+      fromPermissionMode: "plan" as const,
+      toParticipantKey: "deepseek-harness::deepseek-v4.1-flash",
+      toHandle: "DeepSeek-V4.1-Flash",
+      toAgentId: "deepseek-harness" as const,
+      toModel: "deepseek-v4.1-flash",
+      toEffort: "high" as const,
+      suggestedPermissionMode: "edit" as const,
+      supportedEfforts: ["off", "low", "high", "max"] as Array<"off" | "low" | "high" | "max">,
+      note: "请按计划实现",
+      createdAt: "2026-12-14T10:00:05.000Z",
+    };
+    store.setPendingRelay(thread.id, pendingRelay);
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(makeReadyDetections());
+
+    // 1. Preflight buildSpawnSpec throws (broken binaryPath while detection cache is stale ready)
+    //    -> MUST fail closed & keep pendingRelay intact!
+    let dshRunCalls = 0;
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections["deepseek-harness"],
+      buildSpawnSpec: async () => {
+        throw new Error("未找到可执行文件：/broken/dsh");
+      },
+      runTurn: async () => {
+        dshRunCalls += 1;
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+
+    const brokenRes = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(brokenRes.ok).toBe(false);
+    expect(brokenRes.error).toContain("未找到可执行文件");
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(store.getThread(thread.id)?.permissionMode).toBe("plan");
+    expect(dshRunCalls).toBe(0);
+
+    // 2. Concurrent confirmPendingRelay while preflight buildSpawnSpec is awaiting MUST be rejected,
+    //    and preflight temp files MUST be cleaned up, AND storage failure MUST preserve pendingRelay!
+    const preflightTempFile = path.join(storeDir, "preflight-prompt.txt");
+    let releasePreflight!: () => void;
+    const preflightGate = new Promise<void>((resolve) => {
+      releasePreflight = resolve;
+    });
+    let preflightStarted!: () => void;
+    const preflightReady = new Promise<void>((resolve) => {
+      preflightStarted = resolve;
+    });
+
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections["deepseek-harness"],
+      buildSpawnSpec: async () => {
+        preflightStarted();
+        await preflightGate;
+        fs.writeFileSync(preflightTempFile, "temp prompt", "utf8");
+        return {
+          command: "dsh",
+          args: [],
+          env: {},
+          preview: "dsh",
+          cleanupFiles: [preflightTempFile],
+        };
+      },
+      runTurn: async () => {
+        dshRunCalls += 1;
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+
+    const origUpdateSettings = store.updateThreadSettings.bind(store);
+    store.updateThreadSettings = () => {
+      throw new Error("simulated disk ENOSPC");
+    };
+
+    const firstCall = orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    await preflightReady;
+
+    // Concurrent second call hits pendingMutatingThreads lock immediately
+    const concurrentCall = await orchestrator.confirmPendingRelay({
+      threadId: thread.id,
+      overridePermissionMode: "edit",
+    });
+    expect(concurrentCall.ok).toBe(false);
+    expect(concurrentCall.error).toContain("正在执行中");
+
+    releasePreflight();
+    const firstRes = await firstCall;
+    store.updateThreadSettings = origUpdateSettings;
+
+    expect(firstRes.ok).toBe(false);
+    expect(firstRes.error).toContain("ENOSPC");
+    expect(fs.existsSync(preflightTempFile)).toBe(false);
+    expect(store.getThread(thread.id)?.pendingRelay).toEqual(pendingRelay);
+    expect(store.getThread(thread.id)?.permissionMode).toBe("plan");
+    expect(dshRunCalls).toBe(0);
+  });
+
+  it("rejects retryTurn and editAndResendTurn without truncating history when target CLI detection status is error (B31)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-b31-retry-err-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const orchestrator = new AgentOrchestrator(store);
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    const u1 = store.appendTurn(thread.id, {
+      id: "turn_u_orig",
+      role: "user",
+      content: "原始问题",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:00.000Z",
+    });
+    const a1 = store.appendTurn(thread.id, {
+      id: "turn_a_orig",
+      role: "assistant",
+      agentId: "codex",
+      content: "重要历史答复",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:01.000Z",
+      finishedAt: "2026-12-14T10:00:02.000Z",
+    });
+
+    const internals = orchestrator as unknown as {
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(makeReadyDetections());
+    internals.detections.codex = {
+      ...internals.detections.codex,
+      status: "error",
+      detail: "binary exited with EACCES",
+      checkedAt: "2026-12-14T10:01:00.000Z",
+    };
+
+    const retryRes = await orchestrator.retryTurn(thread.id, a1.id);
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.error).toContain("检测异常");
+    expect(store.getThread(thread.id)?.turns.map((t) => t.id)).toEqual([u1.id, a1.id]);
+
+    const editRes = await orchestrator.editAndResendTurn(thread.id, u1.id, "修改后的问题");
+    expect(editRes.ok).toBe(false);
+    expect(editRes.error).toContain("检测异常");
+    expect(store.getThread(thread.id)?.turns.map((t) => t.id)).toEqual([u1.id, a1.id]);
+    expect(store.getThread(thread.id)?.turns[0].content).toBe("原始问题");
+  });
+
+  it("adopts a detached-HEAD parallel worktree candidate cleanly without false cleanup warnings (B32)", async () => {
+    const repo = createSampleBuggyRepo();
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["checkout", "--detach", initialHead], { cwd: repo, stdio: "ignore" });
+
+    const storeDir = makeTempDir("orch-b32-detached-adopt-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const gitService = new GitService(makeTempDir("orch-b32-detached-wt-"));
+    const orchestrator = new AgentOrchestrator(store, gitService);
+
+    const wt = await gitService.createWorktree(repo, "cand-detached", { startPoint: initialHead });
+    expect(wt.ok).toBe(true);
+    fs.writeFileSync(path.join(wt.worktreePath!, "detached-fix.txt"), "fixed!\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: wt.worktreePath!, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "detached fix"], { cwd: wt.worktreePath!, stdio: "ignore" });
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    const winnerTurn = store.appendTurn(thread.id, {
+      id: "turn_detached_win",
+      role: "assistant",
+      agentId: "codex",
+      memberId: "codex::gpt-6.1-sol",
+      memberHandle: "GPT-6.1-Sol",
+      parallelGroupId: "pgrp_detached",
+      parallelWorktree: {
+        path: wt.worktreePath!,
+        branch: wt.branch!,
+        baseCwd: repo,
+        baseHead: initialHead,
+        status: "active",
+      },
+      status: "completed",
+      content: "done",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:02.000Z",
+    });
+
+    const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, winnerTurn.id);
+    expect(adoptRes.ok).toBe(true);
+    expect(adoptRes.cleanupWarning).toBeUndefined();
+    expect(fs.readFileSync(path.join(repo, "detached-fix.txt"), "utf8")).toBe("fixed!\n");
+    expect(fs.existsSync(wt.worktreePath!)).toBe(false);
+    expect(
+      store.getThread(thread.id)?.turns.find((t) => t.id === winnerTurn.id)?.parallelWorktree
+        ?.status,
+    ).toBe("adopted");
+  });
+
+  it("refuses readOnlyEnforcement=none targets during plan-mode multi-target relay and keeps read-only instructions for safe targets (B32)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-b32-plan-relay-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-b32-wt-")));
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(thread.id, {
+      model: "gpt-6.1-sol",
+      permissionMode: "plan",
+      relayMode: "auto",
+    });
+
+    const detections = makeReadyDetections();
+    detections.devin = {
+      id: "devin",
+      status: "ready",
+      binaryPath: "/devin",
+      runnerCommand: "/devin",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "devin-swe",
+          name: "Devin-SWE",
+          agentId: "devin",
+          supportedEfforts: ["medium"],
+          defaultEffort: "medium",
+        },
+      ],
+    };
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+
+    const codexPrompts: string[] = [];
+    const deepseekPrompts: string[] = [];
+    let devinRunCount = 0;
+
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        codexPrompts.push(input.prompt);
+        if (codexPrompts.length === 1) {
+          input.emit({
+            type: "text_replace",
+            text: "拆分两项只读分析：\n@DeepSeek-V4.1-Flash 分析模块 A\n@Devin-SWE 分析模块 B",
+          });
+        } else {
+          input.emit({ type: "text_replace", text: "已汇总只读分析结论。" });
+        }
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    internals.adapters["deepseek-harness"] = {
+      id: "deepseek-harness",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections["deepseek-harness"],
+      buildSpawnSpec: async () => ({ command: "dsh", args: [], env: {}, preview: "dsh" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        deepseekPrompts.push(input.prompt);
+        input.emit({ type: "text_replace", text: "模块 A 只读排查完毕。" });
+        return { exitCode: 0, aborted: false, commandPreview: "dsh" };
+      },
+    };
+    internals.adapters.devin = {
+      id: "devin",
+      readOnlyEnforcement: "none",
+      detect: async () => internals.detections.devin,
+      buildSpawnSpec: async () => ({ command: "devin", args: [], env: {}, preview: "devin" }),
+      runTurn: async () => {
+        devinRunCount += 1;
+        return { exitCode: 0, aborted: false, commandPreview: "devin" };
+      },
+    };
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "@GPT-6.1-Sol 统筹拆分只读分析任务给 @DeepSeek-V4.1-Flash 和 @Devin-SWE，最后由你汇总汇报",
+      permissionMode: "plan",
+      dispatchMode: "relay",
+    });
+    await done;
+
+    // Devin (readOnlyEnforcement="none") MUST NEVER be spawned in plan mode!
+    expect(devinRunCount).toBe(0);
+    const turns = store.getThread(thread.id)!.turns;
+    const devinRefusedTurn = turns.find((t) => t.agentId === "devin");
+    expect(devinRefusedTurn?.status).toBe("error");
+    expect(devinRefusedTurn?.error).toContain("只读模式");
+
+    // DeepSeek (safe read-only) received read-only instructions, NEVER "代码改动与验证"
+    expect(deepseekPrompts).toHaveLength(1);
+    expect(deepseekPrompts[0]).toContain("只读");
+    expect(deepseekPrompts[0]).not.toContain("代码改动与验证");
+
+    // Coordinator fan-in also received read-only wording, NEVER "修复不一致处"
+    expect(codexPrompts).toHaveLength(2);
+    expect(codexPrompts[1]).toContain("只读");
+    expect(codexPrompts[1]).not.toContain("修复不一致处");
+  });
 });

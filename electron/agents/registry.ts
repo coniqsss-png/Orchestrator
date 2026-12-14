@@ -1709,18 +1709,26 @@ export class AgentOrchestrator {
           let hasModifiedFiles = false;
           let modifiedFileCount = 0;
           let treeCheckUncertain = false;
-          if (!beforeTree || !this.gitService) {
-            // Fail-closed: if we could not capture a pre-run Git tree snapshot, we cannot prove
-            // the workspace was untouched (even if the CLI emitted no structured tool_call events).
+          if (!beforeTree || !origin || !this.gitService) {
+            // Fail-closed: if we could not capture both pre-run Git tree AND origin
+            // (worktreeRoot/gitDir/branch/HEAD), we cannot prove the workspace and HEAD were untouched.
             treeCheckUncertain = true;
           } else {
-            const midTree = await this.gitService.captureCheckpointTree(cwd);
-            if (!midTree) {
+            const [midTree, midOrigin] = await Promise.all([
+              this.gitService.captureCheckpointTree(cwd),
+              this.gitService.getCheckpointOrigin(cwd),
+            ]);
+            if (!midTree || !midOrigin) {
               treeCheckUncertain = true;
-            } else if (midTree !== beforeTree) {
-              hasModifiedFiles = true;
-              const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
-              modifiedFileCount = midStats.changedFiles;
+            } else {
+              if (!sameCheckpointOrigin(origin, midOrigin)) {
+                hasModifiedFiles = true;
+              }
+              if (midTree !== beforeTree) {
+                hasModifiedFiles = true;
+                const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
+                modifiedFileCount = midStats.changedFiles;
+              }
             }
           }
 
@@ -1776,7 +1784,9 @@ export class AgentOrchestrator {
 
             resetTurnTracking();
             activeResumedSession = false;
-            this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
+            if (!ephemeralSession) {
+              this.store.clearThreadSession(threadId, participant.agentId, participant.participantKey);
+            }
             const earlierTurns = (snapshotThread?.turns ?? []).filter(
               (t) => t.id !== assistantTurnId,
             );
@@ -1850,7 +1860,7 @@ export class AgentOrchestrator {
       const finishedAt = new Date().toISOString();
       const durationMs = Date.now() - startMs;
 
-      const checkpointPatch = await finishCheckpoint();
+      const checkpointPatch = await finishCheckpoint().catch(() => undefined);
 
       const finalTurn = this.store.updateTurn(
         threadId,
@@ -1930,9 +1940,14 @@ export class AgentOrchestrator {
           participant.contextWindow,
         );
         this.store.recordMemberActivity(threadId, participant.participantKey, ctxTokens);
+      }
 
-        const activeSessId = finalTurn.providerSessionId ?? existingSessionId;
-        if (latestSessionSnapshot && activeSessId) {
+      // Advance session-cumulative baseline on ANY persisted turn (completed, guard, aborted, or error)
+      // that already booked its delta usage, so a subsequent resumed turn never double-counts this turn.
+      if (!ephemeralSession && !overflowPausedAfterEdits && finalTurn && latestSessionSnapshot) {
+        const activeSessId =
+          finalTurn.providerSessionId ?? (activeResumedSession ? existingSessionId : undefined);
+        if (activeSessId) {
           this.store.setMemberSessionUsageSnapshot(threadId, participant.participantKey, {
             sessionId: activeSessId,
             cwd,
@@ -2009,6 +2024,21 @@ export class AgentOrchestrator {
         },
         true,
       );
+      if (!ephemeralSession && !overflowPausedAfterEdits && finalTurn && latestSessionSnapshot) {
+        const activeSessId =
+          finalTurn.providerSessionId ?? (activeResumedSession ? existingSessionId : undefined);
+        if (activeSessId) {
+          try {
+            this.store.setMemberSessionUsageSnapshot(threadId, participant.participantKey, {
+              sessionId: activeSessId,
+              cwd,
+              ...latestSessionSnapshot,
+            });
+          } catch {
+            // Do not mask the adapter error if persisting the baseline snapshot also fails.
+          }
+        }
+      }
       if (finalTurn) {
         this.broadcast({ type: "turn-updated", threadId, turn: finalTurn });
       }
@@ -2351,7 +2381,10 @@ export class AgentOrchestrator {
         winnerWt.branch,
         {
           baseBranch: winnerWt.baseBranch,
-          baseHead: winnerWt.baseHead,
+          // On detached HEAD (no baseBranch), mergeWorktree already advanced HEAD past the
+          // pre-merge baseHead and verified `merge-base --is-ancestor sourceCommit HEAD`.
+          // Omit stale baseHead so safety inspection verifies against current HEAD instead.
+          ...(winnerWt.baseBranch ? { baseHead: winnerWt.baseHead } : {}),
         },
       );
       this.store.updateTurn(
@@ -3104,8 +3137,25 @@ export class AgentOrchestrator {
                 lastFinishedTurn = batchLastTurn;
               }
             } else {
+              const unsafeReadOnlySet =
+                permissionMode === "plan"
+                  ? new Set(
+                      this.findUnsafeSharedReadOnlyTargets(resolvedTargets).map(
+                        (item) => item.participantKey,
+                      ),
+                    )
+                  : null;
               for (const worker of resolvedTargets) {
                 if (controller.signal.aborted) break;
+                if (unsafeReadOnlySet?.has(worker.participantKey)) {
+                  lastFinishedTurn = this.recordRelayReadOnlyUnavailable(
+                    threadId,
+                    worker,
+                    coordinator.handle,
+                    hop + 1,
+                  );
+                  continue;
+                }
                 const workerThread = this.store.getThread(threadId);
                 if (!workerThread) break;
                 const safeCursor = getParticipantHistoryCursor(workerThread, worker, cwd);
@@ -3137,6 +3187,10 @@ export class AgentOrchestrator {
                 );
                 const workerProjectRules = !existingSessionId ? workerResolvedRules.text : "";
                 const workerOnDemandRules = existingSessionId ? workerResolvedRules.text : "";
+                const workerExtraRelayNote =
+                  permissionMode === "plan"
+                    ? `你正在执行 @${coordinator.handle} 拆分的多项只读分析子任务之一。请只专注完成分配给 @${worker.handle} 的只读排查、分析与方案建议（当前为只读模式，禁止修改文件），完成后直接汇报结果，不要再 @ 其他模型。`
+                    : `你正在执行 @${coordinator.handle} 拆分的多项子任务之一。请只专注完成分配给 @${worker.handle} 的那部分代码改动与验证，完成后直接汇报结果，不要再 @ 其他模型。`;
                 const workerPrompt = buildCollabPrompt({
                   target: worker,
                   peers,
@@ -3146,7 +3200,7 @@ export class AgentOrchestrator {
                   projectRules: workerProjectRules,
                   onDemandSkillRules: workerOnDemandRules,
                   compactedSummary,
-                  extraRelayNote: `你正在执行 @${coordinator.handle} 拆分的多项子任务之一。请只专注完成分配给 @${worker.handle} 的那部分代码改动与验证，完成后直接汇报结果，不要再 @ 其他模型。`,
+                  extraRelayNote: workerExtraRelayNote,
                   permissionMode,
                   includeVisualHint: shouldAutoPromptVisualHint(
                     workerLatestPrompt,
@@ -3180,7 +3234,10 @@ export class AgentOrchestrator {
             // Fan-in back to the coordinator for final review / integration / build verification
             const completedHandles = resolvedTargets.map((t) => `@${t.handle}`).join("、");
             triggeredByHandle = resolvedTargets.map((t) => t.handle).join(" / ");
-            extraRelayNote = `你分派的子任务（${completedHandles}）已全部执行完成。请结合上方各模型的完成汇报与工作区当前代码，进行整体走查、补跑必要的构建/验证、修复不一致处，完成后直接向用户汇总最终结果（除非确需返工，否则不要再 @ 其他模型）。`;
+            extraRelayNote =
+              permissionMode === "plan"
+                ? `你分派的只读分析子任务（${completedHandles}）已全部返回。请结合上方各模型的只读分析汇报（注意其中未支持原生只读而被跳过的成员），汇总统一方案与结论给用户（当前为只读模式，不要修改任何文件，也不要再 @ 其他模型）。`
+                : `你分派的子任务（${completedHandles}）已全部执行完成。请结合上方各模型的完成汇报与工作区当前代码，进行整体走查、补跑必要的构建/验证、修复不一致处，完成后直接向用户汇总最终结果（除非确需返工，否则不要再 @ 其他模型）。`;
             if (
               designatedReporter &&
               coordinator.participantKey === designatedReporter.participantKey
@@ -3417,14 +3474,22 @@ export class AgentOrchestrator {
       const targetAgents = mentionedInPrompt.length
         ? mentionedInPrompt.map((item) => item.agentId)
         : [selectedAgentId];
-      const knownMissing = targetAgents.find((agentId) => {
+      const knownUnavailable = targetAgents.find((agentId) => {
         const detection = this.detections[agentId];
-        return detection?.status === "missing" && Boolean(detection.checkedAt);
+        return (
+          (detection?.status === "missing" || detection?.status === "error") &&
+          Boolean(detection.checkedAt)
+        );
       });
-      if (knownMissing) {
+      if (knownUnavailable) {
+        const detection = this.detections[knownUnavailable];
+        const shortName = AGENT_DESCRIPTORS[knownUnavailable].shortName;
         return {
           ok: false,
-          error: `未检测到 ${AGENT_DESCRIPTORS[knownMissing].shortName} CLI，原有历史未被替换。请检查安装路径并重新检测后重试。`,
+          error:
+            detection?.status === "error"
+              ? `${shortName} CLI 当前检测异常${detection.detail ? `（${detection.detail}）` : ""}，原有历史未被替换。请修复环境或重新检测后重试。`
+              : `未检测到 ${shortName} CLI，原有历史未被替换。请检查安装路径并重新检测后重试。`,
         };
       }
     }
@@ -3714,6 +3779,8 @@ export class AgentOrchestrator {
     if (this.activeControllers.has(input.threadId) || this.pendingMutatingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在执行中，请稍候。" };
     }
+    this.pendingMutatingThreads.add(input.threadId);
+    try {
     const thread = this.store.getThread(input.threadId);
     if (!thread?.pendingRelay) {
       return { ok: false, error: "当前没有待确认的交接任务。" };
@@ -3794,14 +3861,92 @@ export class AgentOrchestrator {
         ? pending.suggestedPermissionMode
         : thread.permissionMode);
 
-    // Clear pendingRelay ONLY after all validations succeed so errors preserve the relay card.
-    const cleared = this.store.setPendingRelay(thread.id, null);
-    if (cleared) {
-      this.broadcast({ type: "thread-updated", thread: cleared });
+    // Preflight target adapter executability BEFORE clearing pendingRelay so broken binaryPath /
+    // invalid config fails closed while keeping the confirmation card intact.
+    const targetAdapter = this.adapters[baseParticipant.agentId];
+    if (!targetAdapter) {
+      return {
+        ok: false,
+        error: `${targetDisplayLabel} 对应的适配器不可用，交接卡已保留。`,
+      };
+    }
+    const targetConfig = this.store.getAgentConfig(baseParticipant.agentId);
+    let preflightSpec: AgentSpawnSpec | null = null;
+    try {
+      preflightSpec = await targetAdapter.buildSpawnSpec({
+        cwd: effectiveCwd,
+        prompt: "confirm-relay-preflight",
+        attachments: [],
+        permissionMode: nextPermissionMode,
+        model: baseParticipant.model,
+        reasoningEffort: chosenEffort,
+        sessionId: undefined,
+        config: targetConfig,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        error: `${targetDisplayLabel} 当前配置无法启动（${error instanceof Error ? error.message : String(error)}），交接卡已保留。请检查 CLI 安装路径或切换其他就绪模型。`,
+      };
+    } finally {
+      if (preflightSpec) {
+        cleanupSpawnSpecFiles(preflightSpec);
+      }
     }
 
-    if (chosenEffort) {
-      this.store.setMemberEffort(thread.id, baseParticipant.participantKey, chosenEffort);
+    const prevMemberEffort = thread.memberEfforts?.[baseParticipant.participantKey];
+    const prevPermissionMode = thread.permissionMode;
+    let effortUpdated = false;
+    let permissionUpdated = false;
+    let cleared: Thread | undefined;
+    try {
+      // Persist effort and permissionMode first, and clear pendingRelay LAST so any storage error
+      // before clearing preserves the relay card. On failure, roll back any prior mutation.
+      if (chosenEffort && chosenEffort !== prevMemberEffort) {
+        this.store.setMemberEffort(thread.id, baseParticipant.participantKey, chosenEffort);
+        effortUpdated = true;
+      }
+      if (nextPermissionMode !== prevPermissionMode) {
+        this.store.updateThreadSettings(thread.id, { permissionMode: nextPermissionMode });
+        permissionUpdated = true;
+      }
+      cleared = this.store.setPendingRelay(thread.id, null);
+    } catch (error) {
+      if (permissionUpdated) {
+        try {
+          this.store.updateThreadSettings(thread.id, { permissionMode: prevPermissionMode });
+        } catch {
+          // ignore secondary rollback failure
+        }
+      }
+      if (effortUpdated && prevMemberEffort) {
+        try {
+          this.store.setMemberEffort(thread.id, baseParticipant.participantKey, prevMemberEffort);
+        } catch {
+          // ignore secondary rollback failure
+        }
+      }
+      try {
+        const afterErr = this.store.getThread(thread.id);
+        if (afterErr && !afterErr.pendingRelay) {
+          this.store.setPendingRelay(thread.id, pending);
+        }
+      } catch {
+        // ignore secondary rollback failure
+      }
+      const restored = this.store.getThread(thread.id);
+      if (restored) {
+        this.broadcast({ type: "thread-updated", thread: restored });
+      }
+      return {
+        ok: false,
+        error: `保存交接状态失败（${error instanceof Error ? error.message : String(error)}），原交接卡已保留，请重试。`,
+      };
+    }
+
+    const updatedAfterConfirm = this.store.getThread(thread.id) ?? cleared;
+    if (updatedAfterConfirm) {
+      this.broadcast({ type: "thread-updated", thread: updatedAfterConfirm });
     }
 
     const effectiveParticipant: MentionableModel = {
@@ -3816,15 +3961,7 @@ export class AgentOrchestrator {
       thread.model,
       thread.reasoningEffort,
     );
-    const peers = this.buildPeers(catalog, thread, [effectiveParticipant]);
-
-    if (nextPermissionMode !== thread.permissionMode) {
-      this.store.updateThreadSettings(thread.id, { permissionMode: nextPermissionMode });
-      const refreshedForMode = this.store.getThread(thread.id);
-      if (refreshedForMode) {
-        this.broadcast({ type: "thread-updated", thread: refreshedForMode });
-      }
-    }
+    const peers = this.buildPeers(catalog, updatedAfterConfirm ?? thread, [effectiveParticipant]);
 
     this.executeRelayLoop({
       threadId: thread.id,
@@ -3844,6 +3981,9 @@ export class AgentOrchestrator {
     });
 
     return { ok: true };
+    } finally {
+      this.pendingMutatingThreads.delete(input.threadId);
+    }
   }
 
   /**
@@ -4020,6 +4160,34 @@ export class AgentOrchestrator {
     }
 
     return resolved;
+  }
+
+  private recordRelayReadOnlyUnavailable(
+    threadId: string,
+    participant: MentionableModel,
+    triggeredByHandle: string,
+    autoRelayStep: number,
+  ): Turn {
+    const now = new Date().toISOString();
+    const skippedTurn = this.store.appendTurn(threadId, {
+      id: `turn_${randomUUID().slice(0, 10)}`,
+      role: "assistant",
+      agentId: participant.agentId,
+      memberId: participant.participantKey,
+      memberHandle: participant.handle,
+      model: participant.model || undefined,
+      permissionMode: "plan",
+      triggeredByHandle,
+      autoRelayStep,
+      status: "error",
+      content: "",
+      error:
+        "该成员的 CLI 没有可靠的只读模式，本轮未在只读/计划模式下运行。请改用支持只读的成员，或切换编辑模式/独立 Worktree 运行。",
+      startedAt: now,
+      finishedAt: now,
+    });
+    this.broadcast({ type: "turn-started", threadId, turn: skippedTurn });
+    return skippedTurn;
   }
 
   private recordGroupReadOnlyUnavailable(
@@ -5115,9 +5283,13 @@ export class AgentOrchestrator {
     });
   }
 
-  /** True when a thread currently has an active run controller. */
+  /** True when a thread currently has an active run, step, or compaction controller. */
   isThreadActive(threadId: string): boolean {
-    return this.activeControllers.has(threadId) || this.activeStepControllers.has(threadId);
+    return (
+      this.activeControllers.has(threadId) ||
+      this.activeStepControllers.has(threadId) ||
+      this.compactingThreads.has(threadId)
+    );
   }
 
   /**
@@ -5149,14 +5321,62 @@ export class AgentOrchestrator {
 
   /**
    * Acquire the per-thread mutation lock used by merge/rollback/adopt and cleanup paths.
-   * Returns false if the lock is already held (caller should refuse rather than proceed).
+   * Returns false if the lock is already held or the thread is actively executing/compacting.
    */
   tryBeginThreadMutation(threadId: string): boolean {
-    if (this.pendingMutatingThreads.has(threadId)) {
+    if (this.pendingMutatingThreads.has(threadId) || this.isThreadActive(threadId)) {
       return false;
     }
     this.pendingMutatingThreads.add(threadId);
     return true;
+  }
+
+  /**
+   * Atomically verify and lock one or more threads for destructive lifecycle operations
+   * (delete-thread / remove-worktree-thread / remove-workspace), rejecting any active run
+   * or concurrent mutation so worktrees are never inspected or deleted mid-write.
+   */
+  tryAcquireThreadsForRemoval(
+    threadIds: readonly string[],
+    scope: "thread" | "worktree" | "workspace",
+  ): { ok: true; lockedThreadIds: string[] } | { ok: false; error: string } {
+    const activeError =
+      scope === "workspace"
+        ? "该工作区下有会话正在执行或压缩中，请先停止运行后再移除工作区。"
+        : scope === "worktree"
+          ? "当前会话正在执行或压缩中，请先停止运行后再清理 Worktree。"
+          : "当前会话正在执行或压缩中，请先停止运行后再删除。";
+    const mutatingError =
+      scope === "workspace"
+        ? "该工作区下有会话正在合并或整理状态，请稍候再移除工作区。"
+        : scope === "worktree"
+          ? "当前会话正在合并或整理状态，请稍候再清理 Worktree。"
+          : "当前会话正在合并或整理状态，请稍候再删除。";
+
+    const uniqueIds = Array.from(new Set(threadIds));
+    for (const id of uniqueIds) {
+      if (this.isThreadActive(id)) {
+        return { ok: false, error: activeError };
+      }
+      if (this.isThreadMutationPending(id)) {
+        return { ok: false, error: mutatingError };
+      }
+    }
+
+    const lockedThreadIds: string[] = [];
+    for (const id of uniqueIds) {
+      if (!this.tryBeginThreadMutation(id)) {
+        for (const lockedId of lockedThreadIds) {
+          this.endThreadMutation(lockedId);
+        }
+        return {
+          ok: false,
+          error: this.isThreadActive(id) ? activeError : mutatingError,
+        };
+      }
+      lockedThreadIds.push(id);
+    }
+    return { ok: true, lockedThreadIds };
   }
 
   endThreadMutation(threadId: string): void {

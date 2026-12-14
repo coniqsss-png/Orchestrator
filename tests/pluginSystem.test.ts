@@ -2430,7 +2430,12 @@ describe("PluginService scan, security containment, local import, marketplace & 
     const thread = store.createThread(ws.id, "codex");
     const mockGitService = {
       captureCheckpointTree: async () => "tree_clean_sha",
-      getCheckpointOrigin: async () => undefined,
+      getCheckpointOrigin: async () => ({
+        worktreeRoot: wsDir,
+        gitDir: path.join(wsDir, ".git"),
+        branch: "main",
+        headSha: "b".repeat(40),
+      }),
       computeCheckpointStats: async () => ({
         changedFiles: 0,
         insertions: 0,

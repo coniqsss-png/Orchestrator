@@ -949,7 +949,18 @@ export class GitService {
           if (baseExists) baseRef = candidateRef;
         }
         if (!baseRef && options?.baseHead && isValidGitSha(options.baseHead)) {
-          baseRef = options.baseHead;
+          // On detached HEAD, adopting/merging a worktree advances HEAD past the pre-merge baseHead.
+          // If current HEAD descends from baseHead, check against HEAD so freshly merged commits
+          // are not misreported as unmerged.
+          const headDescendsFromBase = await runGit(repoCwd, [
+            "merge-base",
+            "--is-ancestor",
+            options.baseHead,
+            "HEAD",
+          ])
+            .then(() => true)
+            .catch(() => false);
+          baseRef = headDescendsFromBase ? "HEAD" : options.baseHead;
         }
         if (!baseRef) {
           baseRef = "HEAD";

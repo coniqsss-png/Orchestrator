@@ -507,4 +507,66 @@ describe("review fixes: file mode, mutation lock, path auth, store lock", () => 
     const leftovers = fs.readdirSync(ws).filter((name) => name.includes(".tmp"));
     expect(leftovers).toEqual([]);
   });
+
+  it("blocks destructive thread/worktree/workspace removal locks while a thread is actively running or compacting (B32)", async () => {
+    const dir = makeTempDir("orch-active-del-");
+    const repoDir = path.join(dir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const ws = store.addWorkspace(repoDir);
+    const idleThread = store.createThread(ws.id, "codex");
+    const runningThread = store.createThread(ws.id, "codex");
+    const orchestrator = new AgentOrchestrator(store);
+
+    const internals = orchestrator as unknown as {
+      activeControllers: Map<string, AbortController>;
+      compactingThreads: Set<string>;
+    };
+
+    // 1. Active run controller blocks single-thread, worktree, and multi-thread workspace removal
+    internals.activeControllers.set(runningThread.id, new AbortController());
+    expect(orchestrator.isThreadActive(runningThread.id)).toBe(true);
+    expect(orchestrator.tryBeginThreadMutation(runningThread.id)).toBe(false);
+
+    const blockedThread = orchestrator.tryAcquireThreadsForRemoval([runningThread.id], "thread");
+    expect(blockedThread.ok).toBe(false);
+    if (!blockedThread.ok) expect(blockedThread.error).toMatch(/正在执行|停止运行/);
+
+    const blockedWt = orchestrator.tryAcquireThreadsForRemoval([runningThread.id], "worktree");
+    expect(blockedWt.ok).toBe(false);
+    if (!blockedWt.ok) expect(blockedWt.error).toMatch(/正在执行|停止运行/);
+
+    // Workspace removal with one idle + one active thread MUST fail and leave idle thread unlocked
+    const blockedWs = orchestrator.tryAcquireThreadsForRemoval(
+      [idleThread.id, runningThread.id],
+      "workspace",
+    );
+    expect(blockedWs.ok).toBe(false);
+    expect(orchestrator.isThreadMutationPending(idleThread.id)).toBe(false);
+    expect(orchestrator.isThreadMutationPending(runningThread.id)).toBe(false);
+
+    // 2. Active compaction also blocks removal locks
+    internals.activeControllers.delete(runningThread.id);
+    internals.compactingThreads.add(runningThread.id);
+    expect(orchestrator.isThreadActive(runningThread.id)).toBe(true);
+    const blockedCompacting = orchestrator.tryAcquireThreadsForRemoval([runningThread.id], "thread");
+    expect(blockedCompacting.ok).toBe(false);
+
+    // 3. Once idle, removal lock succeeds for all threads and releases cleanly
+    internals.compactingThreads.delete(runningThread.id);
+    expect(orchestrator.isThreadActive(runningThread.id)).toBe(false);
+    const acquired = orchestrator.tryAcquireThreadsForRemoval(
+      [idleThread.id, runningThread.id],
+      "workspace",
+    );
+    expect(acquired.ok).toBe(true);
+    if (acquired.ok) {
+      expect(acquired.lockedThreadIds).toEqual([idleThread.id, runningThread.id]);
+      for (const id of acquired.lockedThreadIds) {
+        orchestrator.endThreadMutation(id);
+      }
+    }
+    expect(orchestrator.isThreadMutationPending(idleThread.id)).toBe(false);
+    expect(orchestrator.isThreadMutationPending(runningThread.id)).toBe(false);
+  });
 });

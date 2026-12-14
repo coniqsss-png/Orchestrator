@@ -1198,10 +1198,15 @@ describe("LocalStore", () => {
     const ws = store.addWorkspace(repoDir);
     const thread = store.createThread(ws.id, "codex");
 
-    // Stub GitService so overflow retry can positively confirm clean working tree (beforeTree === midTree)
+    // Stub GitService so overflow retry can positively confirm clean working tree + origin
     const cleanGitStub = {
       captureCheckpointTree: async () => "tree-clean-sha",
-      getCheckpointOrigin: async () => undefined,
+      getCheckpointOrigin: async () => ({
+        worktreeRoot: repoDir,
+        gitDir: path.join(repoDir, ".git"),
+        branch: "main",
+        headSha: "a".repeat(40),
+      }),
       computeCheckpointStats: async () => ({
         changedFiles: 0,
         insertions: 0,

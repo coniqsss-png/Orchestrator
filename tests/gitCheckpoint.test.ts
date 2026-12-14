@@ -434,4 +434,98 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(bigDiff).toContain("Diff 输出过大，已截断至前 200,000 字符");
     expect(bigDiff.length).toBeLessThan(201_000);
   });
+
+  it("cleans up adopted detached-HEAD worktrees without false unmerged warnings while still blocking unmerged ones (B32)", async () => {
+    const repo = createTempGitRepo();
+    const managedBase = fs.mkdtempSync(path.join(os.tmpdir(), "orch-detached-wt-"));
+    tempDirs.push(managedBase);
+    const scopedGit = new GitService(managedBase);
+
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    // Put repo into detached HEAD state at initialHead
+    execFileSync("git", ["checkout", "--detach", initialHead], { cwd: repo, stdio: "ignore" });
+
+    // Create two candidate worktrees from the detached HEAD base
+    const wtMerged = await scopedGit.createWorktree(repo, "detached-winner", {
+      startPoint: initialHead,
+    });
+    const wtUnmerged = await scopedGit.createWorktree(repo, "detached-other", {
+      startPoint: initialHead,
+    });
+    expect(wtMerged.ok).toBe(true);
+    expect(wtUnmerged.ok).toBe(true);
+
+    // Commit different changes in each candidate
+    fs.writeFileSync(path.join(wtMerged.worktreePath!, "winner.txt"), "winner change\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: wtMerged.worktreePath!, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "winner commit"], {
+      cwd: wtMerged.worktreePath!,
+      stdio: "ignore",
+    });
+
+    fs.writeFileSync(path.join(wtUnmerged.worktreePath!, "other.txt"), "other change\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: wtUnmerged.worktreePath!, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "other commit"], {
+      cwd: wtUnmerged.worktreePath!,
+      stdio: "ignore",
+    });
+
+    // Before merging, inspectWorktreeSafety MUST block winner as unmerged
+    const preMergeSafety = await scopedGit.inspectWorktreeSafety(
+      repo,
+      wtMerged.worktreePath!,
+      wtMerged.branch!,
+      { baseHead: initialHead },
+    );
+    expect(preMergeSafety.hasPotentialDataLoss).toBe(true);
+    expect(preMergeSafety.unmergedCommitCount).toBe(1);
+
+    // Merge winner into detached HEAD (advances HEAD past initialHead)
+    const mergeRes = await scopedGit.mergeWorktree(repo, wtMerged.branch!, wtMerged.worktreePath!, {
+      expectedBaseHead: initialHead,
+    });
+    expect(mergeRes.ok).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "winner.txt"), "utf8")).toBe("winner change\n");
+
+    // Even when caller still passes the pre-merge baseHead, safety check sees HEAD descends from
+    // baseHead and already contains winner's commit -> clean removal without force!
+    const postMergeSafety = await scopedGit.inspectWorktreeSafety(
+      repo,
+      wtMerged.worktreePath!,
+      wtMerged.branch!,
+      { baseHead: initialHead },
+    );
+    expect(postMergeSafety.hasPotentialDataLoss).toBe(false);
+    expect(postMergeSafety.unmergedCommitCount).toBe(0);
+
+    const removeWinner = await scopedGit.removeWorktree(
+      repo,
+      wtMerged.worktreePath!,
+      wtMerged.branch!,
+      { baseHead: initialHead },
+    );
+    expect(removeWinner.ok).toBe(true);
+    expect(fs.existsSync(wtMerged.worktreePath!)).toBe(false);
+
+    // Meanwhile, the unmerged sibling MUST STILL be blocked even though detached HEAD advanced!
+    const siblingSafety = await scopedGit.inspectWorktreeSafety(
+      repo,
+      wtUnmerged.worktreePath!,
+      wtUnmerged.branch!,
+      { baseHead: initialHead },
+    );
+    expect(siblingSafety.hasPotentialDataLoss).toBe(true);
+    expect(siblingSafety.unmergedCommitCount).toBe(1);
+
+    const forcedCleanup = await scopedGit.removeWorktree(
+      repo,
+      wtUnmerged.worktreePath!,
+      wtUnmerged.branch!,
+      { force: true, baseHead: initialHead },
+    );
+    expect(forcedCleanup.ok).toBe(true);
+  });
 });

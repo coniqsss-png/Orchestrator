@@ -254,12 +254,14 @@ export function computeCacheHitStats(
     return null;
   }
 
-  // Some CLIs only report cache reads in the final, authoritative turn summary.
-  // Use that pair only when no step reported cache data. Preserve partial coverage otherwise.
+  // Some CLIs only report cache telemetry in the final, authoritative turn summary
+  // (including cold cache-creation turns that report only cumulativeCacheWriteTokens).
+  // Use that summary only when no step reported cache data. Preserve partial coverage otherwise.
   const summaryOnly =
     usage.cacheReportedCalls === 0 &&
     usage.cumulativeInputTokens !== undefined &&
-    usage.cumulativeCacheReadTokens !== undefined;
+    (usage.cumulativeCacheReadTokens !== undefined ||
+      usage.cumulativeCacheWriteTokens !== undefined);
   if (usage.cacheReportedCalls !== undefined && !summaryOnly) {
     if (
       usage.cacheReportedCalls <= 0 ||
@@ -402,7 +404,9 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
       totalEffectiveBillableTokens += computeEffectiveBillableTokens(u, turn.agentId);
     }
 
+    let turnKnownRequests = 0;
     if (typeof u.apiCalls === "number" && u.apiCalls > 0) {
+      turnKnownRequests = u.apiCalls;
       totalApiCalls += u.apiCalls;
       totalKnownRequests += u.apiCalls;
     } else if (
@@ -413,6 +417,7 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
         turn.agentId !== "zcode" &&
         computeStepTotalTokens(u, turn.agentId) > 0)
     ) {
+      turnKnownRequests = 1;
       totalApiCalls += 1;
       totalKnownRequests += 1;
     }
@@ -424,10 +429,8 @@ export function computeThreadUsageSummary(turns: Turn[]): ThreadUsageSummary {
       totalPromptTokens += cacheStats.totalPromptTokens;
       if (cacheStats.reportedCalls !== undefined) {
         cacheReportedRequests += cacheStats.reportedCalls;
-      } else if (typeof u.apiCalls === "number" && u.apiCalls > 0) {
-        cacheReportedRequests += u.apiCalls;
-      } else {
-        cacheReportedRequests += 1;
+      } else if (turnKnownRequests > 0) {
+        cacheReportedRequests += turnKnownRequests;
       }
       if (cacheStats.isPartialCoverage) {
         anyTurnPartialCache = true;

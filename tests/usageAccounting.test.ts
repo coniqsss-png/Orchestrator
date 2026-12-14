@@ -1303,4 +1303,192 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
     expect(pausedTurnB.guardTriggered).toBe(true);
     expect(pausedTurnB.error).toContain("未自动重跑");
   });
+
+  it("advances session-cumulative baseline after failed/aborted turns so resumed turns never double-count tokens (B33)", async () => {
+    const dir = makeTempDir("orch-b33-cum-");
+    const repo = createTempGitRepo();
+    const store = new LocalStore(path.join(dir, "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-b33-wt-")));
+
+    const devinDet: AgentDetection = {
+      id: "devin",
+      status: "ready",
+      binaryPath: "/usr/bin/devin",
+      runnerCommand: "/usr/bin/devin",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: new Date().toISOString(),
+      models: [
+        {
+          id: "devin-swe",
+          name: "Devin SWE",
+          agentId: "devin",
+          supportedEfforts: ["medium"],
+          defaultEffort: "medium",
+        },
+      ],
+    };
+
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections.devin = devinDet;
+
+    let turnNumber = 0;
+    internals.adapters.devin = {
+      id: "devin",
+      readOnlyEnforcement: "none",
+      detect: async () => devinDet,
+      buildSpawnSpec: async () => ({ command: "devin", args: [], env: {}, preview: "devin" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        turnNumber += 1;
+        input.emit({ type: "session", sessionId: "devin_sess_b33" });
+        if (turnNumber === 1) {
+          // Turn 1 succeeds with cumulative 1,200
+          input.emit({
+            type: "usage",
+            usage: {
+              scope: "session-cumulative",
+              sessionSnapshot: { inputTokens: 1_000, outputTokens: 200, totalTokens: 1_200 },
+            },
+          });
+          input.emit({ type: "text_replace", text: "Turn 1 done." });
+          return { exitCode: 0, aborted: false, commandPreview: "devin" };
+        }
+        if (turnNumber === 2) {
+          // Turn 2 consumes 15,000 (session total 16,200) and then FAILS with exitCode 1
+          input.emit({
+            type: "usage",
+            usage: {
+              scope: "session-cumulative",
+              sessionSnapshot: { inputTokens: 14_000, outputTokens: 2_200, totalTokens: 16_200 },
+            },
+          });
+          input.emit({ type: "error", message: "transient upstream error" });
+          return { exitCode: 1, aborted: false, commandPreview: "devin" };
+        }
+        if (turnNumber === 3) {
+          // Turn 3 consumes 800 (session total 17,000) and is manually ABORTED
+          input.emit({
+            type: "usage",
+            usage: {
+              scope: "session-cumulative",
+              sessionSnapshot: { inputTokens: 14_600, outputTokens: 2_400, totalTokens: 17_000 },
+            },
+          });
+          return { exitCode: null, aborted: true, commandPreview: "devin" };
+        }
+        // Turn 4 resumes same session and consumes 1,000 more (session total 18,000)
+        input.emit({
+          type: "usage",
+          usage: {
+            scope: "session-cumulative",
+            sessionSnapshot: { inputTokens: 15_400, outputTokens: 2_600, totalTokens: 18_000 },
+          },
+        });
+        input.emit({ type: "text_replace", text: "Turn 4 done." });
+        return { exitCode: 0, aborted: false, commandPreview: "devin" };
+      },
+    };
+
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "devin");
+    store.updateThreadSettings(thread.id, { model: "devin-swe" });
+
+    for (const prompt of ["step 1", "step 2", "step 3", "step 4"]) {
+      const done = waitForFinish(orchestrator, thread.id);
+      await orchestrator.sendMessage({
+        threadId: thread.id,
+        prompt,
+        agentId: "devin",
+        model: "devin-swe",
+      });
+      await done;
+    }
+
+    const assistantTurns = store.getThread(thread.id)!.turns.filter((t) => t.role === "assistant");
+    expect(assistantTurns).toHaveLength(4);
+    expect(assistantTurns.map((t) => t.status)).toEqual(["completed", "error", "aborted", "completed"]);
+    expect(assistantTurns.map((t) => computeTurnTotalTokens(t.usage, "devin"))).toEqual([
+      1_200,
+      15_000,
+      800,
+      1_000,
+    ]);
+
+    // Thread total MUST equal exact session total (18,000), never double-counting Turn 2 or Turn 3!
+    const summary = computeThreadUsageSummary(store.getThread(thread.id)!.turns);
+    expect(summary.totalCumulativeTokens).toBe(18_000);
+  });
+
+  it("reports known 0% cache hit rate for summary-only cache-write turns and does not inflate cacheReportedRequests for apiCalls-less turns (B33)", () => {
+    // 1. Summary-only cold cache creation turn (only cumulativeCacheWriteTokens reported) -> 0% known, NOT null
+    const coldSummaryStats = computeCacheHitStats(
+      {
+        scope: "turn-cumulative",
+        apiCalls: 2,
+        cacheReportedCalls: 0,
+        cumulativeInputTokens: 1_000,
+        cumulativeCacheWriteTokens: 4_000,
+        cumulativeOutputTokens: 500,
+        cumulativeTotalTokens: 5_500,
+      },
+      "claude-code",
+    );
+    expect(coldSummaryStats).not.toBeNull();
+    expect(coldSummaryStats?.hitRate).toBe(0);
+    expect(coldSummaryStats?.cacheReadTokens).toBe(0);
+    expect(coldSummaryStats?.totalPromptTokens).toBe(5_000);
+
+    // 2. Mixed multi-model thread: Claude has 2/3 requests with cache telemetry; Codex has NO apiCalls.
+    // Codex turn must NOT fabricate +1 cacheReportedRequests (which would mask Claude's missing 3rd request as 3/3).
+    const turns: Turn[] = [
+      {
+        id: "t1",
+        role: "assistant",
+        agentId: "claude-code",
+        status: "completed",
+        content: "claude",
+        startedAt: "2026-12-14T10:00:00.000Z",
+        finishedAt: "2026-12-14T10:00:01.000Z",
+        usage: {
+          scope: "turn-cumulative",
+          apiCalls: 3,
+          cacheReportedCalls: 2,
+          cacheReportedReadTokens: 6_000,
+          cacheReportedPromptTokens: 10_000,
+          cumulativeInputTokens: 5_000,
+          cumulativeCacheReadTokens: 6_000,
+          cumulativeOutputTokens: 400,
+          cumulativeTotalTokens: 11_400,
+        },
+      },
+      {
+        id: "t2",
+        role: "assistant",
+        agentId: "codex",
+        status: "completed",
+        content: "codex",
+        startedAt: "2026-12-14T10:00:02.000Z",
+        finishedAt: "2026-12-14T10:00:03.000Z",
+        usage: {
+          scope: "turn-cumulative",
+          inputTokens: 10_000,
+          cacheReadTokens: 8_000,
+          outputTokens: 500,
+          totalTokens: 10_500,
+          cumulativeInputTokens: 10_000,
+          cumulativeCacheReadTokens: 8_000,
+          cumulativeOutputTokens: 500,
+          cumulativeTotalTokens: 10_500,
+        },
+      },
+    ];
+    const mixedSummary = computeThreadUsageSummary(turns);
+    expect(mixedSummary.cacheReportedTurns).toBe(2);
+    expect(mixedSummary.totalKnownRequests).toBe(3);
+    expect(mixedSummary.cacheReportedRequests).toBe(2);
+    expect(mixedSummary.hasPartialCacheCoverage).toBe(true);
+  });
 });
