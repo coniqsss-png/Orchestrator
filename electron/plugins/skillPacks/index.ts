@@ -1,24 +1,34 @@
+import { API_GRAPH_AND_DATA_MCP_SKILL_SEEDS } from "./apiGraphAndDataMcpSkills";
+import { APPLE_AND_AI_ENGINEERING_SKILL_SEEDS } from "./appleAndAiEngineeringSkills";
 import { ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS } from "./archaeologyAndDocsSkills";
 import { BACKEND_AND_DATA_SKILL_SEEDS } from "./backendAndDataSkills";
 import { COLLABORATION_AND_STRATEGY_SKILL_SEEDS } from "./collaborationAndStrategySkills";
 import { FRONTEND_AND_DESIGN_SKILL_SEEDS } from "./frontendAndDesignSkills";
 import { INFRA_AND_SECURITY_SKILL_SEEDS } from "./infraAndSecuritySkills";
 import { LANGUAGES_AND_RUNTIME_SKILL_SEEDS } from "./languagesAndRuntimeSkills";
+import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { RELIABILITY_AND_REFACTORING_SKILL_SEEDS } from "./reliabilityAndRefactoringSkills";
+import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
+import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
 import type { BuiltinMarketplaceSeed } from "./types";
 import { WORKFLOW_AND_AUTHORING_SKILL_SEEDS } from "./workflowAndAuthoringSkills";
 
 export type { BuiltinMarketplaceSeed } from "./types";
 export {
+  API_GRAPH_AND_DATA_MCP_SKILL_SEEDS,
+  APPLE_AND_AI_ENGINEERING_SKILL_SEEDS,
   ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS,
   BACKEND_AND_DATA_SKILL_SEEDS,
   COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
   FRONTEND_AND_DESIGN_SKILL_SEEDS,
   INFRA_AND_SECURITY_SKILL_SEEDS,
   LANGUAGES_AND_RUNTIME_SKILL_SEEDS,
+  MOTION_AND_ANALYTICS_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
   RELIABILITY_AND_REFACTORING_SKILL_SEEDS,
+  SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
+  SYSTEMS_LANGUAGES_SKILL_SEEDS,
   WORKFLOW_AND_AUTHORING_SKILL_SEEDS,
 };
 
@@ -39,4 +49,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...INFRA_AND_SECURITY_SKILL_SEEDS,
   ...ARCHAEOLOGY_AND_DOCS_SKILL_SEEDS,
   ...COLLABORATION_AND_STRATEGY_SKILL_SEEDS,
+  // Batch 3 (10 specialist systems, mobile, LLM eval, SRE, a11y/i18n, motion, analytics, GraphQL/tRPC & data MCP packs)
+  ...SYSTEMS_LANGUAGES_SKILL_SEEDS,
+  ...APPLE_AND_AI_ENGINEERING_SKILL_SEEDS,
+  ...SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
+  ...MOTION_AND_ANALYTICS_SKILL_SEEDS,
+  ...API_GRAPH_AND_DATA_MCP_SKILL_SEEDS,
 ];

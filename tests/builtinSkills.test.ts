@@ -41,9 +41,36 @@ const EXPECTED_ROUND2_SKILL_PACKS: Record<string, readonly string[]> = {
   "indie-mvp-strategist": ["mvp-interview", "launch-plan", "pricing-compare"],
 };
 
+const EXPECTED_ROUND3_SKILL_PACKS: Record<string, readonly string[]> = {
+  "go-systems-engineer": ["go-review", "goroutine-audit", "go-bench"],
+  "rust-safety-craftsman": ["rust-audit", "lifetime-fix", "unsafe-review"],
+  "swift-ios-craftsman": ["swiftui-review", "ios-perf", "swift-concurrency"],
+  "llm-eval-prompt-engineer": ["prompt-eval", "rag-audit", "structured-output"],
+  "observability-sre-coach": ["slo-design", "postmortem", "log-audit"],
+  "a11y-i18n-specialist": ["i18n-audit", "wcag-check", "rtl-layout"],
+  "css-motion-microinteraction": ["motion-audit", "micro-ux", "theme-tokens"],
+  "sql-analytics-modeler": ["sql-metric", "funnel-analysis", "data-quality"],
+  "graphql-trpc-designer": ["gql-schema", "trpc-router", "n-plus-one"],
+  "postgres-redis-mcp-starter": ["db-inspect", "cache-audit"],
+};
+
+const EXPECTED_ROUND3_CATEGORIES: Record<string, string> = {
+  "go-systems-engineer": "architecture",
+  "rust-safety-craftsman": "architecture",
+  "swift-ios-craftsman": "architecture",
+  "llm-eval-prompt-engineer": "workflow",
+  "observability-sre-coach": "release",
+  "a11y-i18n-specialist": "review",
+  "css-motion-microinteraction": "utility",
+  "sql-analytics-modeler": "utility",
+  "graphql-trpc-designer": "architecture",
+  "postgres-redis-mcp-starter": "mcp",
+};
+
 const ALL_CURATED_SKILL_PACKS: Record<string, readonly string[]> = {
   ...EXPECTED_ROUND1_SKILL_PACKS,
   ...EXPECTED_ROUND2_SKILL_PACKS,
+  ...EXPECTED_ROUND3_SKILL_PACKS,
 };
 
 const tempDirs: string[] = [];
@@ -63,10 +90,10 @@ afterEach(() => {
   }
 });
 
-describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
-  it("contains all 28 curated entries with interactive-clarifier first and all 18 engineering/specialist packs registered", () => {
+describe("Built-in Marketplace Skills Catalog (all 38 packs)", () => {
+  it("contains all 38 curated entries with interactive-clarifier first and all 28 engineering/specialist packs registered", () => {
     const entries = getBuiltinMarketplaceEntries();
-    expect(entries).toHaveLength(28);
+    expect(entries).toHaveLength(38);
     expect(entries[0]?.id).toBe("interactive-clarifier");
 
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -78,9 +105,15 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
       );
       expect(actualTriggers).toEqual(expectedTriggers);
     }
+
+    for (const [packId, expectedCategory] of Object.entries(EXPECTED_ROUND3_CATEGORIES)) {
+      const entry = byId.get(packId);
+      expect(entry?.category, `unexpected category for "${packId}"`).toBe(expectedCategory);
+      expect(entry?.manifest.category).toBe(expectedCategory);
+    }
   });
 
-  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 28 packs and core defaults", () => {
+  it("passes validatePluginManifest with 0 errors and has zero duplicate IDs or slash triggers across all 38 packs and core defaults", () => {
     const entries = getBuiltinMarketplaceEntries();
     const seenIds = new Set<string>();
     const seenTriggers = new Map<string, string>();
@@ -127,8 +160,8 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
       }
     }
 
-    // 23 core marketplace triggers + 24 Round 1 + 30 Round 2 = 77 unique triggers
-    expect(seenTriggers.size).toBe(77);
+    // 23 core marketplace triggers + 24 Round 1 + 30 Round 2 + 29 Round 3 = 106 unique triggers
+    expect(seenTriggers.size).toBe(106);
   });
 
   it("bundles safe, non-empty, actionable rules/*.md files for every file-backed skill within SDK bounds and includes native Orchestrator guidance", () => {
@@ -174,7 +207,7 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
         expect(bundledContent!.trim().length).toBeGreaterThan(80);
       }
 
-      // Deep quality checks for all 18 curated skill packs (Round 1 + Round 2)
+      // Deep quality checks for all 28 curated skill packs (Round 1 + Round 2 + Round 3)
       if (entry.id in ALL_CURATED_SKILL_PACKS) {
         const skills = entry.manifest.contributes.skills ?? [];
         expect(skills.length).toBeGreaterThanOrEqual(1);
@@ -218,9 +251,24 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
     const mvpGuide = byId.get("indie-mvp-strategist")?.files?.[0]?.content ?? "";
     expect(mvpGuide).toContain("ask-user");
     expect(mvpGuide).toContain("compare");
+
+    // Round 3 native Orchestrator block/domain guidance checks
+    const llmEvalGuide = byId.get("llm-eval-prompt-engineer")?.files?.[0]?.content ?? "";
+    expect(llmEvalGuide).toContain("ask-user");
+    expect(llmEvalGuide).toContain("compare");
+
+    const sreGuide = byId.get("observability-sre-coach")?.files?.[0]?.content ?? "";
+    expect(sreGuide).toContain("flowchart");
+
+    const sqlAnalyticsGuide = byId.get("sql-analytics-modeler")?.files?.[0]?.content ?? "";
+    expect(sqlAnalyticsGuide).toContain("ask-user");
+
+    const pgRedisGuide = byId.get("postgres-redis-mcp-starter")?.files?.[0]?.content ?? "";
+    expect(pgRedisGuide).toContain("EXPLAIN");
+    expect(pgRedisGuide).toContain("SCAN");
   });
 
-  it("declares valid settingsSchema types, options, defaults, and non-secret configs on all curated skill packs", () => {
+  it("declares valid settingsSchema types, options, defaults, and strict envKeys-only MCP secret discipline across all 38 packs", () => {
     const entries = getBuiltinMarketplaceEntries();
     const validTypes = new Set(["string", "secret", "boolean", "number", "select"]);
 
@@ -239,8 +287,8 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
         if (field.type === "secret") {
           expect(field.defaultValue).toBeUndefined();
           expect(
-            entry.id in ALL_CURATED_SKILL_PACKS,
-            `curated skill pack "${entry.id}" must only use non-secret settingsSchema fields`,
+            entry.id in ALL_CURATED_SKILL_PACKS && entry.category !== "mcp",
+            `non-MCP curated skill pack "${entry.id}" must only use non-secret settingsSchema fields`,
           ).toBe(false);
         }
 
@@ -282,10 +330,40 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
       if (entry.id in ALL_CURATED_SKILL_PACKS) {
         expect(schema.length).toBeGreaterThanOrEqual(2);
       }
+
+      for (const server of entry.manifest.contributes.mcpServers ?? []) {
+        expect("env" in server, `MCP server "${server.id}" in "${entry.id}" must not hardcode env`).toBe(
+          false,
+        );
+        for (const envKey of server.envKeys ?? []) {
+          expect(
+            seenKeys.has(envKey),
+            `MCP server "${server.id}" envKey "${envKey}" missing from settingsSchema of "${entry.id}"`,
+          ).toBe(true);
+        }
+      }
     }
+
+    // Explicit schema & declarative envKeys checks for postgres-redis-mcp-starter
+    const pgRedisEntry = entries.find((e) => e.id === "postgres-redis-mcp-starter")!;
+    expect(pgRedisEntry).toBeDefined();
+    expect(pgRedisEntry.extensionPoints).toEqual(
+      expect.arrayContaining(["slashCommands", "skills", "mcpServers"]),
+    );
+    const pgUrlField = pgRedisEntry.manifest.settingsSchema?.find(
+      (f) => f.key === "POSTGRES_READONLY_URL",
+    );
+    expect(pgUrlField?.type).toBe("secret");
+    expect(pgUrlField?.defaultValue).toBeUndefined();
+    const redisHostField = pgRedisEntry.manifest.settingsSchema?.find((f) => f.key === "REDIS_HOST");
+    expect(redisHostField?.type).toBe("string");
+    expect(pgRedisEntry.manifest.contributes.mcpServers?.map((s) => s.id)).toEqual([
+      "postgres-readonly-mcp",
+      "redis-inspect-mcp",
+    ]);
   });
 
-  it("installs all 28 built-in plugins cleanly via PluginService, activates rules/commands/settings, and uninstalls cleanly", () => {
+  it("installs all 38 built-in plugins cleanly via PluginService, activates rules/commands/settings, isolates MCP secrets, and uninstalls cleanly", () => {
     const root = makeTempDir("orch-builtin-skills-");
     const store = new LocalStore(path.join(root, "state.json"));
     const globalPluginsDir = path.join(root, "global-plugins");
@@ -313,7 +391,7 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
       }
     }
 
-    // 2. Verify all 18 curated skill packs activate their slash commands, rules, and non-secret defaults cleanly
+    // 2. Verify all 28 curated skill packs activate their slash commands, rules, and non-secret defaults cleanly
     for (const entry of entries) {
       service.togglePlugin(entry.id, false);
     }
@@ -329,13 +407,54 @@ describe("Built-in Marketplace Skills Catalog (all 28 packs)", () => {
       expect(ruleBlock).toContain(`[Plugin: ${entry.name}`);
       expect(ruleBlock).toContain(`[Plugin: ${entry.name} · 偏好设置]`);
       for (const field of entry.manifest.settingsSchema ?? []) {
-        if (field.defaultValue !== undefined) {
+        if (field.type === "secret") {
+          expect(ruleBlock).not.toContain(`- ${field.label}:`);
+        } else if (field.defaultValue !== undefined) {
           expect(ruleBlock).toContain(`- ${field.label}:`);
         }
       }
 
       expect(service.togglePlugin(packId, false).ok).toBe(true);
     }
+
+    // 2b. Verify postgres-redis-mcp-starter declarative MCP status, envKeys resolution, and strict secret isolation
+    expect(service.togglePlugin("postgres-redis-mcp-starter", true).ok).toBe(true);
+    const beforeMcp = service.getActiveMcpServers();
+    expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(false);
+    expect(beforeMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.missingKeys).toEqual([
+      "POSTGRES_READONLY_URL",
+    ]);
+    expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(false);
+    expect(beforeMcp.find((s) => s.server.id === "redis-inspect-mcp")?.missingKeys).toEqual([
+      "REDIS_HOST",
+    ]);
+
+    const secretPgUrl = "postgresql://ro_user:SUPER_SECRET_PG_PASS_991@127.0.0.1:5432/analytics";
+    expect(
+      service.updatePluginSettings("postgres-redis-mcp-starter", {
+        POSTGRES_READONLY_URL: secretPgUrl,
+        REDIS_HOST: "127.0.0.1:6379",
+      }).ok,
+    ).toBe(true);
+
+    const afterMcp = service.getActiveMcpServers();
+    expect(afterMcp.find((s) => s.server.id === "postgres-readonly-mcp")?.configured).toBe(true);
+    expect(afterMcp.find((s) => s.server.id === "redis-inspect-mcp")?.configured).toBe(true);
+    expect(
+      service.resolveMcpServerEnv("postgres-redis-mcp-starter", "postgres-readonly-mcp"),
+    ).toEqual({
+      POSTGRES_READONLY_URL: secretPgUrl,
+    });
+    expect(service.resolveMcpServerEnv("postgres-redis-mcp-starter", "redis-inspect-mcp")).toEqual({
+      REDIS_HOST: "127.0.0.1:6379",
+    });
+
+    const pgRedisRuleBlock = service.getActiveRuleBlocks();
+    expect(pgRedisRuleBlock).toContain("127.0.0.1:6379");
+    expect(pgRedisRuleBlock).not.toContain("SUPER_SECRET_PG_PASS_991");
+    expect(pgRedisRuleBlock).not.toContain(secretPgUrl);
+    expect(pgRedisRuleBlock).not.toContain("PostgreSQL 只读连接串");
+    expect(service.togglePlugin("postgres-redis-mcp-starter", false).ok).toBe(true);
 
     // 3. Uninstall every plugin cleanly
     for (const entry of entries) {
