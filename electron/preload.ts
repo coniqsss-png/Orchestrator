@@ -100,6 +100,25 @@ const api: OrchestratorApi = {
   captureWebviewScreenshot: (webContentsId, name) =>
     ipcRenderer.invoke("orchestrator:capture-webview", webContentsId, name),
 
+  pluginsGetSnapshot: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:plugins-get-snapshot", workspacePath),
+  pluginsRescan: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:plugins-rescan", workspacePath),
+  pluginsToggle: (input) => ipcRenderer.invoke("orchestrator:plugins-toggle", input),
+  pluginsUpdateSettings: (input) =>
+    ipcRenderer.invoke("orchestrator:plugins-update-settings", input),
+  pluginsInstallMarketplace: (input) =>
+    ipcRenderer.invoke("orchestrator:plugins-install-marketplace", input),
+  pluginsPickAndImport: (input) =>
+    ipcRenderer.invoke("orchestrator:plugins-pick-and-import", input),
+  pluginsUninstall: (input) => ipcRenderer.invoke("orchestrator:plugins-uninstall", input),
+  pluginsOpenDir: (input) => ipcRenderer.invoke("orchestrator:plugins-open-dir", input),
+  pluginsAddRegistry: (input) => ipcRenderer.invoke("orchestrator:plugins-add-registry", input),
+  pluginsRemoveRegistry: (input) =>
+    ipcRenderer.invoke("orchestrator:plugins-remove-registry", input),
+  pluginsRefreshRegistries: (workspacePath) =>
+    ipcRenderer.invoke("orchestrator:plugins-refresh-registries", workspacePath),
+
   onStreamEvent: (listener) => {
     if (typeof listener !== "function") {
       return () => {};

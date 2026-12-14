@@ -1,0 +1,1056 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createPluginManifestTemplate,
+  isSafePluginUrl,
+  isSafeRelativePluginPath,
+  MAX_REMOTE_REGISTRY_BYTES,
+  parseRemoteRegistryPayload,
+  PLUGIN_MANIFEST_FILENAME,
+  PLUGIN_SDK_VERSION,
+  validatePluginManifest,
+  type ExternalPluginAdapterBridge,
+  type ExternalPluginAdapterEvent,
+  type ExternalPluginHostContext,
+  type PluginManifest,
+} from "../shared/pluginSdk";
+import { AgentOrchestrator } from "../electron/agents/registry";
+import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
+import { PluginService } from "../electron/plugins/PluginService";
+import { LocalStore } from "../electron/store/LocalStore";
+
+const tempDirs: string[] = [];
+const openServers: http.Server[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writePluginDir(
+  parentDir: string,
+  folderName: string,
+  manifest: Record<string, unknown>,
+  extraFiles?: Record<string, string>,
+): string {
+  const dir = path.join(parentDir, folderName);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, PLUGIN_MANIFEST_FILENAME),
+    JSON.stringify(manifest, null, 2),
+    "utf8",
+  );
+  if (extraFiles) {
+    for (const [relPath, content] of Object.entries(extraFiles)) {
+      const fullPath = path.join(dir, relPath);
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, content, "utf8");
+    }
+  }
+  return dir;
+}
+
+afterEach(async () => {
+  while (openServers.length > 0) {
+    const srv = openServers.pop();
+    if (srv) {
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+        if (typeof srv.closeAllConnections === "function") {
+          srv.closeAllConnections();
+        }
+      });
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Plugin SDK manifest & URL validation", () => {
+  it("validates the built-in manifest template and all 5 curated marketplace entries across all 4 extension points", () => {
+    const templateParsed = JSON.parse(createPluginManifestTemplate());
+    const templateResult = validatePluginManifest(templateParsed);
+    expect(templateResult.ok).toBe(true);
+
+    const entries = getBuiltinMarketplaceEntries();
+    expect(entries.length).toBe(5);
+
+    const coveredExtensions = new Set<string>();
+    for (const entry of entries) {
+      const res = validatePluginManifest(entry.manifest);
+      expect(res.ok).toBe(true);
+      for (const ext of entry.extensionPoints) {
+        coveredExtensions.add(ext);
+      }
+    }
+    expect(coveredExtensions).toEqual(
+      new Set(["slashCommands", "skills", "mcpServers", "agentAdapters"]),
+    );
+  });
+
+  it("rejects malformed manifests, path traversal, hardcoded MCP secrets, secret defaults, and unsafe URLs", () => {
+    expect(validatePluginManifest(null).ok).toBe(false);
+    expect(validatePluginManifest({ sdkVersion: "2.0" }).ok).toBe(false);
+
+    // Invalid id, bad semver, path traversal in skill file, hardcoded mcp env, unsafe http url
+    const badManifest = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "../Evil Plugin",
+      name: "Bad",
+      version: "not-semver",
+      description: "bad manifest",
+      homepage: "http://evil.example.com",
+      settingsSchema: [
+        {
+          key: "API_KEY",
+          label: "API Key",
+          type: "secret",
+          defaultValue: "hardcoded-secret",
+        },
+      ],
+      contributes: {
+        skills: [
+          { id: "s1", name: "Traversal", file: "../../etc/passwd" },
+          { id: "s2", name: "Script", file: "rules/run.sh" },
+        ],
+        mcpServers: [
+          {
+            id: "bad-mcp",
+            name: "Bad MCP",
+            transport: "http",
+            url: "http://remote-insecure.example.com/mcp",
+            env: { SECRET: "leaked" },
+          },
+        ],
+        agentAdapters: [
+          {
+            id: "bad-adapter",
+            name: "Bad Adapter",
+            protocol: "http-bridge",
+            endpoint: "file:///etc/passwd",
+            entry: "../escape.js",
+          },
+        ],
+      },
+    };
+
+    const res = validatePluginManifest(badManifest);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.errors.some((e) => e.includes("id"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("version"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("homepage"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("defaultValue"))).toBe(true);
+      expect(res.errors.some((e) => e.includes(".file"))).toBe(true);
+      expect(res.errors.some((e) => e.includes(".env is forbidden"))).toBe(true);
+      expect(res.errors.some((e) => e.includes(".endpoint"))).toBe(true);
+      expect(res.errors.some((e) => e.includes(".entry"))).toBe(true);
+    }
+
+    expect(isSafeRelativePluginPath("rules/guide.md", [".md", ".txt"])).toBe(true);
+    expect(isSafeRelativePluginPath("../rules/guide.md", [".md", ".txt"])).toBe(false);
+    expect(isSafeRelativePluginPath("/etc/passwd", [".md", ".txt"])).toBe(false);
+    expect(isSafeRelativePluginPath("rules\\guide.md", [".md", ".txt"])).toBe(false);
+
+    expect(isSafePluginUrl("https://plugins.example.com/registry.json")).toBe(true);
+    expect(isSafePluginUrl("http://127.0.0.1:4310/registry.json")).toBe(true);
+    expect(isSafePluginUrl("http://localhost:4310/registry.json")).toBe(true);
+    expect(isSafePluginUrl("http://example.com/registry.json")).toBe(false);
+    expect(isSafePluginUrl("https://user:pass@example.com/registry.json")).toBe(false);
+    expect(isSafePluginUrl("file:///etc/passwd")).toBe(false);
+  });
+
+  it("validates remote registry payloads strictly and rejects invalid envelopes", () => {
+    expect(parseRemoteRegistryPayload("not-object", { id: "r1", name: "R1" }).ok).toBe(false);
+    expect(
+      parseRemoteRegistryPayload({ sdkVersion: "9.9", plugins: [] }, { id: "r1", name: "R1" }).ok,
+    ).toBe(false);
+    expect(
+      parseRemoteRegistryPayload(
+        { sdkVersion: PLUGIN_SDK_VERSION, plugins: [{ invalid: true }] },
+        { id: "r1", name: "R1" },
+      ).ok,
+    ).toBe(false);
+  });
+});
+
+describe("PluginService scan, security containment, local import, marketplace & runtime resolvers", () => {
+  it("scans global + workspace dirs with workspace precedence and blocks symlink escapes fail-closed", () => {
+    const root = makeTempDir("orch-plugin-scan-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const outsideDir = path.join(root, "outside");
+    const wsPluginsDir = path.join(workspaceDir, ".orchestrator", "plugins");
+    fs.mkdirSync(globalPluginsDir, { recursive: true });
+    fs.mkdirSync(wsPluginsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const outsideSecret = path.join(outsideDir, "secret.md");
+    fs.writeFileSync(outsideSecret, "OUTSIDE_SECRET_TOKEN_NEVER_LEAK", "utf8");
+
+    // 1. Same plugin ID in both global and workspace -> workspace shadows global
+    writePluginDir(globalPluginsDir, "shared-kit", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "shared-kit",
+      name: "Shared Kit (Global)",
+      version: "1.0.0",
+      description: "Global version",
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "shared-cmd",
+            label: "Global Cmd",
+            description: "from global",
+            template: "GLOBAL_TEMPLATE",
+          },
+        ],
+        skills: [{ id: "rule-1", name: "Global Rule", content: "GLOBAL_RULE_TEXT" }],
+      },
+    });
+    writePluginDir(wsPluginsDir, "shared-kit", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "shared-kit",
+      name: "Shared Kit (Workspace)",
+      version: "1.1.0",
+      description: "Workspace override",
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "shared-cmd",
+            label: "Workspace Cmd",
+            description: "from workspace",
+            template: "WORKSPACE_TEMPLATE",
+          },
+        ],
+        skills: [{ id: "rule-1", name: "Workspace Rule", content: "WORKSPACE_RULE_TEXT" }],
+      },
+    });
+
+    // 2. Plugin whose skill file is a symlink escaping outside its plugin directory
+    const escapePluginDir = writePluginDir(globalPluginsDir, "symlink-skill-plugin", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "symlink-skill-plugin",
+      name: "Symlink Skill Plugin",
+      version: "1.0.0",
+      description: "Attempts symlink escape via skill file",
+      contributes: {
+        skills: [{ id: "evil", name: "Evil Rule", file: "rules/leak.md" }],
+      },
+    });
+    fs.mkdirSync(path.join(escapePluginDir, "rules"), { recursive: true });
+    fs.symlinkSync(outsideSecret, path.join(escapePluginDir, "rules", "leak.md"));
+
+    // 3. Symlinked plugin folder pointing outside managed global plugins dir
+    const outsidePlugin = writePluginDir(outsideDir, "outside-plugin", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "outside-plugin",
+      name: "Outside Plugin",
+      version: "1.0.0",
+      description: "Should not load via symlink",
+      contributes: {
+        skills: [{ id: "out", name: "Out", content: "OUTSIDE_PLUGIN_RULE" }],
+      },
+    });
+    fs.symlinkSync(outsidePlugin, path.join(globalPluginsDir, "linked-outside"));
+
+    // 4. Corrupt manifest folder -> recorded in loadErrors without breaking other plugins
+    const brokenDir = path.join(globalPluginsDir, "broken-json");
+    fs.mkdirSync(brokenDir, { recursive: true });
+    fs.writeFileSync(path.join(brokenDir, PLUGIN_MANIFEST_FILENAME), "{ not valid json", "utf8");
+
+    const service = new PluginService(store, { globalPluginsDir });
+    const snapshot = service.getSnapshot(workspaceDir);
+
+    // Precedence check
+    const wsRecord = snapshot.installed.find(
+      (p) => p.id === "shared-kit" && p.scope === "workspace",
+    );
+    const globalRecord = snapshot.installed.find(
+      (p) => p.id === "shared-kit" && p.scope === "global",
+    );
+    expect(wsRecord?.shadowsGlobal).toBe(true);
+    expect(globalRecord?.shadowedByWorkspace).toBe(true);
+
+    // Active slash commands & rules reflect workspace override and NEVER leak symlink secrets or outside plugin
+    const activeCommands = service.getActiveSlashCommands(workspaceDir);
+    expect(activeCommands).toHaveLength(1);
+    expect(activeCommands[0].template).toBe("WORKSPACE_TEMPLATE");
+    expect(activeCommands[0].scope).toBe("workspace");
+
+    const rules = service.getActiveRuleBlocks(workspaceDir, "codex");
+    expect(rules).toContain("WORKSPACE_RULE_TEXT");
+    expect(rules).not.toContain("GLOBAL_RULE_TEXT");
+    expect(rules).not.toContain("OUTSIDE_SECRET_TOKEN_NEVER_LEAK");
+    expect(rules).not.toContain("OUTSIDE_PLUGIN_RULE");
+
+    // Symlink skill recorded a clear warning; outside symlink dir & broken JSON recorded in loadErrors
+    const symlinkRecord = snapshot.installed.find((p) => p.id === "symlink-skill-plugin");
+    expect(symlinkRecord?.warnings.some((w) => w.includes("软链接"))).toBe(true);
+    expect(snapshot.installed.some((p) => p.id === "outside-plugin")).toBe(false);
+    expect(snapshot.loadErrors.some((e) => e.dirName === "linked-outside")).toBe(true);
+    expect(snapshot.loadErrors.some((e) => e.dirName === "broken-json")).toBe(true);
+
+    // Uninstalling workspace override restores global version cleanly
+    const uninstallRes = service.uninstallPlugin("shared-kit", "workspace", workspaceDir);
+    expect(uninstallRes.ok).toBe(true);
+    expect(service.getActiveSlashCommands(workspaceDir)[0]?.template).toBe("GLOBAL_TEMPLATE");
+    expect(service.getActiveRuleBlocks(workspaceDir, "codex")).toContain("GLOBAL_RULE_TEXT");
+  });
+
+  it("imports valid local plugins cleanly and rejects symlinks, missing files, and oversized files", () => {
+    const root = makeTempDir("orch-plugin-import-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const workspaceDir = path.join(root, "workspace");
+    const sourcesDir = path.join(root, "sources");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(sourcesDir, { recursive: true });
+
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // 1. Valid local plugin with relative markdown rule file
+    const validSrc = writePluginDir(
+      sourcesDir,
+      "my-local-plugin",
+      {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "my-local-plugin",
+        name: "My Local Plugin",
+        version: "1.0.0",
+        description: "Imported from local folder",
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "local-check",
+              label: "Local Check",
+              description: "Run local check",
+              template: "Run local checks now.",
+            },
+          ],
+          skills: [{ id: "local-guide", name: "Local Guide", file: "rules/guide.md" }],
+        },
+      },
+      {
+        "rules/guide.md": "Always verify edge cases before committing.",
+      },
+    );
+
+    const imported = service.importLocalPlugin(validSrc, "workspace", workspaceDir);
+    expect(imported.ok).toBe(true);
+    expect(imported.plugin?.id).toBe("my-local-plugin");
+    expect(imported.plugin?.scope).toBe("workspace");
+    expect(service.getActiveSlashCommands(workspaceDir).some((c) => c.trigger === "local-check")).toBe(
+      true,
+    );
+    expect(service.getActiveRuleBlocks(workspaceDir)).toContain(
+      "Always verify edge cases before committing.",
+    );
+
+    // 2. Rejects plugin folder containing a symlink
+    const symlinkSrc = writePluginDir(sourcesDir, "symlink-import", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "symlink-import",
+      name: "Symlink Import",
+      version: "1.0.0",
+      description: "Has a symlink",
+      contributes: {
+        skills: [{ id: "s", name: "S", content: "ok" }],
+      },
+    });
+    fs.symlinkSync(path.join(validSrc, "rules", "guide.md"), path.join(symlinkSrc, "sneaky.md"));
+    const symlinkRes = service.importLocalPlugin(symlinkSrc, "global");
+    expect(symlinkRes.ok).toBe(false);
+    expect(symlinkRes.error).toContain("符号链接");
+
+    // 3. Rejects plugin declaring missing skill file
+    const missingSkillSrc = writePluginDir(sourcesDir, "missing-skill", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "missing-skill",
+      name: "Missing Skill",
+      version: "1.0.0",
+      description: "References missing rule file",
+      contributes: {
+        skills: [{ id: "s", name: "S", file: "rules/missing.md" }],
+      },
+    });
+    const missingRes = service.importLocalPlugin(missingSkillSrc, "global");
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.error).toContain("rules/missing.md");
+
+    // 4. Rejects oversized single file (> 1 MiB)
+    const oversizedSrc = writePluginDir(sourcesDir, "oversized-plugin", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "oversized-plugin",
+      name: "Oversized Plugin",
+      version: "1.0.0",
+      description: "Too large",
+      contributes: {
+        skills: [{ id: "s", name: "S", content: "ok" }],
+      },
+    });
+    fs.writeFileSync(path.join(oversizedSrc, "blob.txt"), Buffer.alloc(1024 * 1024 + 16, 65));
+    const oversizedRes = service.importLocalPlugin(oversizedSrc, "global");
+    expect(oversizedRes.ok).toBe(false);
+    expect(oversizedRes.error).toContain("1 MiB");
+  });
+
+  it("supports 1-click marketplace install, toggle, MCP settings persistence (0600), and clean uninstall", () => {
+    const root = makeTempDir("orch-plugin-mkt-");
+    const statePath = path.join(root, "state.json");
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const store = new LocalStore(statePath);
+    const service = new PluginService(store, { globalPluginsDir });
+
+    const initialUserSlashCount = store.getData().slashCommands.length;
+
+    // 1. Install file-backed code-review-toolkit globally
+    const reviewInstall = service.installMarketplacePlugin("code-review-toolkit", "global");
+    expect(reviewInstall.ok).toBe(true);
+    expect(
+      fs.existsSync(path.join(globalPluginsDir, "code-review-toolkit", "rules", "code-review.md")),
+    ).toBe(true);
+    expect(service.getActiveSlashCommands().map((c) => c.trigger)).toEqual(
+      expect.arrayContaining(["pr-review", "security-audit"]),
+    );
+    expect(service.getActiveRuleBlocks()).toContain("[Plugin: 代码审查工具箱");
+    // User-managed slashCommands in LocalStore remain completely separate
+    expect(store.getData().slashCommands).toHaveLength(initialUserSlashCount);
+
+    // 2. Toggle off removes slash commands & rules immediately and persists across store reload
+    const toggledOff = service.togglePlugin("code-review-toolkit", false);
+    expect(toggledOff.ok).toBe(true);
+    expect(service.getActiveSlashCommands()).toEqual([]);
+    expect(service.getActiveRuleBlocks()).toBe("");
+
+    const reloadedStore = new LocalStore(statePath);
+    const reloadedService = new PluginService(reloadedStore, { globalPluginsDir });
+    expect(reloadedService.getActiveSlashCommands()).toEqual([]);
+    expect(reloadedService.togglePlugin("code-review-toolkit", true).ok).toBe(true);
+    expect(reloadedService.getActiveSlashCommands().length).toBe(2);
+
+    // 3. Install github-linear-mcp-starter and verify MCP configured/missing status + secret settings
+    const mcpInstall = reloadedService.installMarketplacePlugin(
+      "github-linear-mcp-starter",
+      "global",
+    );
+    expect(mcpInstall.ok).toBe(true);
+    const beforeStatuses = reloadedService.getActiveMcpServers();
+    const ghBefore = beforeStatuses.find((s) => s.server.id === "github-mcp");
+    expect(ghBefore?.configured).toBe(false);
+    expect(ghBefore?.missingKeys).toEqual(["GITHUB_TOKEN"]);
+
+    const updated = reloadedService.updatePluginSettings("github-linear-mcp-starter", {
+      GITHUB_TOKEN: "ghp_test_token_12345",
+      UNKNOWN_KEY: "should-be-dropped",
+    });
+    expect(updated.ok).toBe(true);
+    const ghAfter = reloadedService
+      .getActiveMcpServers()
+      .find((s) => s.server.id === "github-mcp");
+    expect(ghAfter?.configured).toBe(true);
+    expect(ghAfter?.missingKeys).toEqual([]);
+    expect(reloadedService.resolveMcpServerEnv("github-linear-mcp-starter", "github-mcp")).toEqual({
+      GITHUB_TOKEN: "ghp_test_token_12345",
+    });
+
+    if (process.platform !== "win32") {
+      expect(fs.statSync(statePath).mode & 0o777).toBe(0o600);
+    }
+
+    // 4. Uninstall wipes plugin directory AND removes persisted secret state
+    const badUninstall = reloadedService.uninstallPlugin("../escape", "global");
+    expect(badUninstall.ok).toBe(false);
+
+    const uninstalled = reloadedService.uninstallPlugin("github-linear-mcp-starter", "global");
+    expect(uninstalled.ok).toBe(true);
+    expect(fs.existsSync(path.join(globalPluginsDir, "github-linear-mcp-starter"))).toBe(false);
+    expect(reloadedStore.getPluginState("github-linear-mcp-starter")).toBeUndefined();
+  });
+
+  it("injects enabled plugin rules live into AgentOrchestrator and supports reserved external adapter factories", async () => {
+    const root = makeTempDir("orch-plugin-runtime-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    const wsDir = path.join(root, "repo");
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const ws = store.addWorkspace(wsDir);
+    store.updateWorkspaceRules(ws.id, "Base workspace rule: keep functions small.");
+
+    const pluginService = new PluginService(store, { globalPluginsDir });
+    const orchestrator = new AgentOrchestrator(store, undefined, pluginService);
+
+    // Install a workspace plugin with an agent-scoped skill + a global skill
+    const wsPluginsDir = path.join(wsDir, ".orchestrator", "plugins");
+    writePluginDir(wsPluginsDir, "scoped-rules", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "scoped-rules",
+      name: "Scoped Rules",
+      version: "1.0.0",
+      description: "Rules for testing live orchestrator injection",
+      contributes: {
+        skills: [
+          {
+            id: "codex-only",
+            name: "Codex Specialty",
+            content: "CODEX_ONLY_GUIDELINE",
+            agents: ["codex"],
+          },
+          {
+            id: "all-agents",
+            name: "Universal Standard",
+            content: "UNIVERSAL_PLUGIN_GUIDELINE",
+          },
+        ],
+      },
+    });
+
+    const codexRules = orchestrator.resolveEffectiveRulesForRun(
+      wsDir,
+      store.getWorkspace(ws.id)?.rules,
+      "codex",
+      wsDir,
+    );
+    expect(codexRules).toContain("Base workspace rule: keep functions small.");
+    expect(codexRules).toContain("[Plugin: Scoped Rules · Codex Specialty]");
+    expect(codexRules).toContain("CODEX_ONLY_GUIDELINE");
+    expect(codexRules).toContain("UNIVERSAL_PLUGIN_GUIDELINE");
+
+    const claudeRules = orchestrator.resolveEffectiveRulesForRun(
+      wsDir,
+      store.getWorkspace(ws.id)?.rules,
+      "claude-code",
+      wsDir,
+    );
+    expect(claudeRules).toContain("UNIVERSAL_PLUGIN_GUIDELINE");
+    expect(claudeRules).not.toContain("CODEX_ONLY_GUIDELINE");
+
+    // Disabling the plugin immediately stops live rule injection
+    pluginService.togglePlugin("scoped-rules", false, wsDir);
+    const afterDisable = orchestrator.resolveEffectiveRulesForRun(
+      wsDir,
+      store.getWorkspace(ws.id)?.rules,
+      "codex",
+      wsDir,
+    );
+    expect(afterDisable).toBe("Base workspace rule: keep functions small.");
+
+    // Reserved external agent adapter factory registration & bridge invocation
+    expect(pluginService.installMarketplacePlugin("custom-agent-adapter-template", "global").ok).toBe(
+      true,
+    );
+    pluginService.updatePluginSettings("custom-agent-adapter-template", {
+      CUSTOM_AGENT_ENDPOINT: "http://127.0.0.1:4310/v1/turn",
+      CUSTOM_AGENT_API_KEY: "sk_ext_test",
+    });
+
+    const beforeDeclared = orchestrator.getDeclaredExternalAdapters(wsDir);
+    expect(beforeDeclared).toHaveLength(1);
+    expect(beforeDeclared[0].declaration.id).toBe("local-http-agent");
+    expect(beforeDeclared[0].protocolSupported).toBe(true);
+    expect(beforeDeclared[0].runtimeRegistered).toBe(false);
+    expect(
+      orchestrator.resolveExternalAdapterBridge(
+        "custom-agent-adapter-template",
+        "local-http-agent",
+        wsDir,
+      ),
+    ).toBeNull();
+
+    let capturedContext: ExternalPluginHostContext | null = null;
+    const unregister = orchestrator.registerExternalAdapterFactory(
+      "http-bridge",
+      (declaration, context): ExternalPluginAdapterBridge => {
+        capturedContext = context;
+        return {
+          pluginId: context.pluginId,
+          adapterId: declaration.id,
+          protocol: declaration.protocol,
+          readOnlyEnforcement: declaration.readOnlyEnforcement,
+          async detect() {
+            return {
+              id: declaration.id,
+              status: "ready",
+              version: "1.0.0",
+              detail: `Bridge ready at ${declaration.endpoint}`,
+              models: declaration.models ?? [],
+            };
+          },
+          async runTurn(_ctx, input) {
+            input.emit({ type: "session", sessionId: "ext_sess_1" });
+            input.emit({ type: "text_delta", text: `Echo: ${input.prompt}` });
+            return { exitCode: 0, aborted: false, commandPreview: declaration.endpoint ?? "" };
+          },
+        };
+      },
+    );
+
+    const afterDeclared = orchestrator.getDeclaredExternalAdapters(wsDir);
+    expect(afterDeclared[0].runtimeRegistered).toBe(true);
+
+    const bridge = orchestrator.resolveExternalAdapterBridge(
+      "custom-agent-adapter-template",
+      "local-http-agent",
+      wsDir,
+    );
+    expect(bridge).not.toBeNull();
+    expect(capturedContext).not.toBeNull();
+    expect(capturedContext!.settings.CUSTOM_AGENT_API_KEY).toBe("sk_ext_test");
+
+    const detection = await bridge!.detect(capturedContext!);
+    expect(detection.status).toBe("ready");
+    expect(detection.models[0]?.id).toBe("custom-coder-v1");
+
+    const events: ExternalPluginAdapterEvent[] = [];
+    const runResult = await bridge!.runTurn(capturedContext!, {
+      cwd: wsDir,
+      prompt: "hello external",
+      permissionMode: "plan",
+      signal: new AbortController().signal,
+      emit: (ev) => events.push(ev),
+    });
+    expect(runResult.exitCode).toBe(0);
+    expect(events).toEqual([
+      { type: "session", sessionId: "ext_sess_1" },
+      { type: "text_delta", text: "Echo: hello external" },
+    ]);
+
+    unregister();
+    expect(orchestrator.getDeclaredExternalAdapters(wsDir)[0].runtimeRegistered).toBe(false);
+    expect(
+      orchestrator.resolveExternalAdapterBridge(
+        "custom-agent-adapter-template",
+        "local-http-agent",
+        wsDir,
+      ),
+    ).toBeNull();
+  });
+
+  it("fetches remote registries over loopback HTTP, installs remote plugins, handles offline fallback, and rejects malformed/oversized/unsafe URLs", async () => {
+    const root = makeTempDir("orch-plugin-remote-");
+    const store = new LocalStore(path.join(root, "state.json"));
+    const globalPluginsDir = path.join(root, "global-plugins");
+    let failValidEndpoint = false;
+
+    const remoteManifest: PluginManifest = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "remote-qa-pack",
+      name: "Remote QA Pack",
+      version: "1.2.0",
+      description: "Delivered from a remote Registry JSON endpoint",
+      category: "workflow",
+      tags: ["qa", "remote"],
+      contributes: {
+        slashCommands: [
+          {
+            trigger: "qa-smoke",
+            label: "QA Smoke Test",
+            description: "Run smoke checks",
+            template: "Run the QA smoke test plan.",
+          },
+        ],
+        skills: [{ id: "qa-rules", name: "QA Rules", file: "rules/qa.md" }],
+      },
+    };
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/valid.json") {
+        if (failValidEndpoint) {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("Service Unavailable");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            sdkVersion: PLUGIN_SDK_VERSION,
+            name: "Local Test Registry",
+            plugins: [
+              {
+                manifest: remoteManifest,
+                files: [{ relativePath: "rules/qa.md", content: "Verify smoke checklist." }],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/malformed.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{ invalid json");
+        return;
+      }
+      if (req.url === "/oversized.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const chunk = Buffer.alloc(256 * 1024, 65);
+        for (let written = 0; written < MAX_REMOTE_REGISTRY_BYTES + 512 * 1024; written += chunk.length) {
+          res.write(chunk);
+        }
+        res.end();
+        return;
+      }
+      if (req.url === "/redirect-unsafe") {
+        res.writeHead(302, { Location: "http://example.com/evil.json" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    openServers.push(server);
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    expect(address && typeof address === "object").toBe(true);
+    const baseUrl = `http://127.0.0.1:${(address as { port: number }).port}`;
+
+    const service = new PluginService(store, {
+      globalPluginsDir,
+      remoteFetchTimeoutMs: 4000,
+    });
+
+    // 1. Unsafe non-HTTPS non-loopback URL is rejected before fetching
+    const unsafeAdd = await service.addPluginRegistry({
+      url: "http://example.com/registry.json",
+    });
+    expect(unsafeAdd.ok).toBe(false);
+    expect(unsafeAdd.error).toContain("安全限制");
+
+    // 2. Valid loopback registry fetches cleanly, adopts remote name, and supports 1-click install
+    const validAdd = await service.addPluginRegistry({ url: `${baseUrl}/valid.json` });
+    expect(validAdd.ok).toBe(true);
+    expect(validAdd.fetchError).toBeUndefined();
+    expect(validAdd.registry?.name).toBe("Local Test Registry");
+    expect(validAdd.snapshot.marketplace.some((m) => m.id === "remote-qa-pack")).toBe(true);
+
+    const installed = service.installMarketplacePlugin(
+      "remote-qa-pack",
+      "global",
+      undefined,
+      validAdd.registry?.id,
+    );
+    expect(installed.ok).toBe(true);
+    expect(installed.plugin?.source).toBe("remote");
+    expect(service.getActiveSlashCommands().some((c) => c.trigger === "qa-smoke")).toBe(true);
+    expect(service.getActiveRuleBlocks()).toContain("Verify smoke checklist.");
+
+    // 3. Offline fallback: subsequent 503 records lastError without wiping cached remote marketplace entries
+    failValidEndpoint = true;
+    const refreshRes = await service.refreshPluginRegistries();
+    expect(refreshRes.ok).toBe(false);
+    expect(refreshRes.errors.length).toBe(1);
+    expect(refreshRes.snapshot.marketplace.some((m) => m.id === "remote-qa-pack")).toBe(true);
+    expect(
+      refreshRes.snapshot.registries.find((r) => r.id === validAdd.registry?.id)?.lastError,
+    ).toContain("503");
+
+    // 4. Malformed JSON, oversized payload (> 2 MiB), and unsafe HTTP redirect fail gracefully
+    const malformedAdd = await service.addPluginRegistry({ url: `${baseUrl}/malformed.json` });
+    expect(malformedAdd.ok).toBe(true);
+    expect(malformedAdd.fetchError).toContain("JSON");
+
+    const oversizedAdd = await service.addPluginRegistry({ url: `${baseUrl}/oversized.json` });
+    expect(oversizedAdd.ok).toBe(true);
+    expect(oversizedAdd.fetchError).toContain("2 MiB");
+
+    const redirectAdd = await service.addPluginRegistry({ url: `${baseUrl}/redirect-unsafe` });
+    expect(redirectAdd.ok).toBe(true);
+    expect(redirectAdd.fetchError).toContain("安全限制");
+
+    // 5. Removing registry removes its entries from marketplace cleanly
+    const removed = service.removePluginRegistry(validAdd.registry!.id);
+    expect(removed.ok).toBe(true);
+    expect(removed.snapshot.marketplace.some((m) => m.id === "remote-qa-pack")).toBe(false);
+  });
+
+  it("enforces security hardening: blocks manifest overwrite, SSRF loopback/downgrade redirects, prototype keys, slash-only triggers, numeric clearing, dir-mismatch uninstall, symlink destDir, and concurrent registry races", async () => {
+    // 1. Fix 1: Bundled file matching orchestrator.plugin.json (any case) is rejected
+    const baseManifest: PluginManifest = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "safe-pack",
+      name: "Safe Pack",
+      version: "1.0.0",
+      description: "Valid manifest",
+      contributes: {
+        skills: [{ id: "r1", name: "R1", content: "ok" }],
+      },
+    };
+    for (const maliciousPath of [PLUGIN_MANIFEST_FILENAME, "Orchestrator.Plugin.JSON"]) {
+      const parsed = parseRemoteRegistryPayload(
+        {
+          sdkVersion: PLUGIN_SDK_VERSION,
+          plugins: [
+            {
+              manifest: baseManifest,
+              files: [{ relativePath: maliciousPath, content: '{"hacked":true}' }],
+            },
+          ],
+        },
+        { id: "r1", name: "R1" },
+      );
+      expect(parsed.ok).toBe(false);
+    }
+
+    // 2. Fix 7: Slash-only trigger "///" fails validation even when another valid contribution exists
+    const slashOnlyRes = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "slash-only-test",
+      name: "Slash Only",
+      version: "1.0.0",
+      description: "Has slash-only trigger",
+      contributes: {
+        slashCommands: [
+          { trigger: "///", label: "Broken", description: "bad", template: "hello" },
+        ],
+        skills: [{ id: "ok-skill", name: "Valid", content: "valid rule" }],
+      },
+    });
+    expect(slashOnlyRes.ok).toBe(false);
+    if (!slashOnlyRes.ok) {
+      expect(slashOnlyRes.errors.some((e) => e.includes("slashCommands[0].trigger"))).toBe(true);
+    }
+
+    // 3. Fix 3: Prototype-chain keys rejected in manifest; Object.prototype methods like `toString` do not crash settings or fake MCP config
+    const protoManifestRes = validatePluginManifest({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "constructor",
+      name: "Proto Bad",
+      version: "1.0.0",
+      description: "bad keys",
+      settingsSchema: [
+        { key: "__proto__", label: "Bad", type: "string" },
+        { key: "prototype", label: "Bad2", type: "string" },
+      ],
+      contributes: {
+        mcpServers: [
+          {
+            id: "m1",
+            name: "M1",
+            transport: "stdio",
+            command: "npx",
+            envKeys: ["constructor"],
+          },
+        ],
+      },
+    });
+    expect(protoManifestRes.ok).toBe(false);
+    if (!protoManifestRes.ok) {
+      expect(protoManifestRes.errors.some((e) => e.includes("reserved"))).toBe(true);
+    }
+
+    const root = makeTempDir("orch-plugin-hardening-");
+    const statePath = path.join(root, "state.json");
+    const globalPluginsDir = path.join(root, "global-plugins");
+    fs.mkdirSync(globalPluginsDir, { recursive: true });
+
+    // Plugin using `toString` key + numeric setting
+    writePluginDir(globalPluginsDir, "edge-settings", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "edge-settings",
+      name: "Edge Settings",
+      version: "1.0.0",
+      description: "Tests toString key and numeric setting clearing",
+      settingsSchema: [
+        { key: "toString", label: "Custom Label", type: "string" },
+        { key: "MAX_RETRIES", label: "Max Retries", type: "number" },
+      ],
+      contributes: {
+        mcpServers: [
+          {
+            id: "m-edge",
+            name: "Edge MCP",
+            transport: "stdio",
+            command: "echo",
+            envKeys: ["toString"],
+          },
+        ],
+      },
+    });
+
+    const store = new LocalStore(statePath);
+    const service = new PluginService(store, { globalPluginsDir });
+
+    // `toString` is NOT configured initially (must not read Object.prototype.toString)
+    const mcpBefore = service.getActiveMcpServers().find((s) => s.server.id === "m-edge");
+    expect(mcpBefore?.configured).toBe(false);
+    expect(mcpBefore?.missingKeys).toEqual(["toString"]);
+
+    // Updating settings with unset `toString` must NOT crash structuredClone with DataCloneError
+    // Fix 4: Numeric setting accepts numbers/numeric strings, rejects booleans, and clears on "" / "   "
+    expect(service.updatePluginSettings("edge-settings", { MAX_RETRIES: "5" }).ok).toBe(true);
+    expect(store.getPluginState("edge-settings")?.settings.MAX_RETRIES).toBe(5);
+
+    expect(service.updatePluginSettings("edge-settings", { MAX_RETRIES: true }).ok).toBe(true);
+    expect(store.getPluginState("edge-settings")?.settings.MAX_RETRIES).toBe(5);
+
+    expect(service.updatePluginSettings("edge-settings", { MAX_RETRIES: "   " }).ok).toBe(true);
+    expect(store.getPluginState("edge-settings")?.settings.MAX_RETRIES).toBeUndefined();
+
+    expect(service.updatePluginSettings("edge-settings", { MAX_RETRIES: "" }).ok).toBe(true);
+    expect(store.getPluginState("edge-settings")?.settings.MAX_RETRIES).toBeUndefined();
+
+    // 4. Fix 5: Directory-name mismatch uninstall targets ONLY the manifest's owning dir, never unrelated `foo/`
+    const unrelatedFooDir = path.join(globalPluginsDir, "foo");
+    fs.mkdirSync(unrelatedFooDir, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedFooDir, "keep.txt"), "do not delete", "utf8");
+    const customFooDir = writePluginDir(globalPluginsDir, "custom-foo-folder", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "foo",
+      name: "Foo Plugin",
+      version: "1.0.0",
+      description: "Stored under custom-foo-folder",
+      contributes: { skills: [{ id: "s1", name: "S1", content: "ok" }] },
+    });
+
+    const resolvedFoo = service.resolveManagedPluginDir({ pluginId: "foo", scope: "global" });
+    expect(resolvedFoo.ok).toBe(true);
+    if (resolvedFoo.ok) {
+      expect(resolvedFoo.dir).toBe(fs.realpathSync(customFooDir));
+    }
+    const uninstallFoo = service.uninstallPlugin("foo", "global");
+    expect(uninstallFoo.ok).toBe(true);
+    expect(fs.existsSync(customFooDir)).toBe(false);
+    expect(fs.existsSync(path.join(unrelatedFooDir, "keep.txt"))).toBe(true);
+
+    // 5. Fix 5: Symlinked destDir pointing to sourceDir (and broken symlink destDir) are replaced with real copies
+    const srcRoot = path.join(root, "sources");
+    const realSrc = writePluginDir(srcRoot, "sym-dest", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "sym-dest",
+      name: "Sym Dest",
+      version: "1.0.0",
+      description: "Replaces symlink destDir cleanly",
+      contributes: { skills: [{ id: "s1", name: "S1", content: "real copy" }] },
+    });
+    const destSymPath = path.join(globalPluginsDir, "sym-dest");
+    fs.symlinkSync(realSrc, destSymPath);
+    const importOverSym = service.importLocalPlugin(realSrc, "global");
+    expect(importOverSym.ok).toBe(true);
+    expect(fs.lstatSync(destSymPath).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(destSymPath).isDirectory()).toBe(true);
+
+    const brokenDestSrc = writePluginDir(srcRoot, "broken-dest", {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "broken-dest",
+      name: "Broken Dest",
+      version: "1.0.0",
+      description: "Replaces broken symlink destDir cleanly",
+      contributes: { skills: [{ id: "s1", name: "S1", content: "ok" }] },
+    });
+    const brokenDestPath = path.join(globalPluginsDir, "broken-dest");
+    fs.symlinkSync(path.join(root, "does-not-exist-target"), brokenDestPath);
+    const importOverBroken = service.importLocalPlugin(brokenDestSrc, "global");
+    expect(importOverBroken.ok).toBe(true);
+    expect(fs.lstatSync(brokenDestPath).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(brokenDestPath).isDirectory()).toBe(true);
+
+    // 6. Fix 2: External https:// redirecting to loopback (http/https) or non-https is blocked AND cancels response body
+    let cancelledBodies = 0;
+    const makeCancelTrackingResponse = (status: number, headers: Record<string, string>) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+        },
+        cancel() {
+          cancelledBodies += 1;
+        },
+      });
+      return new Response(body, { status, headers });
+    };
+
+    const redirectTargets = [
+      "http://127.0.0.1:4310/internal.json",
+      "https://127.0.0.1:4310/internal.json",
+      "https://localhost/internal.json",
+      "http://downgraded.example.com/reg.json",
+    ];
+    let redirectIdx = 0;
+    const ssrfService = new PluginService(new LocalStore(path.join(root, "ssrf-state.json")), {
+      globalPluginsDir: path.join(root, "ssrf-plugins"),
+      fetchImpl: (async () => {
+        const location = redirectTargets[redirectIdx++]!;
+        return makeCancelTrackingResponse(302, { location });
+      }) as typeof fetch,
+    });
+
+    for (let i = 0; i < redirectTargets.length; i += 1) {
+      const res = await ssrfService.addPluginRegistry({
+        url: `https://external-${i}.example.com/registry.json`,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.fetchError).toContain("安全限制");
+    }
+    expect(cancelledBodies).toBe(redirectTargets.length);
+
+    // 7. Fix 6: Concurrent addPluginRegistry & removePluginRegistry during refresh do not clobber or resurrect
+    let resolveSlowFetch!: () => void;
+    const slowFetchGate = new Promise<void>((resolve) => {
+      resolveSlowFetch = resolve;
+    });
+    const makeRegPayload = (id: string) =>
+      JSON.stringify({
+        sdkVersion: PLUGIN_SDK_VERSION,
+        name: `Reg ${id}`,
+        plugins: [
+          {
+            manifest: {
+              sdkVersion: PLUGIN_SDK_VERSION,
+              id: `plug-${id}`,
+              name: `Plug ${id}`,
+              version: "1.0.0",
+              description: "desc",
+              contributes: { skills: [{ id: "s", name: "S", content: "ok" }] },
+            },
+          },
+        ],
+      });
+
+    let slowOnce = false;
+    const raceStore = new LocalStore(path.join(root, "race-state.json"));
+    const raceService = new PluginService(raceStore, {
+      globalPluginsDir: path.join(root, "race-plugins"),
+      fetchImpl: (async (urlInput) => {
+        const urlStr = String(urlInput);
+        if (urlStr.includes("reg-a") && slowOnce) {
+          slowOnce = false;
+          await slowFetchGate;
+        }
+        const tag = urlStr.includes("reg-a") ? "a" : "b";
+        return new Response(makeRegPayload(tag), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    const addedA = await raceService.addPluginRegistry({ url: "https://reg-a.example.com/r.json" });
+    expect(addedA.ok).toBe(true);
+    const regAId = addedA.registry!.id;
+
+    // Start slow refresh of reg-a; concurrently add reg-b AND remove reg-a before refresh finishes
+    slowOnce = true;
+    const refreshPromise = raceService.refreshPluginRegistries();
+    const addedB = await raceService.addPluginRegistry({ url: "https://reg-b.example.com/r.json" });
+    expect(addedB.ok).toBe(true);
+    expect(raceService.removePluginRegistry(regAId).ok).toBe(true);
+
+    resolveSlowFetch();
+    const refreshDone = await refreshPromise;
+
+    // reg-a MUST NOT be resurrected, reg-b MUST NOT be dropped, and plug-a cache must be evicted
+    expect(refreshDone.snapshot.registries.map((r) => r.url)).toEqual([
+      "https://reg-b.example.com/r.json",
+    ]);
+    expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-a")).toBe(false);
+    expect(refreshDone.snapshot.marketplace.some((m) => m.id === "plug-b")).toBe(true);
+  });
+});

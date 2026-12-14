@@ -1,3 +1,13 @@
+import type {
+  InstalledPluginRecord,
+  PluginLibrarySnapshot,
+  PluginRegistryConfig,
+  PluginScope,
+  PluginSettingsMap,
+} from "./pluginSdk";
+
+export * from "./pluginSdk";
+
 export type AgentId =
   | "codex"
   | "deepseek-harness"
@@ -582,6 +592,7 @@ export type StreamEvent =
   | { type: "preview-updated"; state: PreviewWorkspaceState }
   | { type: "terminal-output"; workspacePath: string; data: string }
   | { type: "terminal-exit"; workspacePath: string; code: number | null }
+  | { type: "plugins-updated"; workspacePath: string | null }
   | { type: "focus-thread"; threadId: string };
 
 export interface SendMessageInput {
@@ -883,6 +894,70 @@ export interface OrchestratorApi {
   }): Promise<PreviewWorkspaceState>;
   clearPreviewLogs(workspacePath: string): Promise<PreviewWorkspaceState>;
   captureWebviewScreenshot(webContentsId: number, name?: string): Promise<ImageAttachment>;
+
+  pluginsGetSnapshot(workspacePath?: string): Promise<PluginLibrarySnapshot>;
+  pluginsRescan(workspacePath?: string): Promise<PluginLibrarySnapshot>;
+  pluginsToggle(input: {
+    pluginId: string;
+    enabled: boolean;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
+  pluginsUpdateSettings(input: {
+    pluginId: string;
+    settings: PluginSettingsMap;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
+  pluginsInstallMarketplace(input: {
+    pluginId: string;
+    scope: PluginScope;
+    workspacePath?: string;
+    registryId?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    plugin?: InstalledPluginRecord;
+    snapshot: PluginLibrarySnapshot;
+  }>;
+  pluginsPickAndImport(input: {
+    scope: PluginScope;
+    workspacePath?: string;
+  }): Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    error?: string;
+    plugin?: InstalledPluginRecord;
+    snapshot: PluginLibrarySnapshot;
+  }>;
+  pluginsUninstall(input: {
+    pluginId: string;
+    scope: PluginScope;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
+  pluginsOpenDir(input: {
+    pluginId?: string;
+    scope: PluginScope;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; error?: string }>;
+  pluginsAddRegistry(input: {
+    name?: string;
+    url: string;
+    workspacePath?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    fetchError?: string;
+    registry?: PluginRegistryConfig;
+    snapshot: PluginLibrarySnapshot;
+  }>;
+  pluginsRemoveRegistry(input: {
+    registryId: string;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; error?: string; snapshot: PluginLibrarySnapshot }>;
+  pluginsRefreshRegistries(workspacePath?: string): Promise<{
+    ok: boolean;
+    errors: Array<{ registryId: string; error: string }>;
+    snapshot: PluginLibrarySnapshot;
+  }>;
 
   onStreamEvent(listener: (event: StreamEvent) => void): () => void;
 }

@@ -11,12 +11,17 @@ import {
   createDefaultAgentConfigs,
   createDefaultPreferences,
   createDefaultSlashCommands,
+  FORBIDDEN_PLUGIN_OBJECT_KEYS,
   type AgentConfig,
   type AgentId,
   type AppPreferences,
   type CreateGroupThreadInput,
   type PendingRelay,
   type PermissionMode,
+  type PluginPersistedState,
+  type PluginRegistryConfig,
+  type PluginSettingsMap,
+  type PluginSourceKind,
   type ReasoningEffort,
   type SessionUsageSnapshot,
   type SlashCommand,
@@ -34,6 +39,8 @@ export interface PersistedData {
   agentConfigs: Record<AgentId, AgentConfig>;
   slashCommands: SlashCommand[];
   preferences: AppPreferences;
+  pluginStates?: Record<string, PluginPersistedState>;
+  pluginRegistries?: PluginRegistryConfig[];
 }
 
 export type UserMessageSettings = Partial<Pick<
@@ -421,6 +428,64 @@ export class LocalStore {
         slashCommands = defaultSlashCommands;
       }
 
+      const pluginStates: Record<string, PluginPersistedState> = {};
+      if (isPlainObject(parsed.pluginStates)) {
+        for (const [pluginId, rawState] of Object.entries(parsed.pluginStates)) {
+          if (!pluginId || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(pluginId) || !isPlainObject(rawState)) {
+            continue;
+          }
+          const sanitizedSettings: PluginSettingsMap = {};
+          if (isPlainObject(rawState.settings)) {
+            for (const [key, val] of Object.entries(rawState.settings)) {
+              if (!key || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(key)) continue;
+              if (
+                typeof val === "string" ||
+                typeof val === "boolean" ||
+                (typeof val === "number" && Number.isFinite(val))
+              ) {
+                sanitizedSettings[key] = val;
+              }
+            }
+          }
+          const rawSource = rawState.source;
+          const source: PluginSourceKind | undefined =
+            rawSource === "local" || rawSource === "marketplace" || rawSource === "remote"
+              ? rawSource
+              : undefined;
+          pluginStates[pluginId] = {
+            enabled: typeof rawState.enabled === "boolean" ? rawState.enabled : true,
+            settings: sanitizedSettings,
+            ...(typeof rawState.installedAt === "string" ? { installedAt: rawState.installedAt } : {}),
+            ...(source ? { source } : {}),
+            ...(typeof rawState.registryId === "string" ? { registryId: rawState.registryId } : {}),
+          };
+        }
+      }
+
+      const pluginRegistries: PluginRegistryConfig[] = Array.isArray(parsed.pluginRegistries)
+        ? parsed.pluginRegistries
+            .filter(
+              (item): item is PluginRegistryConfig =>
+                isPlainObject(item) &&
+                typeof item.id === "string" &&
+                typeof item.url === "string" &&
+                item.id.trim().length > 0 &&
+                item.url.trim().length > 0,
+            )
+            .map((item) => ({
+              id: item.id,
+              name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.url,
+              url: item.url.trim(),
+              enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+              addedAt:
+                typeof item.addedAt === "string" && item.addedAt
+                  ? item.addedAt
+                  : new Date().toISOString(),
+              ...(typeof item.lastFetchedAt === "string" ? { lastFetchedAt: item.lastFetchedAt } : {}),
+              ...(typeof item.lastError === "string" ? { lastError: item.lastError } : {}),
+            }))
+        : [];
+
       return {
         version: 1,
         revision:
@@ -432,6 +497,8 @@ export class LocalStore {
         agentConfigs: mergedConfigs,
         slashCommands,
         preferences: mergedPreferences,
+        pluginStates,
+        pluginRegistries,
       };
     } catch {
       this.backupCorruptFile();
@@ -448,6 +515,8 @@ export class LocalStore {
       agentConfigs: createDefaultAgentConfigs(),
       slashCommands: createDefaultSlashCommands(),
       preferences: createDefaultPreferences(),
+      pluginStates: {},
+      pluginRegistries: [],
     };
   }
 
@@ -834,6 +903,92 @@ export class LocalStore {
       ...this.data.preferences,
       ...patch,
     };
+    this.save();
+  }
+
+  getPluginStates(): Record<string, PluginPersistedState> {
+    return structuredClone(this.data.pluginStates ?? {});
+  }
+
+  getPluginState(pluginId: string): PluginPersistedState | undefined {
+    if (!pluginId || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(pluginId) || !this.data.pluginStates) {
+      return undefined;
+    }
+    const state = Object.prototype.hasOwnProperty.call(this.data.pluginStates, pluginId)
+      ? this.data.pluginStates[pluginId]
+      : undefined;
+    return state ? structuredClone(state) : undefined;
+  }
+
+  upsertPluginState(
+    pluginId: string,
+    patch: Partial<PluginPersistedState>,
+  ): PluginPersistedState {
+    if (!pluginId || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(pluginId)) {
+      throw new Error(`Invalid pluginId: ${pluginId}`);
+    }
+    if (!this.data.pluginStates) {
+      this.data.pluginStates = {};
+    }
+    const existing = Object.prototype.hasOwnProperty.call(this.data.pluginStates, pluginId)
+      ? this.data.pluginStates[pluginId]
+      : undefined;
+    const rawSettings = patch.settings ?? existing?.settings ?? {};
+    const safeSettings: PluginSettingsMap = {};
+    for (const [key, val] of Object.entries(rawSettings)) {
+      if (!key || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(key)) continue;
+      if (
+        typeof val === "string" ||
+        typeof val === "boolean" ||
+        (typeof val === "number" && Number.isFinite(val))
+      ) {
+        safeSettings[key] = val;
+      }
+    }
+    const next: PluginPersistedState = {
+      enabled: patch.enabled ?? existing?.enabled ?? true,
+      settings: safeSettings,
+      ...(patch.installedAt !== undefined
+        ? { installedAt: patch.installedAt }
+        : existing?.installedAt !== undefined
+          ? { installedAt: existing.installedAt }
+          : {}),
+      ...(patch.source !== undefined
+        ? { source: patch.source }
+        : existing?.source !== undefined
+          ? { source: existing.source }
+          : {}),
+      ...(patch.registryId !== undefined
+        ? { registryId: patch.registryId }
+        : existing?.registryId !== undefined
+          ? { registryId: existing.registryId }
+          : {}),
+    };
+    this.data.pluginStates[pluginId] = next;
+    this.save();
+    return structuredClone(next);
+  }
+
+  removePluginState(pluginId: string): void {
+    if (
+      !pluginId ||
+      FORBIDDEN_PLUGIN_OBJECT_KEYS.has(pluginId) ||
+      !this.data.pluginStates ||
+      !Object.prototype.hasOwnProperty.call(this.data.pluginStates, pluginId)
+    ) {
+      return;
+    }
+    delete this.data.pluginStates[pluginId];
+    this.save();
+  }
+
+  getPluginRegistries(): PluginRegistryConfig[] {
+    return structuredClone(this.data.pluginRegistries ?? []);
+  }
+
+  savePluginRegistries(registries: PluginRegistryConfig[]): void {
+    if (!Array.isArray(registries)) return;
+    this.data.pluginRegistries = structuredClone(registries);
     this.save();
   }
 

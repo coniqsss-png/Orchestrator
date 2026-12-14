@@ -14,6 +14,8 @@ import {
   type LocalFileRequest,
   type LocalFileWriteRequest,
   type PermissionMode,
+  type PluginScope,
+  type PluginSettingsMap,
   type ReasoningEffort,
   type SendMessageInput,
   type SlashCommand,
@@ -33,6 +35,7 @@ import {
 } from "./files/LocalFileService";
 import { readWorkspaceRulesFile, writeWorkspaceAgentsMd } from "./files/workspaceRules";
 import { GitService } from "./git/GitService";
+import { PluginService } from "./plugins/PluginService";
 import { PreviewService } from "./preview/PreviewService";
 import {
   isAuthorizedLocalTarget,
@@ -58,6 +61,7 @@ if (!hasSingleInstanceLock) {
 
 let store!: LocalStore;
 let gitService!: GitService;
+let pluginService!: PluginService;
 let orchestrator!: AgentOrchestrator;
 let attachmentStore!: AttachmentStore;
 let previewService!: PreviewService;
@@ -73,9 +77,13 @@ if (hasSingleInstanceLock) {
   const customAttachmentsDir = customDataDir
     ? path.join(path.resolve(customDataDir), "attachments")
     : undefined;
+  const customPluginsDir = customDataDir
+    ? path.join(path.resolve(customDataDir), "plugins")
+    : undefined;
   store = new LocalStore(customStatePath, { attachmentsDir: customAttachmentsDir });
   gitService = new GitService(customWorktreeDir);
-  orchestrator = new AgentOrchestrator(store, gitService);
+  pluginService = new PluginService(store, { globalPluginsDir: customPluginsDir });
+  orchestrator = new AgentOrchestrator(store, gitService, pluginService);
   attachmentStore = new AttachmentStore(customAttachmentsDir);
   previewService = new PreviewService();
   terminalService = new TerminalService();
@@ -185,6 +193,26 @@ function collectAuthorizedWorkspaceRoots(): string[] {
 
 function isAuthorizedWorkspaceDir(targetDir: unknown): boolean {
   return isAuthorizedWorkspaceDirectory(targetDir, collectAuthorizedWorkspaceRoots());
+}
+
+function isValidPluginScope(value: unknown): value is PluginScope {
+  return value === "global" || value === "workspace";
+}
+
+function resolveAuthorizedPluginWorkspacePath(
+  workspacePath: unknown,
+  requireWorkspace = false,
+): { ok: true; workspacePath?: string } | { ok: false; error: string } {
+  if (workspacePath === undefined || workspacePath === null || workspacePath === "") {
+    if (requireWorkspace) {
+      return { ok: false, error: "安全限制：工作区级插件操作需要指定已添加的工作区目录。" };
+    }
+    return { ok: true, workspacePath: undefined };
+  }
+  if (!isNonEmptyString(workspacePath) || !isAuthorizedWorkspaceDir(workspacePath)) {
+    return { ok: false, error: "安全限制：工作区路径无效或不在已添加的工作区内。" };
+  }
+  return { ok: true, workspacePath };
 }
 
 function getLocalTargetAuthPolicy() {
@@ -1300,6 +1328,222 @@ function registerIpcHandlers(): void {
       return attachmentStore.saveDataUrl(dataUrl, name || `preview-${timestamp}.png`);
     },
   );
+
+  // ============================================================================
+  // Plugin Library & External Plugin SDK IPCs
+  // ============================================================================
+
+  ipcMain.handle("orchestrator:plugins-get-snapshot", async (_event, workspacePath?: string) => {
+    const wsCheck = resolveAuthorizedPluginWorkspacePath(workspacePath, false);
+    if (!wsCheck.ok) {
+      throw new Error(wsCheck.error);
+    }
+    return pluginService.getSnapshot(wsCheck.workspacePath);
+  });
+
+  ipcMain.handle("orchestrator:plugins-rescan", async (_event, workspacePath?: string) => {
+    const wsCheck = resolveAuthorizedPluginWorkspacePath(workspacePath, false);
+    if (!wsCheck.ok) {
+      throw new Error(wsCheck.error);
+    }
+    return pluginService.getSnapshot(wsCheck.workspacePath);
+  });
+
+  ipcMain.handle(
+    "orchestrator:plugins-toggle",
+    async (_event, input: { pluginId: string; enabled: boolean; workspacePath?: string }) => {
+      if (!input || !isNonEmptyString(input.pluginId)) {
+        return { ok: false, error: "无效的插件 ID。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(input.workspacePath, false);
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.togglePlugin(input.pluginId, Boolean(input.enabled), wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-update-settings",
+    async (
+      _event,
+      input: { pluginId: string; settings: PluginSettingsMap; workspacePath?: string },
+    ) => {
+      if (!input || !isNonEmptyString(input.pluginId)) {
+        return { ok: false, error: "无效的插件 ID。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(input.workspacePath, false);
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.updatePluginSettings(
+        input.pluginId,
+        input.settings,
+        wsCheck.workspacePath,
+      );
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-install-marketplace",
+    async (
+      _event,
+      input: {
+        pluginId: string;
+        scope: PluginScope;
+        workspacePath?: string;
+        registryId?: string;
+      },
+    ) => {
+      if (!input || !isNonEmptyString(input.pluginId) || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的插件安装参数。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.installMarketplacePlugin(
+        input.pluginId,
+        input.scope,
+        wsCheck.workspacePath,
+        isNonEmptyString(input.registryId) ? input.registryId : undefined,
+      );
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-pick-and-import",
+    async (_event, input: { scope: PluginScope; workspacePath?: string }) => {
+      if (!input || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的导入作用域。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+
+      const focused = BrowserWindow.getFocusedWindow();
+      const dialogOptions: Electron.OpenDialogOptions = {
+        title: "选择本地插件目录（包含 orchestrator.plugin.json）",
+        properties: ["openDirectory"],
+      };
+      const picked = focused
+        ? await dialog.showOpenDialog(focused, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return {
+          ok: false,
+          canceled: true,
+          snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
+        };
+      }
+      const sourceDir = picked.filePaths[0];
+      if (!sourceDir) {
+        return {
+          ok: false,
+          canceled: true,
+          snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
+        };
+      }
+      return pluginService.importLocalPlugin(sourceDir, input.scope, wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-uninstall",
+    async (_event, input: { pluginId: string; scope: PluginScope; workspacePath?: string }) => {
+      if (!input || !isNonEmptyString(input.pluginId) || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的插件卸载参数。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.uninstallPlugin(input.pluginId, input.scope, wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-open-dir",
+    async (_event, input: { pluginId?: string; scope: PluginScope; workspacePath?: string }) => {
+      if (!input || !isValidPluginScope(input.scope)) {
+        return { ok: false, error: "无效的插件目录参数。" };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(
+        input.workspacePath,
+        input.scope === "workspace",
+      );
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error };
+      }
+      const resolved = pluginService.resolveManagedPluginDir({
+        pluginId: isNonEmptyString(input.pluginId) ? input.pluginId : undefined,
+        scope: input.scope,
+        workspacePath: wsCheck.workspacePath,
+        createRootIfMissing: !isNonEmptyString(input.pluginId),
+      });
+      if (!resolved.ok) {
+        return { ok: false, error: resolved.error };
+      }
+      const openErr = await shell.openPath(resolved.dir);
+      if (openErr) {
+        return { ok: false, error: openErr };
+      }
+      return { ok: true };
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-add-registry",
+    async (_event, input: { name?: string; url: string; workspacePath?: string }) => {
+      if (!input || !isNonEmptyString(input.url)) {
+        return { ok: false, error: "无效的 Registry URL。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(input.workspacePath, false);
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.addPluginRegistry({
+        name: typeof input.name === "string" ? input.name : undefined,
+        url: input.url,
+        workspacePath: wsCheck.workspacePath,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-remove-registry",
+    async (_event, input: { registryId: string; workspacePath?: string }) => {
+      if (!input || !isNonEmptyString(input.registryId)) {
+        return { ok: false, error: "无效的 Registry ID。", snapshot: pluginService.getSnapshot() };
+      }
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(input.workspacePath, false);
+      if (!wsCheck.ok) {
+        return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      return pluginService.removePluginRegistry(input.registryId, wsCheck.workspacePath);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:plugins-refresh-registries",
+    async (_event, workspacePath?: string) => {
+      const wsCheck = resolveAuthorizedPluginWorkspacePath(workspacePath, false);
+      if (!wsCheck.ok) {
+        throw new Error(wsCheck.error);
+      }
+      return pluginService.refreshPluginRegistries(wsCheck.workspacePath);
+    },
+  );
 }
 
 if (hasSingleInstanceLock) {
@@ -1334,6 +1578,9 @@ if (hasSingleInstanceLock) {
       });
       terminalService.subscribe((event) => {
         broadcastToRenderers(event);
+      });
+      pluginService.subscribe((workspacePath) => {
+        broadcastToRenderers({ type: "plugins-updated", workspacePath });
       });
       createMainWindow();
       void orchestrator.detectAll();

@@ -14,7 +14,10 @@ import {
   type AgentId,
   type AppPreferences,
   type CheckpointOrigin,
+  type DeclaredExternalAdapterRecord,
   type DispatchMode,
+  type ExternalPluginAdapterBridge,
+  type ExternalPluginAdapterFactory,
   type GroupChatMode,
   type ImageAttachment,
   type ParallelWorktreeState,
@@ -45,6 +48,7 @@ import {
 import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 import { readContainedWorkspaceFile } from "../files/workspaceRules";
 import { sameCheckpointOrigin, type GitService } from "../git/GitService";
+import type { PluginService } from "../plugins/PluginService";
 import type { LocalStore, UserMessageSettings } from "../store/LocalStore";
 import { AntigravityAdapter } from "./antigravityAdapter";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter";
@@ -636,7 +640,12 @@ type CommitUserMessage = (turn: Turn, settings: UserMessageSettings) => Promise<
 export class AgentOrchestrator {
   private readonly store: LocalStore;
   private readonly gitService?: GitService;
+  private readonly pluginService?: PluginService;
   private readonly adapters: Record<AgentId, AgentAdapter>;
+  private readonly fallbackExternalAdapterFactories = new Map<
+    string,
+    ExternalPluginAdapterFactory
+  >();
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeStepControllers = new Map<string, AbortController>();
   private readonly pendingGroupSteers = new Map<string, PendingGroupSteer>();
@@ -645,9 +654,10 @@ export class AgentOrchestrator {
   private readonly runEndListeners = new Set<(summary: RunNotificationSummary) => void>();
   private detections: Record<AgentId, AgentDetection>;
 
-  constructor(store: LocalStore, gitService?: GitService) {
+  constructor(store: LocalStore, gitService?: GitService, pluginService?: PluginService) {
     this.store = store;
     this.gitService = gitService;
+    this.pluginService = pluginService;
     this.adapters = {
       codex: new CodexAdapter(),
       "deepseek-harness": new DeepSeekHarnessAdapter(),
@@ -686,6 +696,66 @@ export class AgentOrchestrator {
     return () => {
       this.runEndListeners.delete(listener);
     };
+  }
+
+  /**
+   * Registers an external plugin adapter factory (`"<pluginId>:<adapterId>"` or protocol name)
+   * without modifying core built-in adapter dispatch.
+   */
+  registerExternalAdapterFactory(
+    protocolOrKey: string,
+    factory: ExternalPluginAdapterFactory,
+  ): () => void {
+    if (this.pluginService) {
+      return this.pluginService.registerExternalAdapterFactory(protocolOrKey, factory);
+    }
+    const key = protocolOrKey.trim();
+    if (!key) {
+      throw new Error("External adapter factory key must not be empty");
+    }
+    this.fallbackExternalAdapterFactories.set(key, factory);
+    return () => {
+      if (this.fallbackExternalAdapterFactories.get(key) === factory) {
+        this.fallbackExternalAdapterFactories.delete(key);
+      }
+    };
+  }
+
+  getDeclaredExternalAdapters(workspacePath?: string | null): DeclaredExternalAdapterRecord[] {
+    return this.pluginService ? this.pluginService.getDeclaredExternalAdapters(workspacePath) : [];
+  }
+
+  resolveExternalAdapterBridge(
+    pluginId: string,
+    adapterId: string,
+    workspacePath?: string | null,
+  ): ExternalPluginAdapterBridge | null {
+    return this.pluginService
+      ? this.pluginService.createExternalAdapterBridge(pluginId, adapterId, workspacePath)
+      : null;
+  }
+
+  private resolveWorkspaceRootForThread(thread: Thread | undefined, fallbackCwd: string): string {
+    if (thread) {
+      const ws = this.store.getWorkspace(thread.workspaceId);
+      if (ws?.path) return ws.path;
+    }
+    return fallbackCwd;
+  }
+
+  resolveEffectiveRulesForRun(
+    cwd: string,
+    workspaceRules: string | undefined,
+    agentId: AgentId,
+    workspaceRoot?: string,
+  ): string {
+    const baseRules = resolveEffectiveProjectRules(cwd, workspaceRules, agentId);
+    const pluginRules = this.pluginService
+      ? this.pluginService.getActiveRuleBlocks(workspaceRoot ?? cwd, agentId)
+      : "";
+    if (!baseRules) return pluginRules;
+    if (!pluginRules) return baseRules;
+    return `${baseRules}\n\n${pluginRules}`;
   }
 
   private broadcast(event: StreamEvent): void {
@@ -2483,7 +2553,12 @@ export class AgentOrchestrator {
             promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
           }
 
-          const projectRules = resolveEffectiveProjectRules(targetCwd, workspaceRules, target.agentId);
+          const projectRules = this.resolveEffectiveRulesForRun(
+            targetCwd,
+            workspaceRules,
+            target.agentId,
+            this.resolveWorkspaceRootForThread(latestThread, cwd),
+          );
           const includeVisualHint = shouldAutoPromptVisualHint(
             getLatestUserPrompt(latestThread.turns),
             effectivePermissionMode,
@@ -2697,7 +2772,12 @@ export class AgentOrchestrator {
             ? effectiveTurns.filter((t) => t.memberId !== currentKey)
             : effectiveTurns;
           const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-          const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, current.agentId);
+          const projectRules = this.resolveEffectiveRulesForRun(
+            cwd,
+            workspaceRules,
+            current.agentId,
+            this.resolveWorkspaceRootForThread(latestThread, cwd),
+          );
 
           const needsCollabEnvelope =
             isCollaborative ||
@@ -2909,10 +2989,11 @@ export class AgentOrchestrator {
                   ? effectiveTurns.filter((t) => t.memberId !== worker.participantKey)
                   : effectiveTurns;
                 const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-                const workerProjectRules = resolveEffectiveProjectRules(
+                const workerProjectRules = this.resolveEffectiveRulesForRun(
                   cwd,
                   workspaceRules,
                   worker.agentId,
+                  this.resolveWorkspaceRootForThread(workerThread, cwd),
                 );
                 const workerPrompt = buildCollabPrompt({
                   target: worker,
@@ -3324,10 +3405,11 @@ export class AgentOrchestrator {
                 ? effectiveTurns.filter((t) => t.memberId !== designatedReporter.participantKey)
                 : effectiveTurns;
               const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-              const reporterProjectRules = resolveEffectiveProjectRules(
+              const reporterProjectRules = this.resolveEffectiveRulesForRun(
                 effectiveCwd,
                 workspace.rules,
                 designatedReporter.agentId,
+                workspace.path,
               );
 
               const peerHandles = parallelTargets
@@ -3821,7 +3903,12 @@ export class AgentOrchestrator {
         ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
         : effectiveTurns;
       const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-      const projectRules = resolveEffectiveProjectRules(cwd, workspaceRules, participant.agentId);
+      const projectRules = this.resolveEffectiveRulesForRun(
+        cwd,
+        workspaceRules,
+        participant.agentId,
+        this.resolveWorkspaceRootForThread(latestThread, cwd),
+      );
 
       const effectivePrompt = buildGroupChatPrompt({
         groupTitle,
@@ -4291,10 +4378,11 @@ export class AgentOrchestrator {
                   ? effectiveTurns.filter((t) => t.memberId !== participant.participantKey)
                   : effectiveTurns;
                 const promptTurns = resumedTurns.length > 0 ? resumedTurns : effectiveTurns;
-                const projectRules = resolveEffectiveProjectRules(
+                const projectRules = this.resolveEffectiveRulesForRun(
                   cwd,
                   workspaceRules,
                   participant.agentId,
+                  this.resolveWorkspaceRootForThread(latestThread, cwd),
                 );
 
                 const effectivePrompt = buildGroupChatPrompt({
