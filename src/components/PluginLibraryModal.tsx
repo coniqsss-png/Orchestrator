@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -34,6 +35,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -53,6 +55,7 @@ import {
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
+  MARKETPLACE_PAGE_SIZE,
   PLUGIN_ADAPTER_PROTOCOL_LABELS,
   PLUGIN_ADAPTER_READONLY_LABELS,
   PLUGIN_CATEGORY_LABELS,
@@ -61,6 +64,7 @@ import {
   PLUGIN_SCOPE_LABELS,
   PLUGIN_STARTER_BUNDLES,
   buildCustomSkillPluginPayload,
+  buildInstalledScopesByPluginId,
   buildPluginSettingsPayload,
   createInitialCustomSkillDraft,
   createPluginSettingsDraft,
@@ -70,17 +74,20 @@ import {
   filterMarketplaceEntries,
   formatPluginRuleBudget,
   getAvailableMarketplaceCategories,
-  getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
   isPluginSettingsDirty,
+  parseImportablePluginJson,
   parseSkillKeywordsInput,
   resolveStarterBundles,
+  sliceMarketplaceEntries,
   slugifyCustomSkillId,
   validatePluginSettingsDraft,
   type CustomSkillWizardDraft,
+  type ImportablePluginEntry,
   type InstalledScopeFilter,
   type MarketplaceCategoryFilter,
   type MarketplaceExtensionFilter,
+  type MarketplaceInstallStatusFilter,
   type PluginSettingsDraft,
   type ResolvedStarterBundle,
 } from "../lib/pluginUi";
@@ -151,6 +158,17 @@ const MARKETPLACE_FILTER_CHIPS: ReadonlyArray<{
   { id: "mcpServers", label: "MCP" },
   { id: "agentAdapters", label: "适配器" },
 ];
+
+const MARKETPLACE_INSTALL_STATUS_CHIPS: ReadonlyArray<{
+  id: MarketplaceInstallStatusFilter;
+  label: string;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "not-installed", label: "未安装" },
+  { id: "installed", label: "已安装" },
+];
+
+const EMPTY_PLUGIN_SCOPES: readonly PluginScope[] = [];
 
 const EXTENSION_OVERVIEW_CARDS = [
   {
@@ -1243,6 +1261,299 @@ export const CustomSkillWizard = memo(function CustomSkillWizard({
   );
 });
 
+export interface PasteJsonImportPanelProps {
+  scope: PluginScope;
+  workspacePath?: string;
+  busy: boolean;
+  onChangeScope: (scope: PluginScope) => void;
+  onImport: (
+    entries: readonly ImportablePluginEntry[],
+    options: { scope: PluginScope; overwrite: boolean },
+  ) => Promise<boolean>;
+}
+
+export const PasteJsonImportPanel = memo(function PasteJsonImportPanel({
+  scope,
+  workspacePath,
+  busy,
+  onChangeScope,
+  onImport,
+}: PasteJsonImportPanelProps) {
+  const [rawJson, setRawJson] = useState("");
+  const [overwrite, setOverwrite] = useState(false);
+  const [fileLoadError, setFileLoadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const parsed = useMemo(() => parseImportablePluginJson(rawJson), [rawJson]);
+  const canImport = parsed.ok && !busy && !(scope === "workspace" && !workspacePath);
+
+  const handleImportSubmit = async () => {
+    if (!parsed.ok || busy) return;
+    if (scope === "workspace" && !workspacePath) return;
+    setFileLoadError(null);
+    const ok = await onImport(parsed.entries, { scope, overwrite });
+    if (ok && mountedRef.current) {
+      setRawJson("");
+      setOverwrite(false);
+    }
+  };
+
+  const handlePickJsonFile = async (file: File | null) => {
+    if (!file) return;
+    setFileLoadError(null);
+    try {
+      const content = await file.text();
+      if (!mountedRef.current) return;
+      setRawJson(content);
+    } catch {
+      if (mountedRef.current) {
+        setFileLoadError("读取所选 JSON 文件失败，请检查文件编码后重试。");
+      }
+    } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  };
+
+  return (
+    <div className="mt-3.5 space-y-3 border-t border-zinc-100 pt-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11.5px] font-medium text-zinc-700">
+          粘贴分享 JSON 包或独立 {PLUGIN_MANIFEST_FILENAME}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(event) => void handlePickJsonFile(event.target.files?.[0] ?? null)}
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200/90 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+          >
+            <Upload className="h-3 w-3" />
+            <span>选择 .json 文件</span>
+          </button>
+          {rawJson.trim().length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setRawJson("");
+                setFileLoadError(null);
+              }}
+              className="rounded-md px-2 py-1 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 disabled:opacity-50"
+            >
+              清空
+            </button>
+          )}
+        </div>
+      </div>
+
+      <textarea
+        rows={6}
+        value={rawJson}
+        disabled={busy}
+        spellCheck={false}
+        onChange={(event) => {
+          setFileLoadError(null);
+          setRawJson(event.target.value);
+        }}
+        onKeyDown={(event) => {
+          if (isImeComposing(event)) return;
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && canImport) {
+            event.preventDefault();
+            void handleImportSubmit();
+          }
+        }}
+        placeholder={`粘贴由「已安装 → 导出」生成的 JSON 分享包，或直接粘贴单个 ${PLUGIN_MANIFEST_FILENAME} 内容…`}
+        className="field w-full resize-y bg-zinc-50/70 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-zinc-800 placeholder:font-sans placeholder:text-zinc-400 focus:bg-white"
+      />
+
+      {fileLoadError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-200/80 bg-rose-50/85 px-3 py-2 text-[11.5px] text-rose-700"
+        >
+          {fileLoadError}
+        </div>
+      )}
+
+      {!parsed.ok && !parsed.empty && (
+        <div
+          role="alert"
+          className="space-y-1 rounded-lg border border-rose-200/80 bg-rose-50/85 px-3 py-2 text-[11.5px] text-rose-700"
+        >
+          <div className="font-medium">{parsed.error}</div>
+          {parsed.errors.length > 0 && (
+            <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-rose-600">
+              {parsed.errors.slice(0, 4).map((err) => (
+                <li key={err}>{err}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {parsed.ok && (
+        <div className="space-y-2.5 rounded-xl border border-emerald-200/75 bg-emerald-50/35 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+              <Check className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                校验通过 · {parsed.format === "bundle" ? "分享 JSON 包" : "独立清单"}（
+                {parsed.entries.length} 个插件）
+              </span>
+            </span>
+            {parsed.bundleName && (
+              <span className="truncate text-[11px] text-zinc-500">{parsed.bundleName}</span>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            {parsed.entries.map((entry) => (
+              <div
+                key={entry.manifest.id}
+                className="rounded-lg border border-zinc-200/75 bg-white px-3 py-2 text-[11.5px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-semibold text-zinc-900">
+                      {entry.manifest.name}
+                    </span>
+                    <span className="font-mono text-[10.5px] text-zinc-400">
+                      v{entry.manifest.version}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10.5px] text-zinc-400">
+                    {entry.manifest.id}
+                  </span>
+                </div>
+                {entry.manifest.description && (
+                  <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-500">
+                    {entry.manifest.description}
+                  </p>
+                )}
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                  {entry.slashTriggers.slice(0, 6).map((trigger) => (
+                    <span
+                      key={trigger}
+                      className="rounded bg-zinc-100 px-1.5 py-0 font-mono font-medium text-zinc-700"
+                    >
+                      {trigger}
+                    </span>
+                  ))}
+                  {entry.slashTriggers.length > 6 && (
+                    <span className="text-zinc-400">+{entry.slashTriggers.length - 6}</span>
+                  )}
+                  {entry.skillCount > 0 && (
+                    <span className="rounded bg-brand-50 px-1.5 py-0 text-brand-700">
+                      {entry.skillCount} 项技能
+                    </span>
+                  )}
+                  {entry.mcpCount > 0 && (
+                    <span className="rounded bg-zinc-100 px-1.5 py-0 text-zinc-600">
+                      {entry.mcpCount} 个 MCP
+                    </span>
+                  )}
+                  {entry.adapterCount > 0 && (
+                    <span className="rounded bg-zinc-100 px-1.5 py-0 text-zinc-600">
+                      {entry.adapterCount} 个适配器
+                    </span>
+                  )}
+                  {entry.files.length > 0 && (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0 text-emerald-700">
+                      含 {entry.files.length} 个规则文件
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {parsed.warnings.length > 0 && (
+            <div className="space-y-1 rounded-lg border border-amber-200/80 bg-amber-50/85 px-3 py-2 text-[11px] text-amber-800">
+              {parsed.warnings.map((warning) => (
+                <div key={warning} className="flex items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+                  <span>{warning}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer: Target Scope, Overwrite Toggle & 1-Click Import */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-0.5 text-[11.5px]">
+            {(["global", "workspace"] as const).map((target) => {
+              const active = scope === target;
+              const disabled = target === "workspace" && !workspacePath;
+              return (
+                <button
+                  key={target}
+                  type="button"
+                  disabled={disabled || busy}
+                  title={disabled ? "打开项目工作区后可导入到工作区插件目录" : undefined}
+                  onClick={() => onChangeScope(target)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-medium transition-colors",
+                    active
+                      ? "bg-white text-zinc-900 shadow-card"
+                      : "text-zinc-500 hover:text-zinc-900 disabled:opacity-40",
+                  )}
+                >
+                  {PLUGIN_SCOPE_LABELS[target]}
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-zinc-600 select-none">
+            <input
+              type="checkbox"
+              checked={overwrite}
+              disabled={busy}
+              onChange={(event) => setOverwrite(event.target.checked)}
+              className="h-3.5 w-3.5 rounded border-zinc-300 accent-brand-600"
+            />
+            <span>允许覆盖已有同名插件</span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          disabled={!canImport}
+          onClick={() => void handleImportSubmit()}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          <span>
+            {parsed.ok && parsed.entries.length > 1
+              ? `导入并启用（${parsed.entries.length} 个）`
+              : "导入并启用"}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export const PluginLibraryModal = memo(function PluginLibraryModal({
   open,
   snapshot,
@@ -1272,8 +1583,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   // Tab 2: Marketplace & Registries state
   const [marketQuery, setMarketQuery] = useState("");
+  const deferredMarketQuery = useDeferredValue(marketQuery);
   const [marketCategory, setMarketCategory] = useState<MarketplaceCategoryFilter>("all");
   const [marketExtension, setMarketExtension] = useState<MarketplaceExtensionFilter>("all");
+  const [marketInstallStatus, setMarketInstallStatus] =
+    useState<MarketplaceInstallStatusFilter>("all");
+  const [marketVisibleCount, setMarketVisibleCount] = useState(MARKETPLACE_PAGE_SIZE);
   const [installScope, setInstallScope] = useState<PluginScope>("global");
   const [bundlesPanelOpen, setBundlesPanelOpen] = useState(false);
   const [bundleInstallProgress, setBundleInstallProgress] = useState<{
@@ -1289,9 +1604,10 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [registryUrlDraft, setRegistryUrlDraft] = useState("");
   const [refreshingRegistries, setRefreshingRegistries] = useState(false);
 
-  // Tab 3: External import, Custom Skill Wizard & SDK template state
+  // Tab 3: External import, Custom Skill Wizard, JSON Import & SDK template state
   const [importScope, setImportScope] = useState<PluginScope>("global");
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [jsonImportOpen, setJsonImportOpen] = useState(false);
   const [importingLocal, setImportingLocal] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
   const [copiedBannerJson, setCopiedBannerJson] = useState(false);
@@ -1440,15 +1756,56 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     }
   }, [marketCategory, availableMarketCategories]);
 
+  const installedScopesByPluginId = useMemo(
+    () => buildInstalledScopesByPluginId(installedPlugins),
+    [installedPlugins],
+  );
+  const installedPluginIdSet = useMemo(
+    () => new Set(installedScopesByPluginId.keys()),
+    [installedScopesByPluginId],
+  );
+
   const filteredMarketplace = useMemo(
     () =>
       filterMarketplaceEntries(marketplaceEntries, {
-        query: marketQuery,
+        query: deferredMarketQuery,
         extensionPoint: marketExtension,
         category: marketCategory,
+        installStatus: marketInstallStatus,
+        installedPluginIds: installedPluginIdSet,
       }),
-    [marketplaceEntries, marketQuery, marketExtension, marketCategory],
+    [
+      marketplaceEntries,
+      deferredMarketQuery,
+      marketExtension,
+      marketCategory,
+      marketInstallStatus,
+      installedPluginIdSet,
+    ],
   );
+
+  useEffect(() => {
+    setMarketVisibleCount(MARKETPLACE_PAGE_SIZE);
+  }, [deferredMarketQuery, marketCategory, marketExtension, marketInstallStatus]);
+
+  const marketplaceSlice = useMemo(
+    () => sliceMarketplaceEntries(filteredMarketplace, marketVisibleCount),
+    [filteredMarketplace, marketVisibleCount],
+  );
+
+  const hasActiveMarketFilters = Boolean(
+    marketQuery.trim() ||
+      marketCategory !== "all" ||
+      marketExtension !== "all" ||
+      marketInstallStatus !== "all",
+  );
+
+  const handleResetMarketFilters = useCallback(() => {
+    setMarketQuery("");
+    setMarketCategory("all");
+    setMarketExtension("all");
+    setMarketInstallStatus("all");
+  }, []);
 
   const resolvedStarterBundles = useMemo(
     () =>
@@ -1929,6 +2286,93 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       }
     },
     [onSnapshotChange],
+  );
+
+  const handleImportJsonEntries = useCallback(
+    async (
+      entries: readonly ImportablePluginEntry[],
+      options: { scope: PluginScope; overwrite: boolean },
+    ): Promise<boolean> => {
+      const api = window.orchestrator;
+      if (!api || busyRef.current || entries.length === 0) return false;
+      busyRef.current = true;
+      setMutatingKey("json-import");
+      setBanner(null);
+      setCopiedBannerJson(false);
+
+      const importedNames: string[] = [];
+      const failedItems: Array<{ name: string; error: string }> = [];
+
+      try {
+        for (const entry of entries) {
+          if (!mountedRef.current) break;
+          try {
+            const res = await api.pluginsCreateLocal({
+              manifest: entry.manifest,
+              ...(entry.files.length > 0 ? { files: entry.files } : {}),
+              scope: options.scope,
+              ...(options.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+              overwrite: options.overwrite,
+            });
+            if (!mountedRef.current) break;
+            onSnapshotChange(res.snapshot);
+            if (res.ok) {
+              importedNames.push(res.plugin?.manifest.name ?? entry.manifest.name);
+            } else {
+              failedItems.push({
+                name: entry.manifest.name,
+                error: res.error ?? "导入失败",
+              });
+            }
+          } catch (error) {
+            failedItems.push({
+              name: entry.manifest.name,
+              error: getErrorMessage(error, "导入失败"),
+            });
+          }
+        }
+
+        if (!mountedRef.current) return false;
+
+        if (failedItems.length === 0 && importedNames.length > 0) {
+          setJsonImportOpen(false);
+          setBanner({
+            tone: "success",
+            message:
+              importedNames.length === 1
+                ? `已从分享 JSON 导入并启用「${importedNames[0]}」（${PLUGIN_SCOPE_LABELS[options.scope]}）。`
+                : `已从分享 JSON 导入并启用 ${importedNames.length} 个插件到${PLUGIN_SCOPE_LABELS[options.scope]}目录。`,
+            actionTab: "installed",
+            actionLabel: "查看已安装",
+          });
+          return true;
+        }
+
+        if (importedNames.length > 0) {
+          const firstFail = failedItems[0];
+          setBanner({
+            tone: "info",
+            message: `部分导入完成：成功 ${importedNames.length} 个，失败 ${failedItems.length} 个（如「${firstFail.name}」：${firstFail.error}）。`,
+            actionTab: "installed",
+            actionLabel: "查看已安装",
+          });
+          return false;
+        }
+
+        const firstFail = failedItems[0];
+        setBanner({
+          tone: "error",
+          message: firstFail
+            ? `导入「${firstFail.name}」失败：${firstFail.error}`
+            : "从分享 JSON 导入插件失败。",
+        });
+        return false;
+      } finally {
+        busyRef.current = false;
+        if (mountedRef.current) setMutatingKey(null);
+      }
+    },
+    [onSnapshotChange, workspacePath],
   );
 
   const handleCopyTemplate = async () => {
@@ -2942,32 +3386,72 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                   </div>
                 </div>
 
-                {/* Secondary Extension-Point Filter Strip & Result Count */}
+                {/* Secondary Extension-Point & Install-Status Filter Strip & Result Count */}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <span className="mr-0.5 text-zinc-400">扩展能力</span>
-                    {MARKETPLACE_FILTER_CHIPS.map((chip) => {
-                      const active = marketExtension === chip.id;
-                      return (
-                        <button
-                          key={chip.id}
-                          type="button"
-                          onClick={() => setMarketExtension(chip.id)}
-                          className={cn(
-                            "rounded-md px-2 py-0.5 font-medium transition-colors",
-                            active
-                              ? "bg-zinc-200/90 text-zinc-900"
-                              : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800",
-                          )}
-                        >
-                          {chip.label}
-                        </button>
-                      );
-                    })}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="mr-0.5 text-zinc-400">扩展能力</span>
+                      {MARKETPLACE_FILTER_CHIPS.map((chip) => {
+                        const active = marketExtension === chip.id;
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            onClick={() => setMarketExtension(chip.id)}
+                            className={cn(
+                              "rounded-md px-2 py-0.5 font-medium transition-colors",
+                              active
+                                ? "bg-zinc-200/90 text-zinc-900"
+                                : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800",
+                            )}
+                          >
+                            {chip.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <span className="hidden h-3 w-px bg-zinc-200 sm:inline-block" />
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="mr-0.5 text-zinc-400">状态</span>
+                      {MARKETPLACE_INSTALL_STATUS_CHIPS.map((chip) => {
+                        const active = marketInstallStatus === chip.id;
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            onClick={() => setMarketInstallStatus(chip.id)}
+                            className={cn(
+                              "rounded-md px-2 py-0.5 font-medium transition-colors",
+                              active
+                                ? "bg-zinc-200/90 text-zinc-900"
+                                : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800",
+                            )}
+                          >
+                            {chip.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <span className="text-zinc-400 tabular-nums">
-                    显示 {filteredMarketplace.length} / {marketplaceEntries.length} 项
-                  </span>
+
+                  <div className="flex items-center gap-2">
+                    {hasActiveMarketFilters && (
+                      <button
+                        type="button"
+                        onClick={handleResetMarketFilters}
+                        className="font-medium text-brand-600 transition-colors hover:text-brand-700"
+                      >
+                        清空筛选
+                      </button>
+                    )}
+                    <span className="text-zinc-400 tabular-nums">
+                      {marketplaceSlice.hasMore
+                        ? `已展示 ${marketplaceSlice.visibleCount} / ${filteredMarketplace.length} 项（共 ${marketplaceEntries.length} 项）`
+                        : `显示 ${filteredMarketplace.length} / ${marketplaceEntries.length} 项`}
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -3183,41 +3667,47 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                   </p>
                   <button
                     type="button"
-                    onClick={() => {
-                      setMarketQuery("");
-                      setMarketCategory("all");
-                      setMarketExtension("all");
-                    }}
+                    onClick={handleResetMarketFilters}
                     className="mt-4 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
                   >
                     重置筛选
                   </button>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {filteredMarketplace.map((entry) => {
-                    const entryKey = getMarketplaceEntryKey(entry);
-                    const installedScopes = getMarketplaceInstalledScopes(entry, installedPlugins);
-                    const installedInTarget = installedScopes.includes(installScope);
-                    const isInstalling = mutatingKey === entryKey;
-                    const previewOpen = Boolean(expandedMarketPreviewKeys[entryKey]);
-                    const slashPreviewCount = entry.manifest.contributes.slashCommands?.length ?? 0;
-                    const skillPreviewCount = entry.manifest.contributes.skills?.length ?? 0;
-                    const mcpPreviewCount = entry.manifest.contributes.mcpServers?.length ?? 0;
-                    const adapterPreviewCount = entry.manifest.contributes.agentAdapters?.length ?? 0;
-                    const settingsPreviewCount = entry.manifest.settingsSchema?.length ?? 0;
-                    const hasPreviewContent =
-                      slashPreviewCount > 0 ||
-                      skillPreviewCount > 0 ||
-                      mcpPreviewCount > 0 ||
-                      adapterPreviewCount > 0 ||
-                      settingsPreviewCount > 0;
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {marketplaceSlice.visibleItems.map((entry) => {
+                      const entryKey = getMarketplaceEntryKey(entry);
+                      const installedScopes =
+                        installedScopesByPluginId.get(entry.id) ?? EMPTY_PLUGIN_SCOPES;
+                      const installedInTarget = installedScopes.includes(installScope);
+                      const isInstalling = mutatingKey === entryKey;
+                      const previewOpen = Boolean(expandedMarketPreviewKeys[entryKey]);
+                      const slashPreviewCount = entry.manifest.contributes.slashCommands?.length ?? 0;
+                      const skillPreviewCount = entry.manifest.contributes.skills?.length ?? 0;
+                      const mcpPreviewCount = entry.manifest.contributes.mcpServers?.length ?? 0;
+                      const adapterPreviewCount = entry.manifest.contributes.agentAdapters?.length ?? 0;
+                      const settingsPreviewCount = entry.manifest.settingsSchema?.length ?? 0;
+                      const hasPreviewContent =
+                        slashPreviewCount > 0 ||
+                        skillPreviewCount > 0 ||
+                        mcpPreviewCount > 0 ||
+                        adapterPreviewCount > 0 ||
+                        settingsPreviewCount > 0;
 
-                    return (
-                      <div
-                        key={entryKey}
-                        className="flex flex-col justify-between rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card transition-colors hover:border-zinc-300/90"
-                      >
+                      return (
+                        <div
+                          key={entryKey}
+                          style={
+                            marketplaceSlice.visibleCount > 12
+                              ? {
+                                  contentVisibility: "auto",
+                                  containIntrinsicSize: "auto 210px",
+                                }
+                              : undefined
+                          }
+                          className="flex flex-col justify-between rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card transition-colors hover:border-zinc-300/90"
+                        >
                         <div>
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -3345,6 +3835,28 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                       </div>
                     );
                   })}
+                  </div>
+
+                  {marketplaceSlice.hasMore && (
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMarketVisibleCount((prev) => prev + MARKETPLACE_PAGE_SIZE)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-3.5 py-1.5 text-[12px] font-medium text-zinc-700 shadow-card transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950"
+                      >
+                        <span>显示更多（剩余 {marketplaceSlice.remainingCount} 个）</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMarketVisibleCount(filteredMarketplace.length)}
+                        className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                      >
+                        全部展开
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -3389,6 +3901,46 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                     busy={busy}
                     onChangeScope={setImportScope}
                     onSubmit={handleCreateCustomSkill}
+                  />
+                </CollapsibleSection>
+              </div>
+
+              {/* Collapsible 1-Click Paste-JSON Share Bundle Import */}
+              <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold text-zinc-900">
+                      <Upload className="h-4 w-4 text-brand-600" />
+                      <span>从分享 JSON 导入</span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">
+                      粘贴团队成员导出的插件分享 JSON 包或独立 <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-700">{PLUGIN_MANIFEST_FILENAME}</code>，实时预检后一键导入并启用（不含本地配置与密钥）。
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-expanded={jsonImportOpen}
+                    onClick={() => setJsonImportOpen((prev) => !prev)}
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors",
+                      jsonImportOpen
+                        ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                        : "border-zinc-200/90 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950",
+                    )}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{jsonImportOpen ? "收起 JSON 导入" : "粘贴 JSON 导入"}</span>
+                  </button>
+                </div>
+
+                <CollapsibleSection open={jsonImportOpen} unmountOnExit>
+                  <PasteJsonImportPanel
+                    scope={importScope}
+                    workspacePath={workspacePath}
+                    busy={busy}
+                    onChangeScope={setImportScope}
+                    onImport={handleImportJsonEntries}
                   />
                 </CollapsibleSection>
               </div>

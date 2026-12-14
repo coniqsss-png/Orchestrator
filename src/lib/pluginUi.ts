@@ -2,9 +2,11 @@ import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
   MAX_PLUGIN_SKILL_KEYWORDS,
   MAX_PLUGIN_SKILL_KEYWORD_CHARS,
+  MAX_REMOTE_REGISTRY_BYTES,
   PLUGIN_ID_REGEX,
   PLUGIN_SDK_VERSION,
   PLUGIN_SLUG_REGEX,
+  parseRemoteRegistryPayload,
   validatePluginManifest,
   type ActivatedSkillMatchKind,
   type ActivatedSkillRecord,
@@ -18,6 +20,7 @@ import {
   type PluginLibrarySnapshot,
   type PluginManifest,
   type PluginMarketplaceEntry,
+  type PluginMarketplaceFile,
   type PluginScope,
   type PluginSettingField,
   type PluginSettingsMap,
@@ -35,6 +38,8 @@ export interface ComposerSlashCommandItem extends SlashCommand {
 export type InstalledScopeFilter = "all" | PluginScope;
 export type MarketplaceExtensionFilter = "all" | PluginExtensionPoint;
 export type MarketplaceCategoryFilter = "all" | PluginCategory;
+export type MarketplaceInstallStatusFilter = "all" | "not-installed" | "installed";
+export const MARKETPLACE_PAGE_SIZE = 24;
 export type PluginSettingsDraftValue = string | boolean;
 export type PluginSettingsDraft = Record<string, PluginSettingsDraftValue>;
 
@@ -260,6 +265,43 @@ export const PLUGIN_STARTER_BUNDLES: readonly PluginStarterBundleDefinition[] = 
       "legacy-code-archaeologist",
       "github-linear-mcp-starter",
       "postgres-redis-mcp-starter",
+    ],
+  },
+  {
+    id: "high-concurrency-ops",
+    name: "高并发与系统运维",
+    description: "K8s/Terraform 基础设施、异步队列死信、实时 WebSocket、Linux 网络排错与云成本 FinOps",
+    pluginIds: [
+      "k8s-terraform-iac",
+      "queue-async-worker-pro",
+      "websocket-realtime-architect",
+      "linux-networking-troubleshooter",
+      "cloud-cost-finops-auditor",
+      "state-machine-modeler",
+    ],
+  },
+  {
+    id: "data-search-rag",
+    name: "数据与搜索 RAG",
+    description: "混合检索与向量索引、Python 数据与 ML 管道、SQL 分析建模、Prompt 评测与可视化图表",
+    pluginIds: [
+      "search-rag-vector-engineer",
+      "python-data-ml-pipeline",
+      "sql-analytics-modeler",
+      "llm-eval-prompt-engineer",
+      "webgl-canvas-visualizer",
+    ],
+  },
+  {
+    id: "security-compliance-guard",
+    name: "安全与合规护卫",
+    description: "OAuth/JWT 鉴权审计、PII 隐私合规脱敏、支付 Webhook 幂等、威胁建模与事前验尸压测",
+    pluginIds: [
+      "auth-oauth-jwt-guardian",
+      "privacy-pii-compliance",
+      "payment-webhook-guard",
+      "security-threat-modeler",
+      "devils-advocate-challenger",
     ],
   },
 ] as const;
@@ -1029,13 +1071,24 @@ export function filterMarketplaceEntries(
     query: string;
     extensionPoint: MarketplaceExtensionFilter;
     category?: MarketplaceCategoryFilter;
+    installStatus?: MarketplaceInstallStatusFilter;
+    installedPluginIds?: ReadonlySet<string>;
   },
 ): PluginMarketplaceEntry[] {
   const q = filter.query.trim().toLowerCase();
   const qTrigger = q.replace(/^\/+/, "");
   const categoryFilter = filter.category ?? "all";
+  const installStatus = filter.installStatus ?? "all";
+  const installedIds = filter.installedPluginIds;
 
   return entries.filter((entry) => {
+    if (installStatus !== "all") {
+      const isInstalled = installedIds
+        ? installedIds.has(entry.id)
+        : Boolean(entry.installed || (entry.installedScopes?.length ?? 0) > 0);
+      if (installStatus === "installed" && !isInstalled) return false;
+      if (installStatus === "not-installed" && isInstalled) return false;
+    }
     if (categoryFilter !== "all" && entry.category !== categoryFilter) {
       return false;
     }
@@ -1245,6 +1298,50 @@ export function resolveStarterBundles(
   }
 
   return resolved;
+}
+
+export function buildInstalledScopesByPluginId(
+  installed: readonly InstalledPluginRecord[],
+): Map<string, PluginScope[]> {
+  const map = new Map<string, PluginScope[]>();
+  for (const plugin of installed) {
+    const existing = map.get(plugin.id);
+    if (!existing) {
+      map.set(plugin.id, [plugin.scope]);
+    } else if (!existing.includes(plugin.scope)) {
+      existing.push(plugin.scope);
+    }
+  }
+  return map;
+}
+
+export interface ProgressiveMarketplaceSlice<T> {
+  visibleItems: T[];
+  totalCount: number;
+  visibleCount: number;
+  remainingCount: number;
+  hasMore: boolean;
+}
+
+/**
+ * Slices a filtered marketplace list for progressive batch rendering (e.g. 24 cards
+ * at a time) so 68–80+ packs stay instantaneous with zero DOM lag.
+ */
+export function sliceMarketplaceEntries<T>(
+  entries: readonly T[],
+  visibleLimit: number,
+): ProgressiveMarketplaceSlice<T> {
+  const totalCount = entries.length;
+  const clampedLimit = Math.max(0, Math.floor(visibleLimit));
+  const visibleCount = Math.min(totalCount, clampedLimit);
+  const remainingCount = totalCount - visibleCount;
+  return {
+    visibleItems: entries.slice(0, visibleCount),
+    totalCount,
+    visibleCount,
+    remainingCount,
+    hasMore: remainingCount > 0,
+  };
 }
 
 export function getMarketplaceInstalledScopes(
@@ -1578,5 +1675,216 @@ export function summarizeActivatedSkills(
     pillLabel,
     tooltip: `${tooltipHeader}\n${tooltipLines.join("\n")}`,
     items,
+  };
+}
+
+export interface ImportablePluginEntry {
+  manifest: PluginManifest;
+  files: PluginMarketplaceFile[];
+  slashTriggers: string[];
+  skillCount: number;
+  mcpCount: number;
+  adapterCount: number;
+  missingSkillFiles: string[];
+}
+
+export type ParseImportablePluginJsonResult =
+  | {
+      ok: true;
+      format: "bundle" | "manifest";
+      bundleName?: string;
+      entries: ImportablePluginEntry[];
+      skippedCount: number;
+      warnings: string[];
+    }
+  | {
+      ok: false;
+      empty: boolean;
+      error: string;
+      errors: string[];
+    };
+
+function buildImportableEntry(
+  manifest: PluginManifest,
+  files: readonly PluginMarketplaceFile[],
+): ImportablePluginEntry {
+  const bundledPaths = new Set(files.map((file) => file.relativePath.trim()));
+  const missingSkillFiles: string[] = [];
+  for (const skill of manifest.contributes.skills ?? []) {
+    if (skill.file && !bundledPaths.has(skill.file.trim())) {
+      missingSkillFiles.push(skill.file.trim());
+    }
+  }
+  return {
+    manifest,
+    files: [...files],
+    slashTriggers: (manifest.contributes.slashCommands ?? []).map(
+      (cmd) => `/${cmd.trigger.trim().replace(/^\/+/, "")}`,
+    ),
+    skillCount: manifest.contributes.skills?.length ?? 0,
+    mcpCount: manifest.contributes.mcpServers?.length ?? 0,
+    adapterCount: manifest.contributes.agentAdapters?.length ?? 0,
+    missingSkillFiles,
+  };
+}
+
+/**
+ * Parses and validates pasted JSON for 1-click Tab 3 import.
+ * Accepts either:
+ * 1. An exported portable bundle / Registry JSON (`{ sdkVersion/schemaVersion: "1.0", plugins: [{ manifest, files }] }`)
+ *    or single `{ manifest, files }` entry — validated via `parseRemoteRegistryPayload`, or
+ * 2. A standalone `orchestrator.plugin.json` manifest — validated via `validatePluginManifest`,
+ *    warning clearly if any `skills[].file` paths are not bundled in standalone JSON.
+ * Never imports or preserves persisted user settings or secrets.
+ */
+export function parseImportablePluginJson(rawText: string): ParseImportablePluginJsonResult {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      empty: true,
+      error: "请粘贴导出的分享 JSON 包或 orchestrator.plugin.json 内容",
+      errors: [],
+    };
+  }
+  if (rawText.length > MAX_REMOTE_REGISTRY_BYTES) {
+    return {
+      ok: false,
+      empty: false,
+      error: "JSON 内容超过 2MB 体积上限，请拆分为较小的插件包后重试。",
+      errors: [],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      ok: false,
+      empty: false,
+      error: "JSON 格式无效，请检查括号、引号与逗号是否完整。",
+      errors: [],
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      empty: false,
+      error: "JSON 根节点必须为对象（支持导出分享包或独立 orchestrator.plugin.json）。",
+      errors: [],
+    };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const warnings: string[] = [];
+
+  // Case 1: Exported bundle / Registry JSON (`plugins` array) or single `{ manifest, files }` wrapper
+  const isRegistryShape = "plugins" in record;
+  const isSingleBundleWrapper =
+    !isRegistryShape &&
+    record.manifest !== undefined &&
+    typeof record.manifest === "object" &&
+    record.manifest !== null &&
+    !Array.isArray(record.manifest);
+
+  if (isRegistryShape || isSingleBundleWrapper) {
+    if (
+      record.schemaVersion !== undefined &&
+      record.schemaVersion !== PLUGIN_SDK_VERSION
+    ) {
+      return {
+        ok: false,
+        empty: false,
+        error: `不支持的分享包 schemaVersion（期望 "${PLUGIN_SDK_VERSION}"）`,
+        errors: [],
+      };
+    }
+
+    const normalizedBundle = isSingleBundleWrapper
+      ? {
+          sdkVersion: PLUGIN_SDK_VERSION,
+          name:
+            typeof record.name === "string" && record.name.trim()
+              ? record.name.trim()
+              : "粘贴导入插件包",
+          plugins: [record],
+        }
+      : record.sdkVersion === undefined && record.schemaVersion === PLUGIN_SDK_VERSION
+        ? { ...record, sdkVersion: PLUGIN_SDK_VERSION }
+        : record;
+
+    const regResult = parseRemoteRegistryPayload(normalizedBundle, {
+      id: "pasted-json",
+      name: "分享 JSON 导入",
+    });
+    if (!regResult.ok) {
+      return {
+        ok: false,
+        empty: false,
+        error: regResult.error,
+        errors: [],
+      };
+    }
+    if (regResult.entries.length === 0) {
+      return {
+        ok: false,
+        empty: false,
+        error: "JSON 分享包中未包含可导入的插件条目。",
+        errors: [],
+      };
+    }
+
+    const entries = regResult.entries.map((entry) =>
+      buildImportableEntry(entry.manifest, entry.files ?? []),
+    );
+    if (regResult.skippedCount > 0) {
+      warnings.push(
+        `已自动跳过 ${regResult.skippedCount} 个不符合 SDK v${PLUGIN_SDK_VERSION} 规范或重名的条目。`,
+      );
+    }
+    for (const entry of entries) {
+      if (entry.missingSkillFiles.length > 0) {
+        warnings.push(
+          `「${entry.manifest.name}」引用的外部规则文件未包含在 JSON 中：${entry.missingSkillFiles.join("、")}`,
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      format: "bundle",
+      bundleName: regResult.name,
+      entries,
+      skippedCount: regResult.skippedCount,
+      warnings,
+    };
+  }
+
+  // Case 2: Standalone `orchestrator.plugin.json` manifest
+  const validated = validatePluginManifest(record);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      empty: false,
+      error: "插件清单校验未通过，请修正以下字段：",
+      errors: validated.errors,
+    };
+  }
+
+  const entry = buildImportableEntry(validated.manifest, []);
+  if (entry.missingSkillFiles.length > 0) {
+    warnings.push(
+      `独立清单引用了外部规则文件（${entry.missingSkillFiles.join("、")}），纯 JSON 导入不包含这些文件；若需携带规则文件，请使用「导出」生成的分享 JSON 包或「导入本地外接插件」。`,
+    );
+  }
+
+  return {
+    ok: true,
+    format: "manifest",
+    entries: [entry],
+    skippedCount: 0,
+    warnings,
   };
 }

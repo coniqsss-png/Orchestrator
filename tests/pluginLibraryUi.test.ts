@@ -25,14 +25,17 @@ import { MessageTurn, areMessageTurnPropsEqual } from "../src/components/Message
 import {
   CustomSkillWizard,
   InstalledCapabilitiesPanel,
+  PasteJsonImportPanel,
   PluginLibraryModal,
   PluginSettingsForm,
 } from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
 import {
   COMPACT_SUCCESS_BANNER,
+  MARKETPLACE_PAGE_SIZE,
   PLUGIN_STARTER_BUNDLES,
   buildCustomSkillPluginPayload,
+  buildInstalledScopesByPluginId,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createInitialCustomSkillDraft,
@@ -51,10 +54,12 @@ import {
   isMarketplaceEntryInstalledInScope,
   isPluginSettingsDirty,
   mergeSlashCommands,
+  parseImportablePluginJson,
   parseSkillKeywordsInput,
   rankSlashCommands,
   resolveCompactSessionOutcome,
   resolveStarterBundles,
+  sliceMarketplaceEntries,
   slugifyCustomSkillId,
   summarizeActivatedSkills,
   validatePluginSettingsDraft,
@@ -968,7 +973,7 @@ describe("marketplace & installed filtering and scope mapping", () => {
     expect(globalBundles.some((b) => b.id === "architecture-security")).toBe(false);
     expect(globalBundles.some((b) => b.id === "backend-systems")).toBe(false);
 
-    // Expanded 6 starter bundles resolve dynamically as Round 2 & Round 3 packs enter the catalog
+    // Expanded 9 starter bundles resolve dynamically as 68-80+ packs enter the catalog
     expect(PLUGIN_STARTER_BUNDLES.map((b) => b.id)).toEqual([
       "fullstack-core",
       "frontend-craft",
@@ -976,6 +981,9 @@ describe("marketplace & installed filtering and scope mapping", () => {
       "architecture-security",
       "product-indie",
       "ai-orchestration",
+      "high-concurrency-ops",
+      "data-search-rag",
+      "security-compliance-guard",
     ]);
     const expandedCatalog = [
       ...marketplace,
@@ -983,6 +991,8 @@ describe("marketplace & installed filtering and scope mapping", () => {
       makeMarketplaceEntry({ id: "security-threat-modeler", name: "威胁建模专家", category: "review" }),
       makeMarketplaceEntry({ id: "indie-mvp-strategist", name: "独立开发 MVP 策略", category: "workflow" }),
       makeMarketplaceEntry({ id: "multi-agent-orchestrator", name: "多模型辩论统筹官", category: "workflow" }),
+      makeMarketplaceEntry({ id: "k8s-terraform-iac", name: "K8s 与 Terraform 运维", category: "release" }),
+      makeMarketplaceEntry({ id: "search-rag-vector-engineer", name: "混合搜索与 RAG 工程师", category: "architecture" }),
     ];
     const expandedResolved = resolveStarterBundles(
       PLUGIN_STARTER_BUNDLES,
@@ -997,6 +1007,9 @@ describe("marketplace & installed filtering and scope mapping", () => {
       "architecture-security",
       "product-indie",
       "ai-orchestration",
+      "high-concurrency-ops",
+      "data-search-rag",
+      "security-compliance-guard",
     ]);
   });
 
@@ -1846,5 +1859,272 @@ describe("Activated skills telemetry & 1-click safe plugin export UI (FS-Telemet
     );
     expect(modalHtml).toContain("导出");
     expect(modalHtml).toContain("导出为可分享的插件 JSON（不含本地配置与密钥）");
+  });
+});
+
+describe("Paste-JSON share bundle import & 80-pack marketplace ergonomics (FS-ImportJson+80PackScale)", () => {
+  it("parses exported Registry bundles, single wrappers, standalone manifests, missing-file warnings, and rejects invalid JSON", () => {
+    // 1. Empty / invalid JSON / non-object root
+    const emptyRes = parseImportablePluginJson("   ");
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) expect(emptyRes.empty).toBe(true);
+
+    const syntaxErr = parseImportablePluginJson("{bad-json");
+    expect(syntaxErr.ok).toBe(false);
+    if (!syntaxErr.ok) {
+      expect(syntaxErr.empty).toBe(false);
+      expect(syntaxErr.error).toContain("JSON 格式无效");
+    }
+
+    const arrayRoot = parseImportablePluginJson("[]");
+    expect(arrayRoot.ok).toBe(false);
+    if (!arrayRoot.ok) expect(arrayRoot.error).toContain("对象");
+
+    // 2. Portable exported Registry bundle (from api.pluginsExport) with bundled rules/*.md
+    const exportedBundle = JSON.stringify({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      schemaVersion: PLUGIN_SDK_VERSION,
+      name: "Team Shared Bundle",
+      plugins: [
+        {
+          manifest: {
+            sdkVersion: PLUGIN_SDK_VERSION,
+            id: "team-sql-guard",
+            name: "团队 SQL 护卫",
+            version: "1.0.0",
+            description: "数据库迁移安全规范",
+            category: "review",
+            contributes: {
+              slashCommands: [
+                {
+                  trigger: "team-sql",
+                  label: "SQL 检查",
+                  description: "检查迁移脚本",
+                  template: "请审查以下 SQL 变更",
+                },
+              ],
+              skills: [
+                {
+                  id: "team-sql-rules",
+                  name: "SQL 变更规范",
+                  file: "rules/team-sql-guard.md",
+                  activation: "on-demand",
+                  keywords: ["sql", "migration"],
+                  slashTriggers: ["team-sql"],
+                },
+              ],
+            },
+          },
+          files: [
+            {
+              relativePath: "rules/team-sql-guard.md",
+              content: "# SQL 规范\n\n- 禁止无并发锁的大表 DDL\n",
+            },
+          ],
+          // Extra untrusted fields like settings must be stripped cleanly
+          settings: { SECRET_TOKEN: "should-never-import" },
+        },
+      ],
+    });
+
+    const bundleRes = parseImportablePluginJson(exportedBundle);
+    expect(bundleRes.ok).toBe(true);
+    if (bundleRes.ok) {
+      expect(bundleRes.format).toBe("bundle");
+      expect(bundleRes.bundleName).toBe("Team Shared Bundle");
+      expect(bundleRes.entries).toHaveLength(1);
+      expect(bundleRes.warnings).toEqual([]);
+      expect(bundleRes.entries[0].manifest.id).toBe("team-sql-guard");
+      expect(bundleRes.entries[0].slashTriggers).toEqual(["/team-sql"]);
+      expect(bundleRes.entries[0].skillCount).toBe(1);
+      expect(bundleRes.entries[0].files).toHaveLength(1);
+      expect(bundleRes.entries[0].missingSkillFiles).toEqual([]);
+      expect("settings" in bundleRes.entries[0]).toBe(false);
+    }
+
+    // 3. SchemaVersion-only Registry bundle with 1 valid + 1 invalid skipped entry
+    const schemaOnlyBundle = JSON.stringify({
+      schemaVersion: PLUGIN_SDK_VERSION,
+      plugins: [
+        {
+          manifest: {
+            sdkVersion: PLUGIN_SDK_VERSION,
+            id: "valid-inline",
+            name: "内联规则包",
+            version: "1.0.0",
+            description: "纯内联规则",
+            contributes: {
+              skills: [{ id: "inline", name: "内联规则", content: "- 保持简洁" }],
+            },
+          },
+        },
+        { manifest: { sdkVersion: PLUGIN_SDK_VERSION, id: "bad..id" } },
+      ],
+    });
+    const partialRes = parseImportablePluginJson(schemaOnlyBundle);
+    expect(partialRes.ok).toBe(true);
+    if (partialRes.ok) {
+      expect(partialRes.entries).toHaveLength(1);
+      expect(partialRes.skippedCount).toBe(1);
+      expect(partialRes.warnings.some((w) => w.includes("跳过 1 个"))).toBe(true);
+    }
+
+    // 4. Standalone orchestrator.plugin.json manifest referencing an external rules/*.md -> warns cleanly
+    const standaloneWithFile = JSON.stringify({
+      sdkVersion: PLUGIN_SDK_VERSION,
+      id: "standalone-pack",
+      name: "独立清单插件",
+      version: "1.0.0",
+      description: "测试外部文件提醒",
+      contributes: {
+        skills: [
+          {
+            id: "ext-rule",
+            name: "外部规则",
+            file: "rules/missing.md",
+          },
+        ],
+      },
+    });
+    const standaloneRes = parseImportablePluginJson(standaloneWithFile);
+    expect(standaloneRes.ok).toBe(true);
+    if (standaloneRes.ok) {
+      expect(standaloneRes.format).toBe("manifest");
+      expect(standaloneRes.entries[0].missingSkillFiles).toEqual(["rules/missing.md"]);
+      expect(standaloneRes.warnings).toHaveLength(1);
+      expect(standaloneRes.warnings[0]).toContain("rules/missing.md");
+    }
+
+    // 5. Invalid standalone manifest returns detailed errors
+    const badManifest = parseImportablePluginJson(
+      JSON.stringify({ sdkVersion: PLUGIN_SDK_VERSION, id: "bad..id", name: "" }),
+    );
+    expect(badManifest.ok).toBe(false);
+    if (!badManifest.ok) {
+      expect(badManifest.errors.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("supports O(1) install-status filtering, progressive batch slicing across 80 packs, and renders Tab 2/Tab 3 SSR cleanly", () => {
+    const installed = [
+      makeInstalledPlugin({ id: "pack-01", scope: "global" }),
+      makeInstalledPlugin({ id: "pack-01", scope: "workspace" }),
+      makeInstalledPlugin({ id: "pack-02", scope: "global" }),
+    ];
+    const scopesMap = buildInstalledScopesByPluginId(installed);
+    expect(scopesMap.get("pack-01")).toEqual(["global", "workspace"]);
+    expect(scopesMap.get("pack-02")).toEqual(["global"]);
+    expect(scopesMap.get("pack-99")).toBeUndefined();
+
+    const entries: PluginMarketplaceEntry[] = Array.from({ length: 30 }, (_, idx) => {
+      const id = `pack-${String(idx + 1).padStart(2, "0")}`;
+      return makeMarketplaceEntry({
+        id,
+        name: `技能包 ${idx + 1}`,
+        description: `第 ${idx + 1} 个专业技能包`,
+        category: idx % 2 === 0 ? "workflow" : "review",
+      });
+    });
+    const installedIds = new Set(scopesMap.keys());
+
+    expect(
+      filterMarketplaceEntries(entries, {
+        query: "",
+        extensionPoint: "all",
+        installStatus: "installed",
+        installedPluginIds: installedIds,
+      }).map((e) => e.id),
+    ).toEqual(["pack-01", "pack-02"]);
+
+    expect(
+      filterMarketplaceEntries(entries, {
+        query: "",
+        extensionPoint: "all",
+        installStatus: "not-installed",
+        installedPluginIds: installedIds,
+      }),
+    ).toHaveLength(28);
+
+    // Progressive batch slicing across 80 entries
+    const eighty = Array.from({ length: 80 }, (_, idx) => idx);
+    const page1 = sliceMarketplaceEntries(eighty, MARKETPLACE_PAGE_SIZE);
+    expect(page1.visibleCount).toBe(24);
+    expect(page1.remainingCount).toBe(56);
+    expect(page1.hasMore).toBe(true);
+
+    const page2 = sliceMarketplaceEntries(eighty, MARKETPLACE_PAGE_SIZE * 2);
+    expect(page2.visibleCount).toBe(48);
+    expect(page2.remainingCount).toBe(32);
+    expect(page2.hasMore).toBe(true);
+
+    const all = sliceMarketplaceEntries(eighty, 100);
+    expect(all.visibleCount).toBe(80);
+    expect(all.remainingCount).toBe(0);
+    expect(all.hasMore).toBe(false);
+
+    // Tab 2 SSR renders install-status filter pills + progressive batch footer ("剩余 6 个")
+    const bigSnapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed,
+      loadErrors: [],
+      marketplace: entries,
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+    const tab2Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "marketplace",
+        snapshot: bigSnapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => bigSnapshot,
+      }),
+    );
+    expect(tab2Html).toContain("未安装");
+    expect(tab2Html).toContain("已安装");
+    expect(tab2Html).toContain("已展示 24 / 30 项（共 30 项）");
+    expect(tab2Html).toContain("显示更多（剩余 6 个）");
+    expect(tab2Html).toContain("全部展开");
+    expect(tab2Html).toContain("技能包 24");
+    expect(tab2Html).not.toContain("技能包 25");
+
+    // Tab 3 SSR renders collapsible "从分享 JSON 导入" section + PasteJsonImportPanel controls
+    const tab3Html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "external",
+        snapshot: bigSnapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => bigSnapshot,
+      }),
+    );
+    expect(tab3Html).toContain("从分享 JSON 导入");
+    expect(tab3Html).toContain("粘贴 JSON 导入");
+
+    const panelHtml = renderToStaticMarkup(
+      createElement(PasteJsonImportPanel, {
+        scope: "global",
+        workspacePath: "/Users/tester/repo",
+        busy: false,
+        onChangeScope: () => {},
+        onImport: async () => true,
+      }),
+    );
+    expect(panelHtml).toContain("选择 .json 文件");
+    expect(panelHtml).toContain("允许覆盖已有同名插件");
+    expect(panelHtml).toContain("导入并启用");
   });
 });
