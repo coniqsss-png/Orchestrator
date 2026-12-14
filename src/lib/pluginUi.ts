@@ -21,8 +21,51 @@ export interface ComposerSlashCommandItem extends SlashCommand {
 
 export type InstalledScopeFilter = "all" | PluginScope;
 export type MarketplaceExtensionFilter = "all" | PluginExtensionPoint;
+export type MarketplaceCategoryFilter = "all" | PluginCategory;
 export type PluginSettingsDraftValue = string | boolean;
 export type PluginSettingsDraft = Record<string, PluginSettingsDraftValue>;
+
+export interface MarketplaceCategoryBucket {
+  category: PluginCategory;
+  label: string;
+  count: number;
+}
+
+export interface MarketplaceSkillPreviewItem {
+  id: string;
+  name: string;
+  description?: string;
+  snippet?: string;
+  sourceLabel?: string;
+}
+
+export interface MarketplaceEntryPreview {
+  slashCommands: Array<{ trigger: string; label: string; description: string }>;
+  skills: MarketplaceSkillPreviewItem[];
+  mcpServers: Array<{ id: string; name: string; transport: string; envKeysCount: number }>;
+  agentAdapters: Array<{ id: string; name: string; protocol: string }>;
+  settingsCount: number;
+  requiredSettingsCount: number;
+}
+
+export interface PluginStarterBundleDefinition {
+  id: string;
+  name: string;
+  description: string;
+  pluginIds: readonly string[];
+}
+
+export interface ResolvedStarterBundle {
+  id: string;
+  name: string;
+  description: string;
+  availableEntries: PluginMarketplaceEntry[];
+  installedIds: string[];
+  missingEntries: PluginMarketplaceEntry[];
+  totalAvailable: number;
+  missingCount: number;
+  allInstalled: boolean;
+}
 
 export interface SidebarPluginBadge {
   enabledCount: number;
@@ -36,6 +79,16 @@ export const PLUGIN_SCOPE_LABELS: Record<PluginScope, string> = {
   workspace: "当前工作区",
 };
 
+export const PLUGIN_CATEGORY_ORDER: readonly PluginCategory[] = [
+  "workflow",
+  "review",
+  "architecture",
+  "release",
+  "mcp",
+  "adapter",
+  "utility",
+] as const;
+
 export const PLUGIN_CATEGORY_LABELS: Record<PluginCategory, string> = {
   workflow: "工作流",
   review: "代码审查",
@@ -45,6 +98,57 @@ export const PLUGIN_CATEGORY_LABELS: Record<PluginCategory, string> = {
   adapter: "外部适配器",
   utility: "效率工具",
 };
+
+export const PLUGIN_STARTER_BUNDLES: readonly PluginStarterBundleDefinition[] = [
+  {
+    id: "fullstack-core",
+    name: "全栈核心",
+    description: "需求澄清、实施规划、根因排错、测试设计与代码审查全链路闭环",
+    pluginIds: [
+      "interactive-clarifier",
+      "dev-plan-coach",
+      "bug-detective",
+      "test-craftsman",
+      "code-review-toolkit",
+    ],
+  },
+  {
+    id: "frontend-craft",
+    name: "前端精修",
+    description: "React 渲染性能调优、极简 UI 匠人、产品体验评审与严格类型守卫",
+    pluginIds: [
+      "react-perf-specialist",
+      "tailwind-ui-craftsman",
+      "product-ux-critic",
+      "typescript-strict-guru",
+    ],
+  },
+  {
+    id: "architecture-security",
+    name: "架构与安全",
+    description: "API/IPC 契约设计、安全迁移、并发可靠性、ADR 决策与威胁建模",
+    pluginIds: [
+      "api-contract-architect",
+      "database-migration-guard",
+      "concurrency-reliability-auditor",
+      "architecture-adr-writer",
+      "security-threat-modeler",
+    ],
+  },
+  {
+    id: "product-workflow",
+    name: "产品与协作",
+    description: "需求访谈、安全重构、Git 规范、版本发布与自定义 Skill 创作",
+    pluginIds: [
+      "interactive-clarifier",
+      "safe-refactoring-coach",
+      "git-workflow-master",
+      "release-changelog-assistant",
+      "skill-plugin-author",
+      "indie-mvp-strategist",
+    ],
+  },
+] as const;
 
 export const PLUGIN_EXTENSION_LABELS: Record<PluginExtensionPoint, string> = {
   slashCommands: "快捷指令",
@@ -266,12 +370,43 @@ export function filterInstalledPlugins(
   });
 }
 
+export function getAvailableMarketplaceCategories(
+  entries: readonly PluginMarketplaceEntry[],
+): MarketplaceCategoryBucket[] {
+  const counts = new Map<PluginCategory, number>();
+  for (const entry of entries) {
+    counts.set(entry.category, (counts.get(entry.category) ?? 0) + 1);
+  }
+  const buckets: MarketplaceCategoryBucket[] = [];
+  for (const category of PLUGIN_CATEGORY_ORDER) {
+    const count = counts.get(category) ?? 0;
+    if (count > 0) {
+      buckets.push({
+        category,
+        label: PLUGIN_CATEGORY_LABELS[category] ?? category,
+        count,
+      });
+    }
+  }
+  return buckets;
+}
+
 export function filterMarketplaceEntries(
   entries: readonly PluginMarketplaceEntry[],
-  filter: { query: string; extensionPoint: MarketplaceExtensionFilter },
+  filter: {
+    query: string;
+    extensionPoint: MarketplaceExtensionFilter;
+    category?: MarketplaceCategoryFilter;
+  },
 ): PluginMarketplaceEntry[] {
   const q = filter.query.trim().toLowerCase();
+  const qTrigger = q.replace(/^\/+/, "");
+  const categoryFilter = filter.category ?? "all";
+
   return entries.filter((entry) => {
+    if (categoryFilter !== "all" && entry.category !== categoryFilter) {
+      return false;
+    }
     if (
       filter.extensionPoint !== "all" &&
       !entry.extensionPoints.includes(filter.extensionPoint)
@@ -279,7 +414,8 @@ export function filterMarketplaceEntries(
       return false;
     }
     if (!q) return true;
-    return (
+
+    if (
       entry.name.toLowerCase().includes(q) ||
       entry.id.toLowerCase().includes(q) ||
       entry.description.toLowerCase().includes(q) ||
@@ -287,8 +423,196 @@ export function filterMarketplaceEntries(
       (entry.registryName ?? "").toLowerCase().includes(q) ||
       entry.tags.some((tag) => tag.toLowerCase().includes(q)) ||
       (PLUGIN_CATEGORY_LABELS[entry.category] ?? "").toLowerCase().includes(q)
-    );
+    ) {
+      return true;
+    }
+
+    const { contributes } = entry.manifest;
+    if (
+      (contributes.slashCommands ?? []).some(
+        (cmd) =>
+          cmd.trigger.toLowerCase().includes(qTrigger || q) ||
+          `/${cmd.trigger.toLowerCase()}`.includes(q) ||
+          cmd.label.toLowerCase().includes(q) ||
+          cmd.description.toLowerCase().includes(q),
+      )
+    ) {
+      return true;
+    }
+    if (
+      (contributes.skills ?? []).some(
+        (skill) =>
+          skill.name.toLowerCase().includes(q) ||
+          (skill.description ?? "").toLowerCase().includes(q),
+      )
+    ) {
+      return true;
+    }
+    if (
+      (contributes.mcpServers ?? []).some(
+        (server) =>
+          server.name.toLowerCase().includes(q) ||
+          server.id.toLowerCase().includes(q) ||
+          (server.description ?? "").toLowerCase().includes(q),
+      )
+    ) {
+      return true;
+    }
+    if (
+      (contributes.agentAdapters ?? []).some(
+        (adapter) =>
+          adapter.name.toLowerCase().includes(q) ||
+          adapter.id.toLowerCase().includes(q) ||
+          adapter.protocol.toLowerCase().includes(q),
+      )
+    ) {
+      return true;
+    }
+
+    return false;
   });
+}
+
+function buildRuleSnippet(raw: string, maxChars: number): string | undefined {
+  const cleanedLines = raw
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*[-*+]\s+/, "• ")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim(),
+    )
+    .filter((line) => line.length > 0 && !/^```/.test(line));
+
+  if (cleanedLines.length === 0) return undefined;
+  const joined = cleanedLines.join("\n");
+  if (joined.length <= maxChars) return joined;
+  return `${joined.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+/**
+ * Extracts concise pre-install preview details for a marketplace entry:
+ * slash triggers, skill rule snippets (inline or bundled `rules/*.md`), MCP/adapter
+ * declarations, and settings schema counts.
+ */
+export function extractMarketplacePreview(
+  entry: PluginMarketplaceEntry,
+  maxSnippetChars = 220,
+): MarketplaceEntryPreview {
+  const fileMap = new Map<string, string>();
+  for (const file of entry.files ?? []) {
+    fileMap.set(file.relativePath, file.content);
+  }
+
+  const { contributes, settingsSchema } = entry.manifest;
+  const slashCommands = (contributes.slashCommands ?? []).map((cmd) => ({
+    trigger: cmd.trigger.trim().replace(/^\/+/, ""),
+    label: cmd.label,
+    description: cmd.description,
+  }));
+
+  const skills: MarketplaceSkillPreviewItem[] = (contributes.skills ?? []).map((skill) => {
+    const fileContent = skill.file ? fileMap.get(skill.file) : undefined;
+    const rawCombined = [skill.content?.trim(), fileContent?.trim()]
+      .filter((part): part is string => Boolean(part))
+      .join("\n");
+    const snippet = rawCombined ? buildRuleSnippet(rawCombined, maxSnippetChars) : undefined;
+    return {
+      id: skill.id,
+      name: skill.name,
+      ...(skill.description ? { description: skill.description } : {}),
+      ...(snippet ? { snippet } : {}),
+      ...(skill.file
+        ? { sourceLabel: skill.file }
+        : skill.content
+          ? { sourceLabel: "内联规则" }
+          : {}),
+    };
+  });
+
+  const mcpServers = (contributes.mcpServers ?? []).map((server) => ({
+    id: server.id,
+    name: server.name,
+    transport: server.transport,
+    envKeysCount: server.envKeys?.length ?? 0,
+  }));
+
+  const agentAdapters = (contributes.agentAdapters ?? []).map((adapter) => ({
+    id: adapter.id,
+    name: adapter.name,
+    protocol: adapter.protocol,
+  }));
+
+  const schema = settingsSchema ?? [];
+  const requiredSettingsCount = schema.filter((field) => field.required).length;
+
+  return {
+    slashCommands,
+    skills,
+    mcpServers,
+    agentAdapters,
+    settingsCount: schema.length,
+    requiredSettingsCount,
+  };
+}
+
+/**
+ * Resolves curated starter bundles dynamically against the live marketplace catalog
+ * and currently installed plugins in `targetScope`. Works seamlessly as the catalog grows.
+ */
+export function resolveStarterBundles(
+  bundles: readonly PluginStarterBundleDefinition[],
+  marketplace: readonly PluginMarketplaceEntry[],
+  installed: readonly InstalledPluginRecord[] | undefined,
+  targetScope: PluginScope,
+): ResolvedStarterBundle[] {
+  const entryById = new Map<string, PluginMarketplaceEntry>();
+  for (const entry of marketplace) {
+    const existing = entryById.get(entry.id);
+    if (!existing || (existing.source !== "builtin" && entry.source === "builtin")) {
+      entryById.set(entry.id, entry);
+    }
+  }
+
+  const resolved: ResolvedStarterBundle[] = [];
+  for (const bundle of bundles) {
+    const availableEntries: PluginMarketplaceEntry[] = [];
+    const seenIds = new Set<string>();
+    for (const pluginId of bundle.pluginIds) {
+      if (seenIds.has(pluginId)) continue;
+      const match = entryById.get(pluginId);
+      if (match) {
+        seenIds.add(pluginId);
+        availableEntries.push(match);
+      }
+    }
+    if (availableEntries.length === 0) continue;
+
+    const installedIds: string[] = [];
+    const missingEntries: PluginMarketplaceEntry[] = [];
+    for (const entry of availableEntries) {
+      if (isMarketplaceEntryInstalledInScope(entry, targetScope, installed)) {
+        installedIds.push(entry.id);
+      } else {
+        missingEntries.push(entry);
+      }
+    }
+
+    resolved.push({
+      id: bundle.id,
+      name: bundle.name,
+      description: bundle.description,
+      availableEntries,
+      installedIds,
+      missingEntries,
+      totalAvailable: availableEntries.length,
+      missingCount: missingEntries.length,
+      allInstalled: missingEntries.length === 0,
+    });
+  }
+
+  return resolved;
 }
 
 export function getMarketplaceInstalledScopes(

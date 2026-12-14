@@ -18,16 +18,20 @@ import {
 import { PluginLibraryModal, PluginSettingsForm } from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
 import {
+  PLUGIN_STARTER_BUNDLES,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createPluginSettingsDraft,
+  extractMarketplacePreview,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
   isMarketplaceEntryInstalledInScope,
   isPluginSettingsDirty,
   mergeSlashCommands,
+  resolveStarterBundles,
   validatePluginSettingsDraft,
 } from "../src/lib/pluginUi";
 
@@ -386,6 +390,178 @@ describe("marketplace & installed filtering and scope mapping", () => {
     expect(isMarketplaceEntryInstalledInScope(entries[0], "global", installedList)).toBe(true);
     expect(isMarketplaceEntryInstalledInScope(entries[0], "workspace", installedList)).toBe(false);
   });
+
+  it("filters marketplace entries by category and matches slash triggers & skill names", () => {
+    const reactPerf = makeMarketplaceEntry({
+      id: "react-perf-specialist",
+      name: "React 性能调优专家",
+      category: "review",
+      extensionPoints: ["slashCommands", "skills"],
+      manifest: {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "react-perf-specialist",
+        name: "React 性能调优专家",
+        version: "1.0.0",
+        description: "渲染稳定性与打包瘦身",
+        settingsSchema: [
+          { key: "STRICT_MEMO", label: "严格 Memo 审计", type: "boolean", defaultValue: true },
+          { key: "BUDGET_KB", label: "体积预算", type: "number", required: true },
+        ],
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "perf-react",
+              label: "React 渲染体检",
+              description: "检查 memo 与重渲染热点",
+              template: "检查 React 渲染性能",
+            },
+          ],
+          skills: [
+            {
+              id: "react-perf-rules",
+              name: "React 19 渲染稳定法则",
+              description: "避免匿名回调破坏 memo 边界",
+              file: "rules/react-perf.md",
+            },
+          ],
+        },
+      },
+      files: [
+        {
+          relativePath: "rules/react-perf.md",
+          content:
+            "# React 19 性能清单\n\n- 避免在高频流式渲染路径创建新对象\n- 使用 `useMemo` 保持引用稳定",
+        },
+      ],
+    });
+
+    const clarifier = makeMarketplaceEntry({
+      id: "interactive-clarifier",
+      name: "AI 需求访谈助手",
+      category: "workflow",
+      extensionPoints: ["slashCommands", "skills"],
+      manifest: {
+        sdkVersion: PLUGIN_SDK_VERSION,
+        id: "interactive-clarifier",
+        name: "AI 需求访谈助手",
+        version: "1.0.0",
+        description: "交互式提问卡片",
+        contributes: {
+          slashCommands: [
+            {
+              trigger: "clarify",
+              label: "需求澄清",
+              description: "先确认关键权衡",
+              template: "先发问澄清",
+            },
+          ],
+          skills: [
+            {
+              id: "inline-guide",
+              name: "需求澄清规则",
+              content: "优先输出 2-4 个高价值选择题。",
+            },
+          ],
+        },
+      },
+    });
+
+    const catalog = [clarifier, reactPerf];
+    expect(getAvailableMarketplaceCategories(catalog)).toEqual([
+      { category: "workflow", label: "工作流", count: 1 },
+      { category: "review", label: "代码审查", count: 1 },
+    ]);
+
+    expect(
+      filterMarketplaceEntries(catalog, {
+        query: "",
+        extensionPoint: "all",
+        category: "review",
+      }).map((e) => e.id),
+    ).toEqual(["react-perf-specialist"]);
+
+    // Slash trigger search works both with and without leading "/"
+    expect(
+      filterMarketplaceEntries(catalog, { query: "/perf-react", extensionPoint: "all" }).map(
+        (e) => e.id,
+      ),
+    ).toEqual(["react-perf-specialist"]);
+    expect(
+      filterMarketplaceEntries(catalog, { query: "渲染稳定法则", extensionPoint: "all" }).map(
+        (e) => e.id,
+      ),
+    ).toEqual(["react-perf-specialist"]);
+
+    // Pre-install preview extraction reads bundled rules/*.md and inline skill content cleanly
+    const reactPreview = extractMarketplacePreview(reactPerf, 60);
+    expect(reactPreview.slashCommands).toEqual([
+      { trigger: "perf-react", label: "React 渲染体检", description: "检查 memo 与重渲染热点" },
+    ]);
+    expect(reactPreview.skills).toHaveLength(1);
+    expect(reactPreview.skills[0].sourceLabel).toBe("rules/react-perf.md");
+    expect(reactPreview.skills[0].snippet).toContain("React 19 性能清单");
+    expect(reactPreview.skills[0].snippet).toContain("• 避免在高频流式渲染路径创建新对象");
+    expect(reactPreview.settingsCount).toBe(2);
+    expect(reactPreview.requiredSettingsCount).toBe(1);
+
+    const inlinePreview = extractMarketplacePreview(clarifier);
+    expect(inlinePreview.skills[0].sourceLabel).toBe("内联规则");
+    expect(inlinePreview.skills[0].snippet).toBe("优先输出 2-4 个高价值选择题。");
+  });
+
+  it("resolves starter bundles dynamically against live catalog and computes per-scope missing diffs", () => {
+    const marketplace = [
+      makeMarketplaceEntry({ id: "interactive-clarifier", name: "AI 需求访谈助手" }),
+      makeMarketplaceEntry({ id: "dev-plan-coach", name: "实施规划教练" }),
+      makeMarketplaceEntry({ id: "react-perf-specialist", name: "React 性能专家", category: "review" }),
+      // Remote duplicate of interactive-clarifier should yield to builtin
+      makeMarketplaceEntry({
+        id: "interactive-clarifier",
+        name: "Remote Duplicate",
+        source: "remote",
+        registryId: "reg_1",
+      }),
+    ];
+    const installed = [
+      makeInstalledPlugin({ id: "interactive-clarifier", scope: "global" }),
+      makeInstalledPlugin({ id: "react-perf-specialist", scope: "workspace" }),
+    ];
+
+    const globalBundles = resolveStarterBundles(
+      PLUGIN_STARTER_BUNDLES,
+      marketplace,
+      installed,
+      "global",
+    );
+    const fullstack = globalBundles.find((b) => b.id === "fullstack-core");
+    expect(fullstack).toBeDefined();
+    expect(fullstack?.availableEntries.map((e) => e.name)).toEqual([
+      "AI 需求访谈助手",
+      "实施规划教练",
+    ]);
+    expect(fullstack?.installedIds).toEqual(["interactive-clarifier"]);
+    expect(fullstack?.missingEntries.map((e) => e.id)).toEqual(["dev-plan-coach"]);
+    expect(fullstack?.missingCount).toBe(1);
+    expect(fullstack?.allInstalled).toBe(false);
+
+    // Frontend bundle is fully installed in workspace scope, missing 1 in global scope
+    const frontendGlobal = globalBundles.find((b) => b.id === "frontend-craft");
+    expect(frontendGlobal?.missingCount).toBe(1);
+    expect(frontendGlobal?.allInstalled).toBe(false);
+
+    const workspaceBundles = resolveStarterBundles(
+      PLUGIN_STARTER_BUNDLES,
+      marketplace,
+      installed,
+      "workspace",
+    );
+    const frontendWorkspace = workspaceBundles.find((b) => b.id === "frontend-craft");
+    expect(frontendWorkspace?.missingCount).toBe(0);
+    expect(frontendWorkspace?.allInstalled).toBe(true);
+
+    // Bundles with zero matching entries in catalog are omitted cleanly
+    expect(globalBundles.some((b) => b.id === "architecture-security")).toBe(false);
+  });
 });
 
 describe("plugin settings form helpers", () => {
@@ -666,5 +842,86 @@ describe("PluginLibraryModal & Sidebar SSR smoke tests", () => {
     expect(selectedHtml).not.toContain("请选择…");
     expect(selectedHtml).toContain('<option value="staging" selected="">Staging</option>');
     expect(selectedHtml).toContain("已保存");
+  });
+
+  it("renders Marketplace tab category pills, starter bundles toggle, and pre-install preview controls", () => {
+    const marketEntries = [
+      makeMarketplaceEntry({
+        id: "interactive-clarifier",
+        name: "AI 需求访谈助手",
+        category: "workflow",
+        extensionPoints: ["slashCommands", "skills"],
+        manifest: {
+          sdkVersion: PLUGIN_SDK_VERSION,
+          id: "interactive-clarifier",
+          name: "AI 需求访谈助手",
+          version: "1.0.0",
+          description: "交互式提问卡片",
+          settingsSchema: [{ key: "STYLE", label: "风格", type: "string", defaultValue: "concise" }],
+          contributes: {
+            slashCommands: [
+              { trigger: "clarify", label: "澄清", description: "需求澄清", template: "clarify" },
+            ],
+            skills: [{ id: "s1", name: "访谈规范", content: "先问 2 个问题" }],
+          },
+        },
+      }),
+      makeMarketplaceEntry({
+        id: "react-perf-specialist",
+        name: "React 性能调优专家",
+        category: "review",
+        extensionPoints: ["slashCommands", "skills"],
+        manifest: {
+          sdkVersion: PLUGIN_SDK_VERSION,
+          id: "react-perf-specialist",
+          name: "React 性能调优专家",
+          version: "1.0.0",
+          description: "渲染稳定性优化",
+          contributes: {
+            slashCommands: [
+              { trigger: "perf-react", label: "渲染体检", description: "性能审计", template: "audit" },
+            ],
+          },
+        },
+      }),
+    ];
+
+    const snapshot: PluginLibrarySnapshot = {
+      globalPluginsDir: "/Users/tester/.orchestrator/plugins",
+      workspacePluginsDir: "/Users/tester/repo/.orchestrator/plugins",
+      workspacePath: "/Users/tester/repo",
+      installed: [],
+      loadErrors: [],
+      marketplace: marketEntries,
+      registries: [],
+      activeSlashCommands: [],
+      activeMcpServers: [],
+      declaredExternalAdapters: [],
+      sdkVersion: PLUGIN_SDK_VERSION,
+      manifestFilename: PLUGIN_MANIFEST_FILENAME,
+      manifestTemplate: createPluginManifestTemplate(),
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(PluginLibraryModal, {
+        open: true,
+        initialTab: "marketplace",
+        snapshot,
+        workspacePath: "/Users/tester/repo",
+        workspaceName: "repo",
+        onClose: () => {},
+        onSnapshotChange: () => {},
+        onRefresh: async () => snapshot,
+      }),
+    );
+
+    expect(html).toContain('aria-label="插件分类筛选"');
+    expect(html).toContain("工作流");
+    expect(html).toContain("代码审查");
+    expect(html).toContain("精选组合包");
+    expect(html).toContain("显示 2 / 2 项");
+    expect(html).toContain("1 项配置");
+    expect(html).toContain("预览");
+    expect(html).toContain("一键安装");
   });
 });

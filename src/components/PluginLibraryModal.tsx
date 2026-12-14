@@ -21,6 +21,7 @@ import {
   FolderInput,
   FolderOpen,
   Globe,
+  Layers,
   Plug,
   Plus,
   Puzzle,
@@ -52,17 +53,23 @@ import {
   PLUGIN_CATEGORY_LABELS,
   PLUGIN_EXTENSION_LABELS,
   PLUGIN_SCOPE_LABELS,
+  PLUGIN_STARTER_BUNDLES,
   buildPluginSettingsPayload,
   createPluginSettingsDraft,
+  extractMarketplacePreview,
   filterInstalledPlugins,
   filterMarketplaceEntries,
+  getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
   isPluginSettingsDirty,
+  resolveStarterBundles,
   validatePluginSettingsDraft,
   type InstalledScopeFilter,
+  type MarketplaceCategoryFilter,
   type MarketplaceExtensionFilter,
   type PluginSettingsDraft,
+  type ResolvedStarterBundle,
 } from "../lib/pluginUi";
 import { cn, copyToClipboard, formatRelativeTime } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
@@ -75,6 +82,7 @@ export interface PluginLibraryModalProps {
   workspacePath?: string;
   workspaceName?: string;
   loading?: boolean;
+  initialTab?: PluginLibraryTab;
   onClose: () => void;
   onSnapshotChange: (snapshot: PluginLibrarySnapshot) => void;
   onRefresh: () => Promise<PluginLibrarySnapshot | null>;
@@ -429,18 +437,129 @@ export const PluginSettingsForm = memo(function PluginSettingsForm({
   );
 });
 
+const MarketplacePreviewPanel = memo(function MarketplacePreviewPanel({
+  entry,
+}: {
+  entry: PluginMarketplaceEntry;
+}) {
+  const preview = useMemo(() => extractMarketplacePreview(entry), [entry]);
+  return (
+    <div className="mt-3 space-y-2.5 rounded-lg border border-zinc-200/75 bg-zinc-50/75 p-3 text-[11.5px]">
+      {preview.slashCommands.length > 0 && (
+        <div>
+          <div className="text-[10.5px] font-medium text-zinc-400">
+            包含快捷指令 ({preview.slashCommands.length})
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {preview.slashCommands.map((cmd) => (
+              <span
+                key={cmd.trigger}
+                title={`${cmd.label}：${cmd.description}`}
+                className="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 ring-1 ring-zinc-200/80 ring-inset"
+              >
+                <span className="font-mono text-[11px] font-medium text-zinc-900">
+                  /{cmd.trigger}
+                </span>
+                <span className="text-[10.5px] text-zinc-500">{cmd.label}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {preview.skills.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[10.5px] font-medium text-zinc-400">
+            规则与技能预览 ({preview.skills.length})
+          </div>
+          {preview.skills.map((skill) => (
+            <div
+              key={skill.id}
+              className="rounded-md bg-white px-2.5 py-2 ring-1 ring-zinc-200/70 ring-inset"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-zinc-800">{skill.name}</span>
+                {skill.sourceLabel && (
+                  <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                    {skill.sourceLabel}
+                  </span>
+                )}
+              </div>
+              {skill.snippet ? (
+                <p className="mt-1 line-clamp-4 whitespace-pre-line text-[11px] leading-relaxed text-zinc-500">
+                  {skill.snippet}
+                </p>
+              ) : skill.description ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+                  {skill.description}
+                </p>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {preview.mcpServers.length > 0 && (
+        <div>
+          <div className="text-[10.5px] font-medium text-zinc-400">
+            声明 MCP 服务 ({preview.mcpServers.length})
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {preview.mcpServers.map((server) => (
+              <span
+                key={server.id}
+                className="rounded-md bg-white px-2 py-0.5 text-[11px] text-zinc-700 ring-1 ring-zinc-200/80 ring-inset"
+              >
+                {server.name} ({server.transport})
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {preview.agentAdapters.length > 0 && (
+        <div>
+          <div className="text-[10.5px] font-medium text-zinc-400">
+            外部适配器声明 ({preview.agentAdapters.length})
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {preview.agentAdapters.map((adapter) => (
+              <span
+                key={adapter.id}
+                className="rounded-md bg-white px-2 py-0.5 text-[11px] text-zinc-700 ring-1 ring-zinc-200/80 ring-inset"
+              >
+                {adapter.name} ({adapter.protocol})
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {preview.settingsCount > 0 && (
+        <div className="text-[11px] text-zinc-500">
+          可配置参数：{preview.settingsCount} 项
+          {preview.requiredSettingsCount > 0
+            ? `（其中 ${preview.requiredSettingsCount} 项必填）`
+            : "（均含默认值，安装后可按需微调）"}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const PluginLibraryModal = memo(function PluginLibraryModal({
   open,
   snapshot,
   workspacePath,
   workspaceName,
   loading = false,
+  initialTab = "installed",
   onClose,
   onSnapshotChange,
   onRefresh,
 }: PluginLibraryModalProps) {
   const presence = useAnimatedPresence(open, 150);
-  const [activeTab, setActiveTab] = useState<PluginLibraryTab>("installed");
+  const [activeTab, setActiveTab] = useState<PluginLibraryTab>(initialTab);
   const [banner, setBanner] = useState<InlineBanner | null>(null);
   const [rescanning, setRescanning] = useState(false);
   const [mutatingKey, setMutatingKey] = useState<string | null>(null);
@@ -455,8 +574,18 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   // Tab 2: Marketplace & Registries state
   const [marketQuery, setMarketQuery] = useState("");
+  const [marketCategory, setMarketCategory] = useState<MarketplaceCategoryFilter>("all");
   const [marketExtension, setMarketExtension] = useState<MarketplaceExtensionFilter>("all");
   const [installScope, setInstallScope] = useState<PluginScope>("global");
+  const [bundlesPanelOpen, setBundlesPanelOpen] = useState(false);
+  const [bundleInstallProgress, setBundleInstallProgress] = useState<{
+    bundleId: string;
+    current: number;
+    total: number;
+  } | null>(null);
+  const [expandedMarketPreviewKeys, setExpandedMarketPreviewKeys] = useState<
+    Record<string, boolean>
+  >({});
   const [registryPanelOpen, setRegistryPanelOpen] = useState(false);
   const [registryNameDraft, setRegistryNameDraft] = useState("");
   const [registryUrlDraft, setRegistryUrlDraft] = useState("");
@@ -589,13 +718,48 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     [installedPlugins, installedQuery, installedScope],
   );
 
+  const availableMarketCategories = useMemo(
+    () => getAvailableMarketplaceCategories(marketplaceEntries),
+    [marketplaceEntries],
+  );
+
+  useEffect(() => {
+    if (
+      marketCategory !== "all" &&
+      !availableMarketCategories.some((bucket) => bucket.category === marketCategory)
+    ) {
+      setMarketCategory("all");
+    }
+  }, [marketCategory, availableMarketCategories]);
+
   const filteredMarketplace = useMemo(
     () =>
       filterMarketplaceEntries(marketplaceEntries, {
         query: marketQuery,
         extensionPoint: marketExtension,
+        category: marketCategory,
       }),
-    [marketplaceEntries, marketQuery, marketExtension],
+    [marketplaceEntries, marketQuery, marketExtension, marketCategory],
+  );
+
+  const resolvedStarterBundles = useMemo(
+    () =>
+      resolveStarterBundles(
+        PLUGIN_STARTER_BUNDLES,
+        marketplaceEntries,
+        installedPlugins,
+        installScope,
+      ),
+    [marketplaceEntries, installedPlugins, installScope],
+  );
+
+  const starterBundlesMissingTotal = useMemo(
+    () =>
+      resolvedStarterBundles.reduce(
+        (sum, bundle) => sum + (bundle.allInstalled ? 0 : 1),
+        0,
+      ),
+    [resolvedStarterBundles],
   );
 
   const manifestTemplate = useMemo(
@@ -742,8 +906,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
     const api = window.orchestrator;
-    if (!api || busy) return;
+    if (!api || busyRef.current) return;
     const entryKey = getMarketplaceEntryKey(entry);
+    busyRef.current = true;
     setMutatingKey(entryKey);
     setBanner(null);
     try {
@@ -769,7 +934,80 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       if (!mountedRef.current) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "安装插件失败。") });
     } finally {
+      busyRef.current = false;
       if (mountedRef.current) setMutatingKey(null);
+    }
+  };
+
+  const handleInstallStarterBundle = async (bundle: ResolvedStarterBundle) => {
+    const api = window.orchestrator;
+    if (!api || busyRef.current || bundle.missingEntries.length === 0) return;
+    const targetScope = installScope;
+    const targetWorkspacePath = workspacePath;
+    const queue = [...bundle.missingEntries];
+    busyRef.current = true;
+    setMutatingKey(`bundle:${bundle.id}`);
+    setBundleInstallProgress({ bundleId: bundle.id, current: 0, total: queue.length });
+    setBanner(null);
+
+    const installedNames: string[] = [];
+    const failedItems: Array<{ name: string; error: string }> = [];
+
+    try {
+      for (let i = 0; i < queue.length; i += 1) {
+        if (!mountedRef.current) break;
+        const entry = queue[i];
+        setBundleInstallProgress({ bundleId: bundle.id, current: i + 1, total: queue.length });
+        try {
+          const res = await api.pluginsInstallMarketplace({
+            pluginId: entry.id,
+            scope: targetScope,
+            workspacePath: targetWorkspacePath,
+            registryId: entry.registryId,
+          });
+          if (!mountedRef.current) break;
+          onSnapshotChange(res.snapshot);
+          if (res.ok) {
+            installedNames.push(entry.name);
+          } else {
+            failedItems.push({ name: entry.name, error: res.error ?? "安装失败" });
+          }
+        } catch (error) {
+          if (!mountedRef.current) break;
+          failedItems.push({
+            name: entry.name,
+            error: getErrorMessage(error, "安装失败"),
+          });
+        }
+      }
+
+      if (!mountedRef.current) return;
+      if (failedItems.length === 0 && installedNames.length > 0) {
+        setBanner({
+          tone: "success",
+          message: `已安装「${bundle.name}」组合包（新增 ${installedNames.length} 项到${PLUGIN_SCOPE_LABELS[targetScope]}目录并立即生效）。`,
+          actionTab: "installed",
+          actionLabel: "去管理",
+        });
+      } else if (installedNames.length > 0 && failedItems.length > 0) {
+        setBanner({
+          tone: "error",
+          message: `「${bundle.name}」已安装 ${installedNames.length} 项，${failedItems.length} 项失败（${failedItems[0].name}：${failedItems[0].error}）。`,
+          actionTab: "installed",
+          actionLabel: "查看已安装",
+        });
+      } else if (failedItems.length > 0) {
+        setBanner({
+          tone: "error",
+          message: `安装「${bundle.name}」失败：${failedItems[0].name}（${failedItems[0].error}）。`,
+        });
+      }
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBundleInstallProgress(null);
+        setMutatingKey(null);
+      }
     }
   };
 
@@ -1557,7 +1795,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                     type="text"
                     value={marketQuery}
                     onChange={(event) => setMarketQuery(event.target.value)}
-                    placeholder="搜索内置推荐与远程插件源…"
+                    placeholder="搜索插件名、/快捷指令、技能规则或标签…"
                     className="field h-9 w-full bg-white pr-8 pl-8.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400"
                   />
                   {marketQuery && (
@@ -1601,54 +1839,232 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                 </div>
               </div>
 
-              {/* Extension Filter Chips & Remote Registry Manager Toggle */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {MARKETPLACE_FILTER_CHIPS.map((chip) => {
-                    const active = marketExtension === chip.id;
-                    return (
-                      <button
-                        key={chip.id}
-                        type="button"
-                        onClick={() => setMarketExtension(chip.id)}
+              {/* Category Filter Pills & Collapsible Drawer Toggles */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="插件分类筛选"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setMarketCategory("all")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                        marketCategory === "all"
+                          ? "border-zinc-900 bg-zinc-900 text-white"
+                          : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                      )}
+                    >
+                      <span>全部</span>
+                      <span
                         className={cn(
-                          "rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-                          active
-                            ? "border-zinc-900 bg-zinc-900 text-white"
+                          "text-[10px] tabular-nums",
+                          marketCategory === "all" ? "text-zinc-300" : "text-zinc-400",
+                        )}
+                      >
+                        {marketplaceEntries.length}
+                      </span>
+                    </button>
+
+                    {availableMarketCategories.map((bucket) => {
+                      const active = marketCategory === bucket.category;
+                      return (
+                        <button
+                          key={bucket.category}
+                          type="button"
+                          onClick={() => setMarketCategory(bucket.category)}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                            active
+                              ? "border-zinc-900 bg-zinc-900 text-white"
+                              : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                          )}
+                        >
+                          <span>{bucket.label}</span>
+                          <span
+                            className={cn(
+                              "text-[10px] tabular-nums",
+                              active ? "text-zinc-300" : "text-zinc-400",
+                            )}
+                          >
+                            {bucket.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {resolvedStarterBundles.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setBundlesPanelOpen((prev) => !prev)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                          bundlesPanelOpen
+                            ? "border-brand-200 bg-brand-50/75 text-brand-700"
                             : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
                         )}
                       >
-                        {chip.label}
+                        <Layers className="h-3.5 w-3.5 text-brand-500" />
+                        <span>精选组合包</span>
+                        {starterBundlesMissingTotal > 0 && (
+                          <span className="rounded-full bg-brand-100/80 px-1.5 py-0 text-[10px] text-brand-700 tabular-nums">
+                            {resolvedStarterBundles.length}
+                          </span>
+                        )}
+                        <ChevronDown
+                          className={cn(
+                            "h-3 w-3 transition-transform duration-200",
+                            bundlesPanelOpen && "rotate-180",
+                          )}
+                        />
                       </button>
-                    );
-                  })}
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setRegistryPanelOpen((prev) => !prev)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+                        registryPanelOpen
+                          ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                          : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
+                      )}
+                    >
+                      <Globe className="h-3.5 w-3.5 text-zinc-400" />
+                      <span>远程插件源</span>
+                      {registries.length > 0 && (
+                        <span className="rounded-full bg-zinc-200/80 px-1.5 py-0 text-[10px] text-zinc-700 tabular-nums">
+                          {registries.length}
+                        </span>
+                      )}
+                      <ChevronDown
+                        className={cn(
+                          "h-3 w-3 transition-transform duration-200",
+                          registryPanelOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setRegistryPanelOpen((prev) => !prev)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-                    registryPanelOpen
-                      ? "border-zinc-300 bg-zinc-100 text-zinc-900"
-                      : "border-zinc-200/80 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900",
-                  )}
-                >
-                  <Globe className="h-3.5 w-3.5 text-zinc-400" />
-                  <span>远程插件源</span>
-                  {registries.length > 0 && (
-                    <span className="rounded-full bg-zinc-200/80 px-1.5 py-0 text-[10px] text-zinc-700 tabular-nums">
-                      {registries.length}
-                    </span>
-                  )}
-                  <ChevronDown
-                    className={cn(
-                      "h-3 w-3 transition-transform duration-200",
-                      registryPanelOpen && "rotate-180",
-                    )}
-                  />
-                </button>
+                {/* Secondary Extension-Point Filter Strip & Result Count */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="mr-0.5 text-zinc-400">扩展能力</span>
+                    {MARKETPLACE_FILTER_CHIPS.map((chip) => {
+                      const active = marketExtension === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          onClick={() => setMarketExtension(chip.id)}
+                          className={cn(
+                            "rounded-md px-2 py-0.5 font-medium transition-colors",
+                            active
+                              ? "bg-zinc-200/90 text-zinc-900"
+                              : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800",
+                          )}
+                        >
+                          {chip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-zinc-400 tabular-nums">
+                    显示 {filteredMarketplace.length} / {marketplaceEntries.length} 项
+                  </span>
+                </div>
               </div>
+
+              {/* Collapsible Starter Bundles Strip */}
+              {resolvedStarterBundles.length > 0 && (
+                <CollapsibleSection open={bundlesPanelOpen} unmountOnExit>
+                  <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-card">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[13px] font-semibold text-zinc-900">
+                          精选组合包（Starter Bundles）
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-zinc-500">
+                          按场景一键顺序补齐尚未安装的插件到「{PLUGIN_SCOPE_LABELS[installScope]}」目录。
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {resolvedStarterBundles.map((bundle) => {
+                        const isInstallingThis = bundleInstallProgress?.bundleId === bundle.id;
+                        const installedIdSet = new Set(bundle.installedIds);
+                        return (
+                          <div
+                            key={bundle.id}
+                            className="flex flex-col justify-between rounded-xl border border-zinc-200/75 bg-zinc-50/60 p-3"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[12.5px] font-semibold text-zinc-900">
+                                  {bundle.name}
+                                </span>
+                                <span className="text-[10.5px] text-zinc-400 tabular-nums">
+                                  {bundle.installedIds.length}/{bundle.totalAvailable} 已装
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500">
+                                {bundle.description}
+                              </p>
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {bundle.availableEntries.map((item) => {
+                                  const already = installedIdSet.has(item.id);
+                                  return (
+                                    <span
+                                      key={item.id}
+                                      className={cn(
+                                        "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px]",
+                                        already
+                                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70 ring-inset"
+                                          : "bg-white text-zinc-600 ring-1 ring-zinc-200/80 ring-inset",
+                                      )}
+                                    >
+                                      {already && <Check className="h-2.5 w-2.5" />}
+                                      <span>{item.name}</span>
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="mt-2.5 flex items-center justify-end border-t border-zinc-200/60 pt-2">
+                              {bundle.allInstalled ? (
+                                <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-emerald-700">
+                                  <Check className="h-3.5 w-3.5" />
+                                  <span>已全部安装</span>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleInstallStarterBundle(bundle)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition-colors hover:bg-brand-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                                >
+                                  <span>
+                                    {isInstallingThis && bundleInstallProgress
+                                      ? `安装中 (${bundleInstallProgress.current}/${bundleInstallProgress.total})…`
+                                      : `一键补齐 ${bundle.missingCount} 项`}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </CollapsibleSection>
+              )}
 
               {/* Collapsible Remote Registry URL Manager */}
               <CollapsibleSection open={registryPanelOpen}>
@@ -1778,6 +2194,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                     type="button"
                     onClick={() => {
                       setMarketQuery("");
+                      setMarketCategory("all");
                       setMarketExtension("all");
                     }}
                     className="mt-4 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
@@ -1792,6 +2209,18 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                     const installedScopes = getMarketplaceInstalledScopes(entry, installedPlugins);
                     const installedInTarget = installedScopes.includes(installScope);
                     const isInstalling = mutatingKey === entryKey;
+                    const previewOpen = Boolean(expandedMarketPreviewKeys[entryKey]);
+                    const slashPreviewCount = entry.manifest.contributes.slashCommands?.length ?? 0;
+                    const skillPreviewCount = entry.manifest.contributes.skills?.length ?? 0;
+                    const mcpPreviewCount = entry.manifest.contributes.mcpServers?.length ?? 0;
+                    const adapterPreviewCount = entry.manifest.contributes.agentAdapters?.length ?? 0;
+                    const settingsPreviewCount = entry.manifest.settingsSchema?.length ?? 0;
+                    const hasPreviewContent =
+                      slashPreviewCount > 0 ||
+                      skillPreviewCount > 0 ||
+                      mcpPreviewCount > 0 ||
+                      adapterPreviewCount > 0 ||
+                      settingsPreviewCount > 0;
 
                     return (
                       <div
@@ -1838,7 +2267,19 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                                 {PLUGIN_EXTENSION_LABELS[point]}
                               </span>
                             ))}
+                            {settingsPreviewCount > 0 && (
+                              <span className="rounded-md bg-zinc-100/80 px-1.5 py-0.5 text-[10.5px] text-zinc-500 tabular-nums">
+                                {settingsPreviewCount} 项配置
+                              </span>
+                            )}
                           </div>
+
+                          {/* Pre-install Expandable Skill / Command Preview */}
+                          {hasPreviewContent && (
+                            <CollapsibleSection open={previewOpen} unmountOnExit>
+                              <MarketplacePreviewPanel entry={entry} />
+                            </CollapsibleSection>
+                          )}
                         </div>
 
                         <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-zinc-100 pt-3">
@@ -1859,32 +2300,56 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                             )}
                           </div>
 
-                          {installedInTarget ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setInstalledQuery(entry.id);
-                                setInstalledScope("all");
-                                setActiveTab("installed");
-                              }}
-                              className="shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
-                            >
-                              已安装 · 去管理
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleInstallMarketplace(entry)}
-                              className="shrink-0 rounded-lg bg-zinc-900 px-3 py-1 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
-                            >
-                              {isInstalling
-                                ? "安装中…"
-                                : installedScopes.length > 0
-                                  ? `安装到${PLUGIN_SCOPE_LABELS[installScope]}`
-                                  : "一键安装"}
-                            </button>
-                          )}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {hasPreviewContent && (
+                              <button
+                                type="button"
+                                aria-expanded={previewOpen}
+                                onClick={() =>
+                                  setExpandedMarketPreviewKeys((prev) => ({
+                                    ...prev,
+                                    [entryKey]: !prev[entryKey],
+                                  }))
+                                }
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition-colors",
+                                  previewOpen
+                                    ? "border-zinc-300 bg-zinc-100 text-zinc-900"
+                                    : "border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900",
+                                )}
+                              >
+                                <Eye className="h-3 w-3" />
+                                <span>{previewOpen ? "收起" : "预览"}</span>
+                              </button>
+                            )}
+
+                            {installedInTarget ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInstalledQuery(entry.id);
+                                  setInstalledScope("all");
+                                  setActiveTab("installed");
+                                }}
+                                className="shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
+                              >
+                                已安装 · 去管理
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleInstallMarketplace(entry)}
+                                className="shrink-0 rounded-lg bg-zinc-900 px-3 py-1 text-[12px] font-medium text-white shadow-card transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                              >
+                                {isInstalling
+                                  ? "安装中…"
+                                  : installedScopes.length > 0
+                                    ? `安装到${PLUGIN_SCOPE_LABELS[installScope]}`
+                                    : "一键安装"}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     );
