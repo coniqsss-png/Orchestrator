@@ -58,7 +58,7 @@ import {
   type Workspace,
 } from "../../shared/types";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
-import type { ComposerSlashCommandItem } from "../lib/pluginUi";
+import { rankSlashCommands, type ComposerSlashCommandItem } from "../lib/pluginUi";
 import {
   insertTokenAtCursor,
   isImeComposing,
@@ -734,9 +734,7 @@ export const Composer = memo(function Composer({
     return scored.slice(0, 14).map((s) => s.file);
   }, [fileQuery, workspaceFiles]);
 
-  const slashCandidates = useMemo(() => {
-    if (slashQuery === null) return [];
-    const q = slashQuery.trim().toLowerCase();
+  const slashPool = useMemo(() => {
     const builtinCompact: ComposerSlashCommandItem = {
       id: "__builtin_compact__",
       trigger: "compact",
@@ -745,18 +743,15 @@ export const Composer = memo(function Composer({
       template: "/compact ",
       builtin: true,
     };
-    const pool =
-      !isGroupChat && thread.turns.length > 0 ? [builtinCompact, ...slashCommands] : slashCommands;
-    return pool.filter((cmd) => {
-      if (!q) return true;
-      return (
-        cmd.trigger.toLowerCase().includes(q) ||
-        cmd.label.toLowerCase().includes(q) ||
-        cmd.description.toLowerCase().includes(q) ||
-        (cmd.pluginName?.toLowerCase().includes(q) ?? false)
-      );
-    });
-  }, [slashQuery, slashCommands, thread.turns.length, isGroupChat]);
+    return !isGroupChat && thread.turns.length > 0
+      ? [builtinCompact, ...slashCommands]
+      : slashCommands;
+  }, [slashCommands, thread.turns.length, isGroupChat]);
+
+  const slashCandidates = useMemo(() => {
+    if (slashQuery === null) return [];
+    return rankSlashCommands(slashPool, slashQuery);
+  }, [slashQuery, slashPool]);
 
   useEffect(() => {
     setFileIndex(0);
@@ -1504,8 +1499,13 @@ export const Composer = memo(function Composer({
                 centered ? "top-full mt-2 origin-top-left" : "bottom-full mb-2 origin-bottom-left",
               )}
             >
-              <div className="shrink-0 px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
-                快捷指令配方
+              <div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[11px] font-medium text-zinc-400">
+                <span>快捷指令配方</span>
+                <span className="tabular-nums">
+                  {slashQuery.trim()
+                    ? `${slashCandidates.length} / ${slashPool.length} 项匹配`
+                    : `${slashCandidates.length} 项指令`}
+                </span>
               </div>
               <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 pb-1.5">
                 {slashCandidates.map((cmd, idx) => (

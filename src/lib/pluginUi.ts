@@ -1,5 +1,7 @@
 import {
   FORBIDDEN_PLUGIN_OBJECT_KEYS,
+  type AppStateSnapshot,
+  type CompactThreadSessionResult,
   type InstalledPluginRecord,
   type PluginCategory,
   type PluginExtensionPoint,
@@ -216,6 +218,171 @@ export function mergeSlashCommands(
   }
 
   return [...userCommands, ...extras];
+}
+
+/**
+ * Filters and ranks slash commands for Composer's `/` popover so 70–85+ commands
+ * stay crisp and predictable:
+ *   0: exact trigger match (`trigger === q`)
+ *   1: prefix trigger match (`trigger.startsWith(q)`)
+ *   2: substring trigger match (`trigger.includes(q)`)
+ *   3: label match
+ *   4: description or pluginName match
+ * Equal ranks break deterministically: user/built-in commands ahead of plugin commands,
+ * then shorter triggers, then original input order.
+ */
+export function rankSlashCommands(
+  pool: readonly ComposerSlashCommandItem[],
+  rawQuery: string,
+): ComposerSlashCommandItem[] {
+  const q = rawQuery.trim().toLowerCase();
+  const normalizedQ = q.replace(/^\/+/, "");
+  if (!normalizedQ) {
+    return pool.slice();
+  }
+
+  const scored: Array<{
+    item: ComposerSlashCommandItem;
+    rank: number;
+    isPlugin: number;
+    triggerLen: number;
+    index: number;
+  }> = [];
+
+  for (let i = 0; i < pool.length; i += 1) {
+    const item = pool[i];
+    const trigger = normalizeTrigger(item.trigger);
+    const label = item.label.toLowerCase();
+    const description = item.description.toLowerCase();
+    const pluginName = (item.pluginName ?? "").toLowerCase();
+
+    let rank = -1;
+    if (trigger === normalizedQ) {
+      rank = 0;
+    } else if (trigger.startsWith(normalizedQ)) {
+      rank = 1;
+    } else if (trigger.includes(normalizedQ)) {
+      rank = 2;
+    } else if (label.includes(normalizedQ) || (q !== normalizedQ && label.includes(q))) {
+      rank = 3;
+    } else if (
+      description.includes(normalizedQ) ||
+      pluginName.includes(normalizedQ) ||
+      (q !== normalizedQ && (description.includes(q) || pluginName.includes(q)))
+    ) {
+      rank = 4;
+    }
+
+    if (rank >= 0) {
+      scored.push({
+        item,
+        rank,
+        isPlugin: item.pluginId ? 1 : 0,
+        triggerLen: trigger.length,
+        index: i,
+      });
+    }
+  }
+
+  scored.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      a.isPlugin - b.isPlugin ||
+      a.triggerLen - b.triggerLen ||
+      a.index - b.index,
+  );
+
+  return scored.map((entry) => entry.item);
+}
+
+export const COMPACT_SUCCESS_BANNER =
+  "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。";
+
+export interface CompactSessionFeedback {
+  ok: boolean;
+  bannerMessage: string;
+  state?: AppStateSnapshot;
+}
+
+/**
+ * Strips Electron's `Error invoking remote method '...': Error:` wrapper so user-facing
+ * banners show clean domain errors.
+ */
+export function extractReadableIpcError(error: unknown, fallback: string): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  const cleaned = raw
+    .trim()
+    .replace(/^Error invoking remote method ['"][^'"]+['"]:\s*/i, "")
+    .replace(/^Error:\s*/i, "")
+    .trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Validates the result of `compactThreadSession` (supporting both `AppStateSnapshot` and
+ * structured `CompactThreadSessionResult`) so the UI never displays a false-success banner
+ * on backend no-op, cancellation, or deleted thread.
+ */
+export function resolveCompactSessionOutcome(
+  result: AppStateSnapshot | CompactThreadSessionResult | null | undefined,
+  threadId: string,
+  participantKey?: string,
+): CompactSessionFeedback {
+  if (!result || typeof result !== "object") {
+    return {
+      ok: false,
+      bannerMessage: "智能上下文压缩未完成，请稍后重试。",
+    };
+  }
+
+  if ("compacted" in result) {
+    if (!result.ok || !result.compacted) {
+      return {
+        ok: false,
+        state: result.state,
+        bannerMessage: result.error?.trim() || "智能上下文压缩未完成，请稍后重试。",
+      };
+    }
+    return {
+      ok: true,
+      state: result.state,
+      bannerMessage: COMPACT_SUCCESS_BANNER,
+    };
+  }
+
+  const updatedThread = result.threads.find((thread) => thread.id === threadId);
+  if (!updatedThread) {
+    return {
+      ok: false,
+      state: result,
+      bannerMessage: "会话已被删除，未保存上下文压缩结果。",
+    };
+  }
+
+  const normalizedKey = participantKey?.trim() || undefined;
+  const pendingMap = updatedThread.memberPendingCompaction;
+  const hasCompacted = normalizedKey
+    ? Boolean(pendingMap && hasOwn(pendingMap, normalizedKey) && pendingMap[normalizedKey])
+    : Boolean(pendingMap && Object.values(pendingMap).some(Boolean));
+
+  if (!hasCompacted) {
+    return {
+      ok: false,
+      state: result,
+      bannerMessage: "智能上下文压缩未生效，请稍后重试。",
+    };
+  }
+
+  return {
+    ok: true,
+    state: result,
+    bannerMessage: COMPACT_SUCCESS_BANNER,
+  };
 }
 
 function isSettingFieldValuePresent(

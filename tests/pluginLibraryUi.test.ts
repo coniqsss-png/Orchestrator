@@ -5,24 +5,30 @@ import {
   AGENT_ORDER,
   PLUGIN_MANIFEST_FILENAME,
   PLUGIN_SDK_VERSION,
+  createDefaultAgentConfigs,
+  createDefaultPreferences,
   createPluginManifestTemplate,
   type AgentDetection,
   type AgentId,
+  type AppStateSnapshot,
   type InstalledPluginRecord,
   type PluginLibrarySnapshot,
   type PluginMarketplaceEntry,
   type PluginSettingField,
   type PluginSlashCommandItem,
   type SlashCommand,
+  type Thread,
 } from "../shared/types";
 import { PluginLibraryModal, PluginSettingsForm } from "../src/components/PluginLibraryModal";
 import { Sidebar } from "../src/components/Sidebar";
 import {
+  COMPACT_SUCCESS_BANNER,
   PLUGIN_STARTER_BUNDLES,
   buildPluginSettingsPayload,
   computeSidebarPluginBadge,
   createPluginSettingsDraft,
   extractMarketplacePreview,
+  extractReadableIpcError,
   filterInstalledPlugins,
   filterMarketplaceEntries,
   getAvailableMarketplaceCategories,
@@ -31,8 +37,11 @@ import {
   isMarketplaceEntryInstalledInScope,
   isPluginSettingsDirty,
   mergeSlashCommands,
+  rankSlashCommands,
+  resolveCompactSessionOutcome,
   resolveStarterBundles,
   validatePluginSettingsDraft,
+  type ComposerSlashCommandItem,
 } from "../src/lib/pluginUi";
 
 vi.mock("../src/components/ModelLogo", () => ({
@@ -210,6 +219,189 @@ describe("mergeSlashCommands", () => {
     const afterToggleOff = mergeSlashCommands(userCommands, []);
     expect(afterToggleOff).toBe(userCommands);
     expect(afterToggleOff.some((cmd) => cmd.trigger === "ship")).toBe(false);
+  });
+});
+
+describe("rankSlashCommands", () => {
+  const pool: ComposerSlashCommandItem[] = [
+    {
+      id: "desc_match",
+      trigger: "audit",
+      label: "安全检查",
+      description: "在提交 pr 前审计风险",
+      template: "audit",
+      pluginId: "sec",
+      pluginName: "Security",
+    },
+    {
+      id: "plugin_name_match",
+      trigger: "guide",
+      label: "开发指南",
+      description: "通用指南",
+      template: "guide",
+      pluginId: "pr_pack",
+      pluginName: "PR Helper",
+    },
+    {
+      id: "label_match",
+      trigger: "ship",
+      label: "生成 PR 清单",
+      description: "发布清单",
+      template: "ship",
+      pluginId: "rel",
+      pluginName: "Release",
+    },
+    {
+      id: "substring_match",
+      trigger: "repro-test",
+      label: "复现测试",
+      description: "构造复现用例",
+      template: "repro",
+      pluginId: "bug",
+      pluginName: "Bug Detective",
+    },
+    {
+      id: "prefix_plugin_long",
+      trigger: "prd-interview",
+      label: "PRD 访谈",
+      description: "需求深挖",
+      template: "prd",
+      pluginId: "clarifier",
+      pluginName: "Clarifier",
+    },
+    {
+      id: "prefix_plugin_short",
+      trigger: "pr-summary",
+      label: "PR 摘要",
+      description: "总结改动",
+      template: "pr-summary",
+      pluginId: "git",
+      pluginName: "Git Master",
+    },
+    {
+      id: "prefix_user",
+      trigger: "pr-review-custom",
+      label: "我的 PR 审核",
+      description: "自定义审核",
+      template: "custom-pr",
+    },
+    {
+      id: "exact_plugin",
+      trigger: "pr",
+      label: "快捷 PR",
+      description: "一键生成",
+      template: "pr",
+      pluginId: "git",
+      pluginName: "Git Master",
+    },
+  ];
+
+  it("preserves original pool order for empty, whitespace, or bare slash queries", () => {
+    expect(rankSlashCommands(pool, "").map((c) => c.id)).toEqual(pool.map((c) => c.id));
+    expect(rankSlashCommands(pool, "   ").map((c) => c.id)).toEqual(pool.map((c) => c.id));
+    expect(rankSlashCommands(pool, "/").map((c) => c.id)).toEqual(pool.map((c) => c.id));
+  });
+
+  it("ranks exact > prefix > substring > label > description/pluginName and favors user commands on equal rank", () => {
+    const ranked = rankSlashCommands(pool, "pr").map((c) => c.id);
+    expect(ranked).toEqual([
+      "exact_plugin",        // rank 0: exact trigger === "pr"
+      "prefix_user",         // rank 1: prefix trigger, user command ahead of plugin commands
+      "prefix_plugin_short", // rank 1: prefix trigger, shorter plugin trigger ("pr-summary")
+      "prefix_plugin_long",  // rank 1: prefix trigger, longer plugin trigger ("prd-interview")
+      "substring_match",     // rank 2: substring trigger ("repro-test")
+      "label_match",         // rank 3: label match ("生成 PR 清单")
+      "desc_match",          // rank 4: description match (shorter trigger "audit" vs "guide" -> index tie)
+      "plugin_name_match",   // rank 4: pluginName match ("PR Helper")
+    ]);
+
+    // Leading "/" and uppercase produce identical ranking
+    expect(rankSlashCommands(pool, "/PR").map((c) => c.id)).toEqual(ranked);
+  });
+});
+
+describe("extractReadableIpcError & resolveCompactSessionOutcome", () => {
+  function makeSnapshotWithThread(threadOverrides?: Partial<Thread>): AppStateSnapshot {
+    const thread: Thread = {
+      id: "thread_1",
+      workspaceId: "ws_1",
+      title: "Demo",
+      agentId: "codex",
+      permissionMode: "edit",
+      model: "gpt-5.4",
+      providerSessionIds: {},
+      turns: [],
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      ...threadOverrides,
+    };
+    return {
+      workspaces: [],
+      threads: [thread],
+      agentConfigs: createDefaultAgentConfigs(),
+      agentDetections: makeDetections(),
+      activeRunThreadIds: [],
+      slashCommands: [],
+      preferences: createDefaultPreferences(),
+    };
+  }
+
+  it("strips Electron remote-method IPC prefixes cleanly", () => {
+    const ipcErr = new Error(
+      "Error invoking remote method 'orchestrator:compact-thread-session': Error: 当前会话正在执行或整理状态，请等待完成或停止后再压缩上下文。",
+    );
+    expect(extractReadableIpcError(ipcErr, "fallback")).toBe(
+      "当前会话正在执行或整理状态，请等待完成或停止后再压缩上下文。",
+    );
+    expect(extractReadableIpcError(new Error(""), "默认错误")).toBe("默认错误");
+    expect(extractReadableIpcError(null, "默认错误")).toBe("默认错误");
+  });
+
+  it("reports success only when compaction genuinely persisted and rejects no-op / deleted / failed outcomes", () => {
+    const compactedSnapshot = makeSnapshotWithThread({
+      memberPendingCompaction: { "codex::gpt-5.4": true },
+      memberCompactedSummaries: { "codex::gpt-5.4": "工程摘要" },
+    });
+    expect(
+      resolveCompactSessionOutcome(compactedSnapshot, "thread_1", "codex::gpt-5.4"),
+    ).toEqual({
+      ok: true,
+      state: compactedSnapshot,
+      bannerMessage: COMPACT_SUCCESS_BANNER,
+    });
+
+    // No-op snapshot without memberPendingCompaction must NOT show success banner
+    const noopSnapshot = makeSnapshotWithThread({ memberPendingCompaction: {} });
+    const noopOutcome = resolveCompactSessionOutcome(noopSnapshot, "thread_1", "codex::gpt-5.4");
+    expect(noopOutcome.ok).toBe(false);
+    expect(noopOutcome.bannerMessage).not.toBe(COMPACT_SUCCESS_BANNER);
+
+    // Deleted thread mid-compaction
+    const deletedOutcome = resolveCompactSessionOutcome(compactedSnapshot, "missing_thread");
+    expect(deletedOutcome.ok).toBe(false);
+    expect(deletedOutcome.bannerMessage).toContain("已被删除");
+
+    // Structured CompactThreadSessionResult failure & success
+    expect(
+      resolveCompactSessionOutcome(
+        { ok: false, compacted: false, error: "上下文压缩已取消。" },
+        "thread_1",
+      ),
+    ).toEqual({
+      ok: false,
+      state: undefined,
+      bannerMessage: "上下文压缩已取消。",
+    });
+    expect(
+      resolveCompactSessionOutcome(
+        { ok: true, compacted: true, state: compactedSnapshot },
+        "thread_1",
+      ),
+    ).toEqual({
+      ok: true,
+      state: compactedSnapshot,
+      bannerMessage: COMPACT_SUCCESS_BANNER,
+    });
   });
 });
 

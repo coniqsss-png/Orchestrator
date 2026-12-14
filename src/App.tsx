@@ -86,7 +86,12 @@ import { Sidebar } from "./components/Sidebar";
 import { WorkbenchPanel, type WorkbenchTab } from "./components/WorkbenchPanel";
 import { isImeComposing } from "./lib/keyboard";
 import { useAnimatedPresence } from "./lib/motion";
-import { computeSidebarPluginBadge, mergeSlashCommands } from "./lib/pluginUi";
+import {
+  computeSidebarPluginBadge,
+  extractReadableIpcError,
+  mergeSlashCommands,
+  resolveCompactSessionOutcome,
+} from "./lib/pluginUi";
 import { areVisualArtifactArraysEqual } from "./lib/renderMemo";
 import { cn } from "./lib/utils";
 
@@ -113,7 +118,7 @@ function upsertTurn(thread: Thread, nextTurn: Turn, bumpUpdatedAt = false): Thre
 }
 
 function getErrorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message.trim() ? error.message : fallback;
+  return extractReadableIpcError(error, fallback);
 }
 
 const turnVisualArtifactsCache = new WeakMap<Turn, VisualArtifact[]>();
@@ -172,6 +177,7 @@ export function App() {
   const [draftCommand, setDraftCommand] = useState<ComposerDraftCommand | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [compactingThreadId, setCompactingThreadId] = useState<string | null>(null);
+  const compactingThreadIdRef = useRef<string | null>(null);
   const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
   const [composerDrafts] = useState(() => new ComposerDraftStore());
   const [fileEditorSessions] = useState(() => new FileEditorSessions());
@@ -1964,23 +1970,37 @@ export function App() {
       const thread = activeThreadRef.current;
       if (!thread || !api) return;
       const threadId = thread.id;
+      if (compactingThreadIdRef.current === threadId) {
+        const busyMsg = "当前会话正在压缩上下文，请稍候。";
+        setBannerMessage(busyMsg);
+        throw new Error(busyMsg);
+      }
+      compactingThreadIdRef.current = threadId;
       setCompactingThreadId(threadId);
       setBannerMessage("正在由当前模型提炼结构化工程状态摘要，请稍候…");
       try {
-        const nextState = await api.compactThreadSession(
+        const result = await api.compactThreadSession(
           threadId,
           agentId,
           participantKey,
           focusNote,
         );
-        setState(nextState);
-        setBannerMessage(
-          "已完成智能上下文压缩：架构认知、代码改动与待办摘要已保存，下条消息将在全新低消耗窗口无缝续接。",
-        );
+        const outcome = resolveCompactSessionOutcome(result, threadId, participantKey);
+        if (outcome.state) {
+          setState(outcome.state);
+        }
+        setBannerMessage(outcome.bannerMessage);
+        if (!outcome.ok) {
+          throw new Error(outcome.bannerMessage);
+        }
       } catch (error) {
-        setBannerMessage(getErrorMessage(error, "智能上下文压缩失败，请稍后重试。"));
+        const message = extractReadableIpcError(error, "智能上下文压缩失败，请稍后重试。");
+        setBannerMessage(message);
         throw error;
       } finally {
+        if (compactingThreadIdRef.current === threadId) {
+          compactingThreadIdRef.current = null;
+        }
         setCompactingThreadId((prev) => (prev === threadId ? null : prev));
       }
     },
