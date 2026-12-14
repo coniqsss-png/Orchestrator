@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { AGENT_DESCRIPTORS, type AgentId, type Turn } from "../../shared/types";
 import type { VisualArtifact } from "../../shared/visualBlocks";
+import type { AskUserSessions } from "../lib/askUserSessions";
 import { areCollaborationDrawerPropsEqual } from "../lib/renderMemo";
 import { cn, formatDuration } from "../lib/utils";
 import { CollapsibleSection } from "./CollapsibleSection";
@@ -10,10 +11,13 @@ import { MessageTurn } from "./MessageTurn";
 
 interface CollaborationProcessDrawerProps {
   turns: Turn[];
+  threadId?: string;
   defaultExpanded?: boolean;
   effectiveCwd?: string;
   isGroupChat?: boolean;
   disabledActions?: boolean;
+  hasSubsequentUserTurn?: boolean;
+  askUserSessions?: AskUserSessions;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
@@ -57,10 +61,13 @@ function groupDrawerTurns(turns: Turn[]): DrawerChunk[] {
 
 export const CollaborationProcessDrawer = memo(function CollaborationProcessDrawer({
   turns,
+  threadId,
   defaultExpanded = false,
   effectiveCwd,
   isGroupChat = false,
   disabledActions = false,
+  hasSubsequentUserTurn = false,
+  askUserSessions,
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
@@ -190,12 +197,15 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
                   <MessageTurn
                     key={turn.id}
                     turn={turn}
+                    threadId={threadId}
                     previousTurnRole={chunk.prevRole}
                     effectiveCwd={effectiveCwd}
                     compactParallel
                     suppressRelayBanner
                     isGroupChat={isGroupChat}
                     disabledActions={disabledActions}
+                    hasSubsequentUserTurn={hasSubsequentUserTurn}
+                    askUserSessions={askUserSessions}
                     onMentionHandle={onMentionHandle}
                     onRollbackCheckpoint={onRollbackCheckpoint}
                     onQuoteText={onQuoteText}
@@ -212,11 +222,14 @@ export const CollaborationProcessDrawer = memo(function CollaborationProcessDraw
               <MessageTurn
                 key={chunk.turn.id}
                 turn={chunk.turn}
+                threadId={threadId}
                 previousTurnRole={chunk.prevRole}
                 effectiveCwd={effectiveCwd}
                 suppressRelayBanner
                 isGroupChat={isGroupChat}
                 disabledActions={disabledActions}
+                hasSubsequentUserTurn={hasSubsequentUserTurn}
+                askUserSessions={askUserSessions}
                 onMentionHandle={onMentionHandle}
                 onRollbackCheckpoint={onRollbackCheckpoint}
                 onQuoteText={onQuoteText}

@@ -37,6 +37,7 @@ import {
   getTurnUsageCompleteness,
 } from "../../shared/usage";
 import type { VisualArtifact } from "../../shared/visualBlocks";
+import type { AskUserSessions } from "../lib/askUserSessions";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
@@ -166,8 +167,9 @@ export interface ReplyToPreview {
   excerpt?: string;
 }
 
-interface MessageTurnProps {
+export interface MessageTurnProps {
   turn: Turn;
+  threadId?: string;
   previousTurnRole?: Turn["role"];
   effectiveCwd?: string;
   compactParallel?: boolean;
@@ -177,6 +179,8 @@ interface MessageTurnProps {
   replyToPreview?: ReplyToPreview;
   disabledActions?: boolean;
   hasSubsequentCodeChanges?: boolean;
+  hasSubsequentUserTurn?: boolean;
+  askUserSessions?: AskUserSessions;
   onMentionHandle?: (handle: string) => void;
   onRollbackCheckpoint?: (turnId: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
@@ -196,9 +200,13 @@ interface MessageTurnProps {
   onForkThread?: (turnId: string) => Promise<void>;
 }
 
-function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps): boolean {
+export function areMessageTurnPropsEqual(
+  prev: MessageTurnProps,
+  next: MessageTurnProps,
+): boolean {
   return (
     prev.turn === next.turn &&
+    prev.threadId === next.threadId &&
     prev.previousTurnRole === next.previousTurnRole &&
     prev.effectiveCwd === next.effectiveCwd &&
     prev.compactParallel === next.compactParallel &&
@@ -207,6 +215,8 @@ function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps
     prev.isGroupChat === next.isGroupChat &&
     prev.disabledActions === next.disabledActions &&
     prev.hasSubsequentCodeChanges === next.hasSubsequentCodeChanges &&
+    prev.hasSubsequentUserTurn === next.hasSubsequentUserTurn &&
+    prev.askUserSessions === next.askUserSessions &&
     prev.replyToPreview?.handle === next.replyToPreview?.handle &&
     prev.replyToPreview?.excerpt === next.replyToPreview?.excerpt &&
     prev.onMentionHandle === next.onMentionHandle &&
@@ -227,6 +237,7 @@ function areMessageTurnPropsEqual(prev: MessageTurnProps, next: MessageTurnProps
 
 export const MessageTurn = memo(function MessageTurn({
   turn,
+  threadId,
   previousTurnRole,
   effectiveCwd,
   compactParallel = false,
@@ -236,6 +247,8 @@ export const MessageTurn = memo(function MessageTurn({
   replyToPreview,
   disabledActions = false,
   hasSubsequentCodeChanges = false,
+  hasSubsequentUserTurn = false,
+  askUserSessions,
   onMentionHandle,
   onRollbackCheckpoint,
   onQuoteText,
@@ -1162,10 +1175,13 @@ export const MessageTurn = memo(function MessageTurn({
         <MarkdownBlock
           content={displayContent}
           cwd={effectiveCwd}
+          threadId={threadId}
           turnId={turn.id}
           memberHandle={turn.memberHandle}
           isGroupChat={isGroupChat}
           disabledActions={disabledActions}
+          hasSubsequentUserTurn={hasSubsequentUserTurn}
+          askUserSessions={askUserSessions}
           onOpenFile={onOpenFile}
           onOpenVisualArtifact={onOpenVisualArtifact}
           onVisualPromptAction={onVisualPromptAction}

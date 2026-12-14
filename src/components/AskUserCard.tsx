@@ -1,7 +1,8 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Check,
   CheckCircle2,
+  ChevronUp,
   CornerDownLeft,
   HelpCircle,
   Loader2,
@@ -18,6 +19,11 @@ import {
   type AskUserBlock,
   type AskUserQuestion,
 } from "../../shared/askUserBlock";
+import {
+  EMPTY_ASK_USER_SESSION_STATE,
+  type AskUserSessionState,
+  type AskUserSessions,
+} from "../lib/askUserSessions";
 import { isImeComposing } from "../lib/keyboard";
 import { cn } from "../lib/utils";
 
@@ -180,6 +186,9 @@ function summarizeQuestionAnswer(
 
 export interface AskUserCardProps {
   block: AskUserBlock;
+  sessionKey?: string;
+  sessionStore?: AskUserSessions;
+  hasSubsequentUserTurn?: boolean;
   isGroupChat?: boolean;
   memberHandle?: string;
   disabledActions?: boolean;
@@ -189,17 +198,47 @@ export interface AskUserCardProps {
 
 export const AskUserCard = memo(function AskUserCard({
   block,
+  sessionKey,
+  sessionStore,
+  hasSubsequentUserTurn = false,
   isGroupChat = false,
   memberHandle,
   disabledActions = false,
   onSubmitReply,
   onFillReply,
 }: AskUserCardProps) {
-  const [answers, setAnswers] = useState<AskUserAnswerMap>(() =>
-    createInitialAskUserAnswers(block),
+  const useExternalStore = Boolean(sessionStore && sessionKey);
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionStore || !sessionKey) return () => {};
+      return sessionStore.subscribe(sessionKey, onStoreChange);
+    },
+    [sessionStore, sessionKey],
   );
+
+  const getSnapshot = useCallback(
+    (): AskUserSessionState =>
+      sessionStore && sessionKey
+        ? sessionStore.get(sessionKey)
+        : EMPTY_ASK_USER_SESSION_STATE,
+    [sessionStore, sessionKey],
+  );
+
+  const externalSession = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const [localSession, setLocalSession] = useState<AskUserSessionState>(
+    EMPTY_ASK_USER_SESSION_STATE,
+  );
+  const session = useExternalStore ? externalSession : localSession;
+
+  const answers = useMemo(
+    () => reconcileAskUserAnswers(block, session.answers),
+    [block, session.answers],
+  );
+  const submitted = session.submitted;
+  const expanded = session.expanded;
+
   const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const busyRef = useRef(false);
@@ -212,31 +251,53 @@ export const AskUserCard = memo(function AskUserCard({
     };
   }, []);
 
-  const structureKey = useMemo(
-    () =>
-      block.questions
-        .map(
-          (q) =>
-            `${q.id}:${q.multiSelect ? "m" : "s"}:${q.allowCustom === false ? "0" : "1"}:${q.options
-              .map((o) => o.id)
-              .join(",")}`,
-        )
-        .join("|"),
-    [block.questions],
-  );
-  const prevStructureKeyRef = useRef(structureKey);
-
   useEffect(() => {
-    if (prevStructureKeyRef.current === structureKey) return;
-    prevStructureKeyRef.current = structureKey;
-    setAnswers((prev) => reconcileAskUserAnswers(block, prev));
-  }, [structureKey, block]);
+    setSubmitError(null);
+  }, [sessionKey]);
 
   const effectiveMentionHandle = resolveAskUserMentionHandle(isGroupChat, memberHandle);
   const completion = useMemo(
     () => getAskUserAnswerCompletion(block, answers),
     [block, answers],
   );
+
+  const applyAnswersUpdate = (updater: (prev: AskUserAnswerMap) => AskUserAnswerMap) => {
+    if (sessionStore && sessionKey) {
+      sessionStore.setAnswers(sessionKey, (prev) =>
+        updater(reconcileAskUserAnswers(block, prev)),
+      );
+      return;
+    }
+    setLocalSession((prev) => ({
+      ...prev,
+      answers: updater(reconcileAskUserAnswers(block, prev.answers)),
+    }));
+  };
+
+  const handleReopenForEdit = () => {
+    setSubmitError(null);
+    if (sessionStore && sessionKey) {
+      sessionStore.reopenForEdit(sessionKey);
+      return;
+    }
+    setLocalSession((prev) => ({
+      ...prev,
+      submitted: false,
+      expanded: true,
+    }));
+  };
+
+  const handleSetHistoricalExpanded = (nextExpanded: boolean) => {
+    setSubmitError(null);
+    if (sessionStore && sessionKey) {
+      sessionStore.setExpanded(sessionKey, nextExpanded);
+      return;
+    }
+    setLocalSession((prev) => ({
+      ...prev,
+      expanded: nextExpanded,
+    }));
+  };
 
   // Streaming state: quiet placeholder without raw partial JSON flicker
   if (!block.closed) {
@@ -264,23 +325,37 @@ export const AskUserCard = memo(function AskUserCard({
 
   const handleSubmit = async () => {
     if (busyRef.current || disabledActions || !onSubmitReply) return;
-    const formatted = buildFormattedReply();
+    const submittedAnswers = answers;
+    const formatted = formatAskUserAnswers(block, submittedAnswers, {
+      mentionHandle: effectiveMentionHandle,
+    });
     if (!formatted) return;
 
+    const targetStore = sessionStore;
+    const targetKey = sessionKey;
     busyRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
       const ok = await onSubmitReply(formatted);
-      if (!mountedRef.current) return;
       if (ok) {
-        setSubmitted(true);
-      } else {
+        if (targetStore && targetKey) {
+          targetStore.markSubmitted(targetKey, submittedAnswers);
+        } else if (mountedRef.current) {
+          setLocalSession((prev) => ({
+            ...prev,
+            answers: submittedAnswers,
+            submitted: true,
+            expanded: false,
+          }));
+        }
+      } else if (mountedRef.current) {
         setSubmitError("发送回答失败，请稍后重试或先填入输入框。");
       }
     } catch {
-      if (!mountedRef.current) return;
-      setSubmitError("发送回答失败，请稍后重试或先填入输入框。");
+      if (mountedRef.current) {
+        setSubmitError("发送回答失败，请稍后重试或先填入输入框。");
+      }
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setSubmitting(false);
@@ -320,10 +395,7 @@ export const AskUserCard = memo(function AskUserCard({
 
           <button
             type="button"
-            onClick={() => {
-              setSubmitted(false);
-              setSubmitError(null);
-            }}
+            onClick={handleReopenForEdit}
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
           >
             <Pencil className="h-3 w-3" />
@@ -344,6 +416,39 @@ export const AskUserCard = memo(function AskUserCard({
             ))}
           </div>
         )}
+      </div>
+    );
+  }
+
+  // Historical answered card (already followed by a subsequent user turn, e.g. after app restart):
+  // render compactly instead of looking like an unanswered active prompt, while keeping expand-to-edit.
+  if (hasSubsequentUserTurn && !expanded && !submitting) {
+    return (
+      <div className="my-3 rounded-2xl border border-zinc-200/80 bg-zinc-50/75 px-4 py-2.5 font-sans shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-zinc-400" />
+            <span className="truncate text-[13px] font-medium text-zinc-700">{cardTitle}</span>
+            <span className="shrink-0 text-[11.5px] text-zinc-400 tabular-nums">
+              {block.questions.length} 个问题
+            </span>
+            {completion.hasAnyAnswer && (
+              <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[10.5px] font-medium text-brand-700 ring-1 ring-brand-200/60 ring-inset tabular-nums">
+                草稿 {completion.answeredCount}/{completion.totalCount}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            aria-expanded={false}
+            onClick={() => handleSetHistoricalExpanded(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+          >
+            <Pencil className="h-3 w-3" />
+            <span>已回复 · 展开修改</span>
+          </button>
+        </div>
       </div>
     );
   }
@@ -369,16 +474,29 @@ export const AskUserCard = memo(function AskUserCard({
           </div>
         </div>
 
-        <span
-          className={cn(
-            "shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums",
-            completion.allAnswered
-              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70 ring-inset"
-              : "bg-white text-zinc-500 ring-1 ring-zinc-200/80 ring-inset",
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            className={cn(
+              "rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums",
+              completion.allAnswered
+                ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70 ring-inset"
+                : "bg-white text-zinc-500 ring-1 ring-zinc-200/80 ring-inset",
+            )}
+          >
+            已答 {completion.answeredCount} / {completion.totalCount}
+          </span>
+          {hasSubsequentUserTurn && (
+            <button
+              type="button"
+              aria-expanded={true}
+              onClick={() => handleSetHistoricalExpanded(false)}
+              className="inline-flex items-center gap-0.5 rounded-lg border border-zinc-200/90 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-500 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              <ChevronUp className="h-3 w-3" />
+              <span>收起</span>
+            </button>
           )}
-        >
-          已答 {completion.answeredCount} / {completion.totalCount}
-        </span>
+        </div>
       </div>
 
       {/* Question Sections */}
@@ -438,7 +556,7 @@ export const AskUserCard = memo(function AskUserCard({
                         disabled={submitting}
                         onClick={() => {
                           setSubmitError(null);
-                          setAnswers((prev) => toggleAskUserOption(prev, question, option.id));
+                          applyAnswersUpdate((prev) => toggleAskUserOption(prev, question, option.id));
                         }}
                         className={cn(
                           "group flex items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors duration-150 disabled:opacity-60",
@@ -504,7 +622,7 @@ export const AskUserCard = memo(function AskUserCard({
                     aria-label={`${question.question} 自定义补充`}
                     onChange={(event) => {
                       setSubmitError(null);
-                      setAnswers((prev) =>
+                      applyAnswersUpdate((prev) =>
                         updateAskUserCustomText(prev, question, event.target.value),
                       );
                     }}

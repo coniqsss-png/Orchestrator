@@ -56,9 +56,11 @@ describe("renderMemo comparators", () => {
 
       const prev = {
         turns: [t1, t2],
+        threadId: "thread-1",
         defaultExpanded: false,
         effectiveCwd: "/repo",
         disabledActions: true,
+        hasSubsequentUserTurn: false,
         onMentionHandle: onMention,
       };
       const next = {
@@ -66,6 +68,18 @@ describe("renderMemo comparators", () => {
         turns: [t1, t2], // newly allocated array from buildConversationRenderBlocks
       };
       expect(areCollaborationDrawerPropsEqual(prev, next)).toBe(true);
+      expect(
+        areCollaborationDrawerPropsEqual(prev, {
+          ...next,
+          hasSubsequentUserTurn: true,
+        }),
+      ).toBe(false);
+      expect(
+        areCollaborationDrawerPropsEqual(prev, {
+          ...next,
+          threadId: "thread-2",
+        }),
+      ).toBe(false);
     });
 
     it("re-renders when any turn object, turn count, or scalar/callback prop changes", () => {

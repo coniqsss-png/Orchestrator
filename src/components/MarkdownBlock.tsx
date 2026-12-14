@@ -17,6 +17,10 @@ import {
   parseVisualFenceBlock,
   type VisualArtifact,
 } from "../../shared/visualBlocks";
+import {
+  buildAskUserSessionKey,
+  type AskUserSessions,
+} from "../lib/askUserSessions";
 import { HIGHLIGHT_TOKEN_CLASSES, tokenizeCodeLine } from "../lib/syntaxHighlight";
 import { copyToClipboard } from "../lib/utils";
 import { AskUserCard } from "./AskUserCard";
@@ -804,15 +808,18 @@ type ResolvedBlock =
   | { type: "text"; content: string }
   | { type: "code"; lang?: string; content: string }
   | { type: "visual"; artifact: VisualArtifact }
-  | { type: "ask-user"; key: string; block: AskUserBlock };
+  | { type: "ask-user"; key: string; sessionKey?: string; block: AskUserBlock };
 
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   cwd,
+  threadId,
   turnId,
   memberHandle,
   isGroupChat = false,
   disabledActions = false,
+  hasSubsequentUserTurn = false,
+  askUserSessions,
   onOpenFile,
   onOpenVisualArtifact,
   onVisualPromptAction,
@@ -821,10 +828,13 @@ export const MarkdownBlock = memo(function MarkdownBlock({
 }: {
   content: string;
   cwd?: string;
+  threadId?: string;
   turnId?: string;
   memberHandle?: string;
   isGroupChat?: boolean;
   disabledActions?: boolean;
+  hasSubsequentUserTurn?: boolean;
+  askUserSessions?: AskUserSessions;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
@@ -853,6 +863,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     const idPrefix = turnId ?? "doc";
     let visualIdx = 0;
     let askIdx = 0;
+    const seenAskBlockIds = new Set<string>();
     const nextVisualMap = new Map<string, VisualArtifact>();
     const nextAskMap = new Map<string, AskUserBlock>();
     const result: ResolvedBlock[] = [];
@@ -870,7 +881,20 @@ export const MarkdownBlock = memo(function MarkdownBlock({
             ? prev
             : segment.block;
         nextAskMap.set(askKey, stableBlock);
-        result.push({ type: "ask-user", key: askKey, block: stableBlock });
+        let uniqueBlockId = stableBlock.id;
+        if (seenAskBlockIds.has(uniqueBlockId)) {
+          let suffix = 2;
+          while (seenAskBlockIds.has(`${stableBlock.id}_${suffix}`)) {
+            suffix += 1;
+          }
+          uniqueBlockId = `${stableBlock.id}_${suffix}`;
+        }
+        seenAskBlockIds.add(uniqueBlockId);
+        const sessionKey =
+          threadId && turnId
+            ? buildAskUserSessionKey(threadId, turnId, uniqueBlockId)
+            : undefined;
+        result.push({ type: "ask-user", key: askKey, sessionKey, block: stableBlock });
         continue;
       }
 
@@ -913,7 +937,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     prevVisualMapRef.current = nextVisualMap;
     prevAskMapRef.current = nextAskMap;
     return result;
-  }, [askSegments, turnId, memberHandle]);
+  }, [askSegments, threadId, turnId, memberHandle]);
 
   return (
     <div className="claude-prose space-y-2.5 text-[14.5px] leading-[1.75] text-zinc-800">
@@ -923,6 +947,9 @@ export const MarkdownBlock = memo(function MarkdownBlock({
             <AskUserCard
               key={block.key}
               block={block.block}
+              sessionKey={block.sessionKey}
+              sessionStore={askUserSessions}
+              hasSubsequentUserTurn={hasSubsequentUserTurn}
               isGroupChat={isGroupChat}
               memberHandle={memberHandle}
               disabledActions={disabledActions}

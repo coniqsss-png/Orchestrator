@@ -64,6 +64,10 @@ import { CollaborationProcessDrawer } from "./components/CollaborationProcessDra
 import { Composer, type ComposerDraftCommand } from "./components/Composer";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { FileViewerOpenCommand } from "./components/FileViewerPanel";
+import {
+  AskUserSessions,
+  computeTurnsWithSubsequentUserTurn,
+} from "./lib/askUserSessions";
 import { ComposerDraftStore } from "./lib/composerDrafts";
 import {
   collectActiveWorkspacePaths,
@@ -181,6 +185,7 @@ export function App() {
   const compactingThreadIdRef = useRef<string | null>(null);
   const [fileOpenCommand, setFileOpenCommand] = useState<FileViewerOpenCommand | null>(null);
   const [composerDrafts] = useState(() => new ComposerDraftStore());
+  const [askUserSessions] = useState(() => new AskUserSessions());
   const [fileEditorSessions] = useState(() => new FileEditorSessions());
   const handleFileOpenCommandConsumed = useCallback((id: number) => {
     setFileOpenCommand((current) => current?.id === id ? null : current);
@@ -740,6 +745,14 @@ export function App() {
     return set;
   }, [activeThread]);
 
+  const turnsWithSubsequentUserTurn = useMemo(
+    () =>
+      activeThread
+        ? computeTurnsWithSubsequentUserTurn(activeThread.turns)
+        : new Set<string>(),
+    [activeThread],
+  );
+
   const streamProgressKey = useMemo(() => {
     if (!activeThread || activeThread.turns.length === 0) return "";
     let runningSig = "";
@@ -1238,6 +1251,7 @@ export function App() {
           return;
         }
         composerDrafts.delete(threadId);
+        askUserSessions.deleteThread(threadId);
         pruneOrphanedWorkspaceState(res.state);
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
@@ -1248,7 +1262,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "删除会话失败。"));
       }
     },
-    [api, composerDrafts, pruneOrphanedWorkspaceState],
+    [api, askUserSessions, composerDrafts, pruneOrphanedWorkspaceState],
   );
 
   const handleRenameThread = useCallback(
@@ -1286,7 +1300,9 @@ export function App() {
           setBannerMessage(res.error ?? "移除工作区失败。");
           return;
         }
-        composerDrafts.retainOnly(res.state.threads.map((t) => t.id));
+        const survivingThreadIds = res.state.threads.map((t) => t.id);
+        composerDrafts.retainOnly(survivingThreadIds);
+        askUserSessions.retainOnlyThreads(survivingThreadIds);
         pruneOrphanedWorkspaceState(res.state);
         setActiveThreadId((prev) =>
           prev && res.state.threads.some((t) => t.id === prev)
@@ -1297,7 +1313,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "移除工作区失败。"));
       }
     },
-    [api, composerDrafts, pruneOrphanedWorkspaceState],
+    [api, askUserSessions, composerDrafts, pruneOrphanedWorkspaceState],
   );
 
   const handleRescanAgents = useCallback(async () => {
@@ -1401,7 +1417,16 @@ export function App() {
         if (!res.ok) {
           setBannerMessage(res.error ?? "重试失败。");
         } else {
-          if (res.state) pruneOrphanedWorkspaceState(res.state);
+          if (res.state) {
+            const updatedThread = res.state.threads.find((t) => t.id === activeThreadId);
+            if (updatedThread) {
+              askUserSessions.retainOnlyThreadTurns(
+                activeThreadId,
+                updatedThread.turns.map((t) => t.id),
+              );
+            }
+            pruneOrphanedWorkspaceState(res.state);
+          }
           if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
           if (res.warning) setBannerMessage(`警告：${res.warning}`);
         }
@@ -1409,7 +1434,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "重试失败。"));
       }
     },
-    [api, activeThreadId, pruneOrphanedWorkspaceState],
+    [api, activeThreadId, askUserSessions, pruneOrphanedWorkspaceState],
   );
 
   const handleEditAndResend = useCallback(
@@ -1429,7 +1454,16 @@ export function App() {
           setBannerMessage(res.error ?? "编辑重发失败。");
           return false;
         }
-        if (res.state) pruneOrphanedWorkspaceState(res.state);
+        if (res.state) {
+          const updatedThread = res.state.threads.find((t) => t.id === activeThreadId);
+          if (updatedThread) {
+            askUserSessions.retainOnlyThreadTurns(
+              activeThreadId,
+              updatedThread.turns.map((t) => t.id),
+            );
+          }
+          pruneOrphanedWorkspaceState(res.state);
+        }
         if (options?.rollbackCode) setGitRefreshTick((tick) => tick + 1);
         if (res.warning) setBannerMessage(`警告：${res.warning}`);
         return true;
@@ -1438,7 +1472,7 @@ export function App() {
         return false;
       }
     },
-    [api, activeThreadId, pruneOrphanedWorkspaceState],
+    [api, activeThreadId, askUserSessions, pruneOrphanedWorkspaceState],
   );
 
   const handleForkThread = useCallback(
@@ -2821,10 +2855,15 @@ export function App() {
                         <CollaborationProcessDrawer
                           key={block.key}
                           turns={block.turns}
+                          threadId={activeThread.id}
                           defaultExpanded={preferences.collapseIntermediateTurns === false}
                           effectiveCwd={effectiveCwd}
                           isGroupChat={isGroupChat}
                           disabledActions={isRunning}
+                          hasSubsequentUserTurn={block.turns.some((t) =>
+                            turnsWithSubsequentUserTurn.has(t.id),
+                          )}
+                          askUserSessions={askUserSessions}
                           onMentionHandle={dispatchMentionInsert}
                           onRollbackCheckpoint={handleRollbackCheckpoint}
                           onQuoteText={dispatchDraftReplace}
@@ -2906,6 +2945,7 @@ export function App() {
                                     <MessageTurn
                                       key={turn.id}
                                       turn={turn}
+                                      threadId={activeThread.id}
                                       previousTurnRole={block.prevRole}
                                       effectiveCwd={effectiveCwd}
                                       compactParallel
@@ -2914,6 +2954,10 @@ export function App() {
                                       hasSubsequentCodeChanges={turnsWithSubsequentCodeChanges.has(
                                         turn.id,
                                       )}
+                                      hasSubsequentUserTurn={turnsWithSubsequentUserTurn.has(
+                                        turn.id,
+                                      )}
+                                      askUserSessions={askUserSessions}
                                       onMentionHandle={dispatchMentionInsert}
                                       onRollbackCheckpoint={handleRollbackCheckpoint}
                                       onQuoteText={dispatchDraftReplace}
@@ -2947,6 +2991,7 @@ export function App() {
                         >
                           <MessageTurn
                             turn={block.turn}
+                            threadId={activeThread.id}
                             previousTurnRole={block.prevRole}
                             effectiveCwd={effectiveCwd}
                             finalReportBadge={block.isFinalReport}
@@ -2955,6 +3000,8 @@ export function App() {
                             hasSubsequentCodeChanges={turnsWithSubsequentCodeChanges.has(
                               block.turn.id,
                             )}
+                            hasSubsequentUserTurn={turnsWithSubsequentUserTurn.has(block.turn.id)}
+                            askUserSessions={askUserSessions}
                             replyToPreview={
                               isGroupChat ? groupReplyPreviewMap.get(block.turn.id) : undefined
                             }
