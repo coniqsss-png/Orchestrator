@@ -192,7 +192,8 @@ export class AttachmentPreviewCache {
     let realRoot: string;
     try {
       const resolvedRoot = path.resolve(rootDir);
-      if (!fsSync.statSync(resolvedRoot).isDirectory()) {
+      const rootLstat = fsSync.lstatSync(resolvedRoot);
+      if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
         this.evictRawPath(resolvedFilePath);
         return undefined;
       }
@@ -204,6 +205,11 @@ export class AttachmentPreviewCache {
 
     let realTarget: string;
     try {
+      const fileLstat = fsSync.lstatSync(resolvedFilePath);
+      if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+        this.evictRawPath(resolvedFilePath);
+        return undefined;
+      }
       realTarget = fsSync.realpathSync(resolvedFilePath);
     } catch {
       this.evictRawPath(resolvedFilePath);
@@ -244,11 +250,12 @@ export class AttachmentPreviewCache {
       return cached.dataUrl;
     }
 
+    const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
     let fd: number | undefined;
     let rawBytes: Buffer;
     let finalStat: fsSync.Stats;
     try {
-      fd = fsSync.openSync(realTarget, "r");
+      fd = fsSync.openSync(realTarget, openFlags);
       finalStat = fsSync.fstatSync(fd);
       if (!finalStat.isFile() || finalStat.size <= 0 || finalStat.size > maxBytes) {
         this.deleteKey(cacheKey);
@@ -277,6 +284,12 @@ export class AttachmentPreviewCache {
           // ignore close error
         }
       }
+    }
+
+    const detectedMime = detectImageMimeFromMagicBytes(rawBytes);
+    if (!detectedMime || detectedMime !== mimeType) {
+      this.deleteKey(cacheKey);
+      return undefined;
     }
 
     const dataUrl = `data:${mimeType};base64,${rawBytes.toString("base64")}`;
@@ -389,7 +402,18 @@ export class AttachmentStore {
   }
 
   private async ensureDir(): Promise<void> {
-    await fs.mkdir(this.rootDir, { recursive: true });
+    const existing = await fs.lstat(this.rootDir).catch(() => null);
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error("安全限制：附件存储目录不能为符号链接或非目录路径。");
+      }
+      return;
+    }
+    await fs.mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+    const created = await fs.lstat(this.rootDir);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error("安全限制：附件存储目录不能为符号链接或非目录路径。");
+    }
   }
 
   async importFiles(filePaths: string[]): Promise<ImageAttachment[]> {
@@ -464,9 +488,11 @@ export class AttachmentStore {
       const baseName = sanitizeAttachmentName(sourcePath, `${id}${ext}`);
       const targetPath = path.join(this.rootDir, `${id}${ext}`);
       try {
-        await fs.writeFile(targetPath, buffer);
-      } catch {
-        await fs.rm(targetPath, { force: true }).catch(() => undefined);
+        await fs.writeFile(targetPath, buffer, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+          await fs.rm(targetPath, { force: true }).catch(() => undefined);
+        }
         continue;
       }
 
@@ -530,9 +556,11 @@ export class AttachmentStore {
     const name = sanitizeAttachmentName(preferredName, `clipboard-${id.slice(4, 10)}${ext}`);
     const targetPath = path.join(this.rootDir, `${id}${ext}`);
     try {
-      await fs.writeFile(targetPath, buffer);
+      await fs.writeFile(targetPath, buffer, { flag: "wx", mode: 0o600 });
     } catch (error) {
-      await fs.rm(targetPath, { force: true }).catch(() => undefined);
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        await fs.rm(targetPath, { force: true }).catch(() => undefined);
+      }
       throw error;
     }
 

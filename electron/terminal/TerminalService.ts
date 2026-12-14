@@ -276,6 +276,13 @@ function killProcessTree(
   }
 }
 
+function normalizeWorkspacePathKey(workspacePath: unknown): string | null {
+  if (typeof workspacePath !== "string" || !workspacePath.trim() || workspacePath.includes("\0")) {
+    return null;
+  }
+  return path.resolve(workspacePath);
+}
+
 export class TerminalService {
   private sessions = new Map<string, TerminalSession>();
   private listeners = new Set<(event: TerminalEvent) => void>();
@@ -289,13 +296,16 @@ export class TerminalService {
   }
 
   isRunning(workspacePath: string): boolean {
-    const key = path.resolve(workspacePath);
+    const key = normalizeWorkspacePathKey(workspacePath);
+    if (!key) return false;
     const session = this.sessions.get(key);
     return Boolean(session && isChildRunning(session.child));
   }
 
   hasSession(workspacePath: string): boolean {
-    return this.sessions.has(path.resolve(workspacePath));
+    const key = normalizeWorkspacePathKey(workspacePath);
+    if (!key) return false;
+    return this.sessions.has(key);
   }
 
   private emit(event: TerminalEvent): void {
@@ -480,14 +490,19 @@ export class TerminalService {
     }
 
     if (session.child.stdin && !session.child.stdin.destroyed && session.child.stdin.writable) {
-      session.child.stdin.write(data);
-      return true;
+      try {
+        session.child.stdin.write(data);
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
 
   stop(workspacePath: string): void {
-    const key = path.resolve(workspacePath);
+    const key = normalizeWorkspacePathKey(workspacePath);
+    if (!key) return;
     const session = this.sessions.get(key);
     if (!session?.child) return;
     const child = session.child;
@@ -497,7 +512,8 @@ export class TerminalService {
   }
 
   dispose(workspacePath: string): void {
-    const key = path.resolve(workspacePath);
+    const key = normalizeWorkspacePathKey(workspacePath);
+    if (!key) return;
     const session = this.sessions.get(key);
     if (!session) return;
     const hadChild = Boolean(session.child);
@@ -513,7 +529,8 @@ export class TerminalService {
   }
 
   clear(workspacePath: string): void {
-    const key = path.resolve(workspacePath);
+    const key = normalizeWorkspacePathKey(workspacePath);
+    if (!key) return;
     const session = this.sessions.get(key);
     if (!session) return;
     session.buffer = "";

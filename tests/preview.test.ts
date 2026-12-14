@@ -541,4 +541,80 @@ describe("PreviewService helpers", () => {
       service.stopAll(true);
     }
   });
+
+  it("ignores symlinked or oversized package.json, blocks NUL/outside preview cwds pre-stat, and marks entries disposed in stopAll (B36)", async () => {
+    const outer = createTempDir("orch-b36-prev-outer-");
+    const ws = createTempDir("orch-b36-prev-ws-");
+
+    // 1. Symlinked package.json pointing outside workspace MUST be ignored
+    const outsidePkg = path.join(outer, "package.json");
+    fs.writeFileSync(
+      outsidePkg,
+      JSON.stringify({ name: "outside", scripts: { dev: "vite" }, dependencies: { vite: "^6.0.0" } }),
+      "utf8",
+    );
+    const subSymlink = path.join(ws, "web");
+    fs.mkdirSync(subSymlink, { recursive: true });
+    fs.symlinkSync(outsidePkg, path.join(subSymlink, "package.json"));
+
+    // 2. Oversized (> 256 KiB) package.json MUST be ignored
+    const subBig = path.join(ws, "frontend");
+    fs.mkdirSync(subBig, { recursive: true });
+    fs.writeFileSync(
+      path.join(subBig, "package.json"),
+      JSON.stringify({
+        name: "huge",
+        scripts: { dev: "vite" },
+        pad: "a".repeat(300 * 1024),
+      }),
+      "utf8",
+    );
+
+    expect(detectPreviewTargets(ws)).toEqual([]);
+
+    // 3. NUL byte and out-of-workspace cwd rejected with identical containment errors before probing disk
+    const service = new PreviewService();
+    try {
+      const nulRes = await service.startDevServer({
+        workspacePath: ws,
+        cwd: "sub\0evil",
+        command: "__builtin_static__",
+      });
+      expect(nulRes.devStatus).toBe("error");
+      expect(nulRes.devError).toContain("路径无效");
+
+      const outsideExisting = await service.startDevServer({
+        workspacePath: ws,
+        cwd: outer,
+        command: "__builtin_static__",
+      });
+      const outsideMissing = await service.startDevServer({
+        workspacePath: ws,
+        cwd: path.join(outer, "definitely-missing-dir"),
+        command: "__builtin_static__",
+      });
+      expect(outsideExisting.devStatus).toBe("error");
+      expect(outsideMissing.devStatus).toBe("error");
+      expect(outsideExisting.devError).toContain("必须位于当前工作区内");
+      expect(outsideMissing.devError).toContain("必须位于当前工作区内");
+
+      // 4. stopAll marks managed entries disposed and clears map so late child-exit callbacks emit nothing
+      const emittedAfterStop: number[] = [];
+      let listening = false;
+      service.subscribe(() => {
+        if (listening) emittedAfterStop.push(1);
+      });
+      const liveWs = createTempDir("orch-b36-prev-live-");
+      await service.startDevServer({
+        workspacePath: liveWs,
+        command: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
+      });
+      listening = true;
+      service.stopAll(true);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(emittedAfterStop).toEqual([]);
+    } finally {
+      service.stopAll(true);
+    }
+  });
 });

@@ -619,7 +619,8 @@ export class LocalStore {
       }
       const rawBuf = fs.readFileSync(this.filePath);
       this.lastKnownDiskHash = sha256Buffer(rawBuf);
-      const raw = rawBuf.toString("utf8");
+      const rawWithBom = rawBuf.toString("utf8");
+      const raw = rawWithBom.startsWith("\uFEFF") ? rawWithBom.slice(1) : rawWithBom;
       if (raw.includes('\n  "version"')) {
         this.loadedNeedsCompactSave = true;
       }
@@ -869,13 +870,27 @@ export class LocalStore {
     while (true) {
       try {
         const lockFd = fs.openSync(lockPath, "wx", 0o600);
-        fs.writeSync(
-          lockFd,
-          JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }),
-          0,
-          "utf8",
-        );
-        return lockFd;
+        try {
+          fs.writeSync(
+            lockFd,
+            JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }),
+            0,
+            "utf8",
+          );
+          return lockFd;
+        } catch (writeError) {
+          try {
+            fs.closeSync(lockFd);
+          } catch {
+            // ignore close error
+          }
+          try {
+            fs.rmSync(lockPath, { force: true });
+          } catch {
+            // ignore unlink error
+          }
+          throw writeError;
+        }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code !== "EEXIST") {
@@ -1116,6 +1131,30 @@ export class LocalStore {
     return structuredClone(this.data.agentConfigs[agentId]);
   }
 
+  private saveWithRollback(rollback: () => void): void {
+    try {
+      this.save();
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+  }
+
+  private mutateThreadAndSave<R>(threadId: string, mutator: (thread: Thread) => R): R | undefined {
+    const index = this.data.threads.findIndex((item) => item.id === threadId);
+    if (index < 0) return undefined;
+    const original = structuredClone(this.data.threads[index]);
+    let result: R;
+    try {
+      result = mutator(this.data.threads[index]);
+      this.save();
+    } catch (error) {
+      this.data.threads[index] = original;
+      throw error;
+    }
+    return result;
+  }
+
   addWorkspace(folderPath: string): Workspace {
     const trimmed = typeof folderPath === "string" ? folderPath.trim() : "";
     if (!trimmed) {
@@ -1125,8 +1164,11 @@ export class LocalStore {
     const existing = this.data.workspaces.find((item) => item.path === normalized);
     const now = new Date().toISOString();
     if (existing) {
+      const prevLastOpenedAt = existing.lastOpenedAt;
       existing.lastOpenedAt = now;
-      this.save();
+      this.saveWithRollback(() => {
+        existing.lastOpenedAt = prevLastOpenedAt;
+      });
       return structuredClone(existing);
     }
 
@@ -1138,14 +1180,21 @@ export class LocalStore {
       lastOpenedAt: now,
     };
     this.data.workspaces.unshift(workspace);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.workspaces.shift();
+    });
     return structuredClone(workspace);
   }
 
   removeWorkspace(workspaceId: string): void {
-    this.data.workspaces = this.data.workspaces.filter((item) => item.id !== workspaceId);
-    this.data.threads = this.data.threads.filter((item) => item.workspaceId !== workspaceId);
-    this.save();
+    const prevWorkspaces = this.data.workspaces;
+    const prevThreads = this.data.threads;
+    this.data.workspaces = prevWorkspaces.filter((item) => item.id !== workspaceId);
+    this.data.threads = prevThreads.filter((item) => item.workspaceId !== workspaceId);
+    this.saveWithRollback(() => {
+      this.data.workspaces = prevWorkspaces;
+      this.data.threads = prevThreads;
+    });
     this.handleAttachmentReferencesChanged();
   }
 
@@ -1180,7 +1229,9 @@ export class LocalStore {
       updatedAt: now,
     };
     this.data.threads.unshift(thread);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.threads.shift();
+    });
     return structuredClone(thread);
   }
 
@@ -1231,38 +1282,42 @@ export class LocalStore {
       updatedAt: now,
     };
     this.data.threads.unshift(thread);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.threads.shift();
+    });
     return structuredClone(thread);
   }
 
   clearThreadWorktree(threadId: string): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    delete thread.worktreePath;
-    delete thread.worktreeBranch;
-    delete thread.worktreeBaseBranch;
-    delete thread.worktreeBaseHead;
-    // Reset CLI session bindings & usage baselines tied to the old worktree cwd while preserving chat turns
-    thread.providerSessionIds = {};
-    delete thread.providerSessionCwds;
-    delete thread.memberSessionIds;
-    delete thread.memberSessionCwds;
-    delete thread.memberCursors;
-    delete thread.memberLastActiveAt;
-    delete thread.memberContextTokens;
-    delete thread.memberSessionUsageSnapshots;
-    delete thread.memberPendingCompaction;
-    delete thread.memberCompactedSummaries;
-    thread.pendingRelay = undefined;
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+    this.mutateThreadAndSave(threadId, (thread) => {
+      delete thread.worktreePath;
+      delete thread.worktreeBranch;
+      delete thread.worktreeBaseBranch;
+      delete thread.worktreeBaseHead;
+      // Reset CLI session bindings & usage baselines tied to the old worktree cwd while preserving chat turns
+      thread.providerSessionIds = {};
+      delete thread.providerSessionCwds;
+      delete thread.memberSessionIds;
+      delete thread.memberSessionCwds;
+      delete thread.memberCursors;
+      delete thread.memberLastActiveAt;
+      delete thread.memberContextTokens;
+      delete thread.memberSessionUsageSnapshots;
+      delete thread.memberPendingCompaction;
+      delete thread.memberCompactedSummaries;
+      thread.pendingRelay = undefined;
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   updateWorkspaceRules(workspaceId: string, rules: string): void {
     const ws = this.data.workspaces.find((item) => item.id === workspaceId);
     if (!ws) return;
+    const prevRules = ws.rules;
     ws.rules = typeof rules === "string" ? rules : "";
-    this.save();
+    this.saveWithRollback(() => {
+      ws.rules = prevRules;
+    });
   }
 
   getSlashCommands(): readonly SlashCommand[] {
@@ -1271,18 +1326,24 @@ export class LocalStore {
 
   saveSlashCommands(commands: SlashCommand[]): void {
     if (!Array.isArray(commands)) return;
+    const prevCommands = this.data.slashCommands;
     this.data.slashCommands = sanitizeSlashCommandList(commands);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.slashCommands = prevCommands;
+    });
   }
 
   updatePreferences(patch: Partial<AppPreferences>): void {
     const sanitized = sanitizePreferencesPatch(patch);
     if (Object.keys(sanitized).length === 0) return;
+    const prevPreferences = this.data.preferences;
     this.data.preferences = {
-      ...this.data.preferences,
+      ...prevPreferences,
       ...sanitized,
     };
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.preferences = prevPreferences;
+    });
   }
 
   getPluginStateVersion(): number {
@@ -1310,12 +1371,12 @@ export class LocalStore {
     if (!pluginId || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(pluginId)) {
       throw new Error(`Invalid pluginId: ${pluginId}`);
     }
-    if (!this.data.pluginStates) {
-      this.data.pluginStates = {};
-    }
-    const existing = Object.prototype.hasOwnProperty.call(this.data.pluginStates, pluginId)
-      ? this.data.pluginStates[pluginId]
-      : undefined;
+    const hadPluginStates = this.data.pluginStates !== undefined;
+    const prevMap = this.data.pluginStates;
+    const existing =
+      prevMap && Object.prototype.hasOwnProperty.call(prevMap, pluginId)
+        ? prevMap[pluginId]
+        : undefined;
     const rawSettings = patch.settings ?? existing?.settings ?? {};
     const safeSettings: PluginSettingsMap = {};
     for (const [key, val] of Object.entries(rawSettings)) {
@@ -1347,9 +1408,22 @@ export class LocalStore {
           ? { registryId: existing.registryId }
           : {}),
     };
+    const prevVersion = this.pluginStateVersion;
+    if (!this.data.pluginStates) {
+      this.data.pluginStates = {};
+    }
     this.data.pluginStates[pluginId] = next;
     this.pluginStateVersion += 1;
-    this.save();
+    this.saveWithRollback(() => {
+      if (!hadPluginStates) {
+        this.data.pluginStates = undefined;
+      } else if (existing !== undefined) {
+        this.data.pluginStates![pluginId] = existing;
+      } else {
+        delete this.data.pluginStates![pluginId];
+      }
+      this.pluginStateVersion = prevVersion;
+    });
     return structuredClone(next);
   }
 
@@ -1362,9 +1436,14 @@ export class LocalStore {
     ) {
       return;
     }
+    const prevEntry = this.data.pluginStates[pluginId];
+    const prevVersion = this.pluginStateVersion;
     delete this.data.pluginStates[pluginId];
     this.pluginStateVersion += 1;
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.pluginStates![pluginId] = prevEntry;
+      this.pluginStateVersion = prevVersion;
+    });
   }
 
   getPluginRegistries(): PluginRegistryConfig[] {
@@ -1373,29 +1452,32 @@ export class LocalStore {
 
   savePluginRegistries(registries: PluginRegistryConfig[]): void {
     if (!Array.isArray(registries)) return;
+    const prevRegistries = this.data.pluginRegistries;
     this.data.pluginRegistries = structuredClone(registries);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.pluginRegistries = prevRegistries;
+    });
   }
 
   setPendingRelay(threadId: string, pendingRelay: PendingRelay | null): Thread | undefined {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return undefined;
-    thread.pendingRelay = pendingRelay;
-    thread.updatedAt = new Date().toISOString();
-    this.save();
-    const cloned = structuredClone(thread);
-    this.rehydrateThreadAttachments(cloned);
-    return cloned;
+    const saved = this.mutateThreadAndSave(threadId, (thread) => {
+      thread.pendingRelay = pendingRelay;
+      thread.updatedAt = new Date().toISOString();
+      return structuredClone(thread);
+    });
+    if (!saved) return undefined;
+    this.rehydrateThreadAttachments(saved);
+    return saved;
   }
 
   renameThread(threadId: string, title: string): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread || typeof title !== "string") return;
+    if (typeof title !== "string") return;
     const trimmed = title.trim();
     if (!trimmed) return;
-    thread.title = trimmed;
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+    this.mutateThreadAndSave(threadId, (thread) => {
+      thread.title = trimmed;
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   updateThreadSettings(
@@ -1422,267 +1504,267 @@ export class LocalStore {
     >,
   ): void {
     if (!isPlainObject(patch)) return;
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread || !isPlainObject(patch)) return;
     const rawPatch = patch as Record<string, unknown>;
-    if (hasOwnProp(rawPatch, "workspaceId") && typeof patch.workspaceId === "string" && patch.workspaceId !== thread.workspaceId) {
-      if (thread.worktreePath || thread.worktreeBranch) {
-        throw new Error(
-          "当前会话已绑定独立 Git Worktree，无法直接切换工作区。请先合入或清理该 Worktree 后再切换。",
-        );
-      }
-      if (thread.turns.some((turn) => turn.parallelWorktree?.status === "active")) {
-        throw new Error(
-          "当前会话存在尚未处理的并行对比 Worktree 分支，无法直接切换工作区。请先采纳或清理候选分支后再切换。",
-        );
-      }
-      if (thread.turns.some((turn) => turn.status === "running")) {
-        throw new Error("当前会话正在执行中，无法切换工作区。请先等待完成或中止后再切换。");
-      }
-      if (this.data.workspaces.some((ws) => ws.id === patch.workspaceId)) {
-        thread.workspaceId = patch.workspaceId;
-        // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
-        thread.providerSessionIds = {};
-        delete thread.providerSessionCwds;
-        delete thread.memberSessionIds;
-        delete thread.memberSessionCwds;
-        delete thread.memberCursors;
-        delete thread.memberLastActiveAt;
-        delete thread.memberContextTokens;
-        delete thread.memberSessionUsageSnapshots;
-        delete thread.memberPendingCompaction;
-        delete thread.memberCompactedSummaries;
-        thread.pendingRelay = undefined;
-      }
-    }
-    if (hasOwnProp(rawPatch, "title") && typeof patch.title === "string" && patch.title.trim()) {
-      thread.title = stripControlChars(patch.title).trim().slice(0, 200);
-    }
-    if (hasOwnProp(rawPatch, "mode") && isValidThreadMode(patch.mode)) {
-      thread.mode = patch.mode;
-    }
-    if (hasOwnProp(rawPatch, "groupMode") && isValidGroupChatMode(patch.groupMode)) {
-      thread.groupMode = patch.groupMode;
-    }
-    if (hasOwnProp(rawPatch, "groupTopic")) {
-      thread.groupTopic =
-        typeof patch.groupTopic === "string"
-          ? stripControlChars(patch.groupTopic).trim().slice(0, 400) || undefined
-          : undefined;
-    }
-    if (
-      hasOwnProp(rawPatch, "groupMaxRounds") &&
-      typeof patch.groupMaxRounds === "number" &&
-      Number.isFinite(patch.groupMaxRounds)
-    ) {
-      thread.groupMaxRounds =
-        patch.groupMaxRounds <= 0 ? 0 : Math.min(50, Math.floor(patch.groupMaxRounds));
-    }
-    if (hasOwnProp(rawPatch, "agentId") && typeof patch.agentId === "string" && AGENT_ORDER.includes(patch.agentId)) {
-      thread.agentId = patch.agentId;
-      const agentCfg = this.data.agentConfigs[patch.agentId];
-      if (!hasOwnProp(rawPatch, "model") || typeof patch.model !== "string") {
-        thread.model = agentCfg.model;
-      }
-      if (!hasOwnProp(rawPatch, "reasoningEffort")) {
-        thread.reasoningEffort = agentCfg.defaultEffort;
-      }
-      if (!hasOwnProp(rawPatch, "permissionMode") || !isValidPermissionMode(patch.permissionMode)) {
-        thread.permissionMode = agentCfg.defaultMode;
-      }
-    }
-    if (hasOwnProp(rawPatch, "permissionMode") && isValidPermissionMode(patch.permissionMode)) {
-      thread.permissionMode = patch.permissionMode;
-    }
-    if (hasOwnProp(rawPatch, "model") && typeof patch.model === "string") {
-      thread.model = stripControlChars(patch.model).slice(0, 256);
-    }
-    if (hasOwnProp(rawPatch, "reasoningEffort")) {
-      if (patch.reasoningEffort === undefined) {
-        thread.reasoningEffort = undefined;
-      } else if (isValidReasoningEffort(patch.reasoningEffort)) {
-        thread.reasoningEffort = patch.reasoningEffort;
-      }
-    }
-    if (hasOwnProp(rawPatch, "members") && Array.isArray(patch.members)) {
-      const sanitizedMembers = sanitizeThreadMembers(patch.members);
-      thread.members = sanitizedMembers;
-      // Sync primary agent/model & per-member reasoning efforts when group roster changes
-      if (sanitizedMembers.length > 0 && thread.mode === "group") {
-        if (!hasOwnProp(rawPatch, "agentId") && AGENT_ORDER.includes(sanitizedMembers[0].agentId)) {
-          thread.agentId = sanitizedMembers[0].agentId;
+    this.mutateThreadAndSave(threadId, (thread) => {
+      if (hasOwnProp(rawPatch, "workspaceId") && typeof patch.workspaceId === "string" && patch.workspaceId !== thread.workspaceId) {
+        if (thread.worktreePath || thread.worktreeBranch) {
+          throw new Error(
+            "当前会话已绑定独立 Git Worktree，无法直接切换工作区。请先合入或清理该 Worktree 后再切换。",
+          );
         }
-        if (!hasOwnProp(rawPatch, "model")) thread.model = sanitizedMembers[0].model;
-      }
-      const validIds = new Set(sanitizedMembers.map((m) => m.id));
-      const syncedEfforts: Record<string, ReasoningEffort> = {};
-      for (const [id, effort] of Object.entries(thread.memberEfforts ?? {})) {
-        if (validIds.has(id) && isValidReasoningEffort(effort)) {
-          syncedEfforts[id] = effort;
+        if (thread.turns.some((turn) => turn.parallelWorktree?.status === "active")) {
+          throw new Error(
+            "当前会话存在尚未处理的并行对比 Worktree 分支，无法直接切换工作区。请先采纳或清理候选分支后再切换。",
+          );
+        }
+        if (thread.turns.some((turn) => turn.status === "running")) {
+          throw new Error("当前会话正在执行中，无法切换工作区。请先等待完成或中止后再切换。");
+        }
+        if (this.data.workspaces.some((ws) => ws.id === patch.workspaceId)) {
+          thread.workspaceId = patch.workspaceId;
+          // Reset CLI sessions bound to the old working directory so agents start cleanly in the new cwd
+          thread.providerSessionIds = {};
+          delete thread.providerSessionCwds;
+          delete thread.memberSessionIds;
+          delete thread.memberSessionCwds;
+          delete thread.memberCursors;
+          delete thread.memberLastActiveAt;
+          delete thread.memberContextTokens;
+          delete thread.memberSessionUsageSnapshots;
+          delete thread.memberPendingCompaction;
+          delete thread.memberCompactedSummaries;
+          thread.pendingRelay = undefined;
         }
       }
-      for (const member of sanitizedMembers) {
-        if (member.reasoningEffort) {
-          syncedEfforts[member.id] = member.reasoningEffort;
+      if (hasOwnProp(rawPatch, "title") && typeof patch.title === "string" && patch.title.trim()) {
+        thread.title = stripControlChars(patch.title).trim().slice(0, 200);
+      }
+      if (hasOwnProp(rawPatch, "mode") && isValidThreadMode(patch.mode)) {
+        thread.mode = patch.mode;
+      }
+      if (hasOwnProp(rawPatch, "groupMode") && isValidGroupChatMode(patch.groupMode)) {
+        thread.groupMode = patch.groupMode;
+      }
+      if (hasOwnProp(rawPatch, "groupTopic")) {
+        thread.groupTopic =
+          typeof patch.groupTopic === "string"
+            ? stripControlChars(patch.groupTopic).trim().slice(0, 400) || undefined
+            : undefined;
+      }
+      if (
+        hasOwnProp(rawPatch, "groupMaxRounds") &&
+        typeof patch.groupMaxRounds === "number" &&
+        Number.isFinite(patch.groupMaxRounds)
+      ) {
+        thread.groupMaxRounds =
+          patch.groupMaxRounds <= 0 ? 0 : Math.min(50, Math.floor(patch.groupMaxRounds));
+      }
+      if (hasOwnProp(rawPatch, "agentId") && typeof patch.agentId === "string" && AGENT_ORDER.includes(patch.agentId)) {
+        thread.agentId = patch.agentId;
+        const agentCfg = this.data.agentConfigs[patch.agentId];
+        if (!hasOwnProp(rawPatch, "model") || typeof patch.model !== "string") {
+          thread.model = agentCfg.model;
+        }
+        if (!hasOwnProp(rawPatch, "reasoningEffort")) {
+          thread.reasoningEffort = agentCfg.defaultEffort;
+        }
+        if (!hasOwnProp(rawPatch, "permissionMode") || !isValidPermissionMode(patch.permissionMode)) {
+          thread.permissionMode = agentCfg.defaultMode;
         }
       }
-      if (Object.keys(syncedEfforts).length > 0) {
-        thread.memberEfforts = syncedEfforts;
-      } else {
-        delete thread.memberEfforts;
+      if (hasOwnProp(rawPatch, "permissionMode") && isValidPermissionMode(patch.permissionMode)) {
+        thread.permissionMode = patch.permissionMode;
       }
-      // Clean up ALL stale per-member session maps (including memberSessionCwds) for removed members
-      if (thread.memberSessionIds) {
-        for (const id of Object.keys(thread.memberSessionIds)) {
-          if (!validIds.has(id)) delete thread.memberSessionIds[id];
+      if (hasOwnProp(rawPatch, "model") && typeof patch.model === "string") {
+        thread.model = stripControlChars(patch.model).slice(0, 256);
+      }
+      if (hasOwnProp(rawPatch, "reasoningEffort")) {
+        if (patch.reasoningEffort === undefined) {
+          thread.reasoningEffort = undefined;
+        } else if (isValidReasoningEffort(patch.reasoningEffort)) {
+          thread.reasoningEffort = patch.reasoningEffort;
         }
       }
-      if (thread.memberSessionCwds) {
-        for (const id of Object.keys(thread.memberSessionCwds)) {
-          if (!validIds.has(id)) delete thread.memberSessionCwds[id];
+      if (hasOwnProp(rawPatch, "members") && Array.isArray(patch.members)) {
+        const sanitizedMembers = sanitizeThreadMembers(patch.members);
+        thread.members = sanitizedMembers;
+        // Sync primary agent/model & per-member reasoning efforts when group roster changes
+        if (sanitizedMembers.length > 0 && thread.mode === "group") {
+          if (!hasOwnProp(rawPatch, "agentId") && AGENT_ORDER.includes(sanitizedMembers[0].agentId)) {
+            thread.agentId = sanitizedMembers[0].agentId;
+          }
+          if (!hasOwnProp(rawPatch, "model")) thread.model = sanitizedMembers[0].model;
+        }
+        const validIds = new Set(sanitizedMembers.map((m) => m.id));
+        const syncedEfforts: Record<string, ReasoningEffort> = {};
+        for (const [id, effort] of Object.entries(thread.memberEfforts ?? {})) {
+          if (validIds.has(id) && isValidReasoningEffort(effort)) {
+            syncedEfforts[id] = effort;
+          }
+        }
+        for (const member of sanitizedMembers) {
+          if (member.reasoningEffort) {
+            syncedEfforts[member.id] = member.reasoningEffort;
+          }
+        }
+        if (Object.keys(syncedEfforts).length > 0) {
+          thread.memberEfforts = syncedEfforts;
+        } else {
+          delete thread.memberEfforts;
+        }
+        // Clean up ALL stale per-member session maps (including memberSessionCwds) for removed members
+        if (thread.memberSessionIds) {
+          for (const id of Object.keys(thread.memberSessionIds)) {
+            if (!validIds.has(id)) delete thread.memberSessionIds[id];
+          }
+        }
+        if (thread.memberSessionCwds) {
+          for (const id of Object.keys(thread.memberSessionCwds)) {
+            if (!validIds.has(id)) delete thread.memberSessionCwds[id];
+          }
+        }
+        if (thread.memberCursors) {
+          for (const id of Object.keys(thread.memberCursors)) {
+            if (!validIds.has(id)) delete thread.memberCursors[id];
+          }
+        }
+        if (thread.memberLastActiveAt) {
+          for (const id of Object.keys(thread.memberLastActiveAt)) {
+            if (!validIds.has(id)) delete thread.memberLastActiveAt[id];
+          }
+        }
+        if (thread.memberContextTokens) {
+          for (const id of Object.keys(thread.memberContextTokens)) {
+            if (!validIds.has(id)) delete thread.memberContextTokens[id];
+          }
+        }
+        if (thread.memberSessionUsageSnapshots) {
+          for (const id of Object.keys(thread.memberSessionUsageSnapshots)) {
+            if (!validIds.has(id)) delete thread.memberSessionUsageSnapshots[id];
+          }
+        }
+        if (thread.memberPendingCompaction) {
+          for (const id of Object.keys(thread.memberPendingCompaction)) {
+            if (!validIds.has(id)) delete thread.memberPendingCompaction[id];
+          }
+        }
+        if (thread.memberCompactedSummaries) {
+          for (const id of Object.keys(thread.memberCompactedSummaries)) {
+            if (!validIds.has(id)) delete thread.memberCompactedSummaries[id];
+          }
         }
       }
-      if (thread.memberCursors) {
-        for (const id of Object.keys(thread.memberCursors)) {
-          if (!validIds.has(id)) delete thread.memberCursors[id];
+      if (hasOwnProp(rawPatch, "memberEfforts") && isPlainObject(patch.memberEfforts)) {
+        const mergedEfforts: Record<string, ReasoningEffort> = {
+          ...(thread.memberEfforts ?? {}),
+        };
+        for (const [key, val] of Object.entries(patch.memberEfforts)) {
+          const cleanKey = stripControlChars(key).trim().slice(0, 128);
+          if (!cleanKey || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(cleanKey)) continue;
+          if (!isValidReasoningEffort(val)) continue;
+          mergedEfforts[cleanKey] = val;
+        }
+        if (Object.keys(mergedEfforts).length > 0) {
+          thread.memberEfforts = mergedEfforts;
         }
       }
-      if (thread.memberLastActiveAt) {
-        for (const id of Object.keys(thread.memberLastActiveAt)) {
-          if (!validIds.has(id)) delete thread.memberLastActiveAt[id];
+      if (hasOwnProp(rawPatch, "autoRelayEnabled") && typeof patch.autoRelayEnabled === "boolean") {
+        thread.autoRelayEnabled = patch.autoRelayEnabled;
+        if (!hasOwnProp(rawPatch, "relayMode") || !isValidRelayMode(patch.relayMode)) {
+          thread.relayMode = patch.autoRelayEnabled ? "auto" : "manual";
         }
       }
-      if (thread.memberContextTokens) {
-        for (const id of Object.keys(thread.memberContextTokens)) {
-          if (!validIds.has(id)) delete thread.memberContextTokens[id];
-        }
+      if (hasOwnProp(rawPatch, "relayMode") && isValidRelayMode(patch.relayMode)) {
+        thread.relayMode = patch.relayMode;
+        thread.autoRelayEnabled = patch.relayMode !== "manual";
       }
-      if (thread.memberSessionUsageSnapshots) {
-        for (const id of Object.keys(thread.memberSessionUsageSnapshots)) {
-          if (!validIds.has(id)) delete thread.memberSessionUsageSnapshots[id];
-        }
+      if (
+        hasOwnProp(rawPatch, "maxAutoRelays") &&
+        typeof patch.maxAutoRelays === "number" &&
+        Number.isFinite(patch.maxAutoRelays)
+      ) {
+        thread.maxAutoRelays = Math.max(1, Math.min(12, Math.floor(patch.maxAutoRelays)));
       }
-      if (thread.memberPendingCompaction) {
-        for (const id of Object.keys(thread.memberPendingCompaction)) {
-          if (!validIds.has(id)) delete thread.memberPendingCompaction[id];
-        }
-      }
-      if (thread.memberCompactedSummaries) {
-        for (const id of Object.keys(thread.memberCompactedSummaries)) {
-          if (!validIds.has(id)) delete thread.memberCompactedSummaries[id];
-        }
-      }
-    }
-    if (hasOwnProp(rawPatch, "memberEfforts") && isPlainObject(patch.memberEfforts)) {
-      const mergedEfforts: Record<string, ReasoningEffort> = {
-        ...(thread.memberEfforts ?? {}),
-      };
-      for (const [key, val] of Object.entries(patch.memberEfforts)) {
-        const cleanKey = stripControlChars(key).trim().slice(0, 128);
-        if (!cleanKey || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(cleanKey)) continue;
-        if (!isValidReasoningEffort(val)) continue;
-        mergedEfforts[cleanKey] = val;
-      }
-      if (Object.keys(mergedEfforts).length > 0) {
-        thread.memberEfforts = mergedEfforts;
-      }
-    }
-    if (hasOwnProp(rawPatch, "autoRelayEnabled") && typeof patch.autoRelayEnabled === "boolean") {
-      thread.autoRelayEnabled = patch.autoRelayEnabled;
-      if (!hasOwnProp(rawPatch, "relayMode") || !isValidRelayMode(patch.relayMode)) {
-        thread.relayMode = patch.autoRelayEnabled ? "auto" : "manual";
-      }
-    }
-    if (hasOwnProp(rawPatch, "relayMode") && isValidRelayMode(patch.relayMode)) {
-      thread.relayMode = patch.relayMode;
-      thread.autoRelayEnabled = patch.relayMode !== "manual";
-    }
-    if (
-      hasOwnProp(rawPatch, "maxAutoRelays") &&
-      typeof patch.maxAutoRelays === "number" &&
-      Number.isFinite(patch.maxAutoRelays)
-    ) {
-      thread.maxAutoRelays = Math.max(1, Math.min(12, Math.floor(patch.maxAutoRelays)));
-    }
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   setMemberEffort(threadId: string, participantKey: string, effort: ReasoningEffort): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
     if (typeof participantKey !== "string") return;
     const cleanKey = stripControlChars(participantKey).trim().slice(0, 128);
     if (!cleanKey || FORBIDDEN_PLUGIN_OBJECT_KEYS.has(cleanKey) || !isValidReasoningEffort(effort)) {
       return;
     }
-    thread.memberEfforts = {
-      ...(thread.memberEfforts ?? {}),
-      [cleanKey]: effort,
-    };
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+    this.mutateThreadAndSave(threadId, (thread) => {
+      thread.memberEfforts = {
+        ...(thread.memberEfforts ?? {}),
+        [cleanKey]: effort,
+      };
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   deleteThread(threadId: string): void {
-    this.data.threads = this.data.threads.filter((item) => item.id !== threadId);
-    this.save();
+    const prevThreads = this.data.threads;
+    this.data.threads = prevThreads.filter((item) => item.id !== threadId);
+    this.saveWithRollback(() => {
+      this.data.threads = prevThreads;
+    });
     this.handleAttachmentReferencesChanged();
   }
 
   clearThreadSession(threadId: string, agentId: AgentId, memberId?: string): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    const deleteMemberKey = (key: string) => {
-      if (thread.memberSessionIds) delete thread.memberSessionIds[key];
-      if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
-      if (thread.memberCursors) delete thread.memberCursors[key];
-      if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
-      if (thread.memberContextTokens) delete thread.memberContextTokens[key];
-      if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
-      if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[key];
-      if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[key];
-    };
-    if (memberId) {
-      deleteMemberKey(memberId);
-      const isPrimaryMember =
-        thread.agentId === agentId &&
-        (!thread.model ||
-          memberId === `${agentId}::${thread.model}` ||
-          memberId === agentId ||
-          thread.members?.[0]?.id === memberId);
-      if (isPrimaryMember) {
+    this.mutateThreadAndSave(threadId, (thread) => {
+      const deleteMemberKey = (key: string) => {
+        if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+        if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
+        if (thread.memberCursors) delete thread.memberCursors[key];
+        if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
+        if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+        if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
+        if (thread.memberPendingCompaction) delete thread.memberPendingCompaction[key];
+        if (thread.memberCompactedSummaries) delete thread.memberCompactedSummaries[key];
+      };
+      if (memberId) {
+        deleteMemberKey(memberId);
+        const isPrimaryMember =
+          thread.agentId === agentId &&
+          (!thread.model ||
+            memberId === `${agentId}::${thread.model}` ||
+            memberId === agentId ||
+            thread.members?.[0]?.id === memberId);
+        if (isPrimaryMember) {
+          delete thread.providerSessionIds[agentId];
+          if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
+        }
+      } else {
         delete thread.providerSessionIds[agentId];
         if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
-      }
-    } else {
-      delete thread.providerSessionIds[agentId];
-      if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
-      const prefix = `${agentId}::`;
-      const keysToClear = new Set<string>([agentId, `${agentId}::${thread.model || ""}`]);
-      for (const map of [
-        thread.memberSessionIds,
-        thread.memberSessionCwds,
-        thread.memberCursors,
-        thread.memberLastActiveAt,
-        thread.memberContextTokens,
-        thread.memberSessionUsageSnapshots,
-        thread.memberPendingCompaction,
-        thread.memberCompactedSummaries,
-      ]) {
-        if (!map) continue;
-        for (const k of Object.keys(map)) {
-          if (k === agentId || k.startsWith(prefix)) {
-            keysToClear.add(k);
+        const prefix = `${agentId}::`;
+        const keysToClear = new Set<string>([agentId, `${agentId}::${thread.model || ""}`]);
+        for (const map of [
+          thread.memberSessionIds,
+          thread.memberSessionCwds,
+          thread.memberCursors,
+          thread.memberLastActiveAt,
+          thread.memberContextTokens,
+          thread.memberSessionUsageSnapshots,
+          thread.memberPendingCompaction,
+          thread.memberCompactedSummaries,
+        ]) {
+          if (!map) continue;
+          for (const k of Object.keys(map)) {
+            if (k === agentId || k.startsWith(prefix)) {
+              keysToClear.add(k);
+            }
           }
         }
+        for (const k of keysToClear) {
+          deleteMemberKey(k);
+        }
       }
-      for (const k of keysToClear) {
-        deleteMemberKey(k);
-      }
-    }
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   /**
@@ -1695,43 +1777,42 @@ export class LocalStore {
     memberId?: string,
     precomputedSummary?: string,
   ): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    const key = memberId ?? `${agentId}::${thread.model || ""}`;
-    if (thread.memberSessionIds) delete thread.memberSessionIds[key];
-    if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
-    const isPrimaryMember =
-      thread.agentId === agentId &&
-      (!memberId ||
-        !thread.model ||
-        memberId === `${agentId}::${thread.model}` ||
-        memberId === agentId ||
-        thread.members?.[0]?.id === memberId);
-    if (isPrimaryMember) {
-      delete thread.providerSessionIds[agentId];
-      if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
-    }
-    if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
-    if (thread.memberContextTokens) delete thread.memberContextTokens[key];
-    if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
-    thread.memberCursors = {
-      ...(thread.memberCursors ?? {}),
-      [key]: thread.turns.length,
-    };
-    thread.memberPendingCompaction = {
-      ...(thread.memberPendingCompaction ?? {}),
-      [key]: true,
-    };
-    if (precomputedSummary?.trim()) {
-      thread.memberCompactedSummaries = {
-        ...(thread.memberCompactedSummaries ?? {}),
-        [key]: precomputedSummary.trim(),
+    this.mutateThreadAndSave(threadId, (thread) => {
+      const key = memberId ?? `${agentId}::${thread.model || ""}`;
+      if (thread.memberSessionIds) delete thread.memberSessionIds[key];
+      if (thread.memberSessionCwds) delete thread.memberSessionCwds[key];
+      const isPrimaryMember =
+        thread.agentId === agentId &&
+        (!memberId ||
+          !thread.model ||
+          memberId === `${agentId}::${thread.model}` ||
+          memberId === agentId ||
+          thread.members?.[0]?.id === memberId);
+      if (isPrimaryMember) {
+        delete thread.providerSessionIds[agentId];
+        if (thread.providerSessionCwds) delete thread.providerSessionCwds[agentId];
+      }
+      if (thread.memberLastActiveAt) delete thread.memberLastActiveAt[key];
+      if (thread.memberContextTokens) delete thread.memberContextTokens[key];
+      if (thread.memberSessionUsageSnapshots) delete thread.memberSessionUsageSnapshots[key];
+      thread.memberCursors = {
+        ...(thread.memberCursors ?? {}),
+        [key]: thread.turns.length,
       };
-    } else if (thread.memberCompactedSummaries) {
-      delete thread.memberCompactedSummaries[key];
-    }
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+      thread.memberPendingCompaction = {
+        ...(thread.memberPendingCompaction ?? {}),
+        [key]: true,
+      };
+      if (precomputedSummary?.trim()) {
+        thread.memberCompactedSummaries = {
+          ...(thread.memberCompactedSummaries ?? {}),
+          [key]: precomputedSummary.trim(),
+        };
+      } else if (thread.memberCompactedSummaries) {
+        delete thread.memberCompactedSummaries[key];
+      }
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   recordMemberActivity(
@@ -1739,29 +1820,28 @@ export class LocalStore {
     participantKey: string,
     contextTokens?: number | null,
   ): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    const now = new Date().toISOString();
-    thread.memberLastActiveAt = {
-      ...(thread.memberLastActiveAt ?? {}),
-      [participantKey]: now,
-    };
-    if (typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0) {
-      thread.memberContextTokens = {
-        ...(thread.memberContextTokens ?? {}),
-        [participantKey]: Math.round(contextTokens),
+    this.mutateThreadAndSave(threadId, (thread) => {
+      const now = new Date().toISOString();
+      thread.memberLastActiveAt = {
+        ...(thread.memberLastActiveAt ?? {}),
+        [participantKey]: now,
       };
-    } else if (contextTokens === null && thread.memberContextTokens) {
-      delete thread.memberContextTokens[participantKey];
-    }
-    if (thread.memberPendingCompaction?.[participantKey]) {
-      delete thread.memberPendingCompaction[participantKey];
-    }
-    if (thread.memberCompactedSummaries?.[participantKey]) {
-      delete thread.memberCompactedSummaries[participantKey];
-    }
-    thread.updatedAt = now;
-    this.save();
+      if (typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0) {
+        thread.memberContextTokens = {
+          ...(thread.memberContextTokens ?? {}),
+          [participantKey]: Math.round(contextTokens),
+        };
+      } else if (contextTokens === null && thread.memberContextTokens) {
+        delete thread.memberContextTokens[participantKey];
+      }
+      if (thread.memberPendingCompaction?.[participantKey]) {
+        delete thread.memberPendingCompaction[participantKey];
+      }
+      if (thread.memberCompactedSummaries?.[participantKey]) {
+        delete thread.memberCompactedSummaries[participantKey];
+      }
+      thread.updatedAt = now;
+    });
   }
 
   setMemberSessionUsageSnapshot(
@@ -1769,20 +1849,20 @@ export class LocalStore {
     participantKey: string,
     snapshot: SessionUsageSnapshot,
   ): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread || !snapshot.sessionId.trim()) return;
-    const now = new Date().toISOString();
-    thread.memberSessionUsageSnapshots = {
-      ...(thread.memberSessionUsageSnapshots ?? {}),
-      [participantKey]: {
-        ...snapshot,
-        sessionId: snapshot.sessionId.trim(),
-        ...(snapshot.cwd?.trim() ? { cwd: path.resolve(snapshot.cwd.trim()) } : {}),
-        updatedAt: snapshot.updatedAt ?? now,
-      },
-    };
-    thread.updatedAt = now;
-    this.save();
+    if (!snapshot.sessionId.trim()) return;
+    this.mutateThreadAndSave(threadId, (thread) => {
+      const now = new Date().toISOString();
+      thread.memberSessionUsageSnapshots = {
+        ...(thread.memberSessionUsageSnapshots ?? {}),
+        [participantKey]: {
+          ...snapshot,
+          sessionId: snapshot.sessionId.trim(),
+          ...(snapshot.cwd?.trim() ? { cwd: path.resolve(snapshot.cwd.trim()) } : {}),
+          updatedAt: snapshot.updatedAt ?? now,
+        },
+      };
+      thread.updatedAt = now;
+    });
   }
 
   private resetThreadBindings(thread: Thread): void {
@@ -1849,24 +1929,24 @@ export class LocalStore {
   }
 
   appendTurn(threadId: string, turn: Turn): Turn {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) {
+    const saved = this.mutateThreadAndSave(threadId, (thread) => {
+      if (turn.role === "user" && thread.title === "新会话") {
+        const compact = turn.content.replace(/\s+/g, " ").trim();
+        if (compact) {
+          thread.title = compact.length > 36 ? `${compact.slice(0, 36)}…` : compact;
+        }
+      }
+      const cloned = structuredClone(turn);
+      sanitizeTurnForStorage(cloned);
+      thread.turns.push(cloned);
+      thread.updatedAt = new Date().toISOString();
+      return structuredClone(cloned);
+    });
+    if (!saved) {
       throw new Error(`Thread not found: ${threadId}`);
     }
-    if (turn.role === "user" && thread.title === "新会话") {
-      const compact = turn.content.replace(/\s+/g, " ").trim();
-      if (compact) {
-        thread.title = compact.length > 36 ? `${compact.slice(0, 36)}…` : compact;
-      }
-    }
-    const cloned = structuredClone(turn);
-    sanitizeTurnForStorage(cloned);
-    thread.turns.push(cloned);
-    thread.updatedAt = new Date().toISOString();
-    this.save();
-    const result = structuredClone(cloned);
-    this.rehydrateTurnAttachments(result);
-    return result;
+    this.rehydrateTurnAttachments(saved);
+    return saved;
   }
 
   getTurn(threadId: string, turnId: string): Turn | undefined {
@@ -1908,23 +1988,34 @@ export class LocalStore {
   updateTurn(threadId: string, turnId: string, updater: (turn: Turn) => void, persist = true): Turn | undefined {
     const thread = this.data.threads.find((item) => item.id === threadId);
     if (!thread) return undefined;
-    const turn = thread.turns.find((item) => item.id === turnId);
-    if (!turn) return undefined;
-    updater(turn);
-    if (persist) {
-      sanitizeTurnForStorage(turn);
-    } else if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
-      for (const att of turn.attachments) {
-        if (isPlainObject(att) && att.previewDataUrl !== undefined) {
-          delete att.previewDataUrl;
+    const turnIdx = thread.turns.findIndex((item) => item.id === turnId);
+    if (turnIdx < 0) return undefined;
+    const turn = thread.turns[turnIdx];
+    const prevTurnSnapshot = persist ? structuredClone(turn) : undefined;
+    const prevUpdatedAt = thread.updatedAt;
+    try {
+      updater(turn);
+      if (persist) {
+        sanitizeTurnForStorage(turn);
+      } else if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+        for (const att of turn.attachments) {
+          if (isPlainObject(att) && att.previewDataUrl !== undefined) {
+            delete att.previewDataUrl;
+          }
         }
       }
+      thread.updatedAt = new Date().toISOString();
+      if (persist) {
+        this.save();
+      }
+    } catch (error) {
+      if (persist && prevTurnSnapshot) {
+        thread.turns[turnIdx] = prevTurnSnapshot;
+        thread.updatedAt = prevUpdatedAt;
+      }
+      throw error;
     }
-    thread.updatedAt = new Date().toISOString();
-    if (persist) {
-      this.save();
-    }
-    const result = structuredClone(turn);
+    const result = structuredClone(thread.turns[turnIdx]);
     this.rehydrateTurnAttachments(result);
     return result;
   }
@@ -1937,26 +2028,28 @@ export class LocalStore {
     threadId: string,
     fromIndex: number,
   ): { removedTurns: Turn[]; thread: Thread } | null {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return null;
-    if (fromIndex < 0 || fromIndex >= thread.turns.length) return null;
+    const existing = this.data.threads.find((item) => item.id === threadId);
+    if (!existing || fromIndex < 0 || fromIndex >= existing.turns.length) return null;
 
-    const removedTurns = structuredClone(thread.turns.slice(fromIndex));
-    for (const removed of removedTurns) {
+    const outcome = this.mutateThreadAndSave(threadId, (thread) => {
+      const removedTurns = structuredClone(thread.turns.slice(fromIndex));
+      thread.turns = thread.turns.slice(0, fromIndex);
+      // Reset all CLI sessions & cursors so remaining history reseeds the next run.
+      this.resetThreadBindings(thread);
+      thread.updatedAt = new Date().toISOString();
+      return {
+        removedTurns,
+        thread: structuredClone(thread),
+      };
+    });
+    if (!outcome) return null;
+
+    for (const removed of outcome.removedTurns) {
       this.rehydrateTurnAttachments(removed);
     }
-    thread.turns = thread.turns.slice(0, fromIndex);
-    // Reset all CLI sessions & cursors so remaining history reseeds the next run.
-    this.resetThreadBindings(thread);
-    thread.updatedAt = new Date().toISOString();
-    this.save();
     this.handleAttachmentReferencesChanged();
-    const clonedThread = structuredClone(thread);
-    this.rehydrateThreadAttachments(clonedThread);
-    return {
-      removedTurns,
-      thread: clonedThread,
-    };
+    this.rehydrateThreadAttachments(outcome.thread);
+    return outcome;
   }
 
   /**
@@ -2017,7 +2110,9 @@ export class LocalStore {
     };
 
     this.data.threads.unshift(forked);
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.threads.shift();
+    });
     const result = structuredClone(forked);
     this.rehydrateThreadAttachments(result);
     return result;
@@ -2030,51 +2125,54 @@ export class LocalStore {
     memberId?: string,
     cwd?: string,
   ): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
+    const existing = this.data.threads.find((item) => item.id === threadId);
     const trimmed = sessionId.trim();
-    if (!thread || !trimmed) return;
+    if (!existing || !trimmed) return;
     const normalizedCwd = cwd?.trim() ? path.resolve(cwd.trim()) : undefined;
     if (memberId) {
-      const sameSession = thread.memberSessionIds?.[memberId] === trimmed;
+      const sameSession = existing.memberSessionIds?.[memberId] === trimmed;
       const sameCwd =
-        normalizedCwd === undefined || thread.memberSessionCwds?.[memberId] === normalizedCwd;
+        normalizedCwd === undefined || existing.memberSessionCwds?.[memberId] === normalizedCwd;
       if (sameSession && sameCwd) return;
-      thread.memberSessionIds = {
-        ...(thread.memberSessionIds ?? {}),
-        [memberId]: trimmed,
-      };
-      if (normalizedCwd) {
-        thread.memberSessionCwds = {
-          ...(thread.memberSessionCwds ?? {}),
-          [memberId]: normalizedCwd,
-        };
-      }
     } else {
-      const sameSession = thread.providerSessionIds[agentId] === trimmed;
+      const sameSession = existing.providerSessionIds[agentId] === trimmed;
       const sameCwd =
-        normalizedCwd === undefined || thread.providerSessionCwds?.[agentId] === normalizedCwd;
+        normalizedCwd === undefined || existing.providerSessionCwds?.[agentId] === normalizedCwd;
       if (sameSession && sameCwd) return;
-      thread.providerSessionIds[agentId] = trimmed;
-      if (normalizedCwd) {
-        thread.providerSessionCwds = {
-          ...(thread.providerSessionCwds ?? {}),
-          [agentId]: normalizedCwd,
-        };
-      }
     }
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+    this.mutateThreadAndSave(threadId, (thread) => {
+      if (memberId) {
+        thread.memberSessionIds = {
+          ...(thread.memberSessionIds ?? {}),
+          [memberId]: trimmed,
+        };
+        if (normalizedCwd) {
+          thread.memberSessionCwds = {
+            ...(thread.memberSessionCwds ?? {}),
+            [memberId]: normalizedCwd,
+          };
+        }
+      } else {
+        thread.providerSessionIds[agentId] = trimmed;
+        if (normalizedCwd) {
+          thread.providerSessionCwds = {
+            ...(thread.providerSessionCwds ?? {}),
+            [agentId]: normalizedCwd,
+          };
+        }
+      }
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   setMemberCursor(threadId: string, memberId: string, turnCount: number): void {
-    const thread = this.data.threads.find((item) => item.id === threadId);
-    if (!thread) return;
-    thread.memberCursors = {
-      ...(thread.memberCursors ?? {}),
-      [memberId]: turnCount,
-    };
-    thread.updatedAt = new Date().toISOString();
-    this.save();
+    this.mutateThreadAndSave(threadId, (thread) => {
+      thread.memberCursors = {
+        ...(thread.memberCursors ?? {}),
+        [memberId]: turnCount,
+      };
+      thread.updatedAt = new Date().toISOString();
+    });
   }
 
   updateAgentConfig(agentId: AgentId, patch: Partial<AgentConfig>): AgentConfig {
@@ -2127,7 +2225,9 @@ export class LocalStore {
       envVars,
     };
     this.data.agentConfigs[agentId] = next;
-    this.save();
+    this.saveWithRollback(() => {
+      this.data.agentConfigs[agentId] = current;
+    });
     return structuredClone(next);
   }
 }

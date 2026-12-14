@@ -108,15 +108,65 @@ interface PackageJsonShape {
   devDependencies?: Record<string, string>;
 }
 
+const MAX_PREVIEW_PACKAGE_JSON_BYTES = 256 * 1024;
+
+function readContainedPackageJson(pkgPath: string, realWorkspaceRoot: string): string | null {
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(pkgPath);
+  } catch {
+    return null;
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
+
+  let realPkg: string;
+  try {
+    realPkg = fs.realpathSync(pkgPath);
+  } catch {
+    return null;
+  }
+  if (!isPathInsideOrEqual(realPkg, realWorkspaceRoot)) return null;
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(realPkg, openFlags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PREVIEW_PACKAGE_JSON_BYTES) {
+      return null;
+    }
+    const buf = Buffer.alloc(stat.size + 1);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = fs.readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset <= 0 || offset > MAX_PREVIEW_PACKAGE_JSON_BYTES) return null;
+    return buf.subarray(0, offset).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 function inspectPackageDir(
   dir: string,
   workspacePath: string,
+  realWorkspaceRoot: string,
 ): { target: PreviewTarget; priority: number } | null {
   const pkgPath = path.join(dir, "package.json");
-  if (!fs.existsSync(pkgPath)) return null;
+  const raw = readContainedPackageJson(pkgPath, realWorkspaceRoot);
+  if (raw === null) return null;
 
   try {
-    const raw = fs.readFileSync(pkgPath, "utf8");
     const pkg = JSON.parse(raw) as PackageJsonShape;
     const scripts = pkg.scripts ?? {};
     const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
@@ -236,7 +286,7 @@ export function detectPreviewTargets(workspacePath: string): PreviewTarget[] {
 
   const found: Array<{ target: PreviewTarget; priority: number }> = [];
   for (const dir of candidateDirs) {
-    const inspected = inspectPackageDir(dir, workspaceRoot);
+    const inspected = inspectPackageDir(dir, workspaceRoot, realWorkspaceRoot);
     if (inspected) found.push(inspected);
   }
 
@@ -506,6 +556,16 @@ function resolvePreviewCwd(
   fallbackCwd?: string,
   label = "预览",
 ): { ok: true; cwd: string; realCwd: string } | { ok: false; error: string } {
+  if (
+    typeof workspacePath !== "string" ||
+    !workspacePath.trim() ||
+    workspacePath.includes("\0") ||
+    (requestedCwd !== undefined && (typeof requestedCwd !== "string" || requestedCwd.includes("\0"))) ||
+    (fallbackCwd !== undefined && (typeof fallbackCwd !== "string" || fallbackCwd.includes("\0")))
+  ) {
+    return { ok: false, error: `安全限制：${label}工作目录路径无效。` };
+  }
+
   const workspaceRoot = path.resolve(workspacePath);
   let realWorkspaceRoot: string;
   try {
@@ -522,18 +582,20 @@ function resolvePreviewCwd(
     ? path.resolve(workspaceRoot, trimmedRequested)
     : path.resolve(fallbackCwd || workspaceRoot);
 
+  // Enforce lexical containment BEFORE probing disk to prevent out-of-workspace existence oracles.
+  if (
+    !isPathInsideOrEqual(candidateCwd, workspaceRoot) &&
+    !isPathInsideOrEqual(candidateCwd, realWorkspaceRoot)
+  ) {
+    return {
+      ok: false,
+      error: `安全限制：${label}工作目录必须位于当前工作区内（${candidateCwd}）。`,
+    };
+  }
+
   let realCandidate: string;
   try {
     if (!fs.existsSync(candidateCwd) || !fs.statSync(candidateCwd).isDirectory()) {
-      if (
-        !isPathInsideOrEqual(candidateCwd, workspaceRoot) &&
-        !isPathInsideOrEqual(candidateCwd, realWorkspaceRoot)
-      ) {
-        return {
-          ok: false,
-          error: `安全限制：${label}工作目录必须位于当前工作区内（${candidateCwd}）。`,
-        };
-      }
       return { ok: false, error: `${label}工作目录不存在：${candidateCwd}` };
     }
     realCandidate = fs.realpathSync(candidateCwd);
@@ -1229,6 +1291,7 @@ export class PreviewService {
 
   stopAll(force = false): void {
     for (const managed of this.entries.values()) {
+      managed.disposed = true;
       managed.devEpoch += 1;
       if (managed.devChild) {
         killProcessTree(managed.devChild, this.pendingKillTimers, force);
@@ -1255,6 +1318,7 @@ export class PreviewService {
         managed.state.devStatus = "stopped";
       }
     }
+    this.entries.clear();
     if (force) {
       for (const [pid, timer] of Array.from(this.pendingKillTimers.entries())) {
         clearTimeout(timer);

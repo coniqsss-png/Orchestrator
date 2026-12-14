@@ -22,6 +22,7 @@ import type { AgentId } from "../shared/types";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import { getBuiltinMarketplaceEntries } from "../electron/plugins/builtinMarketplace";
 import {
+  copyImportedFileBounded,
   MAX_PLUGIN_REGISTRIES,
   MAX_SNAPSHOT_MARKETPLACE_FILE_PREVIEW_CHARS,
   PluginService,
@@ -3805,5 +3806,119 @@ describe("PluginService scan, security containment, local import, marketplace & 
     expect(fs.existsSync(path.join(installedDir, "rules", "guide.md"))).toBe(true);
     expect(fs.existsSync(path.join(installedDir, ".env"))).toBe(false);
     expect(fs.existsSync(path.join(installedDir, ".git"))).toBe(false);
+  });
+
+  it("blocks copy-time symlink swaps & size-cap overflows and keeps remote registry cache atomic on store save failure (B34)", async () => {
+    const root = makeTempDir("orch-b34-plugin-");
+    const outsideFile = path.join(root, "secret.txt");
+    fs.writeFileSync(outsideFile, "SECRET_DATA", "utf8");
+
+    // 1. Copy-time O_NOFOLLOW symlink rejection, size cap enforcement, and wx no-overwrite
+    const symlinkSrc = path.join(root, "swapped.md");
+    fs.symlinkSync(outsideFile, symlinkSrc);
+    const destDir = path.join(root, "staging");
+    fs.mkdirSync(destDir, { recursive: true });
+    expect(() =>
+      copyImportedFileBounded(symlinkSrc, path.join(destDir, "swapped.md"), "swapped.md", 1024, 2048),
+    ).toThrow(/符号链接|ELOOP/);
+    expect(fs.existsSync(path.join(destDir, "swapped.md"))).toBe(false);
+
+    const bigFile = path.join(root, "big.md");
+    fs.writeFileSync(bigFile, "x".repeat(200), "utf8");
+    expect(() =>
+      copyImportedFileBounded(bigFile, path.join(destDir, "big.md"), "big.md", 100, 1000),
+    ).toThrow(/单文件上限/);
+    expect(() =>
+      copyImportedFileBounded(bigFile, path.join(destDir, "big2.md"), "big2.md", 500, 150),
+    ).toThrow(/总大小超过上限/);
+
+    const okFile = path.join(root, "ok.md");
+    fs.writeFileSync(okFile, "hello", "utf8");
+    const copiedBytes = copyImportedFileBounded(okFile, path.join(destDir, "ok.md"), "ok.md", 500, 500);
+    expect(copiedBytes).toBe(5);
+    // wx flag rejects overwriting an existing destination
+    expect(() =>
+      copyImportedFileBounded(okFile, path.join(destDir, "ok.md"), "ok.md", 500, 500),
+    ).toThrow(/EEXIST/);
+
+    // 2. addPluginRegistry / removePluginRegistry must NOT desync remoteEntriesByRegistryId when store save throws
+    const store = new LocalStore(path.join(root, "state.json"));
+    const remotePayload = {
+      sdkVersion: PLUGIN_SDK_VERSION,
+      name: "Atomic Remote",
+      plugins: [
+        {
+          id: "atomic-remote-pack",
+          name: "Atomic Remote Pack",
+          version: "1.0.0",
+          description: "Test cache atomicity",
+          manifest: {
+            sdkVersion: PLUGIN_SDK_VERSION,
+            id: "atomic-remote-pack",
+            name: "Atomic Remote Pack",
+            version: "1.0.0",
+            description: "Test cache atomicity",
+            contributes: {
+              skills: [
+                {
+                  id: "s1",
+                  name: "S1",
+                  activation: "on-demand",
+                  keywords: ["atomic-remote-kw"],
+                  content: "Atomic rule",
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
+
+    const service = new PluginService(store, {
+      globalPluginsDir: path.join(root, "plugins"),
+      dnsLookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: (async () =>
+        new Response(JSON.stringify(remotePayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+
+    // Simulate savePluginRegistries failure during addPluginRegistry -> cache MUST NOT leak phantom entries
+    const origSave = store.savePluginRegistries.bind(store);
+    store.savePluginRegistries = () => {
+      throw new Error("simulated ENOSPC on add");
+    };
+    await expect(
+      service.addPluginRegistry({ url: "https://atomic.example.com/registry.json" }),
+    ).rejects.toThrow("ENOSPC on add");
+    expect(
+      service.getSnapshot().marketplace.some((item) => item.id === "atomic-remote-pack"),
+    ).toBe(false);
+
+    // Restore save -> add succeeds cleanly and populates cache
+    store.savePluginRegistries = origSave;
+    const added = await service.addPluginRegistry({ url: "https://atomic.example.com/registry.json" });
+    expect(added.ok).toBe(true);
+    expect(
+      service.getSnapshot().marketplace.some((item) => item.id === "atomic-remote-pack"),
+    ).toBe(true);
+
+    // Simulate savePluginRegistries failure during removePluginRegistry -> cache MUST remain intact!
+    store.savePluginRegistries = () => {
+      throw new Error("simulated ENOSPC on remove");
+    };
+    expect(() => service.removePluginRegistry(added.registry!.id)).toThrow("ENOSPC on remove");
+    expect(
+      service.getSnapshot().marketplace.some((item) => item.id === "atomic-remote-pack"),
+    ).toBe(true);
+
+    // Restore save -> remove succeeds and clears cache
+    store.savePluginRegistries = origSave;
+    const removed = service.removePluginRegistry(added.registry!.id);
+    expect(removed.ok).toBe(true);
+    expect(
+      service.getSnapshot().marketplace.some((item) => item.id === "atomic-remote-pack"),
+    ).toBe(false);
   });
 });

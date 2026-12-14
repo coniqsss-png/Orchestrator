@@ -264,4 +264,40 @@ describe("TerminalService interactive shell", () => {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("guards invalid workspace paths across all TerminalService methods and catches synchronous stdin.write throws (B36)", () => {
+    const service = new TerminalService();
+    activeService = service;
+
+    // 1. Empty / NUL / non-string paths never throw in any method
+    for (const badPath of ["", "   ", "/tmp/bad\0path", null as unknown as string, undefined as unknown as string]) {
+      expect(service.isRunning(badPath)).toBe(false);
+      expect(service.hasSession(badPath)).toBe(false);
+      expect(service.start(badPath)).toEqual({ running: false, buffer: "" });
+      expect(service.write(badPath, "ls\n")).toBe(false);
+      expect(() => service.stop(badPath)).not.toThrow();
+      expect(() => service.dispose(badPath)).not.toThrow();
+      expect(() => service.clear(badPath)).not.toThrow();
+    }
+
+    // 2. Synchronous stdin.write throw (e.g. ERR_STREAM_WRITE_AFTER_END during teardown) returns false cleanly
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-b36-term-"));
+    try {
+      const started = service.start(tempRoot);
+      expect(started.running).toBe(true);
+      const internals = service as unknown as {
+        sessions: Map<string, { child: { stdin: { write: () => boolean } } }>;
+      };
+      const session = internals.sessions.get(path.resolve(tempRoot))!;
+      session.child.stdin.write = () => {
+        const err = new Error("write after end") as NodeJS.ErrnoException;
+        err.code = "ERR_STREAM_WRITE_AFTER_END";
+        throw err;
+      };
+      expect(service.write(tempRoot, "echo hi\n")).toBe(false);
+    } finally {
+      service.dispose(tempRoot);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

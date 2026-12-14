@@ -569,4 +569,32 @@ describe("review fixes: file mode, mutation lock, path auth, store lock", () => 
     expect(orchestrator.isThreadMutationPending(idleThread.id)).toBe(false);
     expect(orchestrator.isThreadMutationPending(runningThread.id)).toBe(false);
   });
+
+  it("closes lock FD and unlinks orphan .write.lock immediately if fs.writeSync throws while acquiring write lock (B35)", () => {
+    const dir = makeTempDir("orch-lock-enospc-");
+    const filePath = path.join(dir, "state.json");
+    const lockPath = `${filePath}.write.lock`;
+    const store = new LocalStore(filePath);
+    const ws = store.addWorkspace(path.join(dir, "seed"));
+
+    const writeSpy = vi.spyOn(fs, "writeSync").mockImplementationOnce(() => {
+      const err = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
+      err.code = "ENOSPC";
+      throw err;
+    });
+
+    try {
+      expect(() => store.updateWorkspaceRules(ws.id, "should fail")).toThrow(/ENOSPC/);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    // Orphan 0-byte lock file MUST be gone and in-memory rules rolled back
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(store.getWorkspace(ws.id)?.rules).toBeUndefined();
+
+    // Immediate next save succeeds cleanly without waiting 10s for stale lock expiry!
+    store.updateWorkspaceRules(ws.id, "recovered ok");
+    expect(store.getWorkspace(ws.id)?.rules).toBe("recovered ok");
+  });
 });

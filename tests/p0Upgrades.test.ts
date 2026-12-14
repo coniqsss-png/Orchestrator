@@ -688,4 +688,51 @@ describe("P0 Local File Editing & Full-Repo Content Search", () => {
       }
     }
   });
+
+  it("enforces symlink-free rootDir, 0700/0600 permissions, and preview magic-byte verification in AttachmentStore (B36)", async () => {
+    const dir = makeTempDir("orch-b36-att-");
+    const realTargetDir = path.join(dir, "real-target");
+    fs.mkdirSync(realTargetDir, { recursive: true });
+    const symlinkRoot = path.join(dir, "symlink-root");
+    fs.symlinkSync(realTargetDir, symlinkRoot);
+
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    const validPngUrl = `data:image/png;base64,${validPng.toString("base64")}`;
+    const srcPng = path.join(dir, "source.png");
+    fs.writeFileSync(srcPng, validPng);
+
+    // 1. Symlinked rootDir MUST be rejected by saveDataUrl and importFiles
+    const symlinkStore = new AttachmentStore(symlinkRoot);
+    await expect(symlinkStore.saveDataUrl(validPngUrl, "shot.png")).rejects.toThrow(/符号链接/);
+    await expect(symlinkStore.importFiles([srcPng])).rejects.toThrow(/符号链接/);
+
+    // 2. Normal AttachmentStore creates rootDir with 0700 and attachment files with 0600 (POSIX)
+    const normalRoot = path.join(dir, "attachments");
+    const store = new AttachmentStore(normalRoot);
+    const saved = await store.saveDataUrl(validPngUrl, "shot.png");
+    const imported = await store.importFiles([srcPng]);
+    expect(imported).toHaveLength(1);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(normalRoot).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(saved.path).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(imported[0].path).mode & 0o777).toBe(0o600);
+    }
+
+    // 3. AttachmentPreviewCache rejects symlinked rootDir, symlinked file, and tampered non-PNG magic bytes
+    const cache = new AttachmentPreviewCache();
+    expect(cache.getPreviewDataUrl(saved.path, normalRoot)).toBe(saved.previewDataUrl);
+
+    const symlinkInRoot = path.join(normalRoot, "alias.png");
+    fs.symlinkSync(saved.path, symlinkInRoot);
+    expect(cache.getPreviewDataUrl(symlinkInRoot, normalRoot)).toBeUndefined();
+
+    // Tamper saved PNG on disk into fake HTML payload -> magic-byte mismatch MUST refuse serving
+    fs.writeFileSync(saved.path, "<html>not a png</html>", "utf8");
+    expect(cache.getPreviewDataUrl(saved.path, normalRoot)).toBeUndefined();
+
+    // Symlinked rootDir passed to preview cache MUST also be refused
+    const symlinkToNormal = path.join(dir, "root-alias");
+    fs.symlinkSync(normalRoot, symlinkToNormal);
+    expect(cache.getPreviewDataUrl(imported[0].path, symlinkToNormal)).toBeUndefined();
+  });
 });

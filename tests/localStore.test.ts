@@ -1348,4 +1348,102 @@ describe("LocalStore", () => {
     expect(lastTurn.usage?.auxiliaryTotalTokens).toBe(1500);
     expect(lastTurn.usage?.auxiliaryBillableTokens).toBeGreaterThan(0);
   });
+
+  it("loads UTF-8 BOM-prefixed state.json without false corruption backup and rolls back in-memory mutations on save conflicts (B35)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-b35-"));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "state.json");
+
+    // 1. UTF-8 BOM-prefixed state.json loads cleanly with zero .corrupt-*.bak files & preserves disk hash
+    const writer = new LocalStore(filePath);
+    const ws1 = writer.addWorkspace(path.join(dir, "ws1"));
+    const th1 = writer.createThread(ws1.id, "codex");
+    writer.appendTurn(th1.id, {
+      id: "turn_seed_1",
+      role: "user",
+      content: "seed prompt",
+      status: "completed",
+      startedAt: "2026-12-14T10:00:00.000Z",
+      finishedAt: "2026-12-14T10:00:00.000Z",
+    });
+    writer.upsertPluginState("demo-plugin", { enabled: true, settings: { mode: "fast" } });
+    const rawJson = fs.readFileSync(filePath, "utf8");
+    fs.writeFileSync(filePath, `\uFEFF${rawJson}`, "utf8");
+
+    const bomReader = new LocalStore(filePath);
+    expect(bomReader.getWorkspace(ws1.id)?.path).toBe(ws1.path);
+    expect(bomReader.getThread(th1.id)?.turns).toHaveLength(1);
+    const corruptBackups = fs.readdirSync(dir).filter((f) => f.includes(".corrupt-"));
+    expect(corruptBackups).toEqual([]);
+    // Subsequent save succeeds without false LocalStoreConflictError because hash matched raw BOM bytes
+    bomReader.renameThread(th1.id, "BOM Loaded OK");
+    expect(bomReader.getThread(th1.id)?.title).toBe("BOM Loaded OK");
+
+    // 2. External modification triggers LocalStoreConflictError AND EVERY mutator rolls back in-memory state cleanly
+    const stale = new LocalStore(filePath);
+    const concurrent = new LocalStore(filePath);
+    concurrent.renameThread(th1.id, "External Writer Wins");
+
+    const beforeData = stale.getData({ includeAttachmentPreviews: false });
+    const beforePluginVersion = stale.getPluginStateVersion();
+
+    expect(() => stale.addWorkspace(path.join(dir, "ws-phantom"))).toThrow(LocalStoreConflictError);
+    expect(() => stale.removeWorkspace(ws1.id)).toThrow(LocalStoreConflictError);
+    expect(() => stale.createThread(ws1.id, "codex")).toThrow(LocalStoreConflictError);
+    expect(() =>
+      stale.createGroupThread({ workspaceId: ws1.id, title: "Ghost Group", members: [] }),
+    ).toThrow(LocalStoreConflictError);
+    expect(() => stale.updatePreferences({ costGuardEnabled: false })).toThrow(LocalStoreConflictError);
+    expect(() => stale.saveSlashCommands([])).toThrow(LocalStoreConflictError);
+    expect(() => stale.upsertPluginState("phantom-plugin", { enabled: true })).toThrow(
+      LocalStoreConflictError,
+    );
+    expect(() => stale.removePluginState("demo-plugin")).toThrow(LocalStoreConflictError);
+    expect(() =>
+      stale.savePluginRegistries([
+        {
+          id: "reg_ghost",
+          name: "Ghost",
+          url: "https://ghost.example.com/r.json",
+          enabled: true,
+          addedAt: "2026-12-14T10:00:00.000Z",
+        },
+      ]),
+    ).toThrow(LocalStoreConflictError);
+    expect(() => stale.updateThreadSettings(th1.id, { permissionMode: "plan" })).toThrow(
+      LocalStoreConflictError,
+    );
+    expect(() => stale.renameThread(th1.id, "Phantom Title")).toThrow(LocalStoreConflictError);
+    expect(() => stale.setMemberEffort(th1.id, "codex::gpt-6.1-sol", "xhigh")).toThrow(
+      LocalStoreConflictError,
+    );
+    expect(() => stale.deleteThread(th1.id)).toThrow(LocalStoreConflictError);
+    expect(() => stale.clearThreadSession(th1.id, "codex")).toThrow(LocalStoreConflictError);
+    expect(() => stale.compactThreadSession(th1.id, "codex", undefined, "summary")).toThrow(
+      LocalStoreConflictError,
+    );
+    expect(() =>
+      stale.appendTurn(th1.id, {
+        id: "turn_phantom",
+        role: "assistant",
+        content: "ghost",
+        status: "completed",
+        startedAt: "2026-12-14T10:05:00.000Z",
+      }),
+    ).toThrow(LocalStoreConflictError);
+    expect(() =>
+      stale.updateTurn(th1.id, "turn_seed_1", (t) => {
+        t.content = "mutated phantom";
+      }),
+    ).toThrow(LocalStoreConflictError);
+    expect(() => stale.truncateThreadFromIndex(th1.id, 0)).toThrow(LocalStoreConflictError);
+    expect(() => stale.forkThread(th1.id, "turn_seed_1")).toThrow(LocalStoreConflictError);
+    expect(() => stale.updateAgentConfig("codex", { binaryPath: "/phantom/codex" })).toThrow(
+      LocalStoreConflictError,
+    );
+
+    // Memory state and pluginStateVersion MUST be 100% identical to before the failed mutations!
+    expect(stale.getData({ includeAttachmentPreviews: false })).toEqual(beforeData);
+    expect(stale.getPluginStateVersion()).toBe(beforePluginVersion);
+  });
 });
