@@ -48,6 +48,10 @@ import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { summarizeActivatedSkills } from "../lib/pluginUi";
 import {
+  resolveCheckpointCwd,
+  resolveCheckpointRollbackView,
+} from "../lib/worktreeDialog";
+import {
   cn,
   copyToClipboard,
   formatCompactTokens,
@@ -189,22 +193,27 @@ export interface MessageTurnProps {
   hasSubsequentUserTurn?: boolean;
   askUserSessions?: AskUserSessions;
   onMentionHandle?: (handle: string) => void;
-  onRollbackCheckpoint?: (turnId: string) => Promise<void>;
+  onRollbackCheckpoint?: (turnId: string, threadId?: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onAdoptParallel?: (handle: string) => void;
-  onAdoptParallelWorktree?: (turnId: string) => Promise<void>;
+  onAdoptParallelWorktree?: (turnId: string, threadId?: string) => Promise<void>;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
   onSubmitAskUserReply?: (formattedPrompt: string) => Promise<boolean>;
   onFillAskUserReply?: (formattedPrompt: string) => void;
-  onRetryTurn?: (turnId: string, options?: { rollbackCode?: boolean }) => Promise<void>;
+  onRetryTurn?: (
+    turnId: string,
+    options?: { rollbackCode?: boolean },
+    threadId?: string,
+  ) => Promise<void>;
   onEditAndResend?: (
     userTurnId: string,
     newPrompt: string,
     options?: { rollbackCode?: boolean },
+    threadId?: string,
   ) => Promise<boolean>;
-  onForkThread?: (turnId: string) => Promise<void>;
+  onForkThread?: (turnId: string, threadId?: string) => Promise<void>;
 }
 
 export function areMessageTurnPropsEqual(
@@ -314,7 +323,7 @@ export const MessageTurn = memo(function MessageTurn({
   const retryingRef = useRef(false);
   const forkingRef = useRef(false);
   const adoptingWorktreeRef = useRef(false);
-  const checkpointCwd = turn.parallelWorktree?.baseCwd || effectiveCwd;
+  const checkpointCwd = resolveCheckpointCwd(turn, effectiveCwd);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -388,9 +397,14 @@ export const MessageTurn = memo(function MessageTurn({
         return;
       }
       setSubmittingEdit(true);
-      void onEditAndResend(turn.id, editDraft, {
-        rollbackCode: editRollbackCode,
-      })
+      void onEditAndResend(
+        turn.id,
+        editDraft,
+        {
+          rollbackCode: editRollbackCode,
+        },
+        threadId,
+      )
         .then((sent) => {
           if (sent && mountedRef.current) setEditingUser(false);
         })
@@ -668,6 +682,7 @@ export const MessageTurn = memo(function MessageTurn({
     if (
       !onRollbackCheckpoint ||
       !turn.checkpoint?.origin ||
+      !turn.checkpoint.afterTree ||
       rollingBack ||
       disabledActions ||
       !tryBeginSingleFlight(rollingBackRef)
@@ -676,7 +691,7 @@ export const MessageTurn = memo(function MessageTurn({
     }
     setRollingBack(true);
     try {
-      await onRollbackCheckpoint(turn.id);
+      await onRollbackCheckpoint(turn.id, threadId);
       if (mountedRef.current) setConfirmingRollback(false);
     } catch {
       // Error surfaced by parent banner
@@ -768,7 +783,7 @@ export const MessageTurn = memo(function MessageTurn({
     }
     setRetrying(true);
     try {
-      await onRetryTurn(turn.id, { rollbackCode });
+      await onRetryTurn(turn.id, { rollbackCode }, threadId);
       if (mountedRef.current) setConfirmingRetry(false);
     } catch {
       // Error surfaced by parent banner
@@ -791,7 +806,7 @@ export const MessageTurn = memo(function MessageTurn({
     if (!onForkThread || forking || !tryBeginSingleFlight(forkingRef)) return;
     setForking(true);
     try {
-      await onForkThread(turn.id);
+      await onForkThread(turn.id, threadId);
     } catch {
       // Error surfaced by parent banner
     } finally {
@@ -913,45 +928,55 @@ export const MessageTurn = memo(function MessageTurn({
                     : "独立分支"}
               </span>
             </span>
-          ) : turn.checkpoint.rolledBackAt ? (
-            <span className="text-[11px] text-zinc-400">已回滚</span>
-          ) : onRollbackCheckpoint && turn.checkpoint.origin && turn.checkpoint.afterTree &&
-            !disabledActions ? (
-            confirmingRollback ? (
-              <div className="animate-pop-in flex items-center gap-1">
-                <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
+          ) : (() => {
+            const rollbackView = resolveCheckpointRollbackView(turn.checkpoint, {
+              hasRollbackHandler: Boolean(onRollbackCheckpoint),
+              disabledActions,
+            });
+            if (rollbackView.kind === "rolled-back") {
+              return <span className="text-[11px] text-zinc-400">已回滚</span>;
+            }
+            if (rollbackView.kind === "can-rollback") {
+              return confirmingRollback ? (
+                <div className="animate-pop-in flex items-center gap-1">
+                  <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
+                  <button
+                    type="button"
+                    disabled={rollingBack}
+                    onClick={() => void handleConfirmRollback()}
+                    className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {rollingBack ? "回滚中…" : "确认回滚"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingRollback(false)}
+                    className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  disabled={rollingBack}
-                  onClick={() => void handleConfirmRollback()}
-                  className="rounded-md bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                  onClick={() => setConfirmingRollback(true)}
+                  title="一键将工作区恢复到本轮模型修改之前的状态"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                 >
-                  {rollingBack ? "回滚中…" : "确认回滚"}
+                  <Undo2 className="h-3 w-3" />
+                  <span>回滚到此轮前</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmingRollback(false)}
-                  className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100"
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmingRollback(true)}
-                title="一键将工作区恢复到本轮模型修改之前的状态"
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
-              >
-                <Undo2 className="h-3 w-3" />
-                <span>回滚到此轮前</span>
-              </button>
-            )
-          ) : !turn.checkpoint.origin ? (
-            <span title="未记录检查点的工作树与分支，只能查看差异" className="text-[11px] text-zinc-400">
-              仅查看
-            </span>
-          ) : null}
+              );
+            }
+            if (rollbackView.kind === "readonly") {
+              return (
+                <span title={rollbackView.title} className="text-[11px] text-zinc-400">
+                  {rollbackView.label}
+                </span>
+              );
+            }
+            return null;
+          })()}
         </div>
       </div>
 
@@ -1458,7 +1483,7 @@ export const MessageTurn = memo(function MessageTurn({
                         return;
                       }
                       setAdoptingWorktree(true);
-                      void onAdoptParallelWorktree(turn.id)
+                      void onAdoptParallelWorktree(turn.id, threadId)
                         .catch(() => {
                           // Error surfaced by parent banner
                         })

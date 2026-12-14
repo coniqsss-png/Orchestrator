@@ -73,8 +73,8 @@ export interface WorkbenchPanelProps {
   onChangeMemberEffort: (participantKey: string, effort: ReasoningEffort) => Promise<void>;
   onSaveWorkspaceRules: (rules: string, syncToAgentsMd: boolean) => Promise<void>;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
-  onMergeWorktree: () => Promise<void>;
-  onRemoveWorktree: () => Promise<void>;
+  onMergeWorktree: (threadId?: string) => Promise<void>;
+  onRemoveWorktree: (options?: { force?: boolean; threadId?: string }) => Promise<void>;
   onClose: () => void;
 }
 

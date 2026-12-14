@@ -1,4 +1,4 @@
-import type { WorktreeSafetySummary } from "../../shared/types";
+import type { Turn, TurnCheckpoint, WorktreeSafetySummary } from "../../shared/types";
 
 export interface WorktreeConfirmDialogState {
   kind: "remove-worktree" | "discard-parallel" | "delete-thread" | "remove-workspace";
@@ -71,4 +71,67 @@ export function resolveWorktreeTargetThreadId(
   activeThreadId: string | null | undefined,
 ): string | null {
   return explicitThreadId || activeThreadId || null;
+}
+
+/**
+ * Stable per-thread busy key for parallel candidate worktree cleanup actions,
+ * preventing duplicate same-frame `discardParallelWorktrees` IPCs from racing.
+ */
+export function makeParallelGroupBusyKey(threadId: string, parallelGroupId: string): string {
+  return `${threadId}::${parallelGroupId}`;
+}
+
+/**
+ * Selects the best working directory for inspecting a turn's checkpoint diff:
+ * while a parallel candidate worktree is still active on disk, read from its
+ * own directory; once adopted or discarded, fall back to `baseCwd` / `effectiveCwd`.
+ */
+export function resolveCheckpointCwd(
+  turn: Pick<Turn, "parallelWorktree">,
+  effectiveCwd?: string,
+): string {
+  if (turn.parallelWorktree) {
+    if (turn.parallelWorktree.status === "active" && turn.parallelWorktree.path) {
+      return turn.parallelWorktree.path;
+    }
+    return turn.parallelWorktree.baseCwd || effectiveCwd || "";
+  }
+  return effectiveCwd || "";
+}
+
+export type CheckpointRollbackView =
+  | { kind: "rolled-back" }
+  | { kind: "can-rollback" }
+  | { kind: "readonly"; label: string; title: string }
+  | { kind: "hidden" };
+
+/**
+ * Resolves the rollback affordance or explanatory read-only badge for a non-parallel
+ * turn checkpoint, surfacing explicit reasons whenever `origin` or `afterTree` is absent.
+ */
+export function resolveCheckpointRollbackView(
+  checkpoint: Pick<TurnCheckpoint, "origin" | "afterTree" | "rolledBackAt">,
+  options: { hasRollbackHandler: boolean; disabledActions: boolean },
+): CheckpointRollbackView {
+  if (checkpoint.rolledBackAt) {
+    return { kind: "rolled-back" };
+  }
+  if (!checkpoint.origin) {
+    return {
+      kind: "readonly",
+      label: "仅查看",
+      title: "未记录检查点的工作树与分支，只能查看差异",
+    };
+  }
+  if (!checkpoint.afterTree) {
+    return {
+      kind: "readonly",
+      label: "仅查看（未捕获结束快照）",
+      title: "未捕获本轮结束时的工作树快照，无法安全校验后回滚，仅支持查看差异",
+    };
+  }
+  if (options.hasRollbackHandler && !options.disabledActions) {
+    return { kind: "can-rollback" };
+  }
+  return { kind: "hidden" };
 }

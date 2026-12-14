@@ -3,8 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { ModelOption, Thread, Turn, UsageStats } from "../shared/types";
 import {
+  canClearContextSession,
   ContextWindowIndicator,
   resolveBoundSessionId,
+  resolveLatestUsageDisplayRows,
 } from "../src/components/ContextWindowIndicator";
 
 vi.mock("../src/components/ModelLogo", () => ({ ModelLogoIcon: () => null }));
@@ -152,5 +154,183 @@ describe("context indicator rendering", () => {
         undefined,
       ),
     ).toBe("no-key-fallback");
+  });
+
+  it("stays visible with '摘要就绪' after /compact clears boundSessionId and sets pendingCompaction (F32)", () => {
+    const previousTurn: Turn = {
+      id: "turn-pre-compact",
+      role: "assistant",
+      status: "completed",
+      agentId: "claude-code",
+      memberId: "claude-code::claude-opus-4",
+      providerSessionId: "old-session-id",
+      content: "implemented feature",
+      startedAt: "2026-01-01T00:00:00Z",
+      usage: {
+        scope: "request",
+        contextTokens: 170_000,
+        inputTokens: 120_000,
+        cacheReadTokens: 45_000,
+        outputTokens: 5_000,
+      },
+    };
+    const compactedThread: Thread = {
+      id: "thread-compacted",
+      workspaceId: "ws-1",
+      title: "Compacted Thread",
+      agentId: "claude-code",
+      permissionMode: "default",
+      model: "claude-opus-4",
+      providerSessionIds: {},
+      memberSessionIds: {},
+      memberPendingCompaction: { "claude-code::claude-opus-4": true },
+      turns: [previousTurn],
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:05:00Z",
+    };
+    const model: ModelOption = {
+      id: "claude-opus-4",
+      name: "Claude Opus 4",
+      agentId: "claude-code",
+      supportedEfforts: [],
+      contextWindow: 200_000,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ContextWindowIndicator, {
+        thread: compactedThread,
+        activeModel: model,
+        activeParticipantKey: "claude-code::claude-opus-4",
+        onClearSession: async () => {},
+      }),
+    );
+
+    expect(html).not.toBe("");
+    expect(html).toContain(">摘要就绪</span>");
+    expect(html).toContain('aria-label="上下文摘要已就绪"');
+    expect(html).toContain("智能工程摘要已就绪");
+  });
+
+  it("remains visible after clearing session when active participant already has historical usage (F32)", () => {
+    const clearedThread: Thread = {
+      id: "thread-cleared",
+      workspaceId: "ws-1",
+      title: "Cleared Thread",
+      agentId: "codex",
+      permissionMode: "default",
+      model: "gpt-5",
+      providerSessionIds: {},
+      memberSessionIds: {},
+      turns: [
+        {
+          id: "t1",
+          role: "assistant",
+          status: "completed",
+          agentId: "codex",
+          memberId: "codex::gpt-5",
+          providerSessionId: "cleared-sess",
+          content: "done",
+          startedAt: "2026-01-01T00:00:00Z",
+          usage: {
+            scope: "turn-cumulative",
+            cumulativeInputTokens: 30_000,
+            cumulativeOutputTokens: 2_000,
+            cumulativeTotalTokens: 32_000,
+          },
+        },
+      ],
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:05:00Z",
+    };
+    const model: ModelOption = {
+      id: "gpt-5",
+      name: "GPT-5",
+      agentId: "codex",
+      supportedEfforts: [],
+      contextWindow: 200_000,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ContextWindowIndicator, {
+        thread: clearedThread,
+        activeModel: model,
+        activeParticipantKey: "codex::gpt-5",
+        onClearSession: async () => {},
+      }),
+    );
+    expect(html).not.toBe("");
+    expect(html).toContain('aria-label="上下文占用：0%"');
+    expect(html).not.toContain(">未知</span>");
+  });
+
+  it("resolves step vs turn-cumulative output and cache-read detail rows without mixing scopes or zero-filling (F32)", () => {
+    // Single-request step telemetry
+    expect(
+      resolveLatestUsageDisplayRows({
+        scope: "request",
+        outputTokens: 640,
+        cacheReadTokens: 18_500,
+        cumulativeOutputTokens: 1_900,
+        cumulativeCacheReadTokens: 42_000,
+      }),
+    ).toEqual({
+      output: { label: "末步输出 Tokens", tokens: 640 },
+      cacheRead: { label: "末步缓存读取", tokens: 18_500 },
+    });
+
+    // Turn-cumulative CLI telemetry (Codex / ZCode / Devin)
+    expect(
+      resolveLatestUsageDisplayRows({
+        scope: "turn-cumulative",
+        cumulativeInputTokens: 40_000,
+        cumulativeOutputTokens: 2_400,
+        cumulativeCacheReadTokens: 28_000,
+        cumulativeTotalTokens: 42_400,
+      }),
+    ).toEqual({
+      output: { label: "本轮累计输出", tokens: 2_400 },
+      cacheRead: { label: "本轮累计缓存读", tokens: 28_000 },
+    });
+
+    // Partial cache coverage annotates request coverage ratio
+    expect(
+      resolveLatestUsageDisplayRows({
+        scope: "turn-cumulative",
+        cumulativeOutputTokens: 1_200,
+        cumulativeCacheReadTokens: 9_000,
+        apiCalls: 3,
+        cacheReportedCalls: 1,
+      }),
+    ).toEqual({
+      output: { label: "本轮累计输出", tokens: 1_200 },
+      cacheRead: { label: "本轮累计缓存读 (仅覆盖 1/3)", tokens: 9_000 },
+    });
+
+    // Unknown or baseline-less session-cumulative usage never leaks or zero-fills
+    expect(
+      resolveLatestUsageDisplayRows({
+        scope: "session-cumulative",
+        cumulativeOutputTokens: 5_000,
+        cumulativeCacheReadTokens: 10_000,
+      }),
+    ).toEqual({});
+    expect(
+      resolveLatestUsageDisplayRows({
+        turnUsageUnknown: true,
+        outputTokens: 500,
+        cacheReadTokens: 1_000,
+      }),
+    ).toEqual({});
+    expect(resolveLatestUsageDisplayRows({ scope: "turn-cumulative" })).toEqual({});
+  });
+
+  it("disables clearing context while compacting, running, or already clearing (F32)", () => {
+    expect(canClearContextSession({})).toBe(true);
+    expect(canClearContextSession({ disabled: false, compacting: false, clearing: false })).toBe(
+      true,
+    );
+    expect(canClearContextSession({ disabled: true })).toBe(false);
+    expect(canClearContextSession({ compacting: true })).toBe(false);
+    expect(canClearContextSession({ clearing: true })).toBe(false);
   });
 });

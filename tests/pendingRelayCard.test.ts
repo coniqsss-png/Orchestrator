@@ -221,6 +221,7 @@ describe("PendingRelayCard state & target validation", () => {
 
     const unreadyHtml = renderToStaticMarkup(
       createElement(PendingRelayCard, {
+        threadId: "thread-1",
         pending,
         currentPermissionMode: "default",
         detections: unreadyDetections,
@@ -250,6 +251,7 @@ describe("PendingRelayCard state & target validation", () => {
 
     const readyHtml = renderToStaticMarkup(
       createElement(PendingRelayCard, {
+        threadId: "thread-1",
         pending,
         currentPermissionMode: "default",
         detections: readyDetections,
@@ -260,6 +262,63 @@ describe("PendingRelayCard state & target validation", () => {
     expect(readyHtml).not.toContain('role="status"');
     expect(readyHtml).not.toContain("（未就绪）");
     expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*确认放行[\s\S]*<\/button>/);
+  });
+
+  it("scopes relay identity by threadId and disables all controls when disabled (running/compacting) (F32)", () => {
+    const pending = makePending();
+    const keyThreadA = getPendingRelayIdentityKey(pending, "thread-a");
+    const keyThreadB = getPendingRelayIdentityKey(pending, "thread-b");
+    expect(keyThreadA).not.toBe(keyThreadB);
+
+    const editedOnA = {
+      targetKey: "claude-code::claude-sonnet-4",
+      effort: "high" as const,
+      permissionMode: "edit" as const,
+      extraNote: "仅适用于会话 A",
+    };
+    const switchedToB = reconcilePendingRelayFormState(
+      keyThreadA,
+      editedOnA,
+      pending,
+      "default",
+      "thread-b",
+    );
+    expect(switchedToB.reset).toBe(true);
+    expect(switchedToB.state.extraNote).toBe("");
+    expect(switchedToB.state.targetKey).toBe(pending.toParticipantKey);
+
+    expect(canConfirmPendingRelay(false, { canConfirmTarget: true }, false)).toBe(true);
+    expect(canConfirmPendingRelay(false, { canConfirmTarget: true }, true)).toBe(false);
+
+    const readyDetections = makeDetections({
+      codex: {
+        status: "ready",
+        models: [
+          {
+            id: "gpt-5",
+            name: "GPT-5",
+            agentId: "codex",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          },
+        ],
+      },
+    });
+
+    const disabledHtml = renderToStaticMarkup(
+      createElement(PendingRelayCard, {
+        threadId: "thread-a",
+        pending,
+        currentPermissionMode: "default",
+        detections: readyDetections,
+        disabled: true,
+        onConfirm: async () => {},
+        onCancel: async () => {},
+      }),
+    );
+    expect(disabledHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*取消交接[\s\S]*<\/button>/);
+    expect(disabledHtml).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*确认放行[\s\S]*<\/button>/);
+    expect(disabledHtml).toMatch(/<input[^>]*disabled=""[^>]*>/);
   });
 
   it("blocks duplicate confirm/cancel submits synchronously and invalidates cleanly on relay identity change (F27)", () => {

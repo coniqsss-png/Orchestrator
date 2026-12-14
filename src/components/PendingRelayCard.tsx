@@ -28,22 +28,27 @@ import { ModelLogoIcon } from "./ModelLogo";
 const PERMISSION_MODES: PermissionMode[] = ["plan", "default", "edit", "full-auto"];
 
 export interface PendingRelayCardProps {
+  threadId: string;
   pending: PendingRelay;
   currentPermissionMode: PermissionMode;
   detections: Record<AgentId, AgentDetection>;
+  disabled?: boolean;
   onConfirm: (options: {
+    threadId: string;
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
     overridePermissionMode?: PermissionMode;
   }) => Promise<void>;
-  onCancel: () => Promise<void>;
+  onCancel: (threadId: string) => Promise<void>;
 }
 
 export const PendingRelayCard = memo(function PendingRelayCard({
+  threadId,
   pending,
   currentPermissionMode,
   detections,
+  disabled = false,
   onConfirm,
   onCancel,
 }: PendingRelayCardProps) {
@@ -61,7 +66,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
   const mountedRef = useRef(true);
   const submittingRef = useRef(false);
   const submitSeqRef = useRef(0);
-  const lastRelayKeyRef = useRef(getPendingRelayIdentityKey(pending));
+  const lastRelayKeyRef = useRef(getPendingRelayIdentityKey(pending, threadId));
   const currentPermissionModeRef = useRef(currentPermissionMode);
   currentPermissionModeRef.current = currentPermissionMode;
   const knownHandlesRef = useRef<Map<string, string>>(
@@ -76,8 +81,8 @@ export const PendingRelayCard = memo(function PendingRelayCard({
     };
   }, []);
 
-  // Reset form state ONLY when a genuinely new pending relay arrives (not on external permissionMode changes)
-  const relayKey = getPendingRelayIdentityKey(pending);
+  // Reset form state ONLY when a genuinely new pending relay or thread arrives (not on external permissionMode changes)
+  const relayKey = getPendingRelayIdentityKey(pending, threadId);
   useEffect(() => {
     const prevKey = lastRelayKeyRef.current;
     if (relayKey === prevKey) return;
@@ -91,9 +96,10 @@ export const PendingRelayCard = memo(function PendingRelayCard({
         prev,
         pending,
         currentPermissionModeRef.current,
+        threadId,
       ).state,
     );
-  }, [relayKey, pending]);
+  }, [relayKey, pending, threadId]);
 
   const { targetKey, effort, permissionMode, extraNote } = formState;
 
@@ -109,16 +115,19 @@ export const PendingRelayCard = memo(function PendingRelayCard({
     [pending, targetKey, allCatalog, readyCatalog],
   );
 
-  const canConfirm = canConfirmPendingRelay(submitting, targetView);
+  const controlsDisabled = disabled || submitting;
+  const canConfirm = canConfirmPendingRelay(submitting, targetView, disabled);
   const { supportedEfforts, headerTarget, fallbackOption, unavailableReason } = targetView;
 
   const handleConfirm = async () => {
     if (!canConfirm) return;
     const seq = beginSingleFlightSeq(submittingRef, submitSeqRef);
     if (seq === null) return;
+    const targetThreadId = threadId;
     setSubmitting(true);
     try {
       await onConfirm({
+        threadId: targetThreadId,
         extraNote: extraNote.trim() || undefined,
         overrideParticipantKey: targetKey,
         overrideEffort: effort,
@@ -134,12 +143,13 @@ export const PendingRelayCard = memo(function PendingRelayCard({
   };
 
   const handleCancel = async () => {
-    if (submitting) return;
+    if (controlsDisabled) return;
     const seq = beginSingleFlightSeq(submittingRef, submitSeqRef);
     if (seq === null) return;
+    const targetThreadId = threadId;
     setSubmitting(true);
     try {
-      await onCancel();
+      await onCancel(targetThreadId);
     } catch {
       // Error surfaced by parent banner
     } finally {
@@ -186,6 +196,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
           <label className="text-[11px] font-medium text-zinc-500">接棒模型</label>
           <select
             value={targetKey}
+            disabled={controlsDisabled}
             onChange={(event) => {
               const nextKey = event.target.value;
               const nextModel = readyCatalog.find((item) => item.participantKey === nextKey);
@@ -217,6 +228,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
               <label className="ml-1 text-[11px] font-medium text-zinc-500">思考强度</label>
               <select
                 value={effort ?? supportedEfforts[0]}
+                disabled={controlsDisabled}
                 onChange={(event) =>
                   setFormState((prev) => ({
                     ...prev,
@@ -237,6 +249,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
           <label className="ml-1 text-[11px] font-medium text-zinc-500">接棒权限</label>
           <select
             value={permissionMode}
+            disabled={controlsDisabled}
             onChange={(event) =>
               setFormState((prev) => ({
                 ...prev,
@@ -272,6 +285,7 @@ export const PendingRelayCard = memo(function PendingRelayCard({
         <input
           type="text"
           value={extraNote}
+          disabled={controlsDisabled}
           onChange={(event) =>
             setFormState((prev) => ({ ...prev, extraNote: event.target.value }))
           }
@@ -284,13 +298,13 @@ export const PendingRelayCard = memo(function PendingRelayCard({
             }
           }}
           placeholder="可选：补充一句提醒给下一棒模型（留空直接按原交接内容放行）…"
-          className="field w-full px-3 py-2 text-xs text-zinc-900 placeholder:text-zinc-400"
+          className="field w-full px-3 py-2 text-xs text-zinc-900 placeholder:text-zinc-400 disabled:opacity-60"
         />
 
         <div className="flex items-center justify-end gap-2">
           <button
             type="button"
-            disabled={submitting}
+            disabled={controlsDisabled}
             onClick={() => void handleCancel()}
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
           >

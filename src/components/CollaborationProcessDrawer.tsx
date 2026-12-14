@@ -19,14 +19,14 @@ interface CollaborationProcessDrawerProps {
   hasSubsequentUserTurn?: boolean;
   askUserSessions?: AskUserSessions;
   onMentionHandle?: (handle: string) => void;
-  onRollbackCheckpoint?: (turnId: string) => Promise<void>;
+  onRollbackCheckpoint?: (turnId: string, threadId?: string) => Promise<void>;
   onQuoteText?: (text: string) => void;
   onOpenFile?: (payload: FileLinkClickPayload) => void;
   onOpenVisualArtifact?: (artifact: VisualArtifact) => void;
   onVisualPromptAction?: (prompt: string) => void;
   onSubmitAskUserReply?: (formattedPrompt: string) => Promise<boolean>;
   onFillAskUserReply?: (formattedPrompt: string) => void;
-  onForkThread?: (turnId: string) => Promise<void>;
+  onForkThread?: (turnId: string, threadId?: string) => Promise<void>;
 }
 
 type DrawerChunk =

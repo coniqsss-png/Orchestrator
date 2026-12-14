@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { makeParticipantKey } from "../shared/catalog";
-import { buildConversationRenderBlocks } from "../shared/dispatch";
+import type { ConversationRenderBlock } from "../shared/dispatch";
 import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
@@ -52,12 +52,11 @@ import {
   type Turn,
   type Workspace,
 } from "../shared/types";
-import {
-  extractVisualArtifactsFromTurns,
-  type CompareData,
-  type FlowchartData,
-  type MindMapData,
-  type VisualArtifact,
+import type {
+  CompareData,
+  FlowchartData,
+  MindMapData,
+  VisualArtifact,
 } from "../shared/visualBlocks";
 import { AgentSettingsModal } from "./components/AgentSettingsModal";
 import { CollaborationProcessDrawer } from "./components/CollaborationProcessDrawer";
@@ -69,10 +68,13 @@ import {
   buildGroupReplyPreviewMapFromSignature,
   buildGroupReplyPreviewSignature,
   buildRunningMembersSignature,
+  buildStableConversationRenderBlocks,
   buildUserTurnOrderSignature,
   computeRunningMemberKeysFromSignature,
   computeTurnsWithSubsequentCodeChangesFromSignature,
   computeTurnsWithSubsequentUserTurnFromSignature,
+  getVisualArtifactsForTurns,
+  reconcileThreadSnapshot,
   resolveGlobalShortcutAction,
 } from "./lib/appStreamingMemo";
 import { AskUserSessions } from "./lib/askUserSessions";
@@ -84,6 +86,7 @@ import {
   retainRecordKeys,
 } from "./lib/fileEditorSessions";
 import {
+  makeParallelGroupBusyKey,
   resolveWorktreeConfirmAction,
   resolveWorktreeTargetThreadId,
   type WorktreeConfirmDialogState,
@@ -133,25 +136,6 @@ function upsertTurn(thread: Thread, nextTurn: Turn, bumpUpdatedAt = false): Thre
 
 function getErrorMessage(error: unknown, fallback: string): string {
   return extractReadableIpcError(error, fallback);
-}
-
-const turnVisualArtifactsCache = new WeakMap<Turn, VisualArtifact[]>();
-
-function getVisualArtifactsForTurns(turns: Turn[]): VisualArtifact[] {
-  if (turns.length === 0) return [];
-  const results: VisualArtifact[] = [];
-  for (const turn of turns) {
-    if (turn.role !== "assistant" || !turn.content) continue;
-    let cached = turnVisualArtifactsCache.get(turn);
-    if (!cached) {
-      cached = extractVisualArtifactsFromTurns([turn]);
-      turnVisualArtifactsCache.set(turn, cached);
-    }
-    if (cached.length > 0) {
-      results.push(...cached);
-    }
-  }
-  return results;
 }
 
 function isVisualReadyForAutoOpen(artifact: VisualArtifact): boolean {
@@ -238,6 +222,11 @@ export function App() {
   }>({ open: false, workspaceId: "", editingThreadId: null });
   const [worktreeConfirmDialog, setWorktreeConfirmDialog] =
     useState<WorktreeConfirmDialogState | null>(null);
+  const worktreeConfirmBusyRef = useRef(false);
+  const discardingParallelGroupsRef = useRef<Set<string>>(new Set());
+  const [discardingParallelGroups, setDiscardingParallelGroups] = useState<Record<string, boolean>>(
+    {},
+  );
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -456,14 +445,21 @@ export function App() {
         dropPendingTurnUpdatesForThread(event.thread.id);
         setState((prev) => {
           if (!prev) return prev;
-          const exists = prev.threads.some((thread) => thread.id === event.thread.id);
+          const idx = prev.threads.findIndex((thread) => thread.id === event.thread.id);
+          if (idx < 0) {
+            return {
+              ...prev,
+              threads: [event.thread, ...prev.threads],
+            };
+          }
+          const current = prev.threads[idx];
+          const reconciled = reconcileThreadSnapshot(current, event.thread);
+          if (reconciled === current) return prev;
+          const nextThreads = prev.threads.slice();
+          nextThreads[idx] = reconciled;
           return {
             ...prev,
-            threads: exists
-              ? prev.threads.map((thread) =>
-                  thread.id === event.thread.id ? event.thread : thread,
-                )
-              : [event.thread, ...prev.threads],
+            threads: nextThreads,
           };
         });
         return;
@@ -478,7 +474,9 @@ export function App() {
             ...prev,
             activeRunThreadIds: prev.activeRunThreadIds.filter((id) => id !== event.threadId),
             threads: prev.threads.map((thread) =>
-              thread.id === event.threadId ? event.thread : thread,
+              thread.id === event.threadId
+                ? reconcileThreadSnapshot(thread, event.thread)
+                : thread,
             ),
           };
         });
@@ -550,6 +548,7 @@ export function App() {
   const relayModeRef = useRef(relayMode);
   const workbenchOpenRef = useRef(workbenchOpen);
   const workbenchTabRef = useRef(workbenchTab);
+  const prevRenderBlocksRef = useRef<ConversationRenderBlock[]>([]);
   const prevVisualArtifactsRef = useRef<VisualArtifact[]>([]);
   stateRef.current = state;
   activeThreadRef.current = activeThread;
@@ -644,7 +643,12 @@ export function App() {
   useEffect(() => {
     if (!worktreeDialogOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isImeComposing(event) && !worktreeDialogBusy) {
+      if (
+        event.key === "Escape" &&
+        !isImeComposing(event) &&
+        !worktreeDialogBusy &&
+        !worktreeConfirmBusyRef.current
+      ) {
         event.preventDefault();
         setWorktreeConfirmDialog(null);
       }
@@ -744,15 +748,16 @@ export function App() {
     return `${activeThread.turns.length}|${last.id}:${last.status}:${last.content.length}|${runningSig}|${activeThread.pendingRelay?.createdAt ?? ""}`;
   }, [activeThread]);
 
-  const renderBlocks = useMemo(
-    () =>
-      activeThread
-        ? buildConversationRenderBlocks(activeThread.turns, {
-            isGroupChat: activeThread.mode === "group",
-          })
-        : [],
-    [activeThread],
-  );
+  const activeThreadMode = activeThread?.mode;
+  const renderBlocks = useMemo(() => {
+    const next = buildStableConversationRenderBlocks(
+      activeThreadTurns,
+      activeThreadMode === "group",
+      prevRenderBlocksRef.current,
+    );
+    prevRenderBlocksRef.current = next;
+    return next;
+  }, [activeThreadTurns, activeThreadMode]);
 
   const activeThreadIdForVisuals = activeThread?.id ?? null;
   const threadVisualArtifacts = useMemo(() => {
@@ -1009,11 +1014,15 @@ export function App() {
   );
 
   const handleAdoptParallelWorktree = useCallback(
-    async (turnId: string) => {
-      if (!api || !activeThreadId) return;
+    async (turnId: string, explicitThreadId?: string) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.adoptParallelWorktree(activeThreadId, turnId);
+        const res = await api.adoptParallelWorktree(targetThreadId, turnId);
         if (res.state) {
           setState(res.state);
         }
@@ -1034,13 +1043,20 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "合入胜出方案分支失败。"));
       }
     },
-    [api, activeThreadId, pruneOrphanedWorkspaceState],
+    [api, pruneOrphanedWorkspaceState],
   );
 
   const handleDiscardParallelWorktrees = useCallback(
     async (parallelGroupId: string, options?: { force?: boolean; threadId?: string }) => {
-      const targetThreadId = resolveWorktreeTargetThreadId(options?.threadId, activeThreadId);
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        options?.threadId,
+        activeThreadRef.current?.id,
+      );
       if (!api || !targetThreadId) return;
+      const busyKey = makeParallelGroupBusyKey(targetThreadId, parallelGroupId);
+      if (discardingParallelGroupsRef.current.has(busyKey)) return;
+      discardingParallelGroupsRef.current.add(busyKey);
+      setDiscardingParallelGroups((prev) => ({ ...prev, [busyKey]: true }));
       setBannerMessage(null);
       try {
         const res = await api.discardParallelWorktrees(
@@ -1075,9 +1091,17 @@ export function App() {
         setBannerMessage("已清理该批并行对比的临时 Worktree 分支。");
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "清理对比分支失败。"));
+      } finally {
+        discardingParallelGroupsRef.current.delete(busyKey);
+        setDiscardingParallelGroups((prev) => {
+          if (!prev[busyKey]) return prev;
+          const next = { ...prev };
+          delete next[busyKey];
+          return next;
+        });
       }
     },
-    [api, activeThreadId, pruneOrphanedWorkspaceState],
+    [api, pruneOrphanedWorkspaceState],
   );
 
   const dispatchFileQuoteInsert = useCallback((filePath: string) => {
@@ -1337,11 +1361,15 @@ export function App() {
   );
 
   const handleRollbackCheckpoint = useCallback(
-    async (turnId: string) => {
-      if (!api || !activeThreadId) return;
+    async (turnId: string, explicitThreadId?: string) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.rollbackToCheckpoint(activeThreadId, turnId);
+        const res = await api.rollbackToCheckpoint(targetThreadId, turnId);
         if (!res.ok) {
           setBannerMessage(res.error ?? "回滚检查点失败");
           return;
@@ -1355,15 +1383,23 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "回滚检查点失败。"));
       }
     },
-    [api, activeThreadId],
+    [api],
   );
 
   const handleRetryTurn = useCallback(
-    async (turnId: string, options?: { rollbackCode?: boolean }) => {
-      if (!api || !activeThreadId) return;
+    async (
+      turnId: string,
+      options?: { rollbackCode?: boolean },
+      explicitThreadId?: string,
+    ) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.retryTurn(activeThreadId, turnId, options);
+        const res = await api.retryTurn(targetThreadId, turnId, options);
         if (res.state) {
           setState(res.state);
         }
@@ -1371,10 +1407,10 @@ export function App() {
           setBannerMessage(res.error ?? "重试失败。");
         } else {
           if (res.state) {
-            const updatedThread = res.state.threads.find((t) => t.id === activeThreadId);
+            const updatedThread = res.state.threads.find((t) => t.id === targetThreadId);
             if (updatedThread) {
               askUserSessions.retainOnlyThreadTurns(
-                activeThreadId,
+                targetThreadId,
                 updatedThread.turns.map((t) => t.id),
               );
             }
@@ -1387,7 +1423,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "重试失败。"));
       }
     },
-    [api, activeThreadId, askUserSessions, pruneOrphanedWorkspaceState],
+    [api, askUserSessions, pruneOrphanedWorkspaceState],
   );
 
   const handleEditAndResend = useCallback(
@@ -1395,11 +1431,16 @@ export function App() {
       userTurnId: string,
       newPrompt: string,
       options?: { rollbackCode?: boolean },
+      explicitThreadId?: string,
     ) => {
-      if (!api || !activeThreadId) return false;
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return false;
       setBannerMessage(null);
       try {
-        const res = await api.editAndResendTurn(activeThreadId, userTurnId, newPrompt, options);
+        const res = await api.editAndResendTurn(targetThreadId, userTurnId, newPrompt, options);
         if (res.state) {
           setState(res.state);
         }
@@ -1408,10 +1449,10 @@ export function App() {
           return false;
         }
         if (res.state) {
-          const updatedThread = res.state.threads.find((t) => t.id === activeThreadId);
+          const updatedThread = res.state.threads.find((t) => t.id === targetThreadId);
           if (updatedThread) {
             askUserSessions.retainOnlyThreadTurns(
-              activeThreadId,
+              targetThreadId,
               updatedThread.turns.map((t) => t.id),
             );
           }
@@ -1425,15 +1466,19 @@ export function App() {
         return false;
       }
     },
-    [api, activeThreadId, askUserSessions, pruneOrphanedWorkspaceState],
+    [api, askUserSessions, pruneOrphanedWorkspaceState],
   );
 
   const handleForkThread = useCallback(
-    async (turnId: string) => {
-      if (!api || !activeThreadId) return;
+    async (turnId: string, explicitThreadId?: string) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
       setBannerMessage(null);
       try {
-        const res = await api.forkThread(activeThreadId, turnId);
+        const res = await api.forkThread(targetThreadId, turnId);
         if (!res.ok || !res.state || !res.thread) {
           setBannerMessage(res.error ?? "分叉会话失败。");
           return;
@@ -1445,7 +1490,7 @@ export function App() {
         setBannerMessage(getErrorMessage(error, "分叉会话失败。"));
       }
     },
-    [api, activeThreadId],
+    [api],
   );
 
   // macOS keyboard shortcuts (IME-safe and gated against open modals / confirmation dialogs):
@@ -1848,20 +1893,19 @@ export function App() {
 
   const handleConfirmPendingRelay = useCallback(
     async (options: {
+      threadId: string;
       extraNote?: string;
       overrideParticipantKey?: string;
       overrideEffort?: ReasoningEffort;
       overridePermissionMode?: PermissionMode;
     }) => {
-      const thread = activeThreadRef.current;
-      if (!api || !thread) return;
+      if (!api || !options.threadId) return;
       setBannerMessage(null);
-      nearBottomRef.current = true;
+      if (activeThreadRef.current?.id === options.threadId) {
+        nearBottomRef.current = true;
+      }
       try {
-        const res = await api.confirmPendingRelay({
-          threadId: thread.id,
-          ...options,
-        });
+        const res = await api.confirmPendingRelay(options);
         if (!res.ok && res.error) {
           setBannerMessage(res.error);
         }
@@ -1872,35 +1916,43 @@ export function App() {
     [api],
   );
 
-  const handleCancelPendingRelay = useCallback(async () => {
-    const thread = activeThreadRef.current;
-    if (!api || !thread) return;
-    try {
-      const nextState = await api.cancelPendingRelay(thread.id);
-      setState(nextState);
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "取消交接失败。"));
-    }
-  }, [api]);
-
-  const handleMergeWorktree = useCallback(async () => {
-    const thread = activeThreadRef.current;
-    if (!api || !thread) return;
-    setBannerMessage(null);
-    try {
-      const res = await api.mergeWorktreeThread(thread.id);
-      setState(res.state);
-      setGitRefreshTick((tick) => tick + 1);
-      if (!res.ok) {
-        setBannerMessage(res.error ?? "合并 Worktree 失败");
-      } else {
-        pruneOrphanedWorkspaceState(res.state);
-        setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+  const handleCancelPendingRelay = useCallback(
+    async (threadId: string) => {
+      if (!api || !threadId) return;
+      try {
+        const nextState = await api.cancelPendingRelay(threadId);
+        setState(nextState);
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "取消交接失败。"));
       }
-    } catch (error) {
-      setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
-    }
-  }, [api, pruneOrphanedWorkspaceState]);
+    },
+    [api],
+  );
+
+  const handleMergeWorktree = useCallback(
+    async (explicitThreadId?: string) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
+      setBannerMessage(null);
+      try {
+        const res = await api.mergeWorktreeThread(targetThreadId);
+        setState(res.state);
+        setGitRefreshTick((tick) => tick + 1);
+        if (!res.ok) {
+          setBannerMessage(res.error ?? "合并 Worktree 失败");
+        } else {
+          pruneOrphanedWorkspaceState(res.state);
+          setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
+      }
+    },
+    [api, pruneOrphanedWorkspaceState],
+  );
 
   const handleRemoveWorktree = useCallback(
     async (options?: { force?: boolean; threadId?: string }) => {
@@ -1976,11 +2028,15 @@ export function App() {
   }, [api]);
 
   const handleClearSession = useCallback(
-    async (agentId: AgentId, participantKey?: string) => {
-      const thread = activeThreadRef.current;
-      if (!api || !thread) return;
+    async (agentId: AgentId, participantKey?: string, explicitThreadId?: string) => {
+      const targetThreadId = resolveWorktreeTargetThreadId(
+        explicitThreadId,
+        activeThreadRef.current?.id,
+      );
+      if (!api || !targetThreadId) return;
+      if (compactingThreadIdRef.current === targetThreadId) return;
       try {
-        const nextState = await api.clearThreadSession(thread.id, agentId, participantKey);
+        const nextState = await api.clearThreadSession(targetThreadId, agentId, participantKey);
         setState(nextState);
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "清空上下文失败。"));
@@ -2112,9 +2168,11 @@ export function App() {
 
   const handleConfirmWorktreeAction = async (mode: WorktreeConfirmMode) => {
     if (!worktreeConfirmDialog || worktreeConfirmDialog.busy) return;
+    if (!tryBeginSingleFlight(worktreeConfirmBusyRef)) return;
     const dialog = worktreeConfirmDialog;
     const action = resolveWorktreeConfirmAction(dialog, mode);
     if (!action) {
+      worktreeConfirmBusyRef.current = false;
       setWorktreeConfirmDialog(null);
       return;
     }
@@ -2133,6 +2191,7 @@ export function App() {
         await handleRemoveWorkspace(action.workspaceId, action.options);
       }
     } finally {
+      worktreeConfirmBusyRef.current = false;
       setWorktreeConfirmDialog(null);
     }
   };
@@ -2881,26 +2940,41 @@ export function App() {
                                     </span>
                                   </span>
                                   <span className="h-px flex-1 bg-zinc-200/70" />
-                                  {runningCount === 0 && hasActiveParallelWorktrees && (
-                                    <button
-                                      type="button"
-                                      disabled={isRunning}
-                                      onClick={() =>
-                                        void handleDiscardParallelWorktrees(block.groupId)
-                                      }
-                                      title="清理本批尚未合入的临时对比 Worktree 分支（含未保存改动时会先弹出确认）"
-                                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
-                                    >
-                                      <X className="h-3 w-3" />
-                                      <span>
-                                        {block.turns.some(
-                                          (item) => item.parallelWorktree?.status === "adopted",
-                                        )
-                                          ? "清理剩余分支"
-                                          : "清理候选分支"}
-                                      </span>
-                                    </button>
-                                  )}
+                                  {runningCount === 0 &&
+                                    hasActiveParallelWorktrees &&
+                                    (() => {
+                                      const discardBusy = Boolean(
+                                        discardingParallelGroups[
+                                          makeParallelGroupBusyKey(activeThread.id, block.groupId)
+                                        ],
+                                      );
+                                      return (
+                                        <button
+                                          type="button"
+                                          disabled={isRunning || discardBusy}
+                                          aria-busy={discardBusy || undefined}
+                                          onClick={() =>
+                                            void handleDiscardParallelWorktrees(block.groupId, {
+                                              threadId: activeThread.id,
+                                            })
+                                          }
+                                          title="清理本批尚未合入的临时对比 Worktree 分支（含未保存改动时会先弹出确认）"
+                                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
+                                        >
+                                          <X className="h-3 w-3" />
+                                          <span>
+                                            {discardBusy
+                                              ? "清理中…"
+                                              : block.turns.some(
+                                                    (item) =>
+                                                      item.parallelWorktree?.status === "adopted",
+                                                  )
+                                                ? "清理剩余分支"
+                                                : "清理候选分支"}
+                                          </span>
+                                        </button>
+                                      );
+                                    })()}
                                 </div>
                                 <div
                                   className={cn(
@@ -2991,9 +3065,11 @@ export function App() {
                     {activeThread.pendingRelay && (
                       <div className="mx-auto w-full max-w-[700px]">
                         <PendingRelayCard
+                          threadId={activeThread.id}
                           pending={activeThread.pendingRelay}
                           currentPermissionMode={activeThread.permissionMode}
                           detections={state.agentDetections}
+                          disabled={isRunning || compactingThreadId === activeThread.id}
                           onConfirm={handleConfirmPendingRelay}
                           onCancel={handleCancelPendingRelay}
                         />
@@ -3335,7 +3411,9 @@ export function App() {
               : "pointer-events-none animate-backdrop-out",
           )}
           onClick={() => {
-            if (!renderedWorktreeDialog.busy) setWorktreeConfirmDialog(null);
+            if (!renderedWorktreeDialog.busy && !worktreeConfirmBusyRef.current) {
+              setWorktreeConfirmDialog(null);
+            }
           }}
         >
           <div
@@ -3420,7 +3498,9 @@ export function App() {
               <button
                 type="button"
                 disabled={renderedWorktreeDialog.busy}
-                onClick={() => setWorktreeConfirmDialog(null)}
+                onClick={() => {
+                  if (!worktreeConfirmBusyRef.current) setWorktreeConfirmDialog(null);
+                }}
                 className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-50"
               >
                 取消保留

@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Thread, Turn, UsageStats, Workspace } from "../shared/types";
 import type { VisualArtifact } from "../shared/visualBlocks";
 import {
+  buildStableConversationRenderBlocks,
+  reconcileThreadSnapshot,
+} from "../src/lib/appStreamingMemo";
+import {
   areCollaborationDrawerPropsEqual,
   areComposerPropsEqual,
   areComposerThreadsEqual,
@@ -579,6 +583,80 @@ describe("renderMemo comparators", () => {
       expect(
         areModelPickerPropsEqual(baseProps, { ...baseProps, onSelect: async () => {} }),
       ).toBe(false);
+    });
+  });
+
+  describe("structuredClone thread reconciliation with memoized drawers & panels (F33/F34)", () => {
+    it("preserves CollaborationProcessDrawer, Composer, and WorkbenchPanel memoization across structured-cloned turn-finished snapshots", () => {
+      const user1 = makeTurn({ id: "u1", role: "user", status: "completed", content: "先分析再实现" });
+      const worker1 = makeTurn({
+        id: "w1",
+        role: "assistant",
+        status: "completed",
+        memberId: "codex::gpt-5",
+        memberHandle: "codex/gpt-5",
+        content: "已完成分析",
+      });
+      const final1 = makeTurn({
+        id: "f1",
+        role: "assistant",
+        status: "completed",
+        memberId: "claude-code::opus",
+        memberHandle: "claude/opus",
+        content: "最终结论",
+      });
+      const user2 = makeTurn({ id: "u2", role: "user", status: "completed", content: "继续补充测试" });
+      const running2 = makeTurn({
+        id: "a2",
+        role: "assistant",
+        status: "running",
+        content: "正在编写测试",
+      });
+
+      const prevThread = makeThread({
+        id: "thread-memo",
+        turns: [user1, worker1, final1, user2, running2],
+      });
+      const prevBlocks = buildStableConversationRenderBlocks(prevThread.turns, false);
+
+      // Simulate main-process structuredClone broadcast on turn-finished
+      const incomingCloned = structuredClone(prevThread);
+      incomingCloned.turns[4] = {
+        ...incomingCloned.turns[4],
+        status: "completed",
+        content: "测试已补充完成",
+        finishedAt: "2026-01-01T00:02:00Z",
+      };
+
+      const reconciled = reconcileThreadSnapshot(prevThread, incomingCloned);
+      const nextBlocks = buildStableConversationRenderBlocks(reconciled.turns, false, prevBlocks);
+
+      // Historical turns keep exact references so MessageTurn & CollaborationProcessDrawer skip re-renders
+      expect(reconciled.turns[0]).toBe(user1);
+      expect(reconciled.turns[1]).toBe(worker1);
+      expect(reconciled.turns[2]).toBe(final1);
+      expect(reconciled.turns[3]).toBe(user2);
+      expect(reconciled.turns[4]).not.toBe(running2);
+
+      // Historical collab-process drawer keeps the exact same block & turns array reference
+      const prevDrawer = prevBlocks.find((b) => b.kind === "collab-process");
+      const nextDrawer = nextBlocks.find((b) => b.kind === "collab-process");
+      expect(prevDrawer && nextDrawer).toBeTruthy();
+      expect(nextDrawer).toBe(prevDrawer);
+      if (prevDrawer?.kind === "collab-process" && nextDrawer?.kind === "collab-process") {
+        expect(nextDrawer.turns).toBe(prevDrawer.turns);
+        expect(
+          areCollaborationDrawerPropsEqual(
+            { turns: prevDrawer.turns, threadId: "thread-memo", disabledActions: false },
+            { turns: nextDrawer.turns, threadId: "thread-memo", disabledActions: false },
+          ),
+        ).toBe(true);
+      }
+
+      // Unchanged session/worktree sub-records preserve identity for WorkbenchPanel
+      expect(reconciled.memberSessionIds).toBe(prevThread.memberSessionIds);
+      expect(reconciled.memberEfforts).toBe(prevThread.memberEfforts);
+      expect(areWorkbenchThreadsEqual(prevThread, reconciled)).toBe(true);
     });
   });
 });

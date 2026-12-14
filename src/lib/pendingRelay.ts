@@ -38,8 +38,10 @@ export interface PendingRelayTargetView {
  */
 export function getPendingRelayIdentityKey(
   pending: Pick<PendingRelay, "createdAt" | "toParticipantKey" | "fromHandle">,
+  threadId?: string,
 ): string {
-  return `${pending.createdAt}\0${pending.toParticipantKey}\0${pending.fromHandle}`;
+  const base = `${pending.createdAt}\0${pending.toParticipantKey}\0${pending.fromHandle}`;
+  return threadId ? `${threadId}\0${base}` : base;
 }
 
 export function createInitialPendingRelayFormState(
@@ -66,8 +68,9 @@ export function reconcilePendingRelayFormState(
     "createdAt" | "toParticipantKey" | "fromHandle" | "toEffort" | "suggestedPermissionMode"
   >,
   nextCurrentPermissionMode: PermissionMode,
+  threadId?: string,
 ): { relayKey: string; state: PendingRelayFormState; reset: boolean } {
-  const nextRelayKey = getPendingRelayIdentityKey(nextPending);
+  const nextRelayKey = getPendingRelayIdentityKey(nextPending, threadId);
   if (nextRelayKey === prevRelayKey) {
     return { relayKey: prevRelayKey, state: prevState, reset: false };
   }
@@ -172,6 +175,7 @@ export function resolvePendingRelayTargetView(
 export function canConfirmPendingRelay(
   submitting: boolean,
   targetView: Pick<PendingRelayTargetView, "canConfirmTarget">,
+  disabled = false,
 ): boolean {
-  return !submitting && targetView.canConfirmTarget;
+  return !disabled && !submitting && targetView.canConfirmTarget;
 }

@@ -6,6 +6,7 @@ import {
   computeContextWindowTokens,
   computeThreadUsageSummary,
 } from "../../shared/usage";
+import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import { useAnimatedPresence } from "../lib/motion";
 import { cn, formatCompactTokens } from "../lib/utils";
 import { ModelLogoIcon } from "./ModelLogo";
@@ -77,6 +78,63 @@ export function resolveBoundSessionId(
   return thread.providerSessionIds[thread.agentId];
 }
 
+export interface LatestUsageDisplayRows {
+  output?: { label: string; tokens: number };
+  cacheRead?: { label: string; tokens: number };
+}
+
+/**
+ * Resolves output and cache-read detail rows for the latest turn in the popover,
+ * supporting both single-request fields (`outputTokens`/`cacheReadTokens`) and
+ * turn-cumulative CLI fields (`cumulativeOutputTokens`/`cumulativeCacheReadTokens`)
+ * with explicit scope labels. Never zero-fills missing telemetry or exposes raw
+ * session-cumulative snapshots without a per-turn baseline.
+ */
+export function resolveLatestUsageDisplayRows(usage?: UsageStats): LatestUsageDisplayRows {
+  if (!usage || usage.turnUsageUnknown) return {};
+  if (usage.scope === "session-cumulative" && usage.cumulativeTotalTokens === undefined) {
+    return {};
+  }
+
+  const rows: LatestUsageDisplayRows = {};
+
+  if (typeof usage.outputTokens === "number") {
+    rows.output = { label: "末步输出 Tokens", tokens: usage.outputTokens };
+  } else if (typeof usage.cumulativeOutputTokens === "number") {
+    rows.output = { label: "本轮累计输出", tokens: usage.cumulativeOutputTokens };
+  }
+
+  if (typeof usage.cacheReadTokens === "number") {
+    if (usage.cacheReadTokens > 0) {
+      rows.cacheRead = { label: "末步缓存读取", tokens: usage.cacheReadTokens };
+    }
+  } else if (
+    typeof usage.cumulativeCacheReadTokens === "number" &&
+    usage.cumulativeCacheReadTokens > 0
+  ) {
+    const partialSuffix =
+      typeof usage.cacheReportedCalls === "number" &&
+      typeof usage.apiCalls === "number" &&
+      usage.apiCalls > usage.cacheReportedCalls
+        ? ` (仅覆盖 ${usage.cacheReportedCalls}/${usage.apiCalls})`
+        : "";
+    rows.cacheRead = {
+      label: `本轮累计缓存读${partialSuffix}`,
+      tokens: usage.cumulativeCacheReadTokens,
+    };
+  }
+
+  return rows;
+}
+
+export function canClearContextSession(options: {
+  disabled?: boolean;
+  compacting?: boolean;
+  clearing?: boolean;
+}): boolean {
+  return !options.disabled && !options.compacting && !options.clearing;
+}
+
 export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   thread,
   activeModel,
@@ -89,16 +147,34 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   onClearSession,
 }: ContextWindowIndicatorProps) {
   const [open, setOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const presence = useAnimatedPresence(open, 130);
   const containerRef = useRef<HTMLDivElement>(null);
+  const clearingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const boundSessionId = resolveBoundSessionId(thread, activeParticipantKey);
   const pendingCompaction = Boolean(
-    activeParticipantKey && thread.memberPendingCompaction?.[activeParticipantKey],
+    activeParticipantKey
+      ? thread.memberPendingCompaction?.[activeParticipantKey]
+      : thread.memberPendingCompaction?.[thread.agentId],
   );
   const contextWindow = activeModel.contextWindow ?? 200_000;
 
-  const latestTurnInfo = useMemo<{ usage: UsageStats; agentId?: AgentId } | undefined>(() => {
+  const { latestTurnInfo, hasParticipantHistoricalUsage } = useMemo<{
+    latestTurnInfo: { usage: UsageStats; agentId?: AgentId } | undefined;
+    hasParticipantHistoricalUsage: boolean;
+  }>(() => {
+    let latest: { usage: UsageStats; agentId?: AgentId } | undefined;
+    let sessionBroken = false;
+    let hasHistorical = false;
     for (let i = thread.turns.length - 1; i >= 0; i -= 1) {
       const turn = thread.turns[i];
       if (turn.role !== "assistant" || turn.parallelWorktree) continue;
@@ -107,16 +183,29 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
           (!turn.memberId && turn.agentId === thread.agentId)
         : turn.agentId === thread.agentId;
       if (!matchesParticipant) continue;
-      if (turn.providerSessionId && boundSessionId !== turn.providerSessionId) {
-        return undefined;
-      }
       const usage = turn.usage ?? recoverLegacyUsage(turn.content);
-      if (usage) return { usage, agentId: turn.agentId };
+      if (usage) {
+        hasHistorical = true;
+      }
+      if (!sessionBroken && !latest) {
+        if (turn.providerSessionId && boundSessionId !== turn.providerSessionId) {
+          sessionBroken = true;
+        } else if (usage) {
+          latest = { usage, agentId: turn.agentId };
+        }
+      }
+      if (hasHistorical && (latest || sessionBroken)) {
+        break;
+      }
     }
-    return undefined;
+    return { latestTurnInfo: latest, hasParticipantHistoricalUsage: hasHistorical };
   }, [thread.turns, thread.agentId, activeParticipantKey, boundSessionId]);
 
   const latestUsage = latestTurnInfo?.usage;
+  const latestUsageRows = useMemo(
+    () => resolveLatestUsageDisplayRows(latestUsage),
+    [latestUsage],
+  );
   const trustedUsedTokens = computeContextWindowTokens(
     latestUsage,
     latestTurnInfo?.agentId ?? thread.agentId,
@@ -145,13 +234,16 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
       : percent < 1
         ? "<1%"
         : `${Math.round(percent)}%`;
-  const detailPercentText = isContextUnknown
-    ? "未知"
-    : percent === 0
-      ? "0%"
-      : percent < 0.1
-        ? "<0.1%"
-        : `${percent.toFixed(1)}%`;
+  const detailPercentText =
+    pendingCompaction && !boundSessionId && !latestUsage
+      ? "摘要就绪"
+      : isContextUnknown
+        ? "未知"
+        : percent === 0
+          ? "0%"
+          : percent < 0.1
+            ? "<0.1%"
+            : `${percent.toFixed(1)}%`;
 
   const autoCompactCeiling =
     autoCompactThresholdTokens > 0
@@ -200,7 +292,32 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - ratio);
 
-  if (!compacting && !boundSessionId && usedTokens === 0 && !isContextUnknown) {
+  const allowClearSession = canClearContextSession({ disabled, compacting, clearing });
+
+  const handleClearSession = async () => {
+    if (!allowClearSession || !tryBeginSingleFlight(clearingRef)) return;
+    setClearing(true);
+    setOpen(false);
+    try {
+      await onClearSession();
+    } catch {
+      // Error surfaced by parent banner
+    } finally {
+      clearingRef.current = false;
+      if (mountedRef.current) {
+        setClearing(false);
+      }
+    }
+  };
+
+  if (
+    !compacting &&
+    !pendingCompaction &&
+    !boundSessionId &&
+    !hasParticipantHistoricalUsage &&
+    usedTokens === 0 &&
+    !isContextUnknown
+  ) {
     return null;
   }
 
@@ -209,33 +326,45 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        aria-label={compacting ? "正在压缩上下文" : `上下文占用：${percentText}`}
+        aria-label={
+          compacting
+            ? "正在压缩上下文"
+            : pendingCompaction
+              ? "上下文摘要已就绪"
+              : `上下文占用：${percentText}`
+        }
         title={
           compacting
             ? "正在由模型提炼高密度工程状态摘要…"
-            : isContextUnknown
-              ? `上下文占用：未知（该 CLI 仅上报累计用量，将继续复用原会话）${
-                  latestCacheStats
-                    ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
-                    : ""
-                }`
-              : `上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
-                  latestCacheStats
-                    ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
-                    : ""
-                }`
+            : pendingCompaction
+              ? "智能工程摘要已就绪：下条消息将在全新低消耗窗口无缝续接（点击查看本会话累计用量）"
+              : isContextUnknown
+                ? `上下文占用：未知（该 CLI 仅上报累计用量，将继续复用原会话）${
+                    latestCacheStats
+                      ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
+                      : ""
+                  }`
+                : `上下文窗口：${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}${
+                    latestCacheStats
+                      ? ` · 缓存命中 ${Math.round(latestCacheStats.hitRate * 100)}%`
+                      : ""
+                  }`
         }
         className={cn(
           "inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11.5px] transition-colors hover:bg-zinc-100 hover:text-zinc-900",
           compacting
             ? "font-medium text-brand-600"
-            : isHighWater
-              ? "font-medium text-amber-600"
-              : "text-zinc-400",
+            : pendingCompaction
+              ? "font-medium text-emerald-600"
+              : isHighWater
+                ? "font-medium text-amber-600"
+                : "text-zinc-400",
         )}
       >
         {compacting ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+        ) : pendingCompaction ? (
+          <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
         ) : (
           <svg className="h-3.5 w-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
             <circle
@@ -261,8 +390,10 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             />
           </svg>
         )}
-        {(compacting || isContextUnknown || isHighWater || percent >= 40) && (
-          <span className="tabular-nums">{compacting ? "压缩中" : percentText}</span>
+        {(compacting || pendingCompaction || isContextUnknown || isHighWater || percent >= 40) && (
+          <span className="tabular-nums">
+            {compacting ? "压缩中" : pendingCompaction ? "摘要就绪" : percentText}
+          </span>
         )}
       </button>
 
@@ -373,19 +504,19 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
 
             {latestUsage && (
               <>
-                {latestUsage.outputTokens !== undefined && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">末步输出 Tokens</span>
+                {latestUsageRows.output && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">{latestUsageRows.output.label}</span>
                     <span className="text-zinc-600 tabular-nums">
-                      {latestUsage.outputTokens.toLocaleString()}
+                      {latestUsageRows.output.tokens.toLocaleString()}
                     </span>
                   </div>
                 )}
-                {latestUsage.cacheReadTokens !== undefined && latestUsage.cacheReadTokens > 0 && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">末步缓存读取</span>
+                {latestUsageRows.cacheRead && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">{latestUsageRows.cacheRead.label}</span>
                     <span className="text-zinc-600 tabular-nums">
-                      {latestUsage.cacheReadTokens.toLocaleString()}
+                      {latestUsageRows.cacheRead.tokens.toLocaleString()}
                     </span>
                   </div>
                 )}
@@ -453,12 +584,12 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
             )}
           </div>
 
-          {boundSessionId && (
+          {(boundSessionId || pendingCompaction) && (
             <div className="mt-3 space-y-1.5 border-t border-zinc-100 pt-2.5">
-              {onCompactSession && (
+              {boundSessionId && onCompactSession && (
                 <button
                   type="button"
-                  disabled={disabled || compacting}
+                  disabled={disabled || compacting || clearing}
                   onClick={() => {
                     setOpen(false);
                     void onCompactSession().catch(() => {});
@@ -481,15 +612,17 @@ export const ContextWindowIndicator = memo(function ContextWindowIndicator({
 
               <button
                 type="button"
-                disabled={disabled}
-                onClick={() => {
-                  setOpen(false);
-                  void onClearSession().catch(() => {});
-                }}
+                disabled={!allowClearSession}
+                aria-busy={clearing || undefined}
+                onClick={() => void handleClearSession()}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
               >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>彻底清空上下文</span>
+                {clearing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                <span>{clearing ? "正在清空上下文…" : "彻底清空上下文"}</span>
               </button>
             </div>
           )}
