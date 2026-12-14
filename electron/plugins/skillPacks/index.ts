@@ -15,11 +15,13 @@ import { DESIGN_AND_TUTOR_SKILL_SEEDS } from "./designAndTutorSkills";
 import { DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS } from "./desktopReleaseAndStorybookSkills";
 import { DOTNET_AND_ANDROID_SKILL_SEEDS } from "./dotnetAndAndroidSkills";
 import { E2E_AND_NEXTJS_SKILL_SEEDS } from "./e2eAndNextjsSkills";
+import { EDGE_DNS_QUIC_AND_NOTIFY_HUB_SKILL_SEEDS } from "./edgeDnsQuicAndNotifyHubSkills";
 import { EDITOR_AND_DATETIME_SKILL_SEEDS } from "./editorAndDatetimeSkills";
 import { EMAIL_AND_RATE_LIMIT_SKILL_SEEDS } from "./emailAndRateLimitSkills";
 import { ENTERPRISE_RUNTIME_SKILL_SEEDS } from "./enterpriseRuntimeSkills";
 import { FORMS_AND_DATA_GRID_SKILL_SEEDS } from "./formsAndDataGridSkills";
 import { FRONTEND_AND_DESIGN_SKILL_SEEDS } from "./frontendAndDesignSkills";
+import { GEO_AND_TAURI_DESKTOP_SKILL_SEEDS } from "./geoAndTauriDesktopSkills";
 import { GRPC_AND_AWS_SECURITY_SKILL_SEEDS } from "./grpcAndAwsSecuritySkills";
 import { INCIDENT_AND_TEAM_MCP_SKILL_SEEDS } from "./incidentAndTeamMcpSkills";
 import { INFRA_AND_SECURITY_SKILL_SEEDS } from "./infraAndSecuritySkills";
@@ -27,10 +29,12 @@ import { LANGUAGES_AND_RUNTIME_SKILL_SEEDS } from "./languagesAndRuntimeSkills";
 import { LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS } from "./localFirstAndAgentToolSkills";
 import { MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS } from "./mediaAndBatchSchedulerSkills";
 import { MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS } from "./mobileAndBrowserRuntimeSkills";
+import { MONEY_AND_VIDEO_STREAM_SKILL_SEEDS } from "./moneyAndVideoStreamSkills";
 import { MOTION_AND_ANALYTICS_SKILL_SEEDS } from "./motionAndAnalyticsSkills";
 import { MULTITENANT_AND_CAREER_SKILL_SEEDS } from "./multitenantAndCareerSkills";
 import { OSS_AND_CHALLENGER_SKILL_SEEDS } from "./ossAndChallengerSkills";
 import { OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS } from "./outboundHookAndCryptoSkills";
+import { PARTNER_API_AND_POST_INCIDENT_SKILL_SEEDS } from "./partnerApiAndPostIncidentSkills";
 import { PLATFORM_AND_BACKEND_SKILL_SEEDS } from "./platformAndBackendSkills";
 import { PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS } from "./productCopyAndFinopsSkills";
 import { PWA_AND_SUPPLY_CHAIN_SKILL_SEEDS } from "./pwaAndSupplyChainSkills";
@@ -47,6 +51,7 @@ import { SQLITE_AND_DESIGN_SYSTEM_SKILL_SEEDS } from "./sqliteAndDesignSystemSki
 import { SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS } from "./sreAndExperienceQualitySkills";
 import { STACK_AND_DISCOVERY_COACH_SKILL_SEEDS } from "./stackAndDiscoveryCoachSkills";
 import { SYSTEMS_LANGUAGES_SKILL_SEEDS } from "./systemsLanguagesSkills";
+import { TEST_AND_SEC_INTAKE_COACH_SKILL_SEEDS } from "./testAndSecIntakeCoachSkills";
 import type { BuiltinMarketplaceSeed } from "./types";
 import { UPGRADE_AND_AI_WORKFLOW_SKILL_SEEDS } from "./upgradeAndAiWorkflowSkills";
 import { VUE_AND_CLOUD_INFRA_SKILL_SEEDS } from "./vueAndCloudInfraSkills";
@@ -74,11 +79,13 @@ export {
   DESKTOP_RELEASE_AND_STORYBOOK_SKILL_SEEDS,
   DOTNET_AND_ANDROID_SKILL_SEEDS,
   E2E_AND_NEXTJS_SKILL_SEEDS,
+  EDGE_DNS_QUIC_AND_NOTIFY_HUB_SKILL_SEEDS,
   EDITOR_AND_DATETIME_SKILL_SEEDS,
   EMAIL_AND_RATE_LIMIT_SKILL_SEEDS,
   ENTERPRISE_RUNTIME_SKILL_SEEDS,
   FORMS_AND_DATA_GRID_SKILL_SEEDS,
   FRONTEND_AND_DESIGN_SKILL_SEEDS,
+  GEO_AND_TAURI_DESKTOP_SKILL_SEEDS,
   GRPC_AND_AWS_SECURITY_SKILL_SEEDS,
   INCIDENT_AND_TEAM_MCP_SKILL_SEEDS,
   INFRA_AND_SECURITY_SKILL_SEEDS,
@@ -86,10 +93,12 @@ export {
   LOCAL_FIRST_AND_AGENT_TOOL_SKILL_SEEDS,
   MEDIA_AND_BATCH_SCHEDULER_SKILL_SEEDS,
   MOBILE_AND_BROWSER_RUNTIME_SKILL_SEEDS,
+  MONEY_AND_VIDEO_STREAM_SKILL_SEEDS,
   MOTION_AND_ANALYTICS_SKILL_SEEDS,
   MULTITENANT_AND_CAREER_SKILL_SEEDS,
   OSS_AND_CHALLENGER_SKILL_SEEDS,
   OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS,
+  PARTNER_API_AND_POST_INCIDENT_SKILL_SEEDS,
   PLATFORM_AND_BACKEND_SKILL_SEEDS,
   PRODUCT_COPY_AND_FINOPS_SKILL_SEEDS,
   PWA_AND_SUPPLY_CHAIN_SKILL_SEEDS,
@@ -106,6 +115,7 @@ export {
   SRE_AND_EXPERIENCE_QUALITY_SKILL_SEEDS,
   STACK_AND_DISCOVERY_COACH_SKILL_SEEDS,
   SYSTEMS_LANGUAGES_SKILL_SEEDS,
+  TEST_AND_SEC_INTAKE_COACH_SKILL_SEEDS,
   UPGRADE_AND_AI_WORKFLOW_SKILL_SEEDS,
   VUE_AND_CLOUD_INFRA_SKILL_SEEDS,
   WEB_DEBUG_AND_CODEMOD_SKILL_SEEDS,
@@ -186,4 +196,10 @@ export const ENGINEERING_SKILL_PACK_SEEDS: BuiltinMarketplaceSeed[] = [
   ...OUTBOUND_HOOK_AND_CRYPTO_SKILL_SEEDS,
   ...SQLITE_AND_DESIGN_SYSTEM_SKILL_SEEDS,
   ...CI_RELEASE_AND_BILLING_METER_SKILL_SEEDS,
+  // Batch 12 (10 specialist Interactive ask-user Coaches for Test Strategy/AppSec Intake/Partner API/Post-Incident Actions + Money Rounding, HLS Streaming, PostGIS Maps, Tauri v2, HTTP/3-WAF & Notification Inbox Hub — 130 packs)
+  ...TEST_AND_SEC_INTAKE_COACH_SKILL_SEEDS,
+  ...PARTNER_API_AND_POST_INCIDENT_SKILL_SEEDS,
+  ...MONEY_AND_VIDEO_STREAM_SKILL_SEEDS,
+  ...GEO_AND_TAURI_DESKTOP_SKILL_SEEDS,
+  ...EDGE_DNS_QUIC_AND_NOTIFY_HUB_SKILL_SEEDS,
 ];

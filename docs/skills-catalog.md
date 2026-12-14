@@ -1,10 +1,10 @@
-# Orchestrator 内置技能包与插件目录（120 套件全览）
+# Orchestrator 内置技能包与插件目录（130 套件全览）
 
-本文档汇总 Orchestrator 内置市场全部 **120 个官方技能与插件套件**（共 **350 个无冲突斜杠指令**），按业务分类分组索引，方便团队快速检索、按需启用与排查触发边界。
+本文档汇总 Orchestrator 内置市场全部 **130 个官方技能与插件套件**（共 **380 个无冲突斜杠指令**），按业务分类分组索引，方便团队快速检索、按需启用与排查触发边界。
 
 > **智能按需激活机制**：
 > - **常驻核心（3 个）**：`interactive-clarifier`（默认首位）、`dev-plan-coach`、`code-review-toolkit`——每轮对话直接注入 `<project_rules>`，总常驻预算稳定控制在 `<= 4,000` 字符且 `0` 截断。
-> - **按需专项（115 个）**：默认在日常闲聊（如「你好」「帮我看下这个文件」）下 **零注入、零上下文开销**；仅当用户输入对应 `/斜杠指令` 或命中高精度中英双语领域关键词时即时激活（全量关键词 0 重复、0 跨包重叠）。
+> - **按需专项（125 个）**：默认在日常闲聊（如「你好」「帮我看下这个文件」）下 **零注入、零上下文开销**；仅当用户输入对应 `/斜杠指令` 或命中高精度中英双语领域关键词时即时激活（全量关键词 0 重复、0 跨包重叠）。
 > - **纯配置/模板（2 个）**：仅提供 MCP 服务声明或外接适配器脚手架，不占用规则预算。
 > - **安全底线**：所有 MCP 套件均通过本地 `0600` 权限存储与 `envKeys` 注入凭据，**零硬编码密钥、永不向 Prompt 泄露 `secret` 字段**。自定义插件编写请参考 [Orchestrator Plugin SDK v1.0 开发指南](./plugin-sdk.md)。
 
@@ -14,10 +14,10 @@
 
 | 分类 | 套件数 | 定位说明 |
 | :--- | :---: | :--- |
-| [工作流与协作引导（Workflow）](#workflow) | 23 | 需求澄清、方案规划、选型/探索/建模/UI/QA/性能交互访谈、RFC 对齐与多智能体协同 |
-| [代码审查与质量安全（Review）](#review) | 19 | 代码评审、缺陷排查、测试/压测与混沌演练、密码学、供应链与威胁建模、无障碍与合规审计 |
-| [架构设计与专项技术栈（Architecture）](#architecture) | 45 | 全栈语言框架、数据库/SQLite/内存键值、出站回调、设计系统、套餐权益、审计台账、PWA 与离线同步 |
-| [发布运维与基础设施（Release）](#release) | 12 | CI/CD 分片与发版列车、K8s/Terraform、云安全、可观测性、桌面签名更新与成本治理 |
+| [工作流与协作引导（Workflow）](#workflow) | 27 | 需求澄清、方案规划、选型/探索/建模/UI/QA/测试/安全/对接/复盘交互访谈与多智能体协同 |
+| [代码审查与质量安全（Review）](#review) | 20 | 代码评审、缺陷排查、测试/压测与混沌演练、密码学、金融精度、供应链与威胁建模、无障碍与合规审计 |
+| [架构设计与专项技术栈（Architecture）](#architecture) | 49 | 全栈语言框架、数据库/SQLite/PostGIS/内存键值、Tauri、流媒体、通知中心、出站回调、设计系统与离线同步 |
+| [发布运维与基础设施（Release）](#release) | 13 | CI/CD 分片与发版列车、域名切换与 HTTP/3 WAF、K8s/Terraform、云安全、可观测性、桌面签名与成本治理 |
 | [交互体验、工具与数据效率（Utility）](#utility) | 16 | UI/动效、跨浏览器兼容、富文本编辑、表单表格、SEO、命令行体验、数据分析与导出 |
 | [MCP 外部服务集成套件（MCP）](#mcp) | 4 | 严格仅通过 envKeys 绑定本地 0600 密钥（零硬编码凭据）的声明式 MCP 套件 |
 | [外接 Agent 适配器模板（Adapter）](#adapter) | 1 | 通过声明式清单与宿主桥接接入自定义外部智能体运行时 |
@@ -25,7 +25,7 @@
 ---
 
 <a id="workflow"></a>
-## 工作流与协作引导（Workflow）（23 个）
+## 工作流与协作引导（Workflow）（27 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -52,11 +52,15 @@
 | `release-qa-signoff-coach` | 发版前 QA 验收与 Go/No-Go 签收教练 | 按需 | `/qa-signoff` `/go-live-check` `/smoke-matrix` | 重大功能或变更发版前，先用 ask-user 交互卡片快速对齐变更爆炸半径、受影响端与旧客户端兼容要求，再生成高信噪比 Go/No-Go 门禁与分级冒烟测试矩阵。 |
 | `ui-wireframe-flow-coauthor` | 界面信息架构与交互状态流共创师 | 按需 | `/flow-interview` `/screen-states` `/nav-architecture` | 写前端组件代码前，先用 ask-user 卡片快速对齐信息密度、导航形态与主次操作层级，配合 compare 布局权衡与 mindmap 信息树，补齐空态/加载/错误与快捷键交互规格。 |
 | `perf-bottleneck-diagnostician` | 全栈性能瓶颈与火焰图交互诊断官 | 按需 | `/perf-triage` `/flamegraph-read` `/bottleneck-plan` | 遇到“系统/页面变慢”却缺实测线索时，先用 ask-user 卡片快速分层定位症状（冷启动/CPU/P99 尾延迟/内存增长/I/O 锁争用），指导精准采样读懂火焰图并按阿姆达尔定律排序最高 ROI 优化。 |
+| `test-strategy-coauthor` | 测试策略与质量门禁体系共创师 | 按需 | `/test-pyramid` `/qa-strategy` `/contract-test` | 搭建仓库自动化测试与质量门禁前，先用 ask-user 卡片对齐发版频率、外部依赖复杂度与 CI 预算，再用 compare 与 flowchart 规划高投入产出比的测试奖杯分层与契约测试边界。 |
+| `security-review-scoper` | 发版前安全评审与数据分级定界官 | 按需 | `/sec-intake` `/data-classify` `/compliance-scope` | 新功能或外部集成上线前，先用结构化 ask-user 问卷完成数据敏感度分级（公开/内部/机密/受监管）与暴露面识别，再用 flowchart 划定信任边界并区分 P0 上线阻断项与后续加固项。 |
+| `api-integration-scoper` | 第三方外部 API 对接与同步架构共创官 | 按需 | `/partner-api` `/sync-strategy` `/webhook-vs-poll` | 对接外部 SaaS / ERP / CRM / 生态合作方 API 前，先用 ask-user 卡片锁定实时性、上游限速与宕机缓冲诉求，再用 compare 与 flowchart 设计抗上游抖动的防腐层与同步策略。 |
+| `post-incident-action-coach` | 无指责根因剖析与防复发改进行动教练 | 按需 | `/root-cause-5why` `/action-items` `/reliability-roadmap` | 故障恢复或反复踩坑后，先用 ask-user 卡片剥离“怪人粗心”的伪根因、聚焦系统性失守环节，再把复盘结论转化为高杠杆、带截止日期与工程防线的改进项（配 compare 与 mindmap）。 |
 
 ---
 
 <a id="review"></a>
-## 代码审查与质量安全（Review）（19 个）
+## 代码审查与质量安全（Review）（20 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -79,11 +83,12 @@
 | `supply-chain-sbom-guardian` | 软件供应链安全、锁文件与 SBOM 护卫 | 按需 | `/dep-audit` `/sbom-check` `/lockfile-sec` | 守护开源依赖供应链防线：锁文件篡改与投毒（Typosquatting / postinstall 脚本）审查、可达性 CVE 精准分诊、CycloneDX/SPDX SBOM 生成及安全自动升级护栏。 |
 | `chaos-load-perf-testing` | 压测建模、长稳测试与混沌演练专家 | 按需 | `/load-plan` `/k6-script` `/chaos-drill` | 用真实流量模型验证系统极限与韧性：k6 / Locust 开放到达率建模（消除协调遗漏失真）、长稳浸泡测泄漏、以及带爆炸半径护栏与自动中止闸门的安全混沌演练。 |
 | `cryptography-secrets-kms-pro` | 应用密码学、信封加密与密钥轮换审计师 | 按需 | `/crypto-audit` `/secret-rotate` `/envelope-enc` | 严守现代应用密码学安全基线：消灭 AES-GCM Nonce 重用、ECB 模式与弱密码哈希，落地 Argon2id、常量时间比较、带版本前缀的信封加密（DEK/KEK）与零停机密钥轮换。 |
+| `currency-money-rounding-guard` | 金融金额精度、多币种换算与舍入护卫 | 按需 | `/money-audit` `/fx-convert` `/tax-rounding` | 彻底消灭财务与交易代码中的精度漂移：禁用 IEEE-754 浮点算钱、兼容 0/2/3 位小数币种（JPY/USD/KWD）、精确分摊不丢 1 分钱（Penny Allocation）、汇率快照锁定及复式记账不变量。 |
 
 ---
 
 <a id="architecture"></a>
-## 架构设计与专项技术栈（Architecture）（45 个）
+## 架构设计与专项技术栈（Architecture）（49 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -132,11 +137,15 @@
 | `sqlite-embedded-local-pro` | 嵌入式本地库 WAL 调优与 FTS5 搜索专家 | 按需 | `/sqlite-audit` `/wal-tuning` `/fts5-search` | 专攻桌面端（Electron）与单机高并发 SQLite / LibSQL 生产实战：WAL 模式与 busy_timeout 防 SQLITE_BUSY、BEGIN IMMEDIATE 写锁纪律、FTS5 全文索引及在线安全热备。 |
 | `design-system-token-architect` | 多主题设计系统与无头组件库架构师 | 按需 | `/token-arch` `/component-api` `/a11y-primitives` | 构建跨品牌、可演进的设计系统与基础组件库：三层 W3C DTCG 令牌架构（Primitive → Semantic → Component）、复合/无头组件 API、受控非受控双模式与平滑弃用演进。 |
 | `billing-entitlements-metering` | SaaS 套餐权益、用量计量与升降级架构师 | 按需 | `/entitlement-design` `/usage-meter` `/plan-upgrade` | 解耦支付网关与运行时权益判定：本地投影高可用 Entitlements 引擎（外部计费抖动不锁死付费用户）、幂等用量计量聚合、席位按比例折算与欠费宽限期状态机。 |
+| `image-video-streaming-hls` | HLS / DASH 自适应流媒体视频架构师 | 按需 | `/hls-design` `/video-opt` `/adaptive-abr` | 打造秒开不卡顿的现代点播与直播视频管线：HLS / CMAF 多码率转码阶梯、hls.js 与 Safari 原生播放统一封装、防抖起播缓冲策略及签名 URL / Token 盗链防护。 |
+| `geospatial-maps-postgis-pro` | PostGIS 空间索引与高性能地图可视化专家 | 按需 | `/postgis-audit` `/geo-query` `/map-perf` | 驾驭亿级地理空间检索与十万点流畅地图：GEOGRAPHY vs GEOMETRY（SRID 4326/3857）、GiST 索引与 ST_DWithin 避坑、H3/Geohash 空间分桶及 MapLibre 矢量瓦片与聚合优化。 |
+| `tauri-rust-desktop-pro` | Tauri v2 轻量桌面端安全与 IPC 工匠 | 按需 | `/tauri-sec` `/tauri-ipc` `/tauri-bundle` | 专攻 Tauri v2 跨平台轻量桌面应用工程：最小权限 Capabilities / ACL 作用域锁定、强类型 Command IPC 与 async Mutex 防死锁、高效二进制流传输及 Sidecar 跨平台打包。 |
+| `notification-inbox-push-hub` | 多渠道通知中心与站内信收件箱架构师 | 按需 | `/notify-hub` `/digest-batch` `/pref-matrix` | 构建克制不骚扰的多渠道通知中枢：站内信收件箱、Push/邮件/IM 智能路由扇出、按用户时区生效的免打扰与偏好矩阵、高频事件折叠摘要及无锁未读红点计数。 |
 
 ---
 
 <a id="release"></a>
-## 发布运维与基础设施（Release）（12 个）
+## 发布运维与基础设施（Release）（13 个）
 
 | ID | 中文名称 | 激活模式 | 斜杠指令 | 简介 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -152,6 +161,7 @@
 | `terraform-aws-cloud-sec` | AWS 与云基础设施安全加固专家 | 按需 | `/iam-audit` `/vpc-review` `/s3-lockdown` | 严查云 IAM 最小权限与 OIDC 短期凭据替代长效密钥、收紧 VPC / 安全组暴露面、锁死 S3 公共访问与 KMS 加密，守护云端基础设施防线。 |
 | `email-deliverability-transactional` | 事务邮件送达率与模板工程专家 | 按需 | `/email-audit` `/spf-dkim` `/template-check` | 保障高送达、零重复的事务邮件体系：SPF / DKIM / DMARC 对齐与子域隔离、RFC 8058 一键退订合规、幂等发信队列、深色模式与纯文本兜底。 |
 | `monorepo-ci-release-pipeline` | 高速 CI 分片、合并队列与发版列车架构师 | 按需 | `/ci-speed` `/affected-graph` `/release-train` | 治理大仓库与高频团队的 CI 慢、合并冲突与发布手忙脚乱：受影响图（Affected Graph）精准构建、测试分片、远程缓存命中、合并队列及 Changesets 自动化发版列车。 |
+| `dns-http3-quic-edge-sec` | 边缘域名切换、HTTP/3 (QUIC) 与 WAF 专家 | 按需 | `/dns-audit` `/http3-tune` `/waf-rules` | 护航零中断域名迁移与边缘网络加速安全：切换前 TTL 预降权、Apex CNAME 展平、CAA/HSTS Preload 避坑、HTTP/3 0-RTT 防重放安全约束及低误杀边缘 WAF 规则治理。 |
 
 ---
 
