@@ -773,6 +773,7 @@ export const WorkbenchPanel = memo(function WorkbenchPanel({
             onClearSession={onClearSession}
             onQuoteDiff={onSendErrorToComposer}
             onOpenFile={onOpenFileInViewer}
+            onGitChanged={onFileSaved}
             onMergeWorktree={onMergeWorktree}
             onRemoveWorktree={onRemoveWorktree}
           />

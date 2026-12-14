@@ -1,5 +1,6 @@
 import type { SetStateAction } from "react";
 import type { LocalFilePreviewResult, Thread, Workspace } from "../../shared/types";
+import { isImeComposing, type KeyboardEventLike } from "./keyboard";
 
 export interface ViewerTab {
   id: string;
@@ -114,6 +115,64 @@ export function shouldSilentRefreshTab(
     !state.savingTabIds[tab.id] &&
     !isViewerTabDirty(state.draftsByTabId, tab)
   );
+}
+
+/**
+ * Returns false while an async disk write (`writeLocalFile`) is in flight for `tabId`,
+ * blocking close, exit-edit, discard, and reload actions that would wipe an active save.
+ */
+export function canMutateViewerTab(
+  savingTabIds: Readonly<Record<string, boolean>>,
+  tabId: string,
+): boolean {
+  return !savingTabIds[tabId];
+}
+
+export interface FileViewerKeyEventLike extends KeyboardEventLike {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+}
+
+export type FileEditorKeyAction = "save" | "indent" | "exit-edit" | null;
+
+export function resolveFileEditorKeyAction(
+  event: FileViewerKeyEventLike,
+  options: { isDirty: boolean; isSaving: boolean },
+): FileEditorKeyAction {
+  if (isImeComposing(event)) return null;
+  const lowerKey = event.key.toLowerCase();
+  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "s") {
+    return "save";
+  }
+  if (event.key === "Tab") {
+    return "indent";
+  }
+  if (event.key === "Escape" && !options.isDirty && !options.isSaving) {
+    return "exit-edit";
+  }
+  return null;
+}
+
+export type FileViewerPanelKeyAction = "save" | "open-find" | "close-find" | null;
+
+export function resolveFileViewerPanelKeyAction(
+  event: FileViewerKeyEventLike,
+  options: { isEditingActive: boolean; isSourceView: boolean; findOpen: boolean },
+): FileViewerPanelKeyAction {
+  if (isImeComposing(event)) return null;
+  const lowerKey = event.key.toLowerCase();
+  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "s") {
+    return options.isEditingActive ? "save" : null;
+  }
+  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "f") {
+    return options.isSourceView ? "open-find" : null;
+  }
+  if (event.key === "Escape" && options.findOpen) {
+    return "close-find";
+  }
+  return null;
 }
 
 function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -314,7 +373,8 @@ export class FileEditorSessions {
       let draftsByTabId = state.draftsByTabId;
       let saveErrorsByTabId = state.saveErrorsByTabId;
 
-      if (options?.forceReplaceContent) {
+      const isSavingTab = Boolean(state.savingTabIds[tabId]);
+      if (options?.forceReplaceContent && !isSavingTab) {
         draftsByTabId = omitRecordKey(draftsByTabId, tabId);
         saveErrorsByTabId = omitRecordKey(saveErrorsByTabId, tabId);
         if (editingTabIds[tabId] && !isViewerTabEditable(nextTab)) {
@@ -325,7 +385,10 @@ export class FileEditorSessions {
       let tabs: ViewerTab[];
       if (existing) {
         const preserveEditor =
-          !options?.forceReplaceContent && Boolean(state.editingTabIds[tabId]);
+          isSavingTab ||
+          (!options?.forceReplaceContent &&
+            (Boolean(state.editingTabIds[tabId]) ||
+              isViewerTabDirty(state.draftsByTabId, existing)));
         const mergedTab = preserveEditor
           ? { ...existing, line: nextTab.line, endLine: nextTab.endLine }
           : nextTab;

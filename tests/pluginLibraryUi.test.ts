@@ -34,7 +34,12 @@ import {
   PluginSettingsForm,
 } from "../src/components/PluginLibraryModal";
 import { Sidebar, findThreadSearchSnippet } from "../src/components/Sidebar";
-import { tryBeginSingleFlight } from "../src/lib/asyncGuards";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+  tryBeginSingleFlight,
+} from "../src/lib/asyncGuards";
 import {
   COMPACT_SUCCESS_BANNER,
   MARKETPLACE_PAGE_SIZE,
@@ -60,6 +65,8 @@ import {
   getAvailableMarketplaceCategories,
   getMarketplaceInstalledScopes,
   getPluginMissingRequiredKeys,
+  isCustomSkillDraftDirty,
+  isEditableSkillDraftDirty,
   isMarketplaceEntryInstalledInScope,
   isPluginSettingsDirty,
   mergeSlashCommands,
@@ -67,6 +74,7 @@ import {
   parseSkillKeywordsInput,
   rankSlashCommands,
   resolveCompactSessionOutcome,
+  resolvePluginModalCloseAction,
   resolveStarterBundles,
   sliceMarketplaceEntries,
   slugifyCustomSkillId,
@@ -2729,5 +2737,104 @@ describe("In-app Skill Editor & External Adapter Probe UI (P2+P4)", () => {
       }),
     );
     expect(pickerHtml).toContain("GPT-5");
+  });
+
+  it("F36: tracks dirty states on CustomSkillWizard/InstalledSkillEditorPanel, guards modal close, and isolates workspace mutation epochs", () => {
+    // 1. CustomSkillWizard dirty detection
+    const cleanWizard = createInitialCustomSkillDraft();
+    expect(isCustomSkillDraftDirty(cleanWizard)).toBe(false);
+    expect(isCustomSkillDraftDirty({ ...cleanWizard, name: "   " })).toBe(false);
+    expect(isCustomSkillDraftDirty({ ...cleanWizard, name: "隐私合规检查" })).toBe(true);
+    expect(isCustomSkillDraftDirty({ ...cleanWizard, activation: "always" })).toBe(true);
+    expect(isCustomSkillDraftDirty({ ...cleanWizard, ruleMarkdown: "## 规则" })).toBe(true);
+
+    // 2. InstalledSkillEditorPanel dirty detection
+    const basePlugin = makeInstalledPlugin();
+    const initialEditable = extractEditableSkillDraft(basePlugin.manifest, []);
+    expect(isEditableSkillDraftDirty(initialEditable, initialEditable)).toBe(false);
+    expect(
+      isEditableSkillDraftDirty({ ...initialEditable, name: "更新后的名称" }, initialEditable),
+    ).toBe(true);
+    expect(
+      isEditableSkillDraftDirty(
+        { ...initialEditable, ruleMarkdown: `${initialEditable.ruleMarkdown}\n新增条款` },
+        initialEditable,
+      ),
+    ).toBe(true);
+
+    // 3. Modal close decision protects unsaved drafts and blocks while busy
+    expect(
+      resolvePluginModalCloseAction({
+        busy: true,
+        hasUnsavedEdits: false,
+        confirmOpen: false,
+        source: "escape",
+      }),
+    ).toBe("block");
+    expect(
+      resolvePluginModalCloseAction({
+        busy: false,
+        hasUnsavedEdits: false,
+        confirmOpen: false,
+        source: "backdrop",
+      }),
+    ).toBe("close");
+    expect(
+      resolvePluginModalCloseAction({
+        busy: false,
+        hasUnsavedEdits: true,
+        confirmOpen: false,
+        source: "button",
+      }),
+    ).toBe("confirm");
+    expect(
+      resolvePluginModalCloseAction({
+        busy: false,
+        hasUnsavedEdits: true,
+        confirmOpen: true,
+        source: "escape",
+      }),
+    ).toBe("dismiss-confirm");
+
+    // 4. Workspace epoch invalidation unblocks new workspace and suppresses stale settlement
+    const actionBusyRef = { current: false };
+    const actionSeqRef = { current: 0 };
+    const ws1Seq = beginSingleFlightSeq(actionBusyRef, actionSeqRef);
+    expect(ws1Seq).toBe(1);
+    invalidateSingleFlightSeq(actionBusyRef, actionSeqRef);
+    expect(actionBusyRef.current).toBe(false);
+    const ws2Seq = beginSingleFlightSeq(actionBusyRef, actionSeqRef);
+    expect(ws2Seq).toBe(3);
+    expect(finishSingleFlightSeq(actionBusyRef, actionSeqRef, ws1Seq!)).toBe(false);
+    expect(actionBusyRef.current).toBe(true);
+    expect(finishSingleFlightSeq(actionBusyRef, actionSeqRef, ws2Seq!)).toBe(true);
+    expect(actionBusyRef.current).toBe(false);
+
+    // 5. SSR smoke verification for forms with dirtyKey/onDirtyChange and initialTab="external"
+    const wizardHtml = renderToStaticMarkup(
+      createElement(CustomSkillWizard, {
+        scope: "global",
+        busy: false,
+        dirtyKey: "custom-skill-wizard",
+        onDirtyChange: () => {},
+        onChangeScope: () => {},
+        onSubmit: async () => true,
+      }),
+    );
+    expect(wizardHtml).toContain("技能名称");
+
+    const editorHtml = renderToStaticMarkup(
+      createElement(InstalledSkillEditorPanel, {
+        plugin: basePlugin,
+        sourceManifest: basePlugin.manifest,
+        sourceFiles: [],
+        busy: false,
+        dirtyKey: "editor:global:demo",
+        onDirtyChange: () => {},
+        onCancel: () => {},
+        onSave: async () => true,
+      }),
+    );
+    expect(editorHtml).toContain("应用内编辑插件规则");
   });
 });

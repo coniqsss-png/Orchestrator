@@ -58,7 +58,11 @@ import {
   type PluginSkillActivation,
   type ProbeExternalAdapterResult,
 } from "../../shared/types";
-import { tryBeginSingleFlight } from "../lib/asyncGuards";
+import {
+  beginSingleFlightSeq,
+  finishSingleFlightSeq,
+  invalidateSingleFlightSeq,
+} from "../lib/asyncGuards";
 import { isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import {
@@ -86,9 +90,12 @@ import {
   formatPluginRuleBudget,
   getAvailableMarketplaceCategories,
   getPluginMissingRequiredKeys,
+  isCustomSkillDraftDirty,
+  isEditableSkillDraftDirty,
   isPluginSettingsDirty,
   parseImportablePluginJson,
   parseSkillKeywordsInput,
+  resolvePluginModalCloseAction,
   resolveStarterBundles,
   slugifyCustomSkillId,
   validatePluginSettingsDraft,
@@ -237,6 +244,8 @@ export interface PluginSettingsFormProps {
   plugin: InstalledPluginRecord;
   busy: boolean;
   savedFlash: boolean;
+  dirtyKey?: string;
+  onDirtyChange?: (key: string, dirty: boolean) => void;
   onSave: (
     plugin: InstalledPluginRecord,
     draft: PluginSettingsDraft,
@@ -247,6 +256,8 @@ export const PluginSettingsForm = memo(function PluginSettingsForm({
   plugin,
   busy,
   savedFlash,
+  dirtyKey,
+  onDirtyChange,
   onSave,
 }: PluginSettingsFormProps) {
   const schema = plugin.manifest.settingsSchema ?? [];
@@ -274,12 +285,25 @@ export const PluginSettingsForm = memo(function PluginSettingsForm({
     prevPersistedSignatureRef.current = persistedSignature;
     setDraft(persistedDraft);
     setFieldErrors({});
+    setRevealedSecrets({});
   }, [persistedSignature, persistedDraft]);
 
   const dirty = useMemo(
     () => isPluginSettingsDirty(schema, draft, plugin.settings),
     [schema, draft, plugin.settings],
   );
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    onDirtyChange(dirtyKey, dirty);
+  }, [dirtyKey, onDirtyChange, dirty]);
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    return () => {
+      onDirtyChange(dirtyKey, false);
+    };
+  }, [dirtyKey, onDirtyChange]);
 
   const handleFieldChange = (field: PluginSettingField, value: string | boolean) => {
     setDraft((prev) => ({ ...prev, [field.key]: value }));
@@ -305,12 +329,14 @@ export const PluginSettingsForm = memo(function PluginSettingsForm({
       prevPersistedSignatureRef.current = JSON.stringify(nextDraft);
       setDraft(nextDraft);
       setFieldErrors({});
+      setRevealedSecrets({});
     }
   };
 
   const handleReset = () => {
     setDraft(createPluginSettingsDraft(schema, plugin.settings));
     setFieldErrors({});
+    setRevealedSecrets({});
   };
 
   return (
@@ -864,6 +890,8 @@ export interface CustomSkillWizardProps {
   scope: PluginScope;
   workspacePath?: string;
   busy: boolean;
+  dirtyKey?: string;
+  onDirtyChange?: (key: string, dirty: boolean) => void;
   onChangeScope: (scope: PluginScope) => void;
   onSubmit: (input: CreateLocalPluginInput) => Promise<boolean>;
 }
@@ -872,6 +900,8 @@ export const CustomSkillWizard = memo(function CustomSkillWizard({
   scope,
   workspacePath,
   busy,
+  dirtyKey,
+  onDirtyChange,
   onChangeScope,
   onSubmit,
 }: CustomSkillWizardProps) {
@@ -886,6 +916,20 @@ export const CustomSkillWizard = memo(function CustomSkillWizard({
       wizardMountedRef.current = false;
     };
   }, []);
+
+  const dirty = useMemo(() => isCustomSkillDraftDirty(draft), [draft]);
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    onDirtyChange(dirtyKey, dirty);
+  }, [dirtyKey, onDirtyChange, dirty]);
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    return () => {
+      onDirtyChange(dirtyKey, false);
+    };
+  }, [dirtyKey, onDirtyChange]);
 
   const validation = useMemo(
     () => buildCustomSkillPluginPayload(draft, scope, workspacePath),
@@ -1571,6 +1615,8 @@ export interface InstalledSkillEditorPanelProps {
   sourceManifest: PluginManifest;
   sourceFiles: readonly PluginMarketplaceFile[];
   busy: boolean;
+  dirtyKey?: string;
+  onDirtyChange?: (key: string, dirty: boolean) => void;
   onCancel: () => void;
   onSave: (
     plugin: InstalledPluginRecord,
@@ -1584,18 +1630,39 @@ export const InstalledSkillEditorPanel = memo(function InstalledSkillEditorPanel
   sourceManifest,
   sourceFiles,
   busy,
+  dirtyKey,
+  onDirtyChange,
   onCancel,
   onSave,
 }: InstalledSkillEditorPanelProps) {
-  const [draft, setDraft] = useState<EditableSkillDraft>(() =>
-    extractEditableSkillDraft(sourceManifest, sourceFiles),
+  const initialDraft = useMemo(
+    () => extractEditableSkillDraft(sourceManifest, sourceFiles),
+    [sourceManifest, sourceFiles],
   );
+  const [draft, setDraft] = useState<EditableSkillDraft>(initialDraft);
   const [submittedOnce, setSubmittedOnce] = useState(false);
 
   useEffect(() => {
-    setDraft(extractEditableSkillDraft(sourceManifest, sourceFiles));
+    setDraft(initialDraft);
     setSubmittedOnce(false);
-  }, [sourceManifest, sourceFiles]);
+  }, [initialDraft]);
+
+  const dirty = useMemo(
+    () => isEditableSkillDraftDirty(draft, initialDraft),
+    [draft, initialDraft],
+  );
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    onDirtyChange(dirtyKey, dirty);
+  }, [dirtyKey, onDirtyChange, dirty]);
+
+  useEffect(() => {
+    if (!dirtyKey || !onDirtyChange) return;
+    return () => {
+      onDirtyChange(dirtyKey, false);
+    };
+  }, [dirtyKey, onDirtyChange]);
 
   const validation = useMemo(
     () => applyEditableSkillDraft(sourceManifest, sourceFiles, draft),
@@ -2026,15 +2093,47 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
   const [adapterProbeResults, setAdapterProbeResults] = useState<
     Record<string, ProbeExternalAdapterResult>
   >({});
+  const [dirtyFormKeys, setDirtyFormKeys] = useState<Record<string, boolean>>({});
+  const [confirmDiscardClose, setConfirmDiscardClose] = useState(false);
 
   const mountedRef = useRef(true);
   const wasOpenRef = useRef(false);
   const inFlightActionRef = useRef(false);
+  const actionSeqRef = useRef(0);
+  const workspaceEpochRef = useRef(0);
   const probeEpochRef = useRef(0);
   const probingAdapterKeysRef = useRef<Record<string, boolean>>({});
   const copiedTimerRef = useRef<number | null>(null);
   const copiedBannerTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
+
+  const hasUnsavedEdits = useMemo(
+    () => Object.values(dirtyFormKeys).some(Boolean),
+    [dirtyFormKeys],
+  );
+  const hasUnsavedEditsRef = useRef(hasUnsavedEdits);
+  hasUnsavedEditsRef.current = hasUnsavedEdits;
+  const confirmDiscardCloseRef = useRef(confirmDiscardClose);
+  confirmDiscardCloseRef.current = confirmDiscardClose;
+
+  useEffect(() => {
+    if (!hasUnsavedEdits && confirmDiscardClose) {
+      setConfirmDiscardClose(false);
+    }
+  }, [hasUnsavedEdits, confirmDiscardClose]);
+
+  const handleDirtyFormChange = useCallback((formKey: string, dirty: boolean) => {
+    setDirtyFormKeys((prev) => {
+      const current = Boolean(prev[formKey]);
+      if (current === dirty) return prev;
+      if (!dirty) {
+        const next = { ...prev };
+        delete next[formKey];
+        return next;
+      }
+      return { ...prev, [formKey]: true };
+    });
+  }, []);
 
   // Sliding 3-tab pill measurement
   const tabStripRef = useRef<HTMLDivElement>(null);
@@ -2047,11 +2146,39 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const busy = rescanning || importingLocal || refreshingRegistries || mutatingKey !== null;
 
+  const handleRequestClose = useCallback(
+    (source: "escape" | "backdrop" | "button") => {
+      const action = resolvePluginModalCloseAction({
+        busy: busy || inFlightActionRef.current,
+        hasUnsavedEdits: hasUnsavedEditsRef.current,
+        confirmOpen: confirmDiscardCloseRef.current,
+        source,
+      });
+      if (action === "close") {
+        setConfirmDiscardClose(false);
+        onClose();
+      } else if (action === "confirm") {
+        setConfirmDiscardClose(true);
+      } else if (action === "dismiss-confirm") {
+        setConfirmDiscardClose(false);
+      }
+    },
+    [busy, onClose],
+  );
+
+  const handleForceClose = useCallback(() => {
+    setConfirmDiscardClose(false);
+    setDirtyFormKeys({});
+    onClose();
+  }, [onClose]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      workspaceEpochRef.current += 1;
       probeEpochRef.current += 1;
+      invalidateSingleFlightSeq(inFlightActionRef, actionSeqRef);
       probingAdapterKeysRef.current = {};
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
@@ -2074,14 +2201,22 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       wasOpenRef.current = false;
       probeEpochRef.current += 1;
       probingAdapterKeysRef.current = {};
+      setEditingSourcesByKey({});
+      setExpandedEditorKeys({});
+      setDirtyFormKeys({});
+      setConfirmDiscardClose(false);
       return;
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
       probeEpochRef.current += 1;
       probingAdapterKeysRef.current = {};
+      setActiveTab(initialTab);
       setConfirmUninstallKey(null);
+      setEditingSourcesByKey({});
       setExpandedEditorKeys({});
+      setDirtyFormKeys({});
+      setConfirmDiscardClose(false);
       setAdapterProbeResults({});
       setProbingAdapterKeys({});
       setBanner(null);
@@ -2093,12 +2228,23 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       }
       void onRefresh();
     }
-  }, [open, workspacePath, onRefresh]);
+  }, [open, workspacePath, initialTab, onRefresh]);
 
-  // Reset probe epoch & workspace-only scope filters when workspacePath changes
+  // Reset workspace/probe epochs, in-flight locks, editor sources & workspace-only filters when workspacePath changes
   useEffect(() => {
+    workspaceEpochRef.current += 1;
     probeEpochRef.current += 1;
+    invalidateSingleFlightSeq(inFlightActionRef, actionSeqRef);
     probingAdapterKeysRef.current = {};
+    setRescanning(false);
+    setRefreshingRegistries(false);
+    setImportingLocal(false);
+    setMutatingKey(null);
+    setBundleInstallProgress(null);
+    setEditingSourcesByKey({});
+    setExpandedEditorKeys({});
+    setDirtyFormKeys({});
+    setConfirmDiscardClose(false);
     setAdapterProbeResults({});
     setProbingAdapterKeys({});
     if (!workspacePath) {
@@ -2108,23 +2254,18 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
     }
   }, [workspacePath]);
 
-  // Escape to close (guarded against IME composition & active mutations)
+  // Escape to close (guarded against IME composition, active mutations, and unsaved form drafts)
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" &&
-        !isImeComposing(event) &&
-        !busy &&
-        !inFlightActionRef.current
-      ) {
+      if (event.key === "Escape" && !isImeComposing(event)) {
         event.preventDefault();
-        onClose();
+        handleRequestClose("escape");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, busy, onClose]);
+  }, [open, handleRequestClose]);
 
   const installedPlugins = snapshot?.installed ?? [];
   const loadErrors = snapshot?.loadErrors ?? [];
@@ -2272,29 +2413,38 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleRescan = async () => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     setRescanning(true);
     setBanner(null);
     try {
-      const next = await api.pluginsRescan(workspacePath);
-      if (!mountedRef.current) return;
+      const next = await api.pluginsRescan(targetWorkspacePath);
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(next);
       setBanner({
         tone: "info",
         message: `已完成插件扫描：发现 ${next.installed.filter((p) => !p.shadowedByWorkspace).length} 个已安装插件${next.loadErrors.length > 0 ? `，${next.loadErrors.length} 个目录存在清单错误` : ""}。`,
       });
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "重新扫描插件失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setRescanning(false);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setRescanning(false);
+      }
     }
   };
 
   const handleTogglePlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     const recordKey = getPluginRecordKey(plugin);
     setMutatingKey(recordKey);
     setBanner(null);
@@ -2302,19 +2452,20 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       const res = await api.pluginsToggle({
         pluginId: plugin.id,
         enabled: !plugin.enabled,
-        workspacePath,
+        workspacePath: targetWorkspacePath,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       if (!res.ok) {
         setBanner({ tone: "error", message: res.error ?? "切换插件状态失败。" });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "切换插件状态失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
@@ -2324,7 +2475,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       draft: PluginSettingsDraft,
     ): Promise<PluginSettingsMap | null> => {
       const api = window.orchestrator;
-      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return null;
+      if (!api) return null;
+      const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+      if (seq === null) return null;
+      const epoch = workspaceEpochRef.current;
+      const targetWorkspacePath = workspacePath;
       const schema = plugin.manifest.settingsSchema ?? [];
       const payload = buildPluginSettingsPayload(schema, draft);
       const recordKey = getPluginRecordKey(plugin);
@@ -2334,9 +2489,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         const res = await api.pluginsUpdateSettings({
           pluginId: plugin.id,
           settings: payload,
-          workspacePath,
+          workspacePath: targetWorkspacePath,
         });
-        if (!mountedRef.current) return null;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return null;
         onSnapshotChange(res.snapshot);
         if (!res.ok) {
           setBanner({ tone: "error", message: res.error ?? "保存插件配置失败。" });
@@ -2353,12 +2508,13 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
           res.snapshot.installed.find((p) => p.id === plugin.id);
         return updatedRecord?.settings ?? {};
       } catch (error) {
-        if (!mountedRef.current) return null;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return null;
         setBanner({ tone: "error", message: getErrorMessage(error, "保存插件配置失败。") });
         return null;
       } finally {
-        inFlightActionRef.current = false;
-        if (mountedRef.current) setMutatingKey(null);
+        if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+          setMutatingKey(null);
+        }
       }
     },
     [workspacePath, onSnapshotChange],
@@ -2366,7 +2522,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleUninstallPlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     const recordKey = getPluginRecordKey(plugin);
     setMutatingKey(recordKey);
     setBanner(null);
@@ -2374,9 +2534,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       const res = await api.pluginsUninstall({
         pluginId: plugin.id,
         scope: plugin.scope,
-        workspacePath,
+        workspacePath: targetWorkspacePath,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       setConfirmUninstallKey(null);
       if (!res.ok) {
@@ -2388,32 +2548,38 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "卸载插件失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
   const handleOpenPluginDir = async (scope: PluginScope, pluginId?: string) => {
     const api = window.orchestrator;
     if (!api) return;
+    const epoch = workspaceEpochRef.current;
     try {
       const res = await api.pluginsOpenDir({ scope, pluginId, workspacePath });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       if (!res.ok) {
         setBanner({ tone: "error", message: res.error ?? "打开插件目录失败。" });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "打开插件目录失败。") });
     }
   };
 
   const handleExportPlugin = async (plugin: InstalledPluginRecord) => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     const recordKey = getPluginRecordKey(plugin);
     setMutatingKey(`export:${recordKey}`);
     setBanner(null);
@@ -2422,9 +2588,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       const res = await api.pluginsExport({
         pluginId: plugin.id,
         scope: plugin.scope,
-        workspacePath,
+        workspacePath: targetWorkspacePath,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       if (!res.ok || !res.bundleJson) {
         setBanner({ tone: "error", message: res.error ?? "导出插件失败。" });
         return;
@@ -2438,11 +2604,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         copyLabel: "复制 JSON",
       });
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "导出插件失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
@@ -2466,7 +2633,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       return;
     }
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     setMutatingKey(`read-source:${recordKey}`);
     setBanner(null);
     setCopiedBannerJson(false);
@@ -2474,9 +2645,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       const res = await api.pluginsReadSource({
         pluginId: plugin.id,
         scope: plugin.scope,
-        ...(plugin.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+        ...(plugin.scope === "workspace" && targetWorkspacePath
+          ? { workspacePath: targetWorkspacePath }
+          : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       if (!res.ok || !res.manifest) {
         setBanner({ tone: "error", message: res.error ?? "读取插件源码失败。" });
         return;
@@ -2487,11 +2660,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       }));
       setExpandedEditorKeys((prev) => ({ ...prev, [recordKey]: true }));
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "读取插件源码失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
@@ -2502,7 +2676,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       nextFiles: PluginMarketplaceFile[],
     ): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return false;
+      if (!api) return false;
+      const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+      if (seq === null) return false;
+      const epoch = workspaceEpochRef.current;
+      const targetWorkspacePath = workspacePath;
       const recordKey = getPluginRecordKey(plugin);
       setMutatingKey(`edit-save:${recordKey}`);
       setBanner(null);
@@ -2512,10 +2690,12 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
           manifest: nextManifest,
           ...(nextFiles.length > 0 ? { files: nextFiles } : {}),
           scope: plugin.scope,
-          ...(plugin.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+          ...(plugin.scope === "workspace" && targetWorkspacePath
+            ? { workspacePath: targetWorkspacePath }
+            : {}),
           overwrite: true,
         });
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return false;
         onSnapshotChange(res.snapshot);
         if (!res.ok) {
           setBanner({ tone: "error", message: res.error ?? "保存插件更改失败。" });
@@ -2532,12 +2712,13 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
         return true;
       } catch (error) {
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return false;
         setBanner({ tone: "error", message: getErrorMessage(error, "保存插件更改失败。") });
         return false;
       } finally {
-        inFlightActionRef.current = false;
-        if (mountedRef.current) setMutatingKey(null);
+        if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+          setMutatingKey(null);
+        }
       }
     },
     [onSnapshotChange, workspacePath],
@@ -2590,41 +2771,50 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   const handleInstallMarketplace = async (entry: PluginMarketplaceEntry) => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetScope = installScope;
+    const targetWorkspacePath = workspacePath;
     const entryKey = getMarketplaceEntryKey(entry);
     setMutatingKey(entryKey);
     setBanner(null);
     try {
       const res = await api.pluginsInstallMarketplace({
         pluginId: entry.id,
-        scope: installScope,
-        workspacePath,
+        scope: targetScope,
+        workspacePath: targetWorkspacePath,
         registryId: entry.registryId,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       if (!res.ok) {
         setBanner({ tone: "error", message: res.error ?? "安装插件失败。" });
       } else {
         setBanner({
           tone: "success",
-          message: `已安装「${entry.name}」到${PLUGIN_SCOPE_LABELS[installScope]}插件目录并立即生效。`,
+          message: `已安装「${entry.name}」到${PLUGIN_SCOPE_LABELS[targetScope]}插件目录并立即生效。`,
           actionTab: "installed",
           actionLabel: "去管理",
         });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "安装插件失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
   const handleInstallStarterBundle = async (bundle: ResolvedStarterBundle) => {
     const api = window.orchestrator;
-    if (!api || bundle.missingEntries.length === 0 || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api || bundle.missingEntries.length === 0) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
     const targetScope = installScope;
     const targetWorkspacePath = workspacePath;
     const queue = [...bundle.missingEntries];
@@ -2637,7 +2827,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
     try {
       for (let i = 0; i < queue.length; i += 1) {
-        if (!mountedRef.current) break;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
         const entry = queue[i];
         setBundleInstallProgress({ bundleId: bundle.id, current: i + 1, total: queue.length });
         try {
@@ -2647,7 +2837,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
             workspacePath: targetWorkspacePath,
             registryId: entry.registryId,
           });
-          if (!mountedRef.current) break;
+          if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
           onSnapshotChange(res.snapshot);
           if (res.ok) {
             installedNames.push(entry.name);
@@ -2655,7 +2845,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
             failedItems.push({ name: entry.name, error: res.error ?? "安装失败" });
           }
         } catch (error) {
-          if (!mountedRef.current) break;
+          if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
           failedItems.push({
             name: entry.name,
             error: getErrorMessage(error, "安装失败"),
@@ -2663,7 +2853,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         }
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       if (failedItems.length === 0 && installedNames.length > 0) {
         setBanner({
           tone: "success",
@@ -2685,8 +2875,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
       }
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) {
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
         setBundleInstallProgress(null);
         setMutatingKey(null);
       }
@@ -2708,16 +2897,19 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       });
       return;
     }
-    if (!tryBeginSingleFlight(inFlightActionRef)) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     setMutatingKey("registry:add");
     setBanner(null);
     try {
       const res = await api.pluginsAddRegistry({
         name: registryNameDraft.trim() || undefined,
         url,
-        workspacePath,
+        workspacePath: targetWorkspacePath,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       if (!res.ok) {
         setBanner({ tone: "error", message: res.error ?? "添加远程插件源失败。" });
@@ -2737,22 +2929,30 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         }
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "添加远程插件源失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
   const handleRemoveRegistry = async (registryId: string, registryName: string) => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     setMutatingKey(`registry:${registryId}`);
     setBanner(null);
     try {
-      const res = await api.pluginsRemoveRegistry({ registryId, workspacePath });
-      if (!mountedRef.current) return;
+      const res = await api.pluginsRemoveRegistry({
+        registryId,
+        workspacePath: targetWorkspacePath,
+      });
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       if (!res.ok) {
         setBanner({ tone: "error", message: res.error ?? "移除远程插件源失败。" });
@@ -2760,22 +2960,27 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         setBanner({ tone: "info", message: `已移除远程插件源「${registryName}」。` });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "移除远程插件源失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setMutatingKey(null);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setMutatingKey(null);
+      }
     }
   };
 
   const handleRefreshRegistries = async () => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetWorkspacePath = workspacePath;
     setRefreshingRegistries(true);
     setBanner(null);
     try {
-      const res = await api.pluginsRefreshRegistries(workspacePath);
-      if (!mountedRef.current) return;
+      const res = await api.pluginsRefreshRegistries(targetWorkspacePath);
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       onSnapshotChange(res.snapshot);
       if (res.errors.length > 0) {
         setBanner({
@@ -2786,25 +2991,31 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         setBanner({ tone: "success", message: "远程插件源已全部同步更新。" });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "刷新远程插件源失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setRefreshingRegistries(false);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setRefreshingRegistries(false);
+      }
     }
   };
 
   const handlePickAndImport = async () => {
     const api = window.orchestrator;
-    if (!api || !tryBeginSingleFlight(inFlightActionRef)) return;
+    if (!api) return;
+    const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+    if (seq === null) return;
+    const epoch = workspaceEpochRef.current;
+    const targetScope = importScope;
+    const targetWorkspacePath = workspacePath;
     setImportingLocal(true);
     setBanner(null);
     try {
       const res = await api.pluginsPickAndImport({
-        scope: importScope,
-        workspacePath,
+        scope: targetScope,
+        workspacePath: targetWorkspacePath,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       if (res.canceled) return;
       onSnapshotChange(res.snapshot);
       if (!res.ok) {
@@ -2812,29 +3023,33 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       } else {
         setBanner({
           tone: "success",
-          message: `已导入本地插件「${res.plugin?.manifest.name ?? "新插件"}」到${PLUGIN_SCOPE_LABELS[importScope]}目录。`,
+          message: `已导入本地插件「${res.plugin?.manifest.name ?? "新插件"}」到${PLUGIN_SCOPE_LABELS[targetScope]}目录。`,
           actionTab: "installed",
           actionLabel: "查看已安装",
         });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
       setBanner({ tone: "error", message: getErrorMessage(error, "导入本地插件目录失败。") });
     } finally {
-      inFlightActionRef.current = false;
-      if (mountedRef.current) setImportingLocal(false);
+      if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+        setImportingLocal(false);
+      }
     }
   };
 
   const handleCreateCustomSkill = useCallback(
     async (input: CreateLocalPluginInput): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || !tryBeginSingleFlight(inFlightActionRef)) return false;
+      if (!api) return false;
+      const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+      if (seq === null) return false;
+      const epoch = workspaceEpochRef.current;
       setMutatingKey("custom-skill:create");
       setBanner(null);
       try {
         const res = await api.pluginsCreateLocal(input);
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return false;
         onSnapshotChange(res.snapshot);
         if (!res.ok) {
           setBanner({ tone: "error", message: res.error ?? "创建自定义 Skill 失败。" });
@@ -2849,12 +3064,13 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
         return true;
       } catch (error) {
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return false;
         setBanner({ tone: "error", message: getErrorMessage(error, "创建自定义 Skill 失败。") });
         return false;
       } finally {
-        inFlightActionRef.current = false;
-        if (mountedRef.current) setMutatingKey(null);
+        if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+          setMutatingKey(null);
+        }
       }
     },
     [onSnapshotChange],
@@ -2866,7 +3082,11 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
       options: { scope: PluginScope; overwrite: boolean },
     ): Promise<boolean> => {
       const api = window.orchestrator;
-      if (!api || entries.length === 0 || !tryBeginSingleFlight(inFlightActionRef)) return false;
+      if (!api || entries.length === 0) return false;
+      const seq = beginSingleFlightSeq(inFlightActionRef, actionSeqRef);
+      if (seq === null) return false;
+      const epoch = workspaceEpochRef.current;
+      const targetWorkspacePath = workspacePath;
       setMutatingKey("json-import");
       setBanner(null);
       setCopiedBannerJson(false);
@@ -2876,16 +3096,18 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
       try {
         for (const entry of entries) {
-          if (!mountedRef.current) break;
+          if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
           try {
             const res = await api.pluginsCreateLocal({
               manifest: entry.manifest,
               ...(entry.files.length > 0 ? { files: entry.files } : {}),
               scope: options.scope,
-              ...(options.scope === "workspace" && workspacePath ? { workspacePath } : {}),
+              ...(options.scope === "workspace" && targetWorkspacePath
+                ? { workspacePath: targetWorkspacePath }
+                : {}),
               overwrite: options.overwrite,
             });
-            if (!mountedRef.current) break;
+            if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
             onSnapshotChange(res.snapshot);
             if (res.ok) {
               importedNames.push(res.plugin?.manifest.name ?? entry.manifest.name);
@@ -2896,6 +3118,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
               });
             }
           } catch (error) {
+            if (!mountedRef.current || workspaceEpochRef.current !== epoch) break;
             failedItems.push({
               name: entry.manifest.name,
               error: getErrorMessage(error, "导入失败"),
@@ -2903,7 +3126,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
           }
         }
 
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || workspaceEpochRef.current !== epoch) return false;
 
         if (failedItems.length === 0 && importedNames.length > 0) {
           setJsonImportOpen(false);
@@ -2939,8 +3162,9 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
         });
         return false;
       } finally {
-        inFlightActionRef.current = false;
-        if (mountedRef.current) setMutatingKey(null);
+        if (finishSingleFlightSeq(inFlightActionRef, actionSeqRef, seq) && mountedRef.current) {
+          setMutatingKey(null);
+        }
       }
     },
     [onSnapshotChange, workspacePath],
@@ -2965,9 +3189,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
 
   return (
     <div
-      onClick={() => {
-        if (!busy && !inFlightActionRef.current) onClose();
-      }}
+      onClick={() => handleRequestClose("backdrop")}
       className={cn(
         "fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/28 p-6 backdrop-blur-[3px]",
         presence.stage === "enter"
@@ -3077,7 +3299,7 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
             <button
               type="button"
               disabled={busy}
-              onClick={onClose}
+              onClick={() => handleRequestClose("button")}
               aria-label="关闭插件库"
               title="关闭 (Esc)"
               className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50"
@@ -3086,6 +3308,35 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
             </button>
           </div>
         </div>
+
+        {/* Inline Non-Blocking Unsaved Modal-Edits Confirmation */}
+        {confirmDiscardClose && hasUnsavedEdits && (
+          <div
+            role="alert"
+            className="animate-fade-in flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/90 px-5 py-2.5 text-[12px] text-amber-900"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>当前表单存在未保存的编辑内容，关闭插件库将丢失这些更改。</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDiscardClose(false)}
+                className="rounded-md border border-amber-300/80 bg-white px-2.5 py-1 text-[11.5px] font-medium text-amber-900 transition hover:bg-amber-100/70"
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                onClick={handleForceClose}
+                className="rounded-md bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white shadow-card transition hover:bg-rose-700"
+              >
+                放弃并关闭
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Inline Dismissible Status / Error Banner */}
         {banner && (
@@ -3801,6 +4052,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               plugin={plugin}
                               busy={busy}
                               savedFlash={savedPluginKey === recordKey}
+                              dirtyKey={`settings:${recordKey}`}
+                              onDirtyChange={handleDirtyFormChange}
                               onSave={handleSavePluginSettings}
                             />
                           </CollapsibleSection>
@@ -3817,6 +4070,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                               sourceManifest={editingSourcesByKey[recordKey].manifest}
                               sourceFiles={editingSourcesByKey[recordKey].files}
                               busy={busy}
+                              dirtyKey={`editor:${recordKey}`}
+                              onDirtyChange={handleDirtyFormChange}
                               onCancel={() =>
                                 setExpandedEditorKeys((prev) => ({
                                   ...prev,
@@ -4534,6 +4789,8 @@ export const PluginLibraryModal = memo(function PluginLibraryModal({
                     scope={importScope}
                     workspacePath={workspacePath}
                     busy={busy}
+                    dirtyKey="custom-skill-wizard"
+                    onDirtyChange={handleDirtyFormChange}
                     onChangeScope={setImportScope}
                     onSubmit={handleCreateCustomSkill}
                   />

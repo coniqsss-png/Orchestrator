@@ -50,6 +50,28 @@ function formatGitError(error: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
+/**
+ * Decides whether a `refreshSignal` bump originated from `GitPanel`'s own `onGitChanged`
+ * notification (so the panel skips a redundant duplicate `loadStatus()` round-trip while
+ * still honoring workspace switches and external refresh ticks).
+ */
+export function consumeGitPanelRefreshDecision(options: {
+  cwdChanged: boolean;
+  signalChanged: boolean;
+  pendingSelfSignals: number;
+}): { shouldReload: boolean; nextPendingSelfSignals: number } {
+  if (options.cwdChanged) {
+    return { shouldReload: true, nextPendingSelfSignals: 0 };
+  }
+  if (options.signalChanged && options.pendingSelfSignals > 0) {
+    return {
+      shouldReload: false,
+      nextPendingSelfSignals: options.pendingSelfSignals - 1,
+    };
+  }
+  return { shouldReload: true, nextPendingSelfSignals: options.pendingSelfSignals };
+}
+
 interface GitPanelProps {
   workspace: Workspace;
   thread: Thread;
@@ -60,6 +82,7 @@ interface GitPanelProps {
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
   onQuoteDiff?: (prompt: string) => void;
   onOpenFile?: (filePath: string) => void;
+  onGitChanged?: () => void;
   onMergeWorktree?: (threadId?: string) => Promise<void>;
   onRemoveWorktree?: (options?: { force?: boolean; threadId?: string }) => Promise<void>;
 }
@@ -74,6 +97,7 @@ export const GitPanel = memo(function GitPanel({
   onClearSession,
   onQuoteDiff,
   onOpenFile,
+  onGitChanged,
   onMergeWorktree,
   onRemoveWorktree,
 }: GitPanelProps) {
@@ -92,11 +116,13 @@ export const GitPanel = memo(function GitPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [stagingBusy, setStagingBusy] = useState(false);
   const [worktreeBusy, setWorktreeBusy] = useState(false);
+  const [clearingSessionKeys, setClearingSessionKeys] = useState<Record<string, boolean>>({});
 
-  const api = window.orchestrator;
+  const api = typeof window !== "undefined" ? window.orchestrator : undefined;
   const cwd = effectiveCwd || thread.worktreePath || workspace.path;
 
   const cwdRef = useRef(cwd);
+  const threadIdRef = useRef(thread.id);
   const activeRef = useRef(active);
   const selectedFileRef = useRef(selectedFile);
   const statusSeqRef = useRef(0);
@@ -107,11 +133,17 @@ export const GitPanel = memo(function GitPanel({
   const stagingBusyRef = useRef(false);
   const committingRef = useRef(false);
   const worktreeBusyRef = useRef(false);
+  const clearingSessionKeysRef = useRef<Set<string>>(new Set());
+  const clearSessionEpochRef = useRef(0);
   const needsRefreshRef = useRef(false);
   const prevCwdRef = useRef<string | null>(null);
+  const prevRefreshSignalRef = useRef(refreshSignal);
+  const skipSelfRefreshCountRef = useRef(0);
+  const selfRefreshResetTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   cwdRef.current = cwd;
+  threadIdRef.current = thread.id;
   activeRef.current = active;
   selectedFileRef.current = selectedFile;
 
@@ -123,9 +155,70 @@ export const GitPanel = memo(function GitPanel({
       diffSeqRef.current += 1;
       stagingSeqRef.current += 1;
       commitSeqRef.current += 1;
+      clearSessionEpochRef.current += 1;
+      clearingSessionKeysRef.current.clear();
+      if (selfRefreshResetTimerRef.current !== null) {
+        window.clearTimeout(selfRefreshResetTimerRef.current);
+        selfRefreshResetTimerRef.current = null;
+      }
       invalidateSingleFlightSeq(worktreeBusyRef, worktreeSeqRef);
     };
   }, []);
+
+  useEffect(() => {
+    clearSessionEpochRef.current += 1;
+    clearingSessionKeysRef.current.clear();
+    setClearingSessionKeys({});
+  }, [cwd, thread.id]);
+
+  const notifyParentGitChanged = useCallback(() => {
+    if (!onGitChanged) return;
+    skipSelfRefreshCountRef.current += 1;
+    if (selfRefreshResetTimerRef.current !== null) {
+      window.clearTimeout(selfRefreshResetTimerRef.current);
+    }
+    selfRefreshResetTimerRef.current = window.setTimeout(() => {
+      selfRefreshResetTimerRef.current = null;
+      skipSelfRefreshCountRef.current = 0;
+    }, 250);
+    onGitChanged();
+  }, [onGitChanged]);
+
+  const handleClearSessionClick = useCallback(
+    async (sessionKey: string, agentId: AgentId, memberId?: string) => {
+      if (clearingSessionKeysRef.current.has(sessionKey)) return;
+      clearingSessionKeysRef.current.add(sessionKey);
+      const epoch = clearSessionEpochRef.current;
+      const targetCwd = cwdRef.current;
+      const targetThreadId = threadIdRef.current;
+      setClearingSessionKeys((prev) => ({ ...prev, [sessionKey]: true }));
+      try {
+        await onClearSession(agentId, memberId);
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          clearSessionEpochRef.current === epoch &&
+          cwdRef.current === targetCwd &&
+          threadIdRef.current === targetThreadId
+        ) {
+          setActionError(formatGitError(error, "重置上下文失败"));
+        }
+      } finally {
+        if (clearSessionEpochRef.current === epoch) {
+          clearingSessionKeysRef.current.delete(sessionKey);
+          if (mountedRef.current) {
+            setClearingSessionKeys((prev) => {
+              if (!prev[sessionKey]) return prev;
+              const next = { ...prev };
+              delete next[sessionKey];
+              return next;
+            });
+          }
+        }
+      }
+    },
+    [onClearSession],
+  );
 
   const fetchDiff = useCallback(
     async (targetCwd: string, filePath: string, staged: boolean, clearExisting: boolean) => {
@@ -230,7 +323,20 @@ export const GitPanel = memo(function GitPanel({
   // Reset state cleanly on workspace / worktree switch; preserve selection on refreshSignal
   useEffect(() => {
     const cwdChanged = prevCwdRef.current !== cwd;
+    const signalChanged = prevRefreshSignalRef.current !== refreshSignal;
     prevCwdRef.current = cwd;
+    prevRefreshSignalRef.current = refreshSignal;
+
+    const decision = consumeGitPanelRefreshDecision({
+      cwdChanged,
+      signalChanged,
+      pendingSelfSignals: skipSelfRefreshCountRef.current,
+    });
+    skipSelfRefreshCountRef.current = decision.nextPendingSelfSignals;
+    if (decision.nextPendingSelfSignals === 0 && selfRefreshResetTimerRef.current !== null) {
+      window.clearTimeout(selfRefreshResetTimerRef.current);
+      selfRefreshResetTimerRef.current = null;
+    }
 
     if (cwdChanged) {
       statusSeqRef.current += 1;
@@ -252,6 +358,8 @@ export const GitPanel = memo(function GitPanel({
       committingRef.current = false;
       invalidateSingleFlightSeq(worktreeBusyRef, worktreeSeqRef);
       setWorktreeBusy(false);
+    } else if (!decision.shouldReload) {
+      return;
     }
 
     if (!activeRef.current) {
@@ -337,6 +445,7 @@ export const GitPanel = memo(function GitPanel({
       }
       setStatus(next);
       reconcileSelectionWithStatus(next, targetCwd);
+      notifyParentGitChanged();
     } catch (error) {
       if (mountedRef.current && cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
         setActionError(
@@ -371,6 +480,7 @@ export const GitPanel = memo(function GitPanel({
       }
       setStatus(next);
       reconcileSelectionWithStatus(next, targetCwd);
+      notifyParentGitChanged();
     } catch (error) {
       if (mountedRef.current && cwdRef.current === targetCwd && stagingSeqRef.current === stageSeq) {
         setActionError(formatGitError(error, "全部暂存失败"));
@@ -406,6 +516,7 @@ export const GitPanel = memo(function GitPanel({
           text: `已提交 ${result.hash ?? ""}`.trim(),
         });
         await loadStatus();
+        notifyParentGitChanged();
       } else {
         setCommitFeedback({
           kind: "error",
@@ -498,17 +609,19 @@ export const GitPanel = memo(function GitPanel({
                         </span>
                         <button
                           type="button"
+                          disabled={Boolean(clearingSessionKeys[participantKey])}
                           onClick={() =>
-                            void onClearSession(agentPart, participantKey).catch((error) => {
-                              if (mountedRef.current) {
-                                setActionError(formatGitError(error, "重置上下文失败"));
-                              }
-                            })
+                            void handleClearSessionClick(participantKey, agentPart, participantKey)
                           }
                           title="重置此模型上下文"
-                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                          className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
                         >
-                          <RotateCcw className="h-3 w-3" />
+                          <RotateCcw
+                            className={cn(
+                              "h-3 w-3",
+                              clearingSessionKeys[participantKey] && "animate-spin",
+                            )}
+                          />
                         </button>
                       </div>
                     </div>
@@ -527,17 +640,17 @@ export const GitPanel = memo(function GitPanel({
                           </span>
                           <button
                             type="button"
-                            onClick={() =>
-                              void onClearSession(agentId).catch((error) => {
-                                if (mountedRef.current) {
-                                  setActionError(formatGitError(error, "重置上下文失败"));
-                                }
-                              })
-                            }
+                            disabled={Boolean(clearingSessionKeys[agentId])}
+                            onClick={() => void handleClearSessionClick(agentId, agentId)}
                             title="重置上下文"
-                            className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                            className="rounded-md p-0.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40"
                           >
-                            <RotateCcw className="h-3 w-3" />
+                            <RotateCcw
+                              className={cn(
+                                "h-3 w-3",
+                                clearingSessionKeys[agentId] && "animate-spin",
+                              )}
+                            />
                           </button>
                         </div>
                       ) : (
@@ -667,8 +780,9 @@ export const GitPanel = memo(function GitPanel({
           <span>无法加载 Git 状态，请重试。</span>
           <button
             type="button"
+            disabled={loading}
             onClick={() => void loadStatus()}
-            className="shrink-0 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50"
+            className="shrink-0 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 shadow-card transition hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-45"
           >
             重试
           </button>
@@ -699,9 +813,10 @@ export const GitPanel = memo(function GitPanel({
                 {embedded && (
                   <button
                     type="button"
+                    disabled={loading}
                     onClick={() => void loadStatus()}
                     title="刷新 Git 状态"
-                    className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900"
+                    className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
                   >
                     <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
                   </button>
@@ -987,9 +1102,10 @@ export const GitPanel = memo(function GitPanel({
           </button>
           <button
             type="button"
+            disabled={loading}
             onClick={() => void loadStatus()}
             title="刷新"
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
           </button>

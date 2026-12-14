@@ -46,9 +46,12 @@ import {
 import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import {
   MAX_AUTO_REFRESH_EXPANDED_DIRS,
+  canMutateViewerTab,
   collectDirectoriesToRefresh,
   isViewerTabDirty,
   isViewerTabEditable,
+  resolveFileEditorKeyAction,
+  resolveFileViewerPanelKeyAction,
   resolveFileViewerRefreshEvent,
   shouldSilentRefreshTab,
   type DeferredPanelRefreshState,
@@ -974,20 +977,19 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (!el) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (!el.contains(document.activeElement)) return;
-      const lowerKey = event.key.toLowerCase();
-
-      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "s") {
-        if (isEditingActive && activeTabIdRef.current) {
-          event.preventDefault();
-          void handleSaveFile(activeTabIdRef.current);
-        }
-      } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && lowerKey === "f") {
-        if (isSourceView) {
-          event.preventDefault();
-          setFindOpen(true);
-          requestAnimationFrame(() => findInputRef.current?.focus());
-        }
-      } else if (event.key === "Escape" && findOpen) {
+      const action = resolveFileViewerPanelKeyAction(event, {
+        isEditingActive,
+        isSourceView,
+        findOpen,
+      });
+      if (action === "save" && activeTabIdRef.current) {
+        event.preventDefault();
+        void handleSaveFile(activeTabIdRef.current);
+      } else if (action === "open-find") {
+        event.preventDefault();
+        setFindOpen(true);
+        requestAnimationFrame(() => findInputRef.current?.focus());
+      } else if (action === "close-find") {
         event.preventDefault();
         setFindOpen(false);
         setFindQuery("");
@@ -1137,6 +1139,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   };
 
   const forceExitEditMode = useCallback((tabId: string) => {
+    if (!canMutateViewerTab(getEditorState().savingTabIds, tabId)) return;
     setEditingTabIds((prev) => {
       if (!prev[tabId]) return prev;
       const next = { ...prev };
@@ -1156,10 +1159,10 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       return next;
     });
     setPendingUnsavedAction((prev) => (prev?.tabId === tabId ? null : prev));
-  }, [setDraftsByTabId, setEditingTabIds, setSaveErrorsByTabId]);
+  }, [getEditorState, setDraftsByTabId, setEditingTabIds, setSaveErrorsByTabId]);
 
   const handleRequestExitEditMode = () => {
-    if (!activeTab) return;
+    if (!activeTab || !canMutateViewerTab(getEditorState().savingTabIds, activeTab.id)) return;
     if (isTabDirty(activeTab)) {
       setPendingUnsavedAction({ kind: "discard", tabId: activeTab.id });
       return;
@@ -1168,6 +1171,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   };
 
   const forceCloseTab = useCallback((tabId: string) => {
+    if (!canMutateViewerTab(getEditorState().savingTabIds, tabId)) return;
     setEditingTabIds((prev) => {
       if (!prev[tabId]) return prev;
       const next = { ...prev };
@@ -1206,10 +1210,11 @@ export const FileViewerPanel = memo(function FileViewerPanel({
           : state.activeTabId,
       };
     });
-  }, [editorSessions, effectiveCwd, setDraftsByTabId, setEditingTabIds,
+  }, [editorSessions, effectiveCwd, getEditorState, setDraftsByTabId, setEditingTabIds,
     setSaveErrorsByTabId, setViewModesByTabId]);
 
   const handleRequestCloseTab = (tabId: string) => {
+    if (!canMutateViewerTab(getEditorState().savingTabIds, tabId)) return;
     const target = tabs.find((t) => t.id === tabId);
     if (target && isTabDirty(target)) {
       setActiveTabId(tabId);
@@ -1220,7 +1225,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   };
 
   const handleRequestReloadActive = () => {
-    if (!activeTab || savingTabIds[activeTab.id]) return;
+    if (!activeTab || !canMutateViewerTab(getEditorState().savingTabIds, activeTab.id)) return;
     if (isTabDirty(activeTab)) {
       setPendingUnsavedAction({ kind: "reload", tabId: activeTab.id });
       return;
@@ -1236,9 +1241,11 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   };
 
   const handleConfirmPendingAction = async (saveFirst: boolean) => {
-    if (!pendingUnsavedAction || !tryBeginSingleFlight(confirmingPendingRef)) return;
-    const epoch = workspaceEpochRef.current;
+    if (!pendingUnsavedAction) return;
     const { kind, tabId } = pendingUnsavedAction;
+    if (!canMutateViewerTab(getEditorState().savingTabIds, tabId)) return;
+    if (!tryBeginSingleFlight(confirmingPendingRef)) return;
+    const epoch = workspaceEpochRef.current;
 
     try {
       if (saveFirst) {
@@ -1246,6 +1253,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
         if (!saved) return; // keep banner & edit state open so user sees saveError
         const state = getEditorState();
+        if (!canMutateViewerTab(state.savingTabIds, tabId)) return;
         const tab = state.tabs.find((item) => item.id === tabId);
         if (
           tab &&
@@ -1256,7 +1264,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         }
       }
 
-      if (!mountedRef.current || workspaceEpochRef.current !== epoch) return;
+      if (
+        !mountedRef.current ||
+        workspaceEpochRef.current !== epoch ||
+        !canMutateViewerTab(getEditorState().savingTabIds, tabId)
+      ) {
+        return;
+      }
       setPendingUnsavedAction(null);
 
       if (kind === "close") {
@@ -1799,9 +1813,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                     </button>
                     <button
                       type="button"
+                      disabled={Boolean(savingTabIds[tab.id])}
                       onClick={() => handleRequestCloseTab(tab.id)}
-                      title={dirty ? "关闭标签（含未保存改动）" : "关闭标签"}
-                      className="rounded p-0.5 text-zinc-400 opacity-60 transition hover:bg-zinc-100 hover:text-zinc-900 group-hover:opacity-100"
+                      title={
+                        savingTabIds[tab.id]
+                          ? "正在保存文件，暂时无法关闭"
+                          : dirty
+                            ? "关闭标签（含未保存改动）"
+                            : "关闭标签"
+                      }
+                      className="rounded p-0.5 text-zinc-400 opacity-60 transition hover:bg-zinc-100 hover:text-zinc-900 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-30"
                     >
                       <X className="h-2.5 w-2.5" />
                     </button>
@@ -1872,8 +1893,9 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                     </button>
                     <button
                       type="button"
+                      disabled={savingActiveFile}
                       onClick={handleRequestExitEditMode}
-                      className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+                      className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
                     >
                       {isEditDirty ? "放弃" : "完成"}
                     </button>
@@ -2077,8 +2099,9 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               )}
               <button
                 type="button"
+                disabled={Boolean(savingTabIds[pendingUnsavedAction.tabId])}
                 onClick={() => void handleConfirmPendingAction(false)}
-                className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50"
+                className="rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-50 disabled:opacity-50"
               >
                 {pendingUnsavedAction.kind === "close"
                   ? "放弃并关闭"
@@ -2108,11 +2131,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                 value={findQuery}
                 onChange={(event) => setFindQuery(event.target.value)}
                 onKeyDown={(event) => {
-                  if (isImeComposing(event)) return;
+                  if (isImeComposing(event)) {
+                    if (event.key === "Escape") event.stopPropagation();
+                    return;
+                  }
                   if (event.key === "Enter") {
                     event.preventDefault();
                     jumpToFindMatch(event.shiftKey ? findMatchIdx - 1 : findMatchIdx + 1);
                   } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
                     setFindOpen(false);
                     setFindQuery("");
                   }
@@ -2361,11 +2389,15 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   setDraftsByTabId((prev) => ({ ...prev, [tabId]: val }));
                 }}
                 onKeyDown={(event) => {
-                  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
+                  const action = resolveFileEditorKeyAction(event, {
+                    isDirty: isEditDirty,
+                    isSaving: savingActiveFile,
+                  });
+                  if (action === "save") {
                     event.preventDefault();
                     event.stopPropagation();
                     void handleSaveFile(activeTab.id);
-                  } else if (event.key === "Tab") {
+                  } else if (action === "indent") {
                     event.preventDefault();
                     const el = event.currentTarget;
                     const start = el.selectionStart;
@@ -2376,7 +2408,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                     requestAnimationFrame(() => {
                       el.selectionStart = el.selectionEnd = start + 2;
                     });
-                  } else if (event.key === "Escape" && !isEditDirty) {
+                  } else if (action === "exit-edit") {
                     event.preventDefault();
                     forceExitEditMode(activeTab.id);
                   }

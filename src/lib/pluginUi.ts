@@ -2176,3 +2176,56 @@ export function formatAdapterProbeResult(
   const tooltip = [label, result.resolvedTarget, detail].filter(Boolean).join("\n");
   return { tone: "rose", label, detail, tooltip };
 }
+
+export function isCustomSkillDraftDirty(draft: CustomSkillWizardDraft): boolean {
+  const initial = createInitialCustomSkillDraft();
+  return (
+    draft.name.trim() !== initial.name ||
+    draft.id.trim() !== initial.id ||
+    draft.description.trim() !== initial.description ||
+    draft.category !== initial.category ||
+    draft.activation !== initial.activation ||
+    draft.keywordsText.trim() !== initial.keywordsText ||
+    draft.slashTrigger.trim() !== initial.slashTrigger ||
+    draft.slashLabel.trim() !== initial.slashLabel ||
+    draft.slashTemplate.trim() !== initial.slashTemplate ||
+    draft.ruleMarkdown.trim() !== initial.ruleMarkdown
+  );
+}
+
+export function isEditableSkillDraftDirty(
+  draft: EditableSkillDraft,
+  initialDraft: EditableSkillDraft,
+): boolean {
+  return (
+    draft.name !== initialDraft.name ||
+    draft.description !== initialDraft.description ||
+    draft.category !== initialDraft.category ||
+    draft.hasSkill !== initialDraft.hasSkill ||
+    draft.ruleStorage !== initialDraft.ruleStorage ||
+    draft.ruleFilePath !== initialDraft.ruleFilePath ||
+    draft.activation !== initialDraft.activation ||
+    draft.keywordsText !== initialDraft.keywordsText ||
+    draft.slashTriggersText !== initialDraft.slashTriggersText ||
+    draft.ruleMarkdown !== initialDraft.ruleMarkdown ||
+    draft.slashTrigger !== initialDraft.slashTrigger ||
+    draft.slashLabel !== initialDraft.slashLabel ||
+    draft.slashTemplate !== initialDraft.slashTemplate
+  );
+}
+
+export type PluginModalCloseAction = "block" | "confirm" | "dismiss-confirm" | "close";
+
+export function resolvePluginModalCloseAction(options: {
+  busy: boolean;
+  hasUnsavedEdits: boolean;
+  confirmOpen: boolean;
+  source: "escape" | "backdrop" | "button";
+}): PluginModalCloseAction {
+  if (options.busy) return "block";
+  if (!options.hasUnsavedEdits) return "close";
+  if (options.confirmOpen && options.source === "escape") {
+    return "dismiss-confirm";
+  }
+  return "confirm";
+}

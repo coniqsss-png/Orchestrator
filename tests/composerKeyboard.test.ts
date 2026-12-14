@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { MentionableModel } from "../shared/catalog";
 import {
   MAX_IMAGE_BATCH_COUNT,
+  buildSlashTriggerDraft,
+  canSubmitGroupInterjection,
   compileMentionMatchers,
+  composeSlashCommandDraft,
   detectDraftMentions,
   detectDraftMentionsFromMatchers,
   sliceImageUploadBatch,
@@ -248,6 +251,84 @@ describe("keyboard helpers", () => {
       expect(sliced.accepted[11]).toBe("img-11");
       expect(sliced.skippedCount).toBe(3);
       expect(sliced.warning).toBe("单次最多添加 12 张图片，已跳过其余 3 张。");
+    });
+  });
+
+  describe("F37 Composer slash draft preservation & group interjection guard", () => {
+    it("preserves existing non-empty Composer draft when triggering / from the + menu", () => {
+      expect(buildSlashTriggerDraft("")).toEqual({ nextText: "/", cursorPos: 1, query: "" });
+      expect(buildSlashTriggerDraft("   ")).toEqual({ nextText: "/", cursorPos: 1, query: "" });
+
+      // Existing user draft MUST be preserved rather than overwritten with "/"
+      expect(buildSlashTriggerDraft("帮我检查 src/App.tsx 的内存泄漏")).toEqual({
+        nextText: "/ 帮我检查 src/App.tsx 的内存泄漏",
+        cursorPos: 1,
+        query: "",
+      });
+
+      // Existing leading slash command keeps text intact and targets the slash query
+      expect(buildSlashTriggerDraft("/fix 帮我检查并发竞态")).toEqual({
+        nextText: "/fix 帮我检查并发竞态",
+        cursorPos: 4,
+        query: "fix",
+      });
+    });
+
+    it("composes selected slash command templates with preserved unsent drafts cleanly", () => {
+      const fixTemplate = "请先定位以下问题的根因并修复：\n";
+      const diffTemplate = "请检查当前工作区的 git diff 并列出高风险问题。";
+
+      // Empty or slash-only text expands to raw template
+      expect(composeSlashCommandDraft("/", fixTemplate)).toBe(fixTemplate);
+      expect(composeSlashCommandDraft("/fix", fixTemplate)).toBe(fixTemplate);
+      expect(composeSlashCommandDraft("/comp", "/compact ", { isCompact: true })).toBe("/compact ");
+
+      // Preserved draft after "/ " or "/fix " is appended cleanly after template
+      expect(composeSlashCommandDraft("/ 排查日志脱敏问题", fixTemplate)).toBe(
+        "请先定位以下问题的根因并修复：\n排查日志脱敏问题",
+      );
+      expect(composeSlashCommandDraft("/diff 重点核查回滚路径", diffTemplate)).toBe(
+        "请检查当前工作区的 git diff 并列出高风险问题。\n重点核查回滚路径",
+      );
+      expect(
+        composeSlashCommandDraft("/comp 保留数据库迁移上下文", "/compact ", { isCompact: true }),
+      ).toBe("/compact 保留数据库迁移上下文");
+
+      // Quick-try applied when user already typed non-slash text preserves the draft too
+      expect(composeSlashCommandDraft("已写好的需求描述", diffTemplate)).toBe(
+        "请检查当前工作区的 git diff 并列出高风险问题。\n已写好的需求描述",
+      );
+    });
+
+    it("blocks group interjection submission while sending, compacting, or target unready", () => {
+      expect(
+        canSubmitGroupInterjection({
+          sending: false,
+          compacting: false,
+          targetReadyToSend: true,
+        }),
+      ).toBe(true);
+      expect(
+        canSubmitGroupInterjection({
+          sending: true,
+          compacting: false,
+          targetReadyToSend: true,
+        }),
+      ).toBe(false);
+      expect(
+        canSubmitGroupInterjection({
+          sending: false,
+          compacting: true,
+          targetReadyToSend: true,
+        }),
+      ).toBe(false);
+      expect(
+        canSubmitGroupInterjection({
+          sending: false,
+          compacting: false,
+          targetReadyToSend: false,
+        }),
+      ).toBe(false);
     });
   });
 });

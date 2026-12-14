@@ -59,7 +59,10 @@ import {
 import { tryBeginSingleFlight } from "../lib/asyncGuards";
 import type { ComposerDraftStore } from "../lib/composerDrafts";
 import {
+  buildSlashTriggerDraft,
+  canSubmitGroupInterjection,
   compileMentionMatchers,
+  composeSlashCommandDraft,
   detectDraftMentionsFromMatchers,
   rewriteDraftMentionEffort,
   sliceImageUploadBatch,
@@ -553,12 +556,15 @@ export const Composer = memo(function Composer({
         applySlashCommandRef.current(matched);
       } else {
         const cleanQuery = draftCommand.value.trim().replace(/^\/+/, "");
-        const nextText = `/${cleanQuery}`;
+        const existingTail = text.startsWith("/")
+          ? text.replace(/^\/[^\s]*[ \t]*/, "").trimStart()
+          : text.trimStart();
+        const nextText = existingTail ? `/${cleanQuery} ${existingTail}` : `/${cleanQuery}`;
         setText(nextText);
         setMentionQuery(null);
         setFileQuery(null);
         setSlashQuery(cleanQuery);
-        scheduleTextareaFocus(nextText.length);
+        scheduleTextareaFocus(1 + cleanQuery.length);
       }
       return;
     }
@@ -867,9 +873,10 @@ export const Composer = memo(function Composer({
 
   const applySlashCommand = (cmd: ComposerSlashCommandItem) => {
     if (cmd.id === "__builtin_compact__") {
-      setText("/compact ");
+      const nextCompactText = composeSlashCommandDraft(text, "/compact ", { isCompact: true });
+      setText(nextCompactText);
       setSlashQuery(null);
-      scheduleTextareaFocus(9);
+      scheduleTextareaFocus(nextCompactText.length);
       return;
     }
     const ready = catalog.filter((item) => item.ready);
@@ -881,14 +888,15 @@ export const Composer = memo(function Composer({
     const expanded = cmd.template
       .replace(/\{\{first\}\}/g, first)
       .replace(/\{\{second\}\}/g, second);
-    setText(expanded);
+    const nextText = composeSlashCommandDraft(text, expanded);
+    setText(nextText);
     setSlashQuery(null);
     if (cmd.trigger === "compare") {
       setDispatchMode("parallel");
       setDispatchModeManual(true);
       setParallelWriteMode("read-only");
     }
-    scheduleTextareaFocus(expanded.length);
+    scheduleTextareaFocus(nextText.length);
   };
   applySlashCommandRef.current = applySlashCommand;
 
@@ -2177,11 +2185,14 @@ export const Composer = memo(function Composer({
                       type="button"
                       onClick={() => {
                         setPlusMenuOpen(false);
-                        setText("/");
-                        setSlashQuery("");
+                        const triggered = buildSlashTriggerDraft(text);
+                        if (triggered.nextText !== text) {
+                          setText(triggered.nextText);
+                        }
+                        setSlashQuery(triggered.query);
                         setMentionQuery(null);
                         setFileQuery(null);
-                        scheduleTextareaFocus(1);
+                        scheduleTextareaFocus(triggered.cursorPos);
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                     >
@@ -2439,7 +2450,13 @@ export const Composer = memo(function Composer({
                     <>
                       <button
                         type="button"
-                        disabled={sending}
+                        disabled={
+                          !canSubmitGroupInterjection({
+                            sending,
+                            compacting,
+                            targetReadyToSend,
+                          })
+                        }
                         onClick={() => void submit(true)}
                         title="立即打断当前发言 AI 并执行你的指令 (⌘Enter)"
                         className="inline-flex h-7 items-center gap-1 rounded-full bg-amber-500 px-2.5 text-[11.5px] font-medium text-white transition-colors hover:bg-amber-600 disabled:opacity-50"
@@ -2449,7 +2466,13 @@ export const Composer = memo(function Composer({
                       </button>
                       <button
                         type="button"
-                        disabled={sending}
+                        disabled={
+                          !canSubmitGroupInterjection({
+                            sending,
+                            compacting,
+                            targetReadyToSend,
+                          })
+                        }
                         onClick={() => void submit(false)}
                         title="发送插话（当前 AI 说完后立即执行，Enter）"
                         className="flex h-7 w-7 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-700 disabled:opacity-50"

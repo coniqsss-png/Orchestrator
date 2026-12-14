@@ -7,9 +7,12 @@ import {
 } from "../src/lib/asyncGuards";
 import {
   MAX_AUTO_REFRESH_EXPANDED_DIRS,
+  canMutateViewerTab,
   collectActiveWorkspacePaths,
   collectDirectoriesToRefresh,
   FileEditorSessions,
+  resolveFileEditorKeyAction,
+  resolveFileViewerPanelKeyAction,
   resolveFileViewerRefreshEvent,
   retainRecordKeys,
   shouldSilentRefreshTab,
@@ -634,6 +637,116 @@ describe("workbench editor sessions", () => {
       // Request #2 completes cleanly and releases lock
       expect(finishSingleFlightSeq(busyRef, seqRef, seq2!)).toBe(true);
       expect(busyRef.current).toBe(false);
+    });
+  });
+
+  describe("F35 saving lock, applyLoadedTab draft preservation, and IME keydown guards", () => {
+    it("preserves existing tab content and drafts in applyLoadedTab when saving or holding dirty drafts", () => {
+      const sessions = new FileEditorSessions();
+      const cwd = "/fixture/save-protect";
+      const fileTab = tab(cwd, "app.ts", { content: "const v = 1;", revision: "rev-1" });
+      sessions.applyLoadedTab(cwd, fileTab);
+
+      // Mark tab as dirty even if editingTabIds is false -> non-forced reload must NOT clobber existing data
+      sessions.update(cwd, (s) => ({
+        ...s,
+        draftsByTabId: { ...s.draftsByTabId, [fileTab.id]: "const v = 2; // unsaved" },
+      }));
+      const diskUpdated = tab(cwd, "app.ts", {
+        content: "const v = 99;",
+        revision: "rev-2",
+        line: 12,
+        endLine: 15,
+      });
+      sessions.applyLoadedTab(cwd, diskUpdated);
+      let cur = sessions.get(cwd);
+      expect(cur.tabs[0].data.content).toBe("const v = 1;");
+      expect(cur.tabs[0].data.revision).toBe("rev-1");
+      expect(cur.tabs[0].line).toBe(12);
+      expect(cur.tabs[0].endLine).toBe(15);
+      expect(cur.draftsByTabId[fileTab.id]).toBe("const v = 2; // unsaved");
+
+      // Mark tab as actively saving -> EVEN forceReplaceContent must NOT overwrite tab or wipe draft
+      sessions.update(cwd, (s) => ({
+        ...s,
+        savingTabIds: { ...s.savingTabIds, [fileTab.id]: true },
+      }));
+      expect(canMutateViewerTab(sessions.get(cwd).savingTabIds, fileTab.id)).toBe(false);
+
+      sessions.applyLoadedTab(cwd, diskUpdated, { forceReplaceContent: true });
+      cur = sessions.get(cwd);
+      expect(cur.tabs[0].data.content).toBe("const v = 1;");
+      expect(cur.draftsByTabId[fileTab.id]).toBe("const v = 2; // unsaved");
+
+      // Once saving completes, canMutateViewerTab unlocks and explicit forceReplaceContent replaces cleanly
+      sessions.update(cwd, (s) => ({ ...s, savingTabIds: {} }));
+      expect(canMutateViewerTab(sessions.get(cwd).savingTabIds, fileTab.id)).toBe(true);
+      sessions.applyLoadedTab(cwd, diskUpdated, { forceReplaceContent: true });
+      cur = sessions.get(cwd);
+      expect(cur.tabs[0].data.content).toBe("const v = 99;");
+      expect(cur.draftsByTabId[fileTab.id]).toBeUndefined();
+    });
+
+    it("guards panel and editor keydown actions against IME composition and in-flight saves", () => {
+      // IME composition must suppress Tab, Escape, Cmd+S, and Cmd+F
+      expect(
+        resolveFileEditorKeyAction({ key: "Tab", isComposing: true }, { isDirty: false, isSaving: false }),
+      ).toBeNull();
+      expect(
+        resolveFileEditorKeyAction({ key: "Escape", keyCode: 229 }, { isDirty: false, isSaving: false }),
+      ).toBeNull();
+      expect(
+        resolveFileEditorKeyAction({ key: "Process", metaKey: true }, { isDirty: true, isSaving: false }),
+      ).toBeNull();
+      expect(
+        resolveFileViewerPanelKeyAction(
+          { key: "Escape", isComposing: true },
+          { isEditingActive: false, isSourceView: true, findOpen: true },
+        ),
+      ).toBeNull();
+      expect(
+        resolveFileViewerPanelKeyAction(
+          { key: "Escape", nativeEvent: { keyCode: 229 } },
+          { isEditingActive: false, isSourceView: true, findOpen: true },
+        ),
+      ).toBeNull();
+
+      // Non-IME editor actions respect dirty & saving guards
+      expect(
+        resolveFileEditorKeyAction({ key: "Tab" }, { isDirty: true, isSaving: false }),
+      ).toBe("indent");
+      expect(
+        resolveFileEditorKeyAction({ key: "s", metaKey: true }, { isDirty: true, isSaving: false }),
+      ).toBe("save");
+      expect(
+        resolveFileEditorKeyAction({ key: "Escape" }, { isDirty: false, isSaving: false }),
+      ).toBe("exit-edit");
+      expect(
+        resolveFileEditorKeyAction({ key: "Escape" }, { isDirty: true, isSaving: false }),
+      ).toBeNull();
+      expect(
+        resolveFileEditorKeyAction({ key: "Escape" }, { isDirty: false, isSaving: true }),
+      ).toBeNull();
+
+      // Non-IME panel actions
+      expect(
+        resolveFileViewerPanelKeyAction(
+          { key: "f", metaKey: true },
+          { isEditingActive: false, isSourceView: true, findOpen: false },
+        ),
+      ).toBe("open-find");
+      expect(
+        resolveFileViewerPanelKeyAction(
+          { key: "Escape" },
+          { isEditingActive: false, isSourceView: true, findOpen: true },
+        ),
+      ).toBe("close-find");
+      expect(
+        resolveFileViewerPanelKeyAction(
+          { key: "s", ctrlKey: true },
+          { isEditingActive: true, isSourceView: true, findOpen: false },
+        ),
+      ).toBe("save");
     });
   });
 });

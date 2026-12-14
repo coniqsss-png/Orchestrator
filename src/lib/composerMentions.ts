@@ -142,3 +142,64 @@ export function sliceImageUploadBatch<T>(
     warning: `单次最多添加 ${safeCap} 张图片，已跳过其余 ${skippedCount} 张。`,
   };
 }
+
+export interface SlashTriggerDraftResult {
+  nextText: string;
+  cursorPos: number;
+  query: string;
+}
+
+/**
+ * Prepares the Composer text when triggering the `/` slash-command menu from the `+` menu,
+ * preserving any existing non-empty user draft instead of wiping it.
+ */
+export function buildSlashTriggerDraft(currentText: string): SlashTriggerDraftResult {
+  if (!currentText.trim()) {
+    return { nextText: "/", cursorPos: 1, query: "" };
+  }
+  const leadingSlash = /^\/([^\s]*)/.exec(currentText);
+  if (leadingSlash) {
+    return {
+      nextText: currentText,
+      cursorPos: 1 + leadingSlash[1].length,
+      query: leadingSlash[1],
+    };
+  }
+  return {
+    nextText: `/ ${currentText}`,
+    cursorPos: 1,
+    query: "",
+  };
+}
+
+/**
+ * Composes an expanded slash-command template with any preserved unsent draft text
+ * that follows the leading `/query` token (or pre-existing text when applied via quick-try).
+ */
+export function composeSlashCommandDraft(
+  currentText: string,
+  expandedTemplate: string,
+  options?: { isCompact?: boolean },
+): string {
+  const stripped = currentText.startsWith("/")
+    ? currentText.replace(/^\/[^\s]*[ \t]*/, "")
+    : currentText;
+  const remainingDraft = stripped.trimStart();
+
+  if (options?.isCompact) {
+    return remainingDraft ? `/compact ${remainingDraft}` : "/compact ";
+  }
+  if (!remainingDraft) {
+    return expandedTemplate;
+  }
+  const separator = /\s$/.test(expandedTemplate) ? "" : "\n";
+  return `${expandedTemplate}${separator}${remainingDraft}`;
+}
+
+export function canSubmitGroupInterjection(options: {
+  sending: boolean;
+  compacting: boolean;
+  targetReadyToSend: boolean;
+}): boolean {
+  return !options.sending && !options.compacting && options.targetReadyToSend;
+}
