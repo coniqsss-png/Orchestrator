@@ -236,16 +236,38 @@ function unwrapMermaidMindMapLabel(raw: string): string {
   return trimmed.replace(/^"(.*)"$/, "$1");
 }
 
+const MAX_VISUAL_RAW_CHARS = 64_000;
+const MAX_MINDMAP_DEPTH = 12;
+const MAX_MINDMAP_NODES = 250;
+const MAX_FLOWCHART_NODES = 160;
+const MAX_FLOWCHART_EDGES = 320;
+const MAX_COMPARE_OPTIONS = 12;
+const FORBIDDEN_METRIC_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const FLOW_EDGE_DASHED_INLINE_RE = /-\.\s+([^.\r\n]+?)\s+\.->/y;
+const FLOW_EDGE_DASHED_ARROW_RE = /-\.+->(?:\s*\|([^|\r\n]*)\|)?/y;
+const FLOW_EDGE_SOLID_INLINE_RE = /--\s+([^-\r\n][^\r\n]*?)\s+-+>/y;
+const FLOW_EDGE_SOLID_ARROW_RE = /(?:--+>|==+>|->)(?:\s*\|([^|\r\n]*)\|)?/y;
+
+function stripLeadingBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function finalizeMindMap(root: MindMapNode, titleOverride?: string): MindMapData {
   let nodeCount = 0;
   let maxDepth = 0;
 
-  function assign(node: MindMapNode, id: string, depth: number): MindMapNode {
+  function assign(node: MindMapNode, id: string, depth: number): MindMapNode | null {
+    if (nodeCount >= MAX_MINDMAP_NODES || depth > MAX_MINDMAP_DEPTH) return null;
     nodeCount += 1;
     if (depth > maxDepth) maxDepth = depth;
-    const assignedChildren = node.children.map((child, idx) =>
-      assign(child, `${id}_${idx}`, depth + 1),
-    );
+    const assignedChildren: MindMapNode[] = [];
+    if (depth < MAX_MINDMAP_DEPTH) {
+      for (let idx = 0; idx < node.children.length && nodeCount < MAX_MINDMAP_NODES; idx += 1) {
+        const built = assign(node.children[idx], `${id}_${idx}`, depth + 1);
+        if (built) assignedChildren.push(built);
+      }
+    }
     return {
       id,
       label: node.label,
@@ -255,7 +277,7 @@ function finalizeMindMap(root: MindMapNode, titleOverride?: string): MindMapData
     };
   }
 
-  const finalRoot = assign(root, "mm_0", 0);
+  const finalRoot = assign(root, "mm_0", 0) ?? { id: "mm_0", label: root.label || "思维导图", children: [] };
   return {
     title: titleOverride?.trim() || finalRoot.label || "思维导图",
     root: finalRoot,
@@ -264,10 +286,16 @@ function finalizeMindMap(root: MindMapNode, titleOverride?: string): MindMapData
   };
 }
 
-function buildMindMapNodeFromJson(rawNode: unknown): MindMapNode | null {
+function buildMindMapNodeFromJson(
+  rawNode: unknown,
+  depth = 0,
+  budget: { remaining: number } = { remaining: MAX_MINDMAP_NODES },
+): MindMapNode | null {
+  if (depth > MAX_MINDMAP_DEPTH || budget.remaining <= 0) return null;
   if (typeof rawNode === "string") {
     const parsed = splitLabelAndNote(rawNode);
     if (!parsed.label) return null;
+    budget.remaining -= 1;
     return {
       id: "",
       label: parsed.label,
@@ -303,14 +331,23 @@ function buildMindMapNodeFromJson(rawNode: unknown): MindMapNode | null {
     : Array.isArray(rawNode.items)
       ? rawNode.items
       : [];
+
+  // Reserve a slot for this node before recursing so deep/wide trees stay bounded.
+  budget.remaining -= 1;
   const children: MindMapNode[] = [];
-  for (const child of rawChildren) {
-    const built = buildMindMapNodeFromJson(child);
-    if (built) children.push(built);
+  if (depth < MAX_MINDMAP_DEPTH) {
+    for (const child of rawChildren) {
+      if (budget.remaining <= 0) break;
+      const built = buildMindMapNodeFromJson(child, depth + 1, budget);
+      if (built) children.push(built);
+    }
   }
 
   const label = parsed.label || (children.length > 0 ? "思维导图" : "");
-  if (!label) return null;
+  if (!label) {
+    budget.remaining += 1;
+    return null;
+  }
 
   const note = explicitNote || parsed.note;
   const tone = explicitTone ?? parsed.tone;
@@ -459,8 +496,9 @@ function parseMarkdownMindMap(raw: string, titleHint?: string): MindMapData | nu
 }
 
 export function parseMindMap(raw: string): MindMapData | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const trimmed = raw.trim();
+  if (typeof raw !== "string" || raw.length > MAX_VISUAL_RAW_CHARS) return null;
+  const trimmed = stripLeadingBom(raw).trim();
+  if (!trimmed) return null;
   const titleHint = extractLeadingCommentTitle(trimmed);
 
   // 1. JSON format `{ title, children }` or `{ root }`
@@ -647,44 +685,49 @@ function findNextFlowEdge(line: string, startPos: number): FlowEdgeMatch | null 
       continue;
     }
     if (bracketDepth > 0 || parenDepth > 0 || braceDepth > 0) continue;
-
-    const slice = line.slice(i);
+    if (ch !== "-" && ch !== "=") continue;
 
     // 1. Dashed inline label: `-. label .->`
-    const dashedInline = /^-\.\s+([^.\r\n]+?)\s+\.->/.exec(slice);
-    if (dashedInline) {
-      return {
-        fromEnd: i,
-        nextStart: i + dashedInline[0].length,
-        label: dashedInline[1].trim(),
-        dashed: true,
-      };
-    }
+    if (ch === "-") {
+      FLOW_EDGE_DASHED_INLINE_RE.lastIndex = i;
+      const dashedInline = FLOW_EDGE_DASHED_INLINE_RE.exec(line);
+      if (dashedInline) {
+        return {
+          fromEnd: i,
+          nextStart: i + dashedInline[0].length,
+          label: dashedInline[1].trim(),
+          dashed: true,
+        };
+      }
 
-    // 2. Dashed arrow with optional `|label|`: `-.->|Yes|` / `-.->` / `-..->`
-    const dashedArrow = /^-\.+->(?:\s*\|([^|\r\n]*)\|)?/.exec(slice);
-    if (dashedArrow) {
-      return {
-        fromEnd: i,
-        nextStart: i + dashedArrow[0].length,
-        label: dashedArrow[1]?.trim() || undefined,
-        dashed: true,
-      };
-    }
+      // 2. Dashed arrow with optional `|label|`: `-.->|Yes|` / `-.->` / `-..->`
+      FLOW_EDGE_DASHED_ARROW_RE.lastIndex = i;
+      const dashedArrow = FLOW_EDGE_DASHED_ARROW_RE.exec(line);
+      if (dashedArrow) {
+        return {
+          fromEnd: i,
+          nextStart: i + dashedArrow[0].length,
+          label: dashedArrow[1]?.trim() || undefined,
+          dashed: true,
+        };
+      }
 
-    // 3. Solid inline label: `-- Yes -->` / `-- Yes ->`
-    const solidInline = /^--\s+([^-\r\n][^\r\n]*?)\s+-+>/.exec(slice);
-    if (solidInline) {
-      return {
-        fromEnd: i,
-        nextStart: i + solidInline[0].length,
-        label: solidInline[1].trim(),
-        dashed: false,
-      };
+      // 3. Solid inline label: `-- Yes -->` / `-- Yes ->`
+      FLOW_EDGE_SOLID_INLINE_RE.lastIndex = i;
+      const solidInline = FLOW_EDGE_SOLID_INLINE_RE.exec(line);
+      if (solidInline) {
+        return {
+          fromEnd: i,
+          nextStart: i + solidInline[0].length,
+          label: solidInline[1].trim(),
+          dashed: false,
+        };
+      }
     }
 
     // 4. Solid arrow with optional `|label|`: `-->|Yes|`, `--->`, `==>`, `->`
-    const solidArrow = /^(?:--+>|==+>|->)(?:\s*\|([^|\r\n]*)\|)?/.exec(slice);
+    FLOW_EDGE_SOLID_ARROW_RE.lastIndex = i;
+    const solidArrow = FLOW_EDGE_SOLID_ARROW_RE.exec(line);
     if (solidArrow) {
       // Avoid splitting hyphenated words like `foo-bar` (requires `->` or `-->`)
       return {
@@ -700,10 +743,12 @@ function findNextFlowEdge(line: string, startPos: number): FlowEdgeMatch | null 
 }
 
 export function parseFlowchart(raw: string): FlowchartData | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
+  if (typeof raw !== "string" || raw.length > MAX_VISUAL_RAW_CHARS) return null;
+  const cleaned = stripLeadingBom(raw);
+  if (!cleaned.trim()) return null;
 
-  const lines = raw.split(/\r?\n/);
-  let title = extractLeadingCommentTitle(raw) ?? "";
+  const lines = cleaned.split(/\r?\n/);
+  let title = extractLeadingCommentTitle(cleaned) ?? "";
   let direction: "LR" | "TD" = "LR";
   let directionExplicit = false;
 
@@ -719,7 +764,7 @@ export function parseFlowchart(raw: string): FlowchartData | null {
     return `n_${autoIdCounter}`;
   };
 
-  const upsertNode = (parsed: ParsedFlowNodeToken): FlowchartNode => {
+  const upsertNode = (parsed: ParsedFlowNodeToken): FlowchartNode | null => {
     const currentGroup = groupStack.length > 0 ? groupStack[groupStack.length - 1] : undefined;
     const existing = nodeMap.get(parsed.id);
     if (existing) {
@@ -735,6 +780,7 @@ export function parseFlowchart(raw: string): FlowchartData | null {
       }
       return existing;
     }
+    if (nodeOrder.length >= MAX_FLOWCHART_NODES) return null;
     const created: FlowchartNode = {
       id: parsed.id,
       label: parsed.label,
@@ -838,7 +884,7 @@ export function parseFlowchart(raw: string): FlowchartData | null {
             const parsedRight = parseMermaidNodeExpr(targetRaw, labelToId, nextAutoId);
             if (!parsedRight) continue;
             const rightNode = upsertNode(parsedRight);
-            if (prevNode) {
+            if (prevNode && rightNode && edges.length < MAX_FLOWCHART_EDGES) {
               edges.push({
                 id: `e_${edges.length}`,
                 from: prevNode.id,
@@ -847,7 +893,7 @@ export function parseFlowchart(raw: string): FlowchartData | null {
                 ...(edgeMeta.dashed ? { dashed: true } : {}),
               });
             }
-            lastRight = rightNode;
+            if (rightNode) lastRight = rightNode;
           }
           if (lastRight) {
             prevNode = lastRight;
@@ -895,6 +941,7 @@ function normalizeMetricsFromJson(rawMetrics: unknown): Array<{ label: string; v
     }
   } else if (isPlainObject(rawMetrics)) {
     for (const [k, v] of Object.entries(rawMetrics)) {
+      if (FORBIDDEN_METRIC_KEYS.has(k)) continue;
       const label = k.trim();
       const value = v !== undefined && v !== null ? String(v).trim() : "";
       if (label && value) out.push({ label, value });
@@ -909,7 +956,7 @@ function parseCompareJson(raw: string, minOptions: number): CompareData | null {
     if (!isPlainObject(parsed) || !Array.isArray(parsed.options)) return null;
 
     const options: CompareOption[] = [];
-    for (let i = 0; i < parsed.options.length; i += 1) {
+    for (let i = 0; i < parsed.options.length && options.length < MAX_COMPARE_OPTIONS; i += 1) {
       const item = parsed.options[i];
       if (!isPlainObject(item)) continue;
       const rawTitle =
@@ -1038,8 +1085,9 @@ export function parseCompare(
   raw: string,
   parseOptions?: { streaming?: boolean },
 ): CompareData | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const trimmed = raw.trim();
+  if (typeof raw !== "string" || raw.length > MAX_VISUAL_RAW_CHARS) return null;
+  const trimmed = stripLeadingBom(raw).trim();
+  if (!trimmed) return null;
   const minOptions = parseOptions?.streaming ? 1 : 2;
 
   if (trimmed.startsWith("{")) {
@@ -1084,6 +1132,11 @@ export function parseCompare(
     // Option heading (`## Option A` or `### Option A` when not a pros/cons subheader)
     const optHeader = /^#{2,3}\s+(.+)$/.exec(line);
     if (optHeader) {
+      if (options.length >= MAX_COMPARE_OPTIONS) {
+        current = null;
+        sectionMode = "none";
+        continue;
+      }
       current = parseOptionHeader(optHeader[1], options.length);
       options.push(current);
       sectionMode = "none";

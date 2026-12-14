@@ -421,4 +421,37 @@ describe("extractVisualArtifactsFromMarkdown, turns & shouldAutoPromptVisualHint
       builtin: true,
     });
   });
+
+  it("enforces size/depth/count limits, strips UTF-8 BOM, and blocks prototype keys in visual block parsers", () => {
+    // 1. Oversized raw payloads fail closed
+    expect(parseMindMap(`# Root\n${"- item\n".repeat(12_000)}`)).toBeNull();
+    expect(parseFlowchart(`flowchart LR\n${"A --> B\n".repeat(12_000)}`)).toBeNull();
+    expect(parseCompare(`## A\n- 优点：x\n${"x".repeat(65_000)}`)).toBeNull();
+
+    // 2. Deeply nested JSON mindmap is capped cleanly without stack overflow
+    let deepNode: Record<string, unknown> = { label: "Leaf" };
+    for (let i = 0; i < 40; i += 1) {
+      deepNode = { label: `Level ${i}`, children: [deepNode] };
+    }
+    const parsedDeep = parseMindMap(JSON.stringify(deepNode));
+    expect(parsedDeep).not.toBeNull();
+    expect(parsedDeep!.maxDepth).toBeLessThanOrEqual(12);
+    expect(parsedDeep!.nodeCount).toBeLessThanOrEqual(250);
+
+    // 3. UTF-8 BOM JSON mindmap & compare parse cleanly, prototype keys are filtered, and options are capped
+    const bomMindMap = parseMindMap(`\uFEFF${JSON.stringify({ title: "BOM 导图", children: ["节点 A"] })}`);
+    expect(bomMindMap?.title).toBe("BOM 导图");
+
+    const bomCompareRaw =
+      '\uFEFF{"title":"BOM 对比","options":[' +
+      '{"title":"方案 1","metrics":{"__proto__":"bad","constructor":"bad","延迟":"10ms"},"pros":["快"]},' +
+      '{"title":"方案 2","pros":["稳"]}' +
+      "]}";
+    const parsedCompare = parseCompare(bomCompareRaw);
+    expect(parsedCompare?.title).toBe("BOM 对比");
+    expect(parsedCompare?.options[0]?.metrics).toEqual([{ label: "延迟", value: "10ms" }]);
+
+    const manyOptions = Array.from({ length: 20 }, (_, idx) => `## 方案 ${idx + 1}\n- 优点：ok`).join("\n");
+    expect(parseCompare(manyOptions)?.options).toHaveLength(12);
+  });
 });

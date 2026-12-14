@@ -216,11 +216,54 @@ export function resolveZCodeReasoningLevelValue(
   }
 }
 
+const MAX_ZCODE_CONFIG_BYTES = 4 * 1024 * 1024;
+const MAX_ZCODE_MODEL_RULE_PATTERN_CHARS = 256;
+const compiledZCodeRulesCache = new WeakMap<
+  BuiltinModelRule[],
+  Array<{ regex: RegExp; rule: BuiltinModelRule }>
+>();
+
+function readBoundedZCodeConfig(filePath: string): string | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > MAX_ZCODE_CONFIG_BYTES) return null;
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function getCompiledZCodeModelRules(
+  builtinRules: BuiltinModelRule[],
+): Array<{ regex: RegExp; rule: BuiltinModelRule }> {
+  const cached = compiledZCodeRulesCache.get(builtinRules);
+  if (cached) return cached;
+  const compiled: Array<{ regex: RegExp; rule: BuiltinModelRule }> = [];
+  for (const rule of builtinRules) {
+    if (
+      typeof rule.modelMatch !== "string" ||
+      !rule.modelMatch ||
+      rule.modelMatch.length > MAX_ZCODE_MODEL_RULE_PATTERN_CHARS
+    ) {
+      continue;
+    }
+    try {
+      compiled.push({ regex: new RegExp(`^(?:${rule.modelMatch})$`, "i"), rule });
+    } catch {
+      // Ignore malformed regex rule
+    }
+  }
+  compiledZCodeRulesCache.set(builtinRules, compiled);
+  return compiled;
+}
+
 function loadZCodeBuiltinModelRules(binaryPath?: string): BuiltinModelRule[] {
   const builtinPath = resolveZCodeBuiltinConfigPath(binaryPath);
   if (!builtinPath) return [];
+  const raw = readBoundedZCodeConfig(builtinPath);
+  if (!raw) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(builtinPath, "utf8")) as {
+    const parsed = JSON.parse(raw) as {
       config?: { modelConfigRules?: { modelRules?: BuiltinModelRule[] } };
     };
     if (Array.isArray(parsed.config?.modelConfigRules?.modelRules)) {
@@ -232,7 +275,7 @@ function loadZCodeBuiltinModelRules(binaryPath?: string): BuiltinModelRule[] {
   return [];
 }
 
-function resolveZCodeModelProperties(
+export function resolveZCodeModelProperties(
   modelId: string,
   builtinRules: BuiltinModelRule[],
   override?: { contextWindow?: number; supportsImage?: boolean; reasoningValues?: string[] },
@@ -247,22 +290,16 @@ function resolveZCodeModelProperties(
   let supportsImage = false;
   let rawReasoningValues: string[] = [];
 
-  for (const rule of builtinRules) {
-    if (!rule.modelMatch) continue;
-    try {
-      const regex = new RegExp(`^(?:${rule.modelMatch})$`, "i");
-      if (!regex.test(modelId)) continue;
-      if (typeof rule.config?.properties?.contextWindow === "number") {
-        contextWindow = rule.config.properties.contextWindow;
-      }
-      if (typeof rule.config?.properties?.inputFormat?.supportsImage === "boolean") {
-        supportsImage = rule.config.properties.inputFormat.supportsImage;
-      }
-      if (Array.isArray(rule.config?.optionSpecs?.reasoningLevel?.values)) {
-        rawReasoningValues = rule.config.optionSpecs.reasoningLevel.values;
-      }
-    } catch {
-      // Ignore malformed regex rule
+  for (const { regex, rule } of getCompiledZCodeModelRules(builtinRules)) {
+    if (!regex.test(modelId)) continue;
+    if (typeof rule.config?.properties?.contextWindow === "number") {
+      contextWindow = rule.config.properties.contextWindow;
+    }
+    if (typeof rule.config?.properties?.inputFormat?.supportsImage === "boolean") {
+      supportsImage = rule.config.properties.inputFormat.supportsImage;
+    }
+    if (Array.isArray(rule.config?.optionSpecs?.reasoningLevel?.values)) {
+      rawReasoningValues = rule.config.optionSpecs.reasoningLevel.values;
     }
   }
 
@@ -298,9 +335,12 @@ function discoverZCodeModels(binaryPath?: string, config?: AgentConfig): ModelOp
   const builtinRules = loadZCodeBuiltinModelRules(binaryPath);
 
   const personalConfigPath = getPersonalProviderConfigPath(config);
-  if (isReadableFile(personalConfigPath)) {
+  const rawPersonal = isReadableFile(personalConfigPath)
+    ? readBoundedZCodeConfig(personalConfigPath)
+    : null;
+  if (rawPersonal) {
     try {
-      const personal = JSON.parse(fs.readFileSync(personalConfigPath, "utf8")) as PersonalProviderConfig;
+      const personal = JSON.parse(rawPersonal) as PersonalProviderConfig;
       const providerOrder = personal.config?.providerOrder ?? [];
       const providerRules = personal.config?.providerConfigRules?.providerRules ?? [];
       const modelRules = personal.config?.modelConfigRules?.providerModelRules ?? [];
@@ -393,8 +433,11 @@ function createSelectedZCodePersonalConfig(
   const { providerId, modelId } = decodeZCodeModelKey(key);
   if (!modelId) return null;
 
+  const rawPersonal = readBoundedZCodeConfig(personalPath);
+  if (!rawPersonal) return null;
+
   try {
-    const parsed = JSON.parse(fs.readFileSync(personalPath, "utf8")) as PersonalProviderConfig;
+    const parsed = JSON.parse(rawPersonal) as PersonalProviderConfig;
     const providerRules = parsed.config?.providerConfigRules?.providerRules;
     if (!parsed.config || !Array.isArray(providerRules) || providerRules.length === 0) {
       return null;

@@ -302,12 +302,14 @@ export class CodexAdapter implements AgentAdapter {
       path.join(os.homedir(), ".codex");
     let hasDeepseekMcpBridge = false;
     try {
+      const MAX_CODEX_CONFIG_BYTES = 1 * 1024 * 1024;
       const tomlPath = path.join(codexHome, "config.toml");
-      if (fs.existsSync(tomlPath)) {
+      const stat = fs.statSync(tomlPath);
+      if (stat.isFile() && stat.size <= MAX_CODEX_CONFIG_BYTES) {
         hasDeepseekMcpBridge = fs.readFileSync(tomlPath, "utf8").includes("[mcp_servers.deepseek]");
       }
     } catch {
-      // ignore unreadable config.toml
+      // ignore missing or unreadable config.toml
     }
 
     const args = buildCodexArgs({

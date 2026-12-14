@@ -438,6 +438,29 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function asNonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+const MAX_SESSION_ID_DEPTH = 8;
+const MAX_TOOL_PAYLOAD_CHARS = 16_384;
+
+function formatToolPayload(value: unknown, maxChars = MAX_TOOL_PAYLOAD_CHARS): string | undefined {
+  if (value === undefined) return undefined;
+  let text: string;
+  if (typeof value === "string") {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value, null, 2);
+    } catch {
+      text = String(value);
+    }
+  }
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [已截断，共 ${text.length.toLocaleString()} 字符]`;
+}
+
 function extractTextFromContent(content: unknown): { text: string; thinking: string } {
   if (typeof content === "string") {
     return { text: content, thinking: "" };
@@ -471,7 +494,8 @@ function extractTextFromContent(content: unknown): { text: string; thinking: str
   return { text: "", thinking: "" };
 }
 
-function extractSessionId(record: JsonRecord): string | undefined {
+function extractSessionId(record: JsonRecord, depth = 0): string | undefined {
+  if (depth >= MAX_SESSION_ID_DEPTH) return undefined;
   const direct =
     asString(record.session_id) ??
     asString(record.sessionId) ??
@@ -491,7 +515,7 @@ function extractSessionId(record: JsonRecord): string | undefined {
     if (nested) return nested;
   }
   if (isRecord(record.data)) {
-    const nested = extractSessionId(record.data);
+    const nested = extractSessionId(record.data, depth + 1);
     if (nested) return nested;
   }
   return undefined;
@@ -514,29 +538,29 @@ function extractUsage(record: JsonRecord, agentId?: AgentId): UsageStats | undef
   if (!container) return undefined;
 
   const inputTokens =
-    asNumber(container.input_tokens) ??
-    asNumber(container.inputTokens) ??
-    asNumber(container.prompt_tokens);
+    asNonNegativeNumber(container.input_tokens) ??
+    asNonNegativeNumber(container.inputTokens) ??
+    asNonNegativeNumber(container.prompt_tokens);
   const outputTokens =
-    asNumber(container.output_tokens) ??
-    asNumber(container.outputTokens) ??
-    asNumber(container.completion_tokens);
-  const anthropicCacheRead = asNumber(container.cache_read_input_tokens);
-  const anthropicCacheWrite = asNumber(container.cache_creation_input_tokens);
+    asNonNegativeNumber(container.output_tokens) ??
+    asNonNegativeNumber(container.outputTokens) ??
+    asNonNegativeNumber(container.completion_tokens);
+  const anthropicCacheRead = asNonNegativeNumber(container.cache_read_input_tokens);
+  const anthropicCacheWrite = asNonNegativeNumber(container.cache_creation_input_tokens);
   const promptDetails = isRecord(container.prompt_tokens_details)
     ? container.prompt_tokens_details
     : undefined;
   const cacheReadTokens =
-    asNumber(container.cacheReadTokens) ??
-    asNumber(container.cached_input_tokens) ??
-    asNumber(container.cache_read_tokens) ??
-    asNumber(container.cached_tokens) ??
-    asNumber(container.cachedTokens) ??
-    asNumber(promptDetails?.cached_tokens) ??
+    asNonNegativeNumber(container.cacheReadTokens) ??
+    asNonNegativeNumber(container.cached_input_tokens) ??
+    asNonNegativeNumber(container.cache_read_tokens) ??
+    asNonNegativeNumber(container.cached_tokens) ??
+    asNonNegativeNumber(container.cachedTokens) ??
+    asNonNegativeNumber(promptDetails?.cached_tokens) ??
     anthropicCacheRead;
   const cacheWriteTokens =
-    asNumber(container.cacheWriteTokens) ??
-    asNumber(container.cache_write_tokens) ??
+    asNonNegativeNumber(container.cacheWriteTokens) ??
+    asNonNegativeNumber(container.cache_write_tokens) ??
     anthropicCacheWrite;
   // Anthropic-style & uncached-input providers report `input_tokens` excluding cache reads/writes,
   // whereas OpenAI-style `input_tokens` already includes `cached_input_tokens`.
@@ -545,10 +569,11 @@ function extractUsage(record: JsonRecord, agentId?: AgentId): UsageStats | undef
     anthropicCacheWrite !== undefined ||
     Boolean(agentId && UNCACHED_INPUT_USAGE_AGENTS.has(agentId));
   const explicitContextTokens =
-    asNumber(container.context_tokens) ??
-    asNumber(container.contextTokens) ??
-    asNumber(container.current_context_tokens);
-  const explicitTotal = asNumber(container.total_tokens) ?? asNumber(container.totalTokens);
+    asNonNegativeNumber(container.context_tokens) ??
+    asNonNegativeNumber(container.contextTokens) ??
+    asNonNegativeNumber(container.current_context_tokens);
+  const explicitTotal =
+    asNonNegativeNumber(container.total_tokens) ?? asNonNegativeNumber(container.totalTokens);
   const computedTotal =
     inputTokens !== undefined && outputTokens !== undefined
       ? inputTokens +
@@ -710,7 +735,7 @@ function normalizeCodexEvent(
           id: itemId,
           name: "file_change",
           summary: paths.length > 0 ? paths.join(", ") : "文件变更",
-          output: JSON.stringify(changes, null, 2),
+          output: formatToolPayload(changes),
           status: type === "item.completed" ? (failed ? "error" : "done") : "running",
         },
       });
@@ -728,13 +753,8 @@ function normalizeCodexEvent(
           id: itemId,
           name: toolName,
           summary: asString(item.query) ?? asString(item.server) ?? toolName,
-          input: item.arguments !== undefined ? JSON.stringify(item.arguments, null, 2) : undefined,
-          output:
-            rawOut !== undefined
-              ? typeof rawOut === "string"
-                ? rawOut
-                : JSON.stringify(rawOut, null, 2)
-              : undefined,
+          input: formatToolPayload(item.arguments),
+          output: formatToolPayload(rawOut),
           status: type === "item.completed" ? (failed ? "error" : "done") : "running",
         },
       });
@@ -890,18 +910,8 @@ function normalizeGenericJsonEvent(
         id,
         name,
         summary,
-        input:
-          rawInput !== undefined
-            ? typeof rawInput === "string"
-              ? rawInput
-              : JSON.stringify(rawInput, null, 2)
-            : undefined,
-        output:
-          rawOutput !== undefined
-            ? typeof rawOutput === "string"
-              ? rawOutput
-              : JSON.stringify(rawOutput, null, 2)
-            : undefined,
+        input: formatToolPayload(rawInput),
+        output: formatToolPayload(rawOutput),
         status: isErr ? "error" : isEnd ? "done" : "running",
       },
     });
@@ -1090,12 +1100,7 @@ function normalizeClaudeStyleEvent(
             id,
             name,
             summary: summarizeToolParams(block.input) ?? name,
-            input:
-              block.input !== undefined
-                ? typeof block.input === "string"
-                  ? block.input
-                  : JSON.stringify(block.input, null, 2)
-                : undefined,
+            input: formatToolPayload(block.input),
             status: "running",
           },
         });
@@ -1121,11 +1126,9 @@ function normalizeClaudeStyleEvent(
           asString(block.id) ??
           nextSyntheticId("tool", options.streamState);
         const extracted = extractTextFromContent(block.content);
-        const output =
-          extracted.text ||
-          (block.content !== undefined && typeof block.content !== "string"
-            ? JSON.stringify(block.content, null, 2)
-            : undefined);
+        const output = formatToolPayload(
+          extracted.text || (block.content !== undefined && typeof block.content !== "string" ? block.content : undefined),
+        );
         events.push({
           type: "tool_call",
           toolCall: {
@@ -1143,7 +1146,7 @@ function normalizeClaudeStyleEvent(
   if (type === "result") {
     const usage = extractUsage(record, options.agentId);
     if (usage) {
-      const numTurns = asNumber(record.num_turns);
+      const numTurns = asNonNegativeNumber(record.num_turns);
       events.push({
         type: "usage",
         usage: toTurnCumulativeUsage(usage, {
@@ -1253,18 +1256,8 @@ function normalizeOpenCodeEvent(
         id,
         name,
         summary,
-        input:
-          rawInput !== undefined
-            ? typeof rawInput === "string"
-              ? rawInput
-              : JSON.stringify(rawInput, null, 2)
-            : undefined,
-        output:
-          rawOutput !== undefined
-            ? typeof rawOutput === "string"
-              ? rawOutput
-              : JSON.stringify(rawOutput, null, 2)
-            : undefined,
+        input: formatToolPayload(rawInput),
+        output: formatToolPayload(rawOutput),
         status,
       },
     });
@@ -1273,13 +1266,13 @@ function normalizeOpenCodeEvent(
 
   if ((type === "step_finish" || partType === "step-finish") && part && isRecord(part.tokens)) {
     const tokens = part.tokens;
-    const inputTokens = asNumber(tokens.input);
-    const outputTokens = asNumber(tokens.output);
-    const reasoningTokens = asNumber(tokens.reasoning) ?? 0;
+    const inputTokens = asNonNegativeNumber(tokens.input);
+    const outputTokens = asNonNegativeNumber(tokens.output);
+    const reasoningTokens = asNonNegativeNumber(tokens.reasoning) ?? 0;
     const cache = isRecord(tokens.cache) ? tokens.cache : undefined;
-    const cacheReadTokens = asNumber(cache?.read);
-    const cacheWriteTokens = asNumber(cache?.write);
-    const explicitTotal = asNumber(tokens.total);
+    const cacheReadTokens = asNonNegativeNumber(cache?.read);
+    const cacheWriteTokens = asNonNegativeNumber(cache?.write);
+    const explicitTotal = asNonNegativeNumber(tokens.total);
     const computedTotal =
       inputTokens !== undefined && outputTokens !== undefined
         ? inputTokens +
@@ -1313,11 +1306,16 @@ function normalizeOpenCodeEvent(
 }
 
 function extractAntigravityUsage(rawUsage: JsonRecord): UsageStats | undefined {
-  const inputTokens = asNumber(rawUsage.input_tokens) ?? asNumber(rawUsage.inputTokens);
-  const outputTokens = asNumber(rawUsage.output_tokens) ?? asNumber(rawUsage.outputTokens);
-  const cacheReadTokens = asNumber(rawUsage.cache_read_tokens) ?? asNumber(rawUsage.cacheReadTokens);
+  const inputTokens =
+    asNonNegativeNumber(rawUsage.input_tokens) ?? asNonNegativeNumber(rawUsage.inputTokens);
+  const outputTokens =
+    asNonNegativeNumber(rawUsage.output_tokens) ?? asNonNegativeNumber(rawUsage.outputTokens);
+  const cacheReadTokens =
+    asNonNegativeNumber(rawUsage.cache_read_tokens) ??
+    asNonNegativeNumber(rawUsage.cacheReadTokens);
   const cacheWriteTokens =
-    asNumber(rawUsage.cache_write_tokens) ?? asNumber(rawUsage.cacheWriteTokens);
+    asNonNegativeNumber(rawUsage.cache_write_tokens) ??
+    asNonNegativeNumber(rawUsage.cacheWriteTokens);
 
   if (
     inputTokens === undefined &&
@@ -1460,18 +1458,8 @@ function normalizeAntigravityEvent(
           id,
           name,
           summary: summarizeToolParams(params) ?? name,
-          input:
-            params !== undefined
-              ? typeof params === "string"
-                ? params
-                : JSON.stringify(params, null, 2)
-              : undefined,
-          output:
-            rawOutput !== undefined
-              ? typeof rawOutput === "string"
-                ? rawOutput
-                : JSON.stringify(rawOutput, null, 2)
-              : undefined,
+          input: formatToolPayload(params),
+          output: formatToolPayload(rawOutput),
           status,
         },
       });

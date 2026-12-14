@@ -29,6 +29,7 @@ import {
   buildOpenCodeArgs,
   parseOpenCodeModelsOutput,
 } from "../electron/agents/openCodeAdapter";
+import { resolveZCodeModelProperties } from "../electron/agents/zcodeAdapter";
 import {
   buildQoderArgs,
   parseQoderModelsOutput,
@@ -1453,5 +1454,52 @@ describe("CLI argument builders", () => {
     const modelFlagIdx = agySpec.args.indexOf("--model");
     expect(modelFlagIdx).toBeGreaterThan(-1);
     expect(agySpec.args[modelFlagIdx + 1]).toBe("gemini-4-neon-high");
+  });
+
+  it("filters negative Devin export token metrics and skips oversized ZCode modelMatch regex rules", () => {
+    // 1. Devin export parser drops negative tokens instead of corrupting cumulative usage
+    const parsedDevin = parseDevinExportJson(
+      JSON.stringify({
+        session_id: "dv_neg_1",
+        steps: [
+          {
+            source: "agent",
+            metrics: {
+              prompt_tokens: -100,
+              completion_tokens: 40,
+              cached_tokens: -5,
+            },
+          },
+        ],
+      }),
+    );
+    expect(parsedDevin.sessionId).toBe("dv_neg_1");
+    expect(parsedDevin.usage?.inputTokens).toBeUndefined();
+    expect(parsedDevin.usage?.cacheReadTokens).toBeUndefined();
+    expect(parsedDevin.usage?.outputTokens).toBe(40);
+    expect(parsedDevin.usage?.cumulativeInputTokens).toBe(0);
+    expect(parsedDevin.usage?.cumulativeOutputTokens).toBe(40);
+
+    // 2. ZCode model rule matching ignores patterns exceeding 256 chars while matching normal rules
+    const rules = [
+      {
+        modelMatch: "a".repeat(300),
+        config: { properties: { contextWindow: 999_999 } },
+      },
+      {
+        modelMatch: "glm-5\\..*",
+        config: {
+          properties: { contextWindow: 256_000, inputFormat: { supportsImage: true } },
+          optionSpecs: { reasoningLevel: { values: ["low", "high"] } },
+        },
+      },
+    ];
+    const matched = resolveZCodeModelProperties("GLM-5.3", rules);
+    expect(matched.contextWindow).toBe(256_000);
+    expect(matched.supportsImage).toBe(true);
+    expect(matched.supportedEfforts).toEqual(["low", "high"]);
+
+    const skippedOverlong = resolveZCodeModelProperties("a".repeat(300), rules);
+    expect(skippedOverlong.contextWindow).toBe(1_000_000);
   });
 });

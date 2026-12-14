@@ -752,4 +752,63 @@ describe("normalizeAgentLine", () => {
     }
     expect(codexEvents).toContainEqual({ type: "session", sessionId: "thr_post_blob" });
   });
+
+  it("drops negative token/turn values, bounds recursive session_id lookup depth, and truncates oversized tool payloads", () => {
+    // 1. Negative token counts & negative num_turns must never pollute UsageStats
+    const negEvents = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "result",
+        num_turns: -3,
+        usage: {
+          input_tokens: -50,
+          output_tokens: 120,
+          cache_read_input_tokens: -10,
+          total_tokens: -999,
+        },
+      }),
+    );
+    const usageEvent = negEvents.find((e) => e.type === "usage");
+    expect(usageEvent?.type).toBe("usage");
+    if (usageEvent?.type === "usage") {
+      expect(usageEvent.usage.scope).toBe("turn-cumulative");
+      expect(usageEvent.usage.cumulativeInputTokens).toBeUndefined();
+      expect(usageEvent.usage.cumulativeCacheReadTokens).toBeUndefined();
+      expect(usageEvent.usage.cumulativeOutputTokens).toBe(120);
+      expect(usageEvent.usage.apiCalls).toBeUndefined();
+    }
+
+    // 2. Deeply nested `record.data` must not stack overflow during extractSessionId
+    let nested: Record<string, unknown> = { session_id: "too_deep" };
+    for (let i = 0; i < 60; i += 1) {
+      nested = { data: nested };
+    }
+    const deepEvents = normalizeAgentLine("codex", JSON.stringify({ type: "noop", ...nested }));
+    expect(deepEvents.some((e) => e.type === "session")).toBe(false);
+
+    // 3. Oversized tool payloads are safely truncated
+    const hugeBlob = "A".repeat(40_000);
+    const toolEvents = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_huge",
+              name: "Read",
+              input: { content: hugeBlob },
+            },
+          ],
+        },
+      }),
+    );
+    const toolCallEvent = toolEvents.find((e) => e.type === "tool_call");
+    expect(toolCallEvent?.type).toBe("tool_call");
+    if (toolCallEvent?.type === "tool_call") {
+      expect(toolCallEvent.toolCall.input).toContain("已截断");
+      expect(toolCallEvent.toolCall.input!.length).toBeLessThan(17_000);
+    }
+  });
 });

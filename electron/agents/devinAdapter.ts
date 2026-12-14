@@ -316,12 +316,16 @@ export function parseDevinExportJson(raw: string): {
         ? parsed.session_id.trim()
         : undefined;
 
+    const asNonNegative = (value: unknown): number | undefined =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
     const readCached = (m?: DevinStepMetrics): number | undefined => {
       if (!m) return undefined;
-      if (typeof m.cached_tokens === "number") return m.cached_tokens;
-      if (typeof m.cache_read_tokens === "number") return m.cache_read_tokens;
-      if (typeof m.cache_read_input_tokens === "number") return m.cache_read_input_tokens;
-      return undefined;
+      return (
+        asNonNegative(m.cached_tokens) ??
+        asNonNegative(m.cache_read_tokens) ??
+        asNonNegative(m.cache_read_input_tokens)
+      );
     };
 
     const fm = parsed.final_metrics;
@@ -355,23 +359,26 @@ export function parseDevinExportJson(raw: string): {
     const hasExplicitStepCache = cacheReportedSteps.length > 0;
 
     if (hasStepMetrics) {
-      const lastPrompt = lastMetrics?.prompt_tokens;
-      const lastCompletion = lastMetrics?.completion_tokens;
+      const lastPrompt = asNonNegative(lastMetrics?.prompt_tokens);
+      const lastCompletion = asNonNegative(lastMetrics?.completion_tokens);
       const lastCached = readCached(lastMetrics);
       const lastTotal =
         lastPrompt !== undefined || lastCompletion !== undefined
           ? (lastPrompt ?? 0) + (lastCompletion ?? 0)
           : undefined;
 
-      const cumPrompt = stepsWithMetrics.reduce((sum, s) => sum + (s.metrics?.prompt_tokens ?? 0), 0);
+      const cumPrompt = stepsWithMetrics.reduce(
+        (sum, s) => sum + (asNonNegative(s.metrics?.prompt_tokens) ?? 0),
+        0,
+      );
       const cumCompletion = stepsWithMetrics.reduce(
-        (sum, s) => sum + (s.metrics?.completion_tokens ?? 0),
+        (sum, s) => sum + (asNonNegative(s.metrics?.completion_tokens) ?? 0),
         0,
       );
       const cumTotal = cumPrompt + cumCompletion;
       const cacheReportedPromptTokens = hasExplicitStepCache
         ? cacheReportedSteps.reduce((sum, s) => {
-            const p = s.metrics?.prompt_tokens ?? 0;
+            const p = asNonNegative(s.metrics?.prompt_tokens) ?? 0;
             const c = readCached(s.metrics) ?? 0;
             return sum + Math.max(p, c);
           }, 0)
@@ -410,9 +417,10 @@ export function parseDevinExportJson(raw: string): {
     }
 
     if (canFallbackToFinalMetrics && fm) {
-      const snapPrompt = fm.total_prompt_tokens;
-      const snapCompletion = fm.total_completion_tokens;
-      const snapCached = fm.total_cached_tokens ?? fm.total_cache_read_tokens;
+      const snapPrompt = asNonNegative(fm.total_prompt_tokens);
+      const snapCompletion = asNonNegative(fm.total_completion_tokens);
+      const snapCached =
+        asNonNegative(fm.total_cached_tokens) ?? asNonNegative(fm.total_cache_read_tokens);
       const snapTotal =
         snapPrompt !== undefined || snapCompletion !== undefined
           ? (snapPrompt ?? 0) + (snapCompletion ?? 0)
@@ -675,8 +683,9 @@ export class DevinAdapter implements AgentAdapter {
       const result = await spawnStreamingCli(this.id, spec, input);
       if (exportPath) {
         try {
+          const MAX_DEVIN_EXPORT_BYTES = 16 * 1024 * 1024;
           const lstat = fs.lstatSync(exportPath);
-          if (!lstat.isSymbolicLink() && lstat.isFile()) {
+          if (!lstat.isSymbolicLink() && lstat.isFile() && lstat.size <= MAX_DEVIN_EXPORT_BYTES) {
             const raw = fs.readFileSync(exportPath, "utf8");
             const exported = parseDevinExportJson(raw);
             if (exported.sessionId) {

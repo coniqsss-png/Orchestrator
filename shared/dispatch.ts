@@ -53,6 +53,24 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const MAX_REPORTER_REGEX_CACHE = 512;
+const explicitReporterRegexCache = new Map<string, RegExp>();
+
+function getExplicitReporterRegex(token: string): RegExp {
+  const existing = explicitReporterRegexCache.get(token);
+  if (existing) return existing;
+  if (explicitReporterRegexCache.size >= MAX_REPORTER_REGEX_CACHE) {
+    explicitReporterRegexCache.clear();
+  }
+  const escaped = escapeRegExp(token);
+  const compiled = new RegExp(
+    `(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)?\\s*(?:再\\s*)?(?:由|让|请)\\s*@?${escaped}(?!\\.[0-9]|[A-Za-z0-9_-])(?:[:#][a-z_-]+)?\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
+    "i",
+  );
+  explicitReporterRegexCache.set(token, compiled);
+  return compiled;
+}
+
 /**
  * When a prompt explicitly designates a final reporter/coordinator (e.g.
  * "@A ... 分给 @B 和 @C ... 最后由你给我汇报" or "... 最后由 @A 汇总汇报"),
@@ -105,12 +123,7 @@ export function detectDesignatedReporter(
   candidates.sort((a, b) => b.token.length - a.token.length);
 
   for (const { token, item } of candidates) {
-    const escaped = escapeRegExp(token);
-    const explicitReporter = new RegExp(
-      `(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)?\\s*(?:再\\s*)?(?:由|让|请)\\s*@?${escaped}(?!\\.[0-9]|[A-Za-z0-9_-])(?:[:#][a-z_-]+)?\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
-      "i",
-    );
-    if (explicitReporter.test(promptText)) {
+    if (getExplicitReporterRegex(token).test(promptText)) {
       return item;
     }
   }
@@ -159,12 +172,7 @@ export function detectDesignatedReporterTurn(
   // Priority 1: explicit "@handle ... 汇报/汇总/总结/验收/收尾"
   for (const { turn, tokens } of turnTokens) {
     for (const token of tokens) {
-      const escaped = escapeRegExp(token);
-      const explicitReporter = new RegExp(
-        `(?:最后|最终|统一|完成后|做完后|全部完成后|结束后)?\\s*(?:再\\s*)?(?:由|让|请)\\s*@?${escaped}(?!\\.[0-9]|[A-Za-z0-9_-])(?:[:#][a-z_-]+)?\\s*${REPORTER_MODIFIERS_SOURCE}${REPORTER_VERBS_SOURCE}`,
-        "i",
-      );
-      if (explicitReporter.test(promptText)) {
+      if (getExplicitReporterRegex(token).test(promptText)) {
         return turn;
       }
     }

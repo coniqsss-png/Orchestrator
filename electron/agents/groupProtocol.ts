@@ -88,23 +88,68 @@ function buildMatchCandidates(catalog: MentionableModel[]): MatchCandidate[] {
  * Example: "@DeepSeek-V4.1-Flash 修改代码，改完让 @GPT-6.1-Sol 审查"
  *   -> [DeepSeek-V4.1-Flash, GPT-6.1-Sol]
  */
+interface CachedMentionRegexes {
+  globalMention: RegExp;
+  singleMention: RegExp;
+  lineStart: RegExp;
+  inlineExtra: RegExp;
+  cueBefore: RegExp;
+  cueAfter: RegExp;
+}
+
+const MAX_MENTION_REGEX_CACHE = 512;
+const mentionRegexCache = new Map<string, CachedMentionRegexes>();
+
+function getMentionRegexes(token: string): CachedMentionRegexes {
+  const existing = mentionRegexCache.get(token);
+  if (existing) return existing;
+  if (mentionRegexCache.size >= MAX_MENTION_REGEX_CACHE) {
+    mentionRegexCache.clear();
+  }
+  const escaped = escapeRegExp(token);
+  const compiled: CachedMentionRegexes = {
+    globalMention: new RegExp(
+      `${MENTION_START_BOUNDARY}(@${escaped}${EFFORT_SUFFIX_SOURCE})${MENTION_END_BOUNDARY}`,
+      "gi",
+    ),
+    singleMention: new RegExp(
+      `${MENTION_START_BOUNDARY}@${escaped}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
+      "i",
+    ),
+    lineStart: new RegExp(`^@${escaped}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`, "i"),
+    inlineExtra: new RegExp(
+      `(?:请|交由|交给|转交|让|由|通知|烦请|麻烦|同时|并由|以及|和|、|，|,)\\s*@${escaped}${EFFORT_SUFFIX_SOURCE}\\s*(?:请|帮|帮忙|负责|处理|执行|实现|审查|复查|修复|修改|编写|排查|测试|优化|看下|看一下)`,
+      "i",
+    ),
+    cueBefore: new RegExp(
+      `(?:请|交由|交给|转交|让|由|通知|烦请|麻烦|->|→|NEXT\\s*:?)\\s*@${escaped}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
+      "i",
+    ),
+    cueAfter: new RegExp(
+      `${MENTION_START_BOUNDARY}@${escaped}${EFFORT_SUFFIX_SOURCE}(?:\\s+(?:review|check|fix)|\\s*(?:请|帮|帮忙|负责|审查|复查|修复|修改|返工|继续|接手|看下|看一下|处理|执行|实现|排查))`,
+      "i",
+    ),
+  };
+  mentionRegexCache.set(token, compiled);
+  return compiled;
+}
+
 export function findMentionedModelsInOrder(
   prompt: string,
   catalog: MentionableModel[],
   options?: { groupAware?: boolean },
 ): MentionableModel[] {
-  if (catalog.length === 0) return [];
+  if (catalog.length === 0 || !prompt.includes("@")) return [];
   const cleaned = stripCodeBlocks(prompt);
+  if (!cleaned.includes("@")) return [];
   const candidates = options?.groupAware
     ? buildGroupMatchCandidates(catalog)
     : buildMatchCandidates(catalog);
 
   const hits: Array<{ index: number; item: MentionableModel }> = [];
   for (const { token, item } of candidates) {
-    const regex = new RegExp(
-      `${MENTION_START_BOUNDARY}(@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE})${MENTION_END_BOUNDARY}`,
-      "gi",
-    );
+    const regex = getMentionRegexes(token).globalMention;
+    regex.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(cleaned)) !== null) {
       const atPos = match.index + match[0].indexOf("@");
@@ -227,16 +272,12 @@ export function extractAutoRelayTargets(
 
   for (const line of tailLines) {
     const normalizedLine = line.replace(/^[-*•>\s*_0-9.)]+/, "").trim();
-    if (!normalizedLine) continue;
+    if (!normalizedLine || !normalizedLine.includes("@")) continue;
 
     // Priority 1: line explicitly starts with @handle (with optional :effort suffix)
     let matchedLineStart = false;
     for (const { token, item } of candidates) {
-      const startRegex = new RegExp(
-        `^@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
-        "i",
-      );
-      const match = startRegex.exec(normalizedLine);
+      const match = getMentionRegexes(token).lineStart.exec(normalizedLine);
       if (match) {
         matchedLineStart = true;
         if (!seen.has(item.participantKey)) {
@@ -250,12 +291,7 @@ export function extractAutoRelayTargets(
       // Also check if the same line delegates to additional models with explicit cues (e.g. "@A 做前端，请 @B 做后端")
       for (const { token, item } of candidates) {
         if (seen.has(item.participantKey)) continue;
-        const escaped = escapeRegExp(token);
-        const inlineExtra = new RegExp(
-          `(?:请|交由|交给|转交|让|由|通知|烦请|麻烦|同时|并由|以及|和|、|，|,)\\s*@${escaped}${EFFORT_SUFFIX_SOURCE}\\s*(?:请|帮|帮忙|负责|处理|执行|实现|审查|复查|修复|修改|编写|排查|测试|优化|看下|看一下)`,
-          "i",
-        );
-        const matchExtra = inlineExtra.exec(normalizedLine);
+        const matchExtra = getMentionRegexes(token).inlineExtra.exec(normalizedLine);
         if (matchExtra) {
           seen.add(item.participantKey);
           startLineTargets.push(applyMentionEffort(item, matchExtra[1]));
@@ -267,22 +303,14 @@ export function extractAutoRelayTargets(
     // Priority 2: explicit handoff cue paired with @handle in the tail line
     for (const { token, item } of candidates) {
       if (seen.has(item.participantKey)) continue;
-      const escaped = escapeRegExp(token);
-      const cueBefore = new RegExp(
-        `(?:请|交由|交给|转交|让|由|通知|烦请|麻烦|->|→|NEXT\\s*:?)\\s*@${escaped}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
-        "i",
-      );
-      const cueAfter = new RegExp(
-        `${MENTION_START_BOUNDARY}@${escaped}${EFFORT_SUFFIX_SOURCE}(?:\\s+(?:review|check|fix)|\\s*(?:请|帮|帮忙|负责|审查|复查|修复|修改|返工|继续|接手|看下|看一下|处理|执行|实现|排查))`,
-        "i",
-      );
-      const matchBefore = cueBefore.exec(normalizedLine);
+      const compiled = getMentionRegexes(token);
+      const matchBefore = compiled.cueBefore.exec(normalizedLine);
       if (matchBefore) {
         seen.add(item.participantKey);
         cueTargets.push(applyMentionEffort(item, matchBefore[1]));
         continue;
       }
-      const matchAfter = cueAfter.exec(normalizedLine);
+      const matchAfter = compiled.cueAfter.exec(normalizedLine);
       if (matchAfter) {
         seen.add(item.participantKey);
         cueTargets.push(applyMentionEffort(item, matchAfter[1]));
@@ -741,14 +769,11 @@ export function extractGroupNextSpeakers(
     if (isPassiveOnly) continue;
     if (!looksInteractive && !(isLastLine || (isNearEnd && /^@/.test(line)))) continue;
 
+    if (!line.includes("@")) continue;
     const lineHits: Array<{ index: number; item: MentionableModel }> = [];
     for (const { token, item } of candidates) {
       if (seen.has(item.participantKey)) continue;
-      const regex = new RegExp(
-        `${MENTION_START_BOUNDARY}@${escapeRegExp(token)}${EFFORT_SUFFIX_SOURCE}${MENTION_END_BOUNDARY}`,
-        "i",
-      );
-      const match = regex.exec(line);
+      const match = getMentionRegexes(token).singleMention.exec(line);
       if (match) {
         const atPos = match.index + match[0].indexOf("@");
         lineHits.push({ index: atPos, item: applyMentionEffort(item, match[1]) });
