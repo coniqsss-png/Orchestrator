@@ -3192,6 +3192,7 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(throwTurn.checkpoint?.changedFiles).toBeGreaterThanOrEqual(1);
   });
 
+  // Six serial scenarios perform real Git and checkpoint I/O on the CI runner.
   it("fails closed on huge-mcp, truncated NDJSON, Claude start-only Bash, Devin plain-text, and marked external tools on overflow (P0-4 E2E)", async () => {
     const repo = createSampleBuggyRepo();
     const storeDir = makeTempDir("orch-p04-e2e-");
@@ -3464,7 +3465,7 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(openCodeMarkRes.externalCount).toBe(1);
     expect(openCodeMarkRes.turn.status).toBe("aborted");
     expect(openCodeMarkRes.turn.guardTriggered).toBe(true);
-  });
+  }, 15_000);
 
   it("refuses rollback-retry/edit after restart when an earlier writable turn failed start checkpoint capture (P1-1 real-git)", async () => {
     const repo = makeTempDir("orch-p11-repo-");
