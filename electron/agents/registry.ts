@@ -39,6 +39,8 @@ import {
   type Turn,
   type TurnCheckpoint,
   type UsageStats,
+  type WorktreeBusyPolicy,
+  type WorktreeLockHolder,
   type WorktreeSafetySummary,
 } from "../../shared/types";
 import {
@@ -49,6 +51,11 @@ import {
 import { shouldAutoPromptVisualHint } from "../../shared/visualBlocks";
 import { readContainedWorkspaceFile } from "../files/workspaceRules";
 import { sameCheckpointOrigin, type GitService } from "../git/GitService";
+import {
+  WorktreeWriteGate,
+  type WorktreeLeaseMetadata,
+  type WorktreeWriteLease,
+} from "../git/WorktreeWriteGate";
 import type { PluginService } from "../plugins/PluginService";
 import type { LocalStore, UserMessageSettings } from "../store/LocalStore";
 import { AntigravityAdapter } from "./antigravityAdapter";
@@ -346,7 +353,15 @@ interface RerunMessage {
   rollbackCode?: boolean;
 }
 
-type MessageDispatchResult = { ok: boolean; error?: string; warning?: string };
+type MessageDispatchResult = {
+  ok: boolean;
+  code?: "worktree_busy";
+  queued?: boolean;
+  waiterId?: string;
+  lockHolder?: WorktreeLockHolder;
+  error?: string;
+  warning?: string;
+};
 type UserMessageCommitResult =
   | { ok: true; warning?: string }
   | { ok: false; error: string };
@@ -356,6 +371,7 @@ export class AgentOrchestrator {
   private readonly store: LocalStore;
   private readonly gitService?: GitService;
   private readonly pluginService?: PluginService;
+  private readonly writeGate: WorktreeWriteGate;
   private readonly adapters: Record<AgentId, AgentAdapter>;
   private readonly fallbackExternalAdapterFactories = new Map<
     string,
@@ -367,14 +383,22 @@ export class AgentOrchestrator {
   private readonly compactingThreads = new Set<string>();
   private readonly pendingGroupSteers = new Map<string, PendingGroupSteer>();
   private readonly pendingMutatingThreads = new Set<string>();
+  private readonly threadWriteLeases = new Map<string, Set<WorktreeWriteLease>>();
+  private readonly threadSurvivingPgidByCwd = new Map<string, Map<string, number>>();
   private readonly listeners = new Set<(event: StreamEvent) => void>();
   private readonly runEndListeners = new Set<(summary: RunNotificationSummary) => void>();
   private detections: Record<AgentId, AgentDetection>;
 
-  constructor(store: LocalStore, gitService?: GitService, pluginService?: PluginService) {
+  constructor(
+    store: LocalStore,
+    gitService?: GitService,
+    pluginService?: PluginService,
+    writeGate?: WorktreeWriteGate,
+  ) {
     this.store = store;
     this.gitService = gitService;
     this.pluginService = pluginService;
+    this.writeGate = writeGate ?? new WorktreeWriteGate();
     this.adapters = {
       codex: new CodexAdapter(),
       "deepseek-harness": new DeepSeekHarnessAdapter(),
@@ -399,6 +423,153 @@ export class AgentOrchestrator {
       };
     }
     this.detections = initialDetections;
+  }
+
+  getWriteGate(): WorktreeWriteGate {
+    return this.writeGate;
+  }
+
+  cancelWorktreeWaiter(waiterId: string): boolean {
+    return this.writeGate.cancelWaiter(waiterId);
+  }
+
+  private registerThreadLease(threadId: string, lease: WorktreeWriteLease): void {
+    let set = this.threadWriteLeases.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.threadWriteLeases.set(threadId, set);
+    }
+    set.add(lease);
+  }
+
+  private recordSurvivingPgid(threadId: string, cwd: string, pgid: number): void {
+    let byCwd = this.threadSurvivingPgidByCwd.get(threadId);
+    if (!byCwd) {
+      byCwd = new Map();
+      this.threadSurvivingPgidByCwd.set(threadId, byCwd);
+    }
+    byCwd.set(path.resolve(cwd), pgid);
+  }
+
+  private releaseThreadLease(threadId: string, lease: WorktreeWriteLease | undefined, cwd?: string): void {
+    if (!lease) return;
+    let survivingPgid: number | undefined;
+    const byCwd = this.threadSurvivingPgidByCwd.get(threadId);
+    if (byCwd) {
+      if (cwd) {
+        const resolved = path.resolve(cwd);
+        survivingPgid = byCwd.get(resolved);
+        byCwd.delete(resolved);
+      } else if (byCwd.size > 0) {
+        const firstEntry = byCwd.entries().next().value as [string, number] | undefined;
+        if (firstEntry) {
+          survivingPgid = firstEntry[1];
+          byCwd.delete(firstEntry[0]);
+        }
+      }
+      if (byCwd.size === 0) {
+        this.threadSurvivingPgidByCwd.delete(threadId);
+      }
+    }
+    if (survivingPgid !== undefined) {
+      this.writeGate.releaseWithProcessCheck(lease, survivingPgid, false);
+    } else {
+      lease.release();
+    }
+    const set = this.threadWriteLeases.get(threadId);
+    if (set) {
+      set.delete(lease);
+      if (set.size === 0) {
+        this.threadWriteLeases.delete(threadId);
+      }
+    }
+  }
+
+  private canBypassWriteLock(permissionMode: PermissionMode, targets: MentionableModel[]): boolean {
+    return (
+      permissionMode === "plan" &&
+      targets.length > 0 &&
+      this.findUnsafeSharedReadOnlyTargets(targets).length === 0
+    );
+  }
+
+  private async acquireOrQueueWriteLock(params: {
+    threadId: string;
+    paths: readonly string[];
+    meta: WorktreeLeaseMetadata;
+    onBusy?: WorktreeBusyPolicy;
+    retryDispatch: () => Promise<MessageDispatchResult>;
+  }): Promise<
+    | { ok: true; lease: WorktreeWriteLease }
+    | { ok: false; result: MessageDispatchResult }
+  > {
+    const acquired = await this.writeGate.tryAcquireForPaths(params.paths, params.meta);
+    if (acquired.ok) {
+      return { ok: true, lease: acquired.lease };
+    }
+    if (params.onBusy === "wait") {
+      // Cancel any prior queued waiter for the same thread before adding the new one.
+      this.writeGate.cancelWaitersForThread(params.threadId);
+      let assignedWaiterId = "";
+      const { waiterId } = this.writeGate.enqueueWaiter(acquired.conflictKey, {
+        threadId: params.threadId,
+        onReady: async () => {
+          const outcome = await params.retryDispatch().catch(
+            (err: unknown): MessageDispatchResult => ({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          if (outcome.queued) {
+            return;
+          }
+          if (outcome.ok) {
+            this.broadcast({
+              type: "worktree-waiter-updated",
+              waiterId: assignedWaiterId,
+              threadId: params.threadId,
+              status: "started",
+            });
+          } else {
+            this.broadcast({
+              type: "worktree-waiter-updated",
+              waiterId: assignedWaiterId,
+              threadId: params.threadId,
+              status: "failed",
+              ...(outcome.lockHolder ? { lockHolder: outcome.lockHolder } : {}),
+              error: outcome.error,
+            });
+          }
+        },
+      });
+      assignedWaiterId = waiterId;
+      this.broadcast({
+        type: "worktree-waiter-updated",
+        waiterId,
+        threadId: params.threadId,
+        status: "queued",
+        lockHolder: acquired.holder,
+      });
+      return {
+        ok: false,
+        result: {
+          ok: true,
+          queued: true,
+          waiterId,
+          lockHolder: acquired.holder,
+          warning: "已加入当前工作树等待队列，前一个写入任务退出后将自动开始。",
+        },
+      };
+    }
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        code: "worktree_busy",
+        lockHolder: acquired.holder,
+        error: acquired.error,
+      },
+    };
   }
 
   subscribe(listener: (event: StreamEvent) => void): () => void {
@@ -1344,6 +1515,9 @@ export class AgentOrchestrator {
             emit: applyEvent,
             precomputedSpec: spec,
           });
+          if (result.processExitedConfirmed === false && result.survivingPgid) {
+            this.recordSurvivingPgid(threadId, cwd, result.survivingPgid);
+          }
         } finally {
           cleanupSpawnSpecFiles(spec);
           if (pendingSpec === spec) pendingSpec = null;
@@ -1506,6 +1680,9 @@ export class AgentOrchestrator {
                   emit: applyEvent,
                   precomputedSpec: retrySpec,
                 });
+                if (result.processExitedConfirmed === false && result.survivingPgid) {
+                  this.recordSurvivingPgid(threadId, cwd, result.survivingPgid);
+                }
               } finally {
                 cleanupSpawnSpecFiles(retrySpec);
                 if (pendingSpec === retrySpec) pendingSpec = null;
@@ -1717,7 +1894,12 @@ export class AgentOrchestrator {
   async rollbackToCheckpoint(
     threadId: string,
     turnId: string,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+  }> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在执行或整理状态，无法回滚。" };
     }
@@ -1743,7 +1925,23 @@ export class AgentOrchestrator {
     if (!resolved.ok) return { ok: false, error: resolved.error };
 
     this.pendingMutatingThreads.add(threadId);
+    let writeLease: WorktreeWriteLease | undefined;
     try {
+      const acquired = await this.writeGate.tryAcquireForPaths([resolved.cwd], {
+        kind: "rollback",
+        label: "回滚检查点",
+        threadId,
+        threadTitle: thread.title,
+      });
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          code: "worktree_busy",
+          lockHolder: acquired.holder,
+          error: acquired.error,
+        };
+      }
+      writeLease = acquired.lease;
       const result = await this.gitService.rollbackToTree(resolved.cwd, checkpoint.beforeTree, {
         origin: checkpoint.origin,
         expectedCurrentTree: checkpoint.afterTree,
@@ -1781,6 +1979,7 @@ export class AgentOrchestrator {
         };
       }
     } finally {
+      writeLease?.release();
       this.pendingMutatingThreads.delete(threadId);
     }
   }
@@ -1984,6 +2183,8 @@ export class AgentOrchestrator {
     summary?: string;
     remainingCandidates?: number;
     cleanupWarning?: string;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
   }> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
@@ -2049,7 +2250,23 @@ export class AgentOrchestrator {
     }
 
     this.pendingMutatingThreads.add(threadId);
+    let writeLease: WorktreeWriteLease | undefined;
     try {
+      const acquired = await this.writeGate.tryAcquireForPaths([winnerWt.path, baseCwd], {
+        kind: "merge",
+        label: "采纳候选分支",
+        threadId,
+        threadTitle: thread.title,
+      });
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          code: "worktree_busy",
+          lockHolder: acquired.holder,
+          error: acquired.error,
+        };
+      }
+      writeLease = acquired.lease;
       const mergeRes = await this.gitService.mergeWorktree(
         baseCwd,
         winnerWt.branch,
@@ -2119,13 +2336,20 @@ export class AgentOrchestrator {
         ...(cleanupWarning ? { cleanupWarning } : {}),
       };
     } finally {
+      writeLease?.release();
       this.pendingMutatingThreads.delete(threadId);
     }
   }
 
   async mergeWorktreeThread(
     threadId: string,
-  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    summary?: string;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+  }> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前 Worktree 会话正在执行或整理状态，请稍候再合并。" };
     }
@@ -2167,7 +2391,23 @@ export class AgentOrchestrator {
     }
 
     this.pendingMutatingThreads.add(threadId);
+    let writeLease: WorktreeWriteLease | undefined;
     try {
+      const acquired = await this.writeGate.tryAcquireForPaths([resolvedWt.cwd, workspace.path], {
+        kind: "merge",
+        label: "合并 Worktree 分支",
+        threadId,
+        threadTitle: thread.title,
+      });
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          code: "worktree_busy",
+          lockHolder: acquired.holder,
+          error: acquired.error,
+        };
+      }
+      writeLease = acquired.lease;
       return await this.gitService.mergeWorktree(
         workspace.path,
         thread.worktreeBranch,
@@ -2178,6 +2418,7 @@ export class AgentOrchestrator {
         },
       );
     } finally {
+      writeLease?.release();
       this.pendingMutatingThreads.delete(threadId);
     }
   }
@@ -2190,6 +2431,8 @@ export class AgentOrchestrator {
     ok: boolean;
     requiresForce?: boolean;
     safetyItems?: WorktreeSafetySummary[];
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
   }> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
@@ -2210,12 +2453,40 @@ export class AgentOrchestrator {
     const force = Boolean(options?.force);
 
     this.pendingMutatingThreads.add(threadId);
+    let writeLease: WorktreeWriteLease | undefined;
     try {
       const now = new Date().toISOString();
       const targets = thread.turns.filter(
         (t) =>
           t.parallelGroupId === parallelGroupId && t.parallelWorktree?.status === "active",
       );
+      const lockPaths = Array.from(
+        new Set(
+          targets.flatMap((t) => {
+            const wt = t.parallelWorktree;
+            if (!wt) return [];
+            const base = wt.baseCwd || fallbackCwd;
+            return base ? [wt.path, base] : [wt.path];
+          }),
+        ),
+      );
+      if (lockPaths.length > 0) {
+        const acquired = await this.writeGate.tryAcquireForPaths(lockPaths, {
+          kind: "worktree-remove",
+          label: "清理候选分支",
+          threadId,
+          threadTitle: thread.title,
+        });
+        if (!acquired.ok) {
+          return {
+            ok: false,
+            code: "worktree_busy",
+            lockHolder: acquired.holder,
+            error: acquired.error,
+          };
+        }
+        writeLease = acquired.lease;
+      }
       if (!force) {
         const risky = await this.inspectParallelWorktreesSafety(targets, fallbackCwd);
         if (risky.length > 0) {
@@ -2273,6 +2544,7 @@ export class AgentOrchestrator {
       }
       return { ok: true };
     } finally {
+      writeLease?.release();
       this.pendingMutatingThreads.delete(threadId);
     }
   }
@@ -2538,6 +2810,7 @@ export class AgentOrchestrator {
     attachments: ImageAttachment[];
     permissionMode: PermissionMode;
     isCollaborative: boolean;
+    writeLease?: WorktreeWriteLease;
   }): void {
     const {
       threadId,
@@ -2555,8 +2828,13 @@ export class AgentOrchestrator {
       attachments,
       permissionMode,
       isCollaborative,
+      writeLease: initialWriteLease,
     } = params;
 
+    let activeWriteLease = initialWriteLease;
+    if (activeWriteLease) {
+      this.registerThreadLease(threadId, activeWriteLease);
+    }
     const controller = new AbortController();
     this.activeControllers.set(threadId, controller);
 
@@ -2585,6 +2863,38 @@ export class AgentOrchestrator {
         while (current && !controller.signal.aborted) {
           const latestThread = this.store.getThread(threadId);
           if (!latestThread) break;
+
+          if (!activeWriteLease && !this.canBypassWriteLock(permissionMode, [current])) {
+            const acquiredHop = await this.writeGate.tryAcquireForPaths([cwd], {
+              kind: "agent-run",
+              label: "写入型接力",
+              threadId,
+              threadTitle: latestThread.title,
+              memberHandle: current.handle,
+            });
+            if (!acquiredHop.ok) {
+              const pending: PendingRelay = {
+                fromHandle: triggeredByHandle ?? current.handle,
+                toParticipantKey: current.participantKey,
+                toHandle: current.handle,
+                toAgentId: current.agentId,
+                toModel: current.model,
+                toEffort: current.reasoningEffort,
+                suggestedPermissionMode: permissionMode,
+                supportedEfforts: current.supportedEfforts,
+                note: acquiredHop.error,
+                createdAt: new Date().toISOString(),
+              };
+              pausedForConfirmation = pending;
+              const threadWithPending = this.store.setPendingRelay(threadId, pending);
+              if (threadWithPending) {
+                this.broadcast({ type: "thread-updated", thread: threadWithPending });
+              }
+              break;
+            }
+            activeWriteLease = acquiredHop.lease;
+            this.registerThreadLease(threadId, activeWriteLease);
+          }
 
           const relayMode = resolveRelayMode(latestThread);
           const maxRelays = latestThread.maxAutoRelays ?? 5;
@@ -2973,6 +3283,7 @@ export class AgentOrchestrator {
       } catch (error) {
         console.error("[AgentOrchestrator] executeRelayLoop error:", error);
       } finally {
+        this.releaseThreadLease(threadId, activeWriteLease, cwd);
         if (this.activeControllers.get(threadId) === controller) {
           this.activeControllers.delete(threadId);
         }
@@ -3057,6 +3368,32 @@ export class AgentOrchestrator {
         // Live user steering inside an active Group Chat: append immediately to timeline
         // and queue (or immediately interrupt current speaker) so AIs react to the user right away!
         const steerPermissionMode = input.permissionMode ?? activeThread.permissionMode;
+        if (
+          steerPermissionMode !== "plan" &&
+          (this.threadWriteLeases.get(activeThread.id)?.size ?? 0) === 0
+        ) {
+          const steerWorkspace = this.store.getWorkspace(activeThread.workspaceId);
+          if (steerWorkspace) {
+            const steerCwd = resolveThreadExecutionCwd(activeThread, steerWorkspace.path);
+            if (steerCwd.ok) {
+              const acquiredSteer = await this.writeGate.tryAcquireForPaths([steerCwd.cwd], {
+                kind: "agent-run",
+                label: "群聊写入插话",
+                threadId: activeThread.id,
+                threadTitle: activeThread.title,
+              });
+              if (!acquiredSteer.ok) {
+                return {
+                  ok: false,
+                  code: "worktree_busy",
+                  lockHolder: acquiredSteer.holder,
+                  error: acquiredSteer.error,
+                };
+              }
+              this.registerThreadLease(activeThread.id, acquiredSteer.lease);
+            }
+          }
+        }
         const now = new Date().toISOString();
         const userTurn: Turn = {
           id: `turn_${randomUUID().slice(0, 10)}`,
@@ -3131,6 +3468,9 @@ export class AgentOrchestrator {
         attachments,
         permissionMode: input.permissionMode ?? thread.permissionMode,
         dispatchMode: input.dispatchMode,
+        onBusy: input.onBusy,
+        requiresRollbackLock: Boolean(rerun?.rollbackCode),
+        retryDispatch: () => this.dispatchMessage({ ...input, onBusy: "wait" }, rerun),
         commitUserMessage,
       });
     }
@@ -3235,39 +3575,95 @@ export class AgentOrchestrator {
 
       // Validate and pre-allocate per-model Git worktrees BEFORE appending the user turn
       // so non-Git directories or unborn HEAD repos fail cleanly without polluting chat history.
+      const needsBriefMainLock = parallelWriteMode === "worktree" || Boolean(rerun?.rollbackCode);
+      let mainPrepLease: WorktreeWriteLease | undefined;
+      if (needsBriefMainLock) {
+        const mainGate = await this.acquireOrQueueWriteLock({
+          threadId: thread.id,
+          paths: [effectiveCwd],
+          meta: {
+            kind: parallelWriteMode === "worktree" ? "worktree-alloc" : "rollback",
+            label: parallelWriteMode === "worktree" ? "准备并行隔离工作树" : "回滚并重发",
+            threadId: thread.id,
+            threadTitle: original.title,
+          },
+          onBusy: input.onBusy,
+          retryDispatch: () => this.dispatchMessage({ ...input, onBusy: "wait" }, rerun),
+        });
+        if (!mainGate.ok) {
+          return mainGate.result;
+        }
+        mainPrepLease = mainGate.lease;
+      }
+
       let preallocatedWorktrees:
         | Map<string, AllocatedParallelWorktree>
         | undefined;
-      if (parallelWriteMode === "worktree") {
-        const allocated = await this.allocateParallelWorktrees(effectiveCwd, parallelTargets);
-        if (!allocated.ok) {
-          return { ok: false, error: allocated.error };
-        }
-        preallocatedWorktrees = allocated.worktrees;
-      }
-
-      const now = new Date().toISOString();
-      const userTurn: Turn = {
-        id: `turn_${randomUUID().slice(0, 10)}`,
-        role: "user",
-        content: promptText,
-        ...(attachments.length > 0 ? { attachments } : {}),
-        status: "completed",
-        startedAt: now,
-        finishedAt: now,
-      };
-      const committed = await commitUserMessage(userTurn, settings);
-      if (!committed.ok) {
-        if (preallocatedWorktrees && this.gitService) {
+      const candidateLeaseByPath = new Map<string, WorktreeWriteLease>();
+      let committed: UserMessageCommitResult;
+      try {
+        if (parallelWriteMode === "worktree") {
+          const allocated = await this.allocateParallelWorktrees(effectiveCwd, parallelTargets);
+          if (!allocated.ok) {
+            return { ok: false, error: allocated.error };
+          }
+          preallocatedWorktrees = allocated.worktrees;
           for (const candidate of preallocatedWorktrees.values()) {
-            await this.gitService
-              .removeWorktree(effectiveCwd, candidate.worktreePath, candidate.branch)
-              .catch(() => undefined);
+            const candAcq = await this.writeGate.tryAcquireForPaths([candidate.worktreePath], {
+              kind: "agent-run",
+              label: "并行隔离工作树写入",
+              threadId: thread.id,
+              threadTitle: original.title,
+            });
+            if (!candAcq.ok) {
+              for (const lease of candidateLeaseByPath.values()) lease.release();
+              for (const wt of preallocatedWorktrees.values()) {
+                await this.gitService
+                  ?.removeWorktree(effectiveCwd, wt.worktreePath, wt.branch)
+                  .catch(() => undefined);
+              }
+              return {
+                ok: false,
+                code: "worktree_busy",
+                lockHolder: candAcq.holder,
+                error: candAcq.error,
+              };
+            }
+            candidateLeaseByPath.set(candidate.worktreePath, candAcq.lease);
           }
         }
-        return committed;
+
+        const now = new Date().toISOString();
+        const userTurn: Turn = {
+          id: `turn_${randomUUID().slice(0, 10)}`,
+          role: "user",
+          content: promptText,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          status: "completed",
+          startedAt: now,
+          finishedAt: now,
+        };
+        committed = await commitUserMessage(userTurn, settings);
+        if (!committed.ok) {
+          for (const lease of candidateLeaseByPath.values()) lease.release();
+          if (preallocatedWorktrees && this.gitService) {
+            for (const candidate of preallocatedWorktrees.values()) {
+              await this.gitService
+                .removeWorktree(effectiveCwd, candidate.worktreePath, candidate.branch)
+                .catch(() => undefined);
+            }
+          }
+          return committed;
+        }
+      } finally {
+        // Release main worktree immediately after worktree allocation & user-turn commit so
+        // independent worktrees and the main workspace can execute concurrently!
+        mainPrepLease?.release();
       }
 
+      for (const lease of candidateLeaseByPath.values()) {
+        this.registerThreadLease(thread.id, lease);
+      }
       const designatedReporter =
         resolveRelayMode(refreshedThread) === "auto"
           ? detectDesignatedReporter(promptText, parallelTargets)
@@ -3342,33 +3738,55 @@ export class AgentOrchestrator {
                 includeVisualHint: shouldAutoPromptVisualHint(promptText, permissionMode),
               });
 
-              const summaryTurn = await this.runSingleTurn({
-                threadId: thread.id,
-                cwd: effectiveCwd,
-                participant: designatedReporter,
-                permissionMode,
-                effectivePrompt: reportPrompt,
-                attachments: [],
-                existingSessionId,
-                compactedNotice,
-                compactedSummary,
-                compactionOverhead,
-                triggeredByHandle: parallelTargets
-                  .filter((t) => t.participantKey !== designatedReporter.participantKey)
-                  .map((t) => t.handle)
-                  .join(" / "),
-                autoRelayStep: 1,
-                activatedSkills: reporterResolvedRules.activatedSkills,
-                signal: controller.signal,
-              });
-              if (summaryTurn) {
-                lastTurn = summaryTurn;
+              let reporterLease: WorktreeWriteLease | undefined;
+              if (!this.canBypassWriteLock(permissionMode, [designatedReporter])) {
+                const repAcq = await this.writeGate.tryAcquireForPaths([effectiveCwd], {
+                  kind: "agent-run",
+                  label: "并行结果汇总",
+                  threadId: thread.id,
+                  threadTitle: original.title,
+                  memberHandle: designatedReporter.handle,
+                });
+                if (!repAcq.ok) {
+                  throw new Error(repAcq.error);
+                }
+                reporterLease = repAcq.lease;
+                this.registerThreadLease(thread.id, reporterLease);
+              }
+              try {
+                const summaryTurn = await this.runSingleTurn({
+                  threadId: thread.id,
+                  cwd: effectiveCwd,
+                  participant: designatedReporter,
+                  permissionMode,
+                  effectivePrompt: reportPrompt,
+                  attachments: [],
+                  existingSessionId,
+                  compactedNotice,
+                  compactedSummary,
+                  compactionOverhead,
+                  triggeredByHandle: parallelTargets
+                    .filter((t) => t.participantKey !== designatedReporter.participantKey)
+                    .map((t) => t.handle)
+                    .join(" / "),
+                  autoRelayStep: 1,
+                  activatedSkills: reporterResolvedRules.activatedSkills,
+                  signal: controller.signal,
+                });
+                if (summaryTurn) {
+                  lastTurn = summaryTurn;
+                }
+              } finally {
+                this.releaseThreadLease(thread.id, reporterLease, effectiveCwd);
               }
             }
           }
         } catch (error) {
           console.error("[AgentOrchestrator] parallel batch error:", error);
         } finally {
+          for (const [wtPath, lease] of candidateLeaseByPath.entries()) {
+            this.releaseThreadLease(thread.id, lease, wtPath);
+          }
           if (this.activeControllers.get(thread.id) === controller) {
             this.activeControllers.delete(thread.id);
           }
@@ -3409,6 +3827,32 @@ export class AgentOrchestrator {
       return committed;
     }
 
+    const initialParticipant = this.resolveEffectiveParticipant(
+      mentionedInPrompt[0] ?? defaultParticipant,
+      refreshedThread,
+      defaultParticipant,
+    );
+    const needsExecutionLock = !this.canBypassWriteLock(permissionMode, [initialParticipant]);
+    const needsCommitLock = needsExecutionLock || Boolean(rerun?.rollbackCode);
+    let seqWriteLease: WorktreeWriteLease | undefined;
+    if (needsCommitLock) {
+      const seqGate = await this.acquireOrQueueWriteLock({
+        threadId: thread.id,
+        paths: [effectiveCwd],
+        meta: {
+          kind: needsExecutionLock ? "agent-run" : "rollback",
+          label: needsExecutionLock ? "AI 写入执行" : "回滚并重发",
+          threadId: thread.id,
+          threadTitle: original.title,
+          memberHandle: initialParticipant.handle,
+        },
+        onBusy: input.onBusy,
+        retryDispatch: () => this.dispatchMessage({ ...input, onBusy: "wait" }, rerun),
+      });
+      if (!seqGate.ok) return seqGate.result;
+      seqWriteLease = seqGate.lease;
+    }
+
     const now = new Date().toISOString();
     const userTurn: Turn = {
       id: `turn_${randomUUID().slice(0, 10)}`,
@@ -3419,14 +3863,21 @@ export class AgentOrchestrator {
       startedAt: now,
       finishedAt: now,
     };
-    const committed = await commitUserMessage(userTurn, settings);
-    if (!committed.ok) return committed;
-
-    const initialParticipant = this.resolveEffectiveParticipant(
-      mentionedInPrompt[0] ?? defaultParticipant,
-      refreshedThread,
-      defaultParticipant,
-    );
+    let committed: UserMessageCommitResult;
+    try {
+      committed = await commitUserMessage(userTurn, settings);
+    } catch (error) {
+      seqWriteLease?.release();
+      throw error;
+    }
+    if (!committed.ok) {
+      seqWriteLease?.release();
+      return committed;
+    }
+    if (!needsExecutionLock && seqWriteLease) {
+      seqWriteLease.release();
+      seqWriteLease = undefined;
+    }
 
     const priorKeys = new Set<string>(
       refreshedThread.turns
@@ -3453,6 +3904,7 @@ export class AgentOrchestrator {
       attachments,
       permissionMode,
       isCollaborative,
+      writeLease: seqWriteLease,
     });
 
     return committed;
@@ -3464,7 +3916,8 @@ export class AgentOrchestrator {
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
     overridePermissionMode?: PermissionMode;
-  }): Promise<{ ok: boolean; error?: string }> {
+    onBusy?: WorktreeBusyPolicy;
+  }): Promise<MessageDispatchResult> {
     if (this.compactingThreads.has(input.threadId)) {
       return { ok: false, error: "当前会话正在压缩上下文，请稍候。" };
     }
@@ -3586,6 +4039,32 @@ export class AgentOrchestrator {
       }
     }
 
+    const effectiveParticipantForGate: MentionableModel = {
+      ...baseParticipant,
+      reasoningEffort: chosenEffort,
+      explicitEffort: Boolean(chosenEffort),
+    };
+    let relayWriteLease: WorktreeWriteLease | undefined;
+    if (!this.canBypassWriteLock(nextPermissionMode, [effectiveParticipantForGate])) {
+      const relayGate = await this.acquireOrQueueWriteLock({
+        threadId: thread.id,
+        paths: [effectiveCwd],
+        meta: {
+          kind: "agent-run",
+          label: "执行确认交接",
+          threadId: thread.id,
+          threadTitle: thread.title,
+          memberHandle: baseParticipant.handle,
+        },
+        onBusy: input.onBusy,
+        retryDispatch: () => this.confirmPendingRelay({ ...input, onBusy: "wait" }),
+      });
+      if (!relayGate.ok) {
+        return relayGate.result;
+      }
+      relayWriteLease = relayGate.lease;
+    }
+
     const prevMemberEffort = thread.memberEfforts?.[baseParticipant.participantKey];
     const prevPermissionMode = thread.permissionMode;
     let effortUpdated = false;
@@ -3630,6 +4109,7 @@ export class AgentOrchestrator {
       if (restored) {
         this.broadcast({ type: "thread-updated", thread: restored });
       }
+      relayWriteLease?.release();
       return {
         ok: false,
         error: `保存交接状态失败（${error instanceof Error ? error.message : String(error)}），原交接卡已保留，请重试。`,
@@ -3670,6 +4150,7 @@ export class AgentOrchestrator {
       attachments: [],
       permissionMode: nextPermissionMode,
       isCollaborative: true,
+      writeLease: relayWriteLease,
     });
 
     return { ok: true };
@@ -4080,6 +4561,9 @@ export class AgentOrchestrator {
     attachments: ImageAttachment[];
     permissionMode: PermissionMode;
     dispatchMode?: DispatchMode;
+    onBusy?: WorktreeBusyPolicy;
+    requiresRollbackLock?: boolean;
+    retryDispatch: () => Promise<MessageDispatchResult>;
     commitUserMessage: CommitUserMessage;
   }): Promise<MessageDispatchResult> {
     const {
@@ -4091,6 +4575,9 @@ export class AgentOrchestrator {
       attachments,
       permissionMode,
       dispatchMode,
+      onBusy,
+      requiresRollbackLock,
+      retryDispatch,
       commitUserMessage,
     } = params;
 
@@ -4110,6 +4597,28 @@ export class AgentOrchestrator {
       };
     }
 
+    const needsGroupExecLock = !this.canBypassWriteLock(
+      permissionMode,
+      readyRoster.map((item) => item.participant),
+    );
+    let groupWriteLease: WorktreeWriteLease | undefined;
+    if (needsGroupExecLock || requiresRollbackLock) {
+      const groupGate = await this.acquireOrQueueWriteLock({
+        threadId: thread.id,
+        paths: [effectiveCwd],
+        meta: {
+          kind: needsGroupExecLock ? "agent-run" : "rollback",
+          label: needsGroupExecLock ? "群聊写入执行" : "群聊回滚重发",
+          threadId: thread.id,
+          threadTitle: thread.title,
+        },
+        onBusy,
+        retryDispatch,
+      });
+      if (!groupGate.ok) return groupGate.result;
+      groupWriteLease = groupGate.lease;
+    }
+
     const now = new Date().toISOString();
     const userTurn: Turn = {
       id: `turn_${randomUUID().slice(0, 10)}`,
@@ -4120,8 +4629,21 @@ export class AgentOrchestrator {
       startedAt: now,
       finishedAt: now,
     };
-    const committed = await commitUserMessage(userTurn, { permissionMode });
-    if (!committed.ok) return committed;
+    let committed: UserMessageCommitResult;
+    try {
+      committed = await commitUserMessage(userTurn, { permissionMode });
+    } catch (error) {
+      groupWriteLease?.release();
+      throw error;
+    }
+    if (!committed.ok) {
+      groupWriteLease?.release();
+      return committed;
+    }
+    if (!needsGroupExecLock && groupWriteLease) {
+      groupWriteLease.release();
+      groupWriteLease = undefined;
+    }
 
     this.executeGroupChatLoop({
       threadId: thread.id,
@@ -4132,6 +4654,7 @@ export class AgentOrchestrator {
       initialAttachments: attachments,
       initialPermissionMode: permissionMode,
       initialDispatchMode: dispatchMode,
+      writeLease: groupWriteLease,
     });
 
     return committed;
@@ -4140,7 +4663,8 @@ export class AgentOrchestrator {
   async continueGroupChat(
     threadId: string,
     extraRounds?: number,
-  ): Promise<{ ok: boolean; error?: string }> {
+    options?: { onBusy?: WorktreeBusyPolicy },
+  ): Promise<MessageDispatchResult> {
     if (this.compactingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在压缩上下文，请稍候再继续群聊。" };
     }
@@ -4186,6 +4710,28 @@ export class AgentOrchestrator {
       return { ok: false, error: resolvedCwd.error };
     }
     const effectiveCwd = resolvedCwd.cwd;
+    let continueWriteLease: WorktreeWriteLease | undefined;
+    if (
+      !this.canBypassWriteLock(
+        thread.permissionMode,
+        readyRoster.map((item) => item.participant),
+      )
+    ) {
+      const contGate = await this.acquireOrQueueWriteLock({
+        threadId: thread.id,
+        paths: [effectiveCwd],
+        meta: {
+          kind: "agent-run",
+          label: "继续群聊写入",
+          threadId: thread.id,
+          threadTitle: thread.title,
+        },
+        onBusy: options?.onBusy,
+        retryDispatch: () => this.continueGroupChat(threadId, extraRounds, { onBusy: "wait" }),
+      });
+      if (!contGate.ok) return contGate.result;
+      continueWriteLease = contGate.lease;
+    }
 
     this.executeGroupChatLoop({
       threadId: thread.id,
@@ -4200,6 +4746,7 @@ export class AgentOrchestrator {
           : thread.groupMaxRounds === 0
             ? 0
             : Math.max(2, Math.min(readyRoster.length, thread.groupMaxRounds ?? 6)),
+      writeLease: continueWriteLease,
     });
 
     return { ok: true };
@@ -4216,6 +4763,7 @@ export class AgentOrchestrator {
     initialDispatchMode?: DispatchMode;
     continueFromMemberKey?: string;
     overrideMaxRounds?: number;
+    writeLease?: WorktreeWriteLease;
   }): void {
     const {
       threadId,
@@ -4228,8 +4776,12 @@ export class AgentOrchestrator {
       initialDispatchMode,
       continueFromMemberKey,
       overrideMaxRounds,
+      writeLease: initialGroupLease,
     } = params;
 
+    if (initialGroupLease) {
+      this.registerThreadLease(threadId, initialGroupLease);
+    }
     const controller = new AbortController();
     this.activeControllers.set(threadId, controller);
     this.activeGroupLoopThreads.add(threadId);
@@ -4764,6 +5316,10 @@ export class AgentOrchestrator {
       } catch (error) {
         console.error("[AgentOrchestrator] executeGroupChatLoop error:", error);
       } finally {
+        const groupLeases = Array.from(this.threadWriteLeases.get(threadId) ?? []);
+        for (const lease of groupLeases) {
+          this.releaseThreadLease(threadId, lease, cwd);
+        }
         if (this.activeControllers.get(threadId) === controller) {
           this.activeControllers.delete(threadId);
           this.activeGroupLoopThreads.delete(threadId);
@@ -4800,7 +5356,7 @@ export class AgentOrchestrator {
   async retryTurn(
     threadId: string,
     turnId: string,
-    options?: { rollbackCode?: boolean },
+    options?: { rollbackCode?: boolean; onBusy?: WorktreeBusyPolicy },
   ): Promise<MessageDispatchResult> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在运行中，请先停止后再重试。" };
@@ -4831,7 +5387,7 @@ export class AgentOrchestrator {
     threadId: string,
     userTurnId: string,
     newPrompt: string,
-    options?: { rollbackCode?: boolean },
+    options?: { rollbackCode?: boolean; onBusy?: WorktreeBusyPolicy },
   ): Promise<MessageDispatchResult> {
     if (this.activeControllers.has(threadId) || this.pendingMutatingThreads.has(threadId)) {
       return { ok: false, error: "当前会话正在运行中，请先停止后再编辑重发。" };
@@ -4992,7 +5548,7 @@ export class AgentOrchestrator {
     thread: Thread,
     userIdx: number,
     promptToRun: string,
-    options?: { rollbackCode?: boolean },
+    options?: { rollbackCode?: boolean; onBusy?: WorktreeBusyPolicy },
   ): Promise<MessageDispatchResult> {
     const sourceUserTurn = thread.turns[userIdx];
     const firstDiscardedAssistant = thread.turns.slice(userIdx).find((turn) => turn.role === "assistant");
@@ -5005,6 +5561,7 @@ export class AgentOrchestrator {
       permissionMode: thread.permissionMode,
       ...(wasParallelCompare ? { dispatchMode: "parallel" } : {}),
       ...(wasParallelWorktree ? { parallelWriteMode: "worktree" } : {}),
+      ...(options?.onBusy ? { onBusy: options.onBusy } : {}),
     }, {
       fromUserTurnId: sourceUserTurn.id,
       rollbackCode: options?.rollbackCode,
@@ -5112,6 +5669,10 @@ export class AgentOrchestrator {
   }
 
   abortThread(threadId: string): void {
+    this.writeGate.cancelWaitersForThread(threadId);
+    for (const lease of this.threadWriteLeases.get(threadId) ?? []) {
+      lease.markStopping();
+    }
     this.pendingGroupSteers.delete(threadId);
     this.activeStepControllers.get(threadId)?.abort();
     const controller = this.activeControllers.get(threadId);
@@ -5121,6 +5682,14 @@ export class AgentOrchestrator {
   }
 
   abortAll(force = false): void {
+    if (force) {
+      this.writeGate.beginShutdown();
+    }
+    for (const leases of this.threadWriteLeases.values()) {
+      for (const lease of leases) {
+        lease.markStopping();
+      }
+    }
     this.pendingGroupSteers.clear();
     this.activeGroupLoopThreads.clear();
     this.compactingThreads.clear();
@@ -5131,9 +5700,11 @@ export class AgentOrchestrator {
     for (const controller of this.activeControllers.values()) {
       controller.abort();
     }
-    this.activeControllers.clear();
+    // Keep `activeControllers` and write leases until each running loop's `finally` confirms exit,
+    // except during forced app shutdown where we explicitly terminate active streaming CLIs.
     if (force) {
       terminateActiveStreamingClis(true);
+      this.writeGate.dispose();
     }
   }
 }

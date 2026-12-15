@@ -16,6 +16,7 @@ import type {
   ToolCallItem,
   UsageStats,
 } from "../../shared/types";
+import { isManagedProcessGroupAlive } from "../git/WorktreeWriteGate";
 import { AgentStdoutParser, LineBuffer } from "./ndjson";
 
 const execFileAsync = promisify(execFile);
@@ -64,6 +65,10 @@ export interface AgentRunResult {
   exitSignal?: NodeJS.Signals;
   aborted: boolean;
   commandPreview: string;
+  /** False when the CLI or its POSIX process group was still alive when settling. */
+  processExitedConfirmed?: boolean;
+  /** POSIX process group ID (or PID) still alive at settle time, if any. */
+  survivingPgid?: number;
 }
 
 export interface AgentAdapter {
@@ -496,7 +501,11 @@ export async function spawnStreamingCli(
       }
     };
 
-    const finish = (exitCode: number | null, exitSignal: NodeJS.Signals | null = null) => {
+    const finish = (
+      exitCode: number | null,
+      exitSignal: NodeJS.Signals | null = null,
+      options?: { fallbackSettled?: boolean },
+    ) => {
       if (settled) return;
       settled = true;
       activeStreamingProcesses.delete(child);
@@ -518,11 +527,28 @@ export async function spawnStreamingCli(
         });
       }
 
+      const directExited =
+        child.exitCode !== null ||
+        child.signalCode !== null ||
+        exitCode !== null ||
+        exitSignal !== null ||
+        observedExitCode !== null ||
+        observedExitSignal !== null;
+      const shouldCheckGroup = Boolean(child.pid && (aborted || options?.fallbackSettled || !directExited));
+      const pgStillAlive =
+        shouldCheckGroup && child.pid
+          ? useProcessGroup
+            ? isManagedProcessGroupAlive(child.pid)
+            : !directExited
+          : false;
+
       resolve({
         exitCode,
         ...(exitSignal ? { exitSignal } : {}),
         aborted,
         commandPreview: spec.preview,
+        processExitedConfirmed: !pgStillAlive && directExited,
+        ...(pgStillAlive && child.pid ? { survivingPgid: child.pid } : {}),
       });
     };
 
@@ -549,7 +575,9 @@ export async function spawnStreamingCli(
           killProcessTree("SIGKILL");
           child.stdout?.destroy();
           child.stderr?.destroy();
-          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal, {
+            fallbackSettled: true,
+          });
         }, Math.min(closeFallbackDelayMs, 500));
         closeFallbackTimer.unref?.();
         return;
@@ -565,7 +593,9 @@ export async function spawnStreamingCli(
         closeFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
-          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal, {
+            fallbackSettled: true,
+          });
         }, closeFallbackDelayMs);
         closeFallbackTimer.unref?.();
       }, abortKillDelayMs);
@@ -582,7 +612,9 @@ export async function spawnStreamingCli(
           killProcessTree("SIGKILL");
           child.stdout?.destroy();
           child.stderr?.destroy();
-          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+          finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal, {
+            fallbackSettled: true,
+          });
         } else {
           killProcessTree("SIGTERM");
           const forceKillDelayMs = Math.max(0, abortKillDelayMs - abortTermDelayMs);
@@ -593,7 +625,9 @@ export async function spawnStreamingCli(
               if (settled) return;
               child.stdout?.destroy();
               child.stderr?.destroy();
-              finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal);
+              finish(child.exitCode ?? observedExitCode, child.signalCode ?? observedExitSignal, {
+                fallbackSettled: true,
+              });
             }, closeFallbackDelayMs);
             closeFallbackTimer.unref?.();
           }, forceKillDelayMs);
@@ -641,7 +675,7 @@ export async function spawnStreamingCli(
         if (settled) return;
         child.stdout?.destroy();
         child.stderr?.destroy();
-        finish(code, signal);
+        finish(code, signal, { fallbackSettled: true });
       }, exitDrainGraceMs);
       exitDrainTimer.unref?.();
     });

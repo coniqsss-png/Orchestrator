@@ -138,7 +138,7 @@ describe("IPC and StreamEvent preload/main contract (Stage 0)", () => {
     const preloadChannels = Array.from(preloadSigs.keys()).sort();
     const mainChannels = Array.from(mainSigs.keys()).sort();
     expect(preloadChannels).toEqual(mainChannels);
-    expect(preloadChannels.length).toBe(75);
+    expect(preloadChannels.length).toBe(76);
 
     // Every channel's handler parameter count MUST cover the arguments forwarded by preload
     for (const channel of preloadChannels) {
@@ -285,6 +285,7 @@ describe("IPC and StreamEvent preload/main contract (Stage 0)", () => {
       { type: "terminal-exit", workspacePath: "/repo", code: 0 },
       { type: "plugins-updated", workspacePath: null },
       { type: "focus-thread", threadId: "t1" },
+      { type: "worktree-waiter-updated", waiterId: "wtw_1", threadId: "t1", status: "queued" },
     ];
 
     const streamSet = listeners.get("orchestrator:stream-event")!;
@@ -292,7 +293,7 @@ describe("IPC and StreamEvent preload/main contract (Stage 0)", () => {
       for (const fn of streamSet) fn({}, ev);
     }
     expect(received).toEqual(sampleEvents.map((e) => e.type));
-    expect(received).toHaveLength(10);
+    expect(received).toHaveLength(11);
 
     // Unsubscribe is idempotent and detaches listener cleanly
     unsubscribe();
@@ -301,6 +302,6 @@ describe("IPC and StreamEvent preload/main contract (Stage 0)", () => {
     for (const fn of listeners.get("orchestrator:stream-event") ?? []) {
       fn({}, { type: "focus-thread", threadId: "late" });
     }
-    expect(received).toHaveLength(10);
+    expect(received).toHaveLength(11);
   });
 });

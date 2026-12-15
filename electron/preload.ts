@@ -45,9 +45,11 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:fork-thread", threadId, upToTurnId),
   exportThreadMarkdown: (threadId) =>
     ipcRenderer.invoke("orchestrator:export-thread-markdown", threadId),
-  continueGroupChat: (threadId, extraRounds) =>
-    ipcRenderer.invoke("orchestrator:continue-group-chat", threadId, extraRounds),
+  continueGroupChat: (threadId, extraRounds, options) =>
+    ipcRenderer.invoke("orchestrator:continue-group-chat", threadId, extraRounds, options),
   abortRun: (threadId) => ipcRenderer.invoke("orchestrator:abort-run", threadId),
+  cancelWorktreeWaiter: (waiterId) =>
+    ipcRenderer.invoke("orchestrator:cancel-worktree-waiter", waiterId),
   confirmPendingRelay: (input) => ipcRenderer.invoke("orchestrator:confirm-pending-relay", input),
   cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
   adoptParallelWorktree: (threadId, turnId) =>

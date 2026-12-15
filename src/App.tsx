@@ -50,6 +50,7 @@ import {
   type StreamEvent,
   type Thread,
   type Turn,
+  type WorktreeLockHolder,
   type Workspace,
 } from "../shared/types";
 import type {
@@ -93,6 +94,7 @@ import {
   type WorktreeConfirmMode,
 } from "./lib/worktreeDialog";
 import { GroupChatModal } from "./components/GroupChatModal";
+import { WorktreeBusyBanner } from "./components/WorktreeBusyBanner";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn } from "./components/MessageTurn";
 import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
@@ -170,6 +172,22 @@ export function App() {
   const [repoSearchFocusTick, setRepoSearchFocusTick] = useState(0);
   const [gitSummary, setGitSummary] = useState<GitStatusSnapshot | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [worktreeBusy, setWorktreeBusy] = useState<{
+    threadId: string;
+    workspaceId: string;
+    mode: "conflict" | "queued";
+    message: string;
+    holder?: WorktreeLockHolder;
+    waiterId?: string;
+    busyAction?: "waiting" | "creating-worktree" | "canceling" | null;
+    retryWithWait?: () => Promise<{
+      ok: boolean;
+      queued?: boolean;
+      waiterId?: string;
+      lockHolder?: WorktreeLockHolder;
+      error?: string;
+    }>;
+  } | null>(null);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState("");
   const [draftCommand, setDraftCommand] = useState<ComposerDraftCommand | null>(null);
@@ -381,6 +399,32 @@ export function App() {
 
       if (event.type === "focus-thread") {
         setActiveThreadId(event.threadId);
+        return;
+      }
+
+      if (event.type === "worktree-waiter-updated") {
+        setWorktreeBusy((prev) => {
+          if (event.status === "queued") {
+            const matchedThread = stateRef.current?.threads.find((t) => t.id === event.threadId);
+            return {
+              threadId: event.threadId,
+              workspaceId: matchedThread?.workspaceId ?? prev?.workspaceId ?? "",
+              mode: "queued",
+              message: "已加入当前工作树等待队列，前一个写入任务退出后将自动开始。",
+              holder: event.lockHolder ?? prev?.holder,
+              waiterId: event.waiterId,
+              busyAction: null,
+            };
+          }
+          if (!prev || prev.threadId !== event.threadId) return prev;
+          if (event.status === "started" || event.status === "canceled") {
+            return null;
+          }
+          return null;
+        });
+        if (event.status === "failed" && event.error) {
+          setBannerMessage(event.error);
+        }
         return;
       }
 
@@ -1404,7 +1448,20 @@ export function App() {
           setState(res.state);
         }
         if (!res.ok) {
-          setBannerMessage(res.error ?? "重试失败。");
+          if (res.code === "worktree_busy") {
+            const matchedThread = stateRef.current?.threads.find((t) => t.id === targetThreadId);
+            setWorktreeBusy({
+              threadId: targetThreadId,
+              workspaceId: matchedThread?.workspaceId ?? "",
+              mode: "conflict",
+              message: res.error ?? "当前工作树正忙。",
+              holder: res.lockHolder,
+              retryWithWait: () =>
+                api.retryTurn(targetThreadId, turnId, { ...options, onBusy: "wait" }),
+            });
+          } else {
+            setBannerMessage(res.error ?? "重试失败。");
+          }
         } else {
           if (res.state) {
             const updatedThread = res.state.threads.find((t) => t.id === targetThreadId);
@@ -1445,7 +1502,23 @@ export function App() {
           setState(res.state);
         }
         if (!res.ok) {
-          setBannerMessage(res.error ?? "编辑重发失败。");
+          if (res.code === "worktree_busy") {
+            const matchedThread = stateRef.current?.threads.find((t) => t.id === targetThreadId);
+            setWorktreeBusy({
+              threadId: targetThreadId,
+              workspaceId: matchedThread?.workspaceId ?? "",
+              mode: "conflict",
+              message: res.error ?? "当前工作树正忙。",
+              holder: res.lockHolder,
+              retryWithWait: () =>
+                api.editAndResendTurn(targetThreadId, userTurnId, newPrompt, {
+                  ...options,
+                  onBusy: "wait",
+                }),
+            });
+          } else {
+            setBannerMessage(res.error ?? "编辑重发失败。");
+          }
           return false;
         }
         if (res.state) {
@@ -1670,10 +1743,14 @@ export function App() {
     async (rules: string, syncToAgentsMd: boolean) => {
       const workspace = activeWorkspaceRef.current;
       if (!api || !workspace) return;
-      const nextState = await api.updateWorkspaceRules(workspace.id, rules, syncToAgentsMd);
-      setState(nextState);
-      if (syncToAgentsMd) {
-        setGitRefreshTick((tick) => tick + 1);
+      try {
+        const nextState = await api.updateWorkspaceRules(workspace.id, rules, syncToAgentsMd);
+        setState(nextState);
+        if (syncToAgentsMd) {
+          setGitRefreshTick((tick) => tick + 1);
+        }
+      } catch (error) {
+        setBannerMessage(getErrorMessage(error, "保存项目规则失败。"));
       }
     },
     [api],
@@ -1689,22 +1766,35 @@ export function App() {
       const thread = activeThreadRef.current;
       if (!api || !thread) return false;
       setBannerMessage(null);
+      setWorktreeBusy((prev) => (prev?.threadId === thread.id && prev.mode === "conflict" ? null : prev));
       nearBottomRef.current = true;
+      const payload = {
+        threadId: thread.id,
+        prompt,
+        attachments,
+        agentId: thread.agentId,
+        permissionMode: thread.permissionMode,
+        model: thread.model,
+        reasoningEffort: thread.reasoningEffort,
+        dispatchMode,
+        parallelWriteMode: options?.parallelWriteMode,
+        interrupt: options?.interrupt,
+      };
       try {
-        const result = await api.sendMessage({
-          threadId: thread.id,
-          prompt,
-          attachments,
-          agentId: thread.agentId,
-          permissionMode: thread.permissionMode,
-          model: thread.model,
-          reasoningEffort: thread.reasoningEffort,
-          dispatchMode,
-          parallelWriteMode: options?.parallelWriteMode,
-          interrupt: options?.interrupt,
-        });
+        const result = await api.sendMessage(payload);
         if (!result.ok) {
-          if (result.error) setBannerMessage(result.error);
+          if (result.code === "worktree_busy") {
+            setWorktreeBusy({
+              threadId: thread.id,
+              workspaceId: thread.workspaceId,
+              mode: "conflict",
+              message: result.error ?? "当前工作树正忙。",
+              holder: result.lockHolder,
+              retryWithWait: () => api.sendMessage({ ...payload, onBusy: "wait" }),
+            });
+          } else if (result.error) {
+            setBannerMessage(result.error);
+          }
           return false;
         }
         return true;
@@ -1808,8 +1898,19 @@ export function App() {
     nearBottomRef.current = true;
     try {
       const res = await api.continueGroupChat(thread.id);
-      if (!res.ok && res.error) {
-        setBannerMessage(res.error);
+      if (!res.ok) {
+        if (res.code === "worktree_busy") {
+          setWorktreeBusy({
+            threadId: thread.id,
+            workspaceId: thread.workspaceId,
+            mode: "conflict",
+            message: res.error ?? "当前工作树正忙。",
+            holder: res.lockHolder,
+            retryWithWait: () => api.continueGroupChat(thread.id, undefined, { onBusy: "wait" }),
+          });
+        } else if (res.error) {
+          setBannerMessage(res.error);
+        }
       }
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "继续群聊失败。"));
@@ -1906,8 +2007,20 @@ export function App() {
       }
       try {
         const res = await api.confirmPendingRelay(options);
-        if (!res.ok && res.error) {
-          setBannerMessage(res.error);
+        if (!res.ok) {
+          if (res.code === "worktree_busy") {
+            const matchedThread = stateRef.current?.threads.find((t) => t.id === options.threadId);
+            setWorktreeBusy({
+              threadId: options.threadId,
+              workspaceId: matchedThread?.workspaceId ?? "",
+              mode: "conflict",
+              message: res.error ?? "当前工作树正忙。",
+              holder: res.lockHolder,
+              retryWithWait: () => api.confirmPendingRelay({ ...options, onBusy: "wait" }),
+            });
+          } else if (res.error) {
+            setBannerMessage(res.error);
+          }
         }
       } catch (error) {
         setBannerMessage(getErrorMessage(error, "确认放行交接失败。"));
@@ -2050,10 +2163,55 @@ export function App() {
     if (!api || !thread) return;
     try {
       await api.abortRun(thread.id);
+      setWorktreeBusy((prev) => (prev?.threadId === thread.id && prev.mode === "queued" ? null : prev));
     } catch (error) {
       setBannerMessage(getErrorMessage(error, "停止运行失败。"));
     }
   }, [api]);
+
+  const handleWaitForWorktree = useCallback(async () => {
+    if (!worktreeBusy?.retryWithWait) return;
+    setWorktreeBusy((prev) => (prev ? { ...prev, busyAction: "waiting" } : null));
+    try {
+      const res = await worktreeBusy.retryWithWait();
+      if (!res.ok) {
+        setWorktreeBusy(null);
+        setBannerMessage(res.error ?? "加入等待队列失败。");
+        return;
+      }
+      if (res.queued && res.waiterId) {
+        setWorktreeBusy((prev) =>
+          prev
+            ? {
+                ...prev,
+                mode: "queued",
+                waiterId: res.waiterId,
+                holder: res.lockHolder ?? prev.holder,
+                busyAction: null,
+              }
+            : null,
+        );
+      } else {
+        setWorktreeBusy(null);
+      }
+    } catch (error) {
+      setWorktreeBusy(null);
+      setBannerMessage(getErrorMessage(error, "加入等待队列失败。"));
+    }
+  }, [worktreeBusy]);
+
+  const handleCancelWorktreeWait = useCallback(async () => {
+    if (!api || !worktreeBusy?.waiterId) return;
+    const waiterId = worktreeBusy.waiterId;
+    setWorktreeBusy((prev) => (prev ? { ...prev, busyAction: "canceling" } : null));
+    try {
+      await api.cancelWorktreeWaiter(waiterId);
+      setWorktreeBusy(null);
+    } catch (error) {
+      setWorktreeBusy((prev) => (prev ? { ...prev, busyAction: null } : null));
+      setBannerMessage(getErrorMessage(error, "取消等待失败。"));
+    }
+  }, [api, worktreeBusy]);
 
   const handleExportMarkdown = useCallback(async () => {
     const thread = activeThreadRef.current;
@@ -2692,7 +2850,27 @@ export function App() {
             </header>
 
             {/* Floating Frosted Toast (zero layout shift on show/dismiss) */}
-            {bannerPresence.mounted && renderedBannerMessage && (
+            {worktreeBusy && worktreeBusy.threadId === activeThread.id ? (
+              <WorktreeBusyBanner
+                mode={worktreeBusy.mode}
+                message={worktreeBusy.message}
+                holder={worktreeBusy.holder}
+                busyAction={worktreeBusy.busyAction}
+                canCreateWorktree={Boolean(worktreeBusy.workspaceId)}
+                onWait={worktreeBusy.retryWithWait ? () => void handleWaitForWorktree() : undefined}
+                onCreateWorktree={
+                  worktreeBusy.workspaceId
+                    ? () => {
+                        const wsId = worktreeBusy.workspaceId;
+                        setWorktreeBusy(null);
+                        void handleCreateWorktreeThread(wsId);
+                      }
+                    : undefined
+                }
+                onCancelWait={() => void handleCancelWorktreeWait()}
+                onDismiss={() => setWorktreeBusy(null)}
+              />
+            ) : bannerPresence.mounted && renderedBannerMessage && (
               <div className="pointer-events-none absolute top-14 right-0 left-0 z-30 flex justify-center px-5">
                 <div
                   className={cn(

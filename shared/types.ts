@@ -583,11 +583,41 @@ export interface GitStatusSnapshot {
   error?: string;
 }
 
+export type WorktreeWriteOperationKind =
+  | "agent-run"
+  | "file-save"
+  | "rules-sync"
+  | "git-stage"
+  | "git-commit"
+  | "rollback"
+  | "merge"
+  | "worktree-alloc"
+  | "worktree-remove";
+
+export type WorktreeLockState = "running" | "stopping" | "stuck";
+
+export type WorktreeBusyPolicy = "reject" | "wait";
+
+export interface WorktreeLockHolder {
+  leaseId: string;
+  worktreeKey: string;
+  kind: WorktreeWriteOperationKind;
+  state: WorktreeLockState;
+  label: string;
+  threadId?: string;
+  threadTitle?: string;
+  memberHandle?: string;
+  startedAt: string;
+  survivingPgid?: number;
+}
+
 export interface GitCommitResult {
   ok: boolean;
   hash?: string;
   summary?: string;
   warning?: string;
+  code?: "worktree_busy";
+  lockHolder?: WorktreeLockHolder;
   error?: string;
 }
 
@@ -651,7 +681,15 @@ export type StreamEvent =
   | { type: "terminal-output"; workspacePath: string; data: string }
   | { type: "terminal-exit"; workspacePath: string; code: number | null }
   | { type: "plugins-updated"; workspacePath: string | null }
-  | { type: "focus-thread"; threadId: string };
+  | { type: "focus-thread"; threadId: string }
+  | {
+      type: "worktree-waiter-updated";
+      waiterId: string;
+      threadId: string;
+      status: "queued" | "started" | "canceled" | "failed";
+      lockHolder?: WorktreeLockHolder;
+      error?: string;
+    };
 
 export interface SendMessageInput {
   threadId: string;
@@ -667,6 +705,8 @@ export interface SendMessageInput {
   parallelWriteMode?: ParallelWriteMode;
   /** In a running group chat, immediately abort the current speaker and execute this user command next. */
   interrupt?: boolean;
+  /** Behavior when the target Git worktree write lock is held by another operation (default "reject"). */
+  onBusy?: WorktreeBusyPolicy;
 }
 
 export interface CreateGroupThreadInput {
@@ -740,6 +780,8 @@ export interface LocalFileWriteResult {
   lineCount?: number;
   revision?: string;
   conflict?: boolean;
+  code?: "worktree_busy";
+  lockHolder?: WorktreeLockHolder;
   error?: string;
 }
 
@@ -796,7 +838,14 @@ export interface OrchestratorApi {
   ): Promise<{ ok: boolean; state?: AppStateSnapshot; thread?: Thread; error?: string }>;
   mergeWorktreeThread(
     threadId: string,
-  ): Promise<{ ok: boolean; summary?: string; error?: string; state: AppStateSnapshot }>;
+  ): Promise<{
+    ok: boolean;
+    summary?: string;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+    state: AppStateSnapshot;
+  }>;
   removeWorktreeThread(
     threadId: string,
     options?: { force?: boolean },
@@ -804,6 +853,8 @@ export interface OrchestratorApi {
     ok: boolean;
     requiresForce?: boolean;
     safety?: WorktreeSafetySummary;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
     state: AppStateSnapshot;
   }>;
@@ -849,18 +900,44 @@ export interface OrchestratorApi {
     focusNote?: string,
   ): Promise<AppStateSnapshot>;
 
-  sendMessage(input: SendMessageInput): Promise<{ ok: boolean; error?: string }>;
+  sendMessage(input: SendMessageInput): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    queued?: boolean;
+    waiterId?: string;
+    lockHolder?: WorktreeLockHolder;
+    warning?: string;
+    error?: string;
+  }>;
   retryTurn(
     threadId: string,
     turnId: string,
-    options?: { rollbackCode?: boolean },
-  ): Promise<{ ok: boolean; error?: string; warning?: string; state?: AppStateSnapshot }>;
+    options?: { rollbackCode?: boolean; onBusy?: WorktreeBusyPolicy },
+  ): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    queued?: boolean;
+    waiterId?: string;
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+    warning?: string;
+    state?: AppStateSnapshot;
+  }>;
   editAndResendTurn(
     threadId: string,
     userTurnId: string,
     newPrompt: string,
-    options?: { rollbackCode?: boolean },
-  ): Promise<{ ok: boolean; error?: string; warning?: string; state?: AppStateSnapshot }>;
+    options?: { rollbackCode?: boolean; onBusy?: WorktreeBusyPolicy },
+  ): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    queued?: boolean;
+    waiterId?: string;
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+    warning?: string;
+    state?: AppStateSnapshot;
+  }>;
   forkThread(
     threadId: string,
     upToTurnId: string,
@@ -868,15 +945,35 @@ export interface OrchestratorApi {
   exportThreadMarkdown(
     threadId: string,
   ): Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string }>;
-  continueGroupChat(threadId: string, extraRounds?: number): Promise<{ ok: boolean; error?: string }>;
+  continueGroupChat(
+    threadId: string,
+    extraRounds?: number,
+    options?: { onBusy?: WorktreeBusyPolicy },
+  ): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    queued?: boolean;
+    waiterId?: string;
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+  }>;
   abortRun(threadId: string): Promise<void>;
+  cancelWorktreeWaiter(waiterId: string): Promise<{ ok: boolean; canceled: boolean }>;
   confirmPendingRelay(input: {
     threadId: string;
     extraNote?: string;
     overrideParticipantKey?: string;
     overrideEffort?: ReasoningEffort;
     overridePermissionMode?: PermissionMode;
-  }): Promise<{ ok: boolean; error?: string }>;
+    onBusy?: WorktreeBusyPolicy;
+  }): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    queued?: boolean;
+    waiterId?: string;
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+  }>;
   cancelPendingRelay(threadId: string): Promise<AppStateSnapshot>;
   adoptParallelWorktree(
     threadId: string,
@@ -886,6 +983,8 @@ export interface OrchestratorApi {
     summary?: string;
     remainingCandidates?: number;
     cleanupWarning?: string;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
     state?: AppStateSnapshot;
   }>;
@@ -897,6 +996,8 @@ export interface OrchestratorApi {
     ok: boolean;
     requiresForce?: boolean;
     safetyItems?: WorktreeSafetySummary[];
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
     state?: AppStateSnapshot;
   }>;
@@ -912,7 +1013,13 @@ export interface OrchestratorApi {
   rollbackToCheckpoint(
     threadId: string,
     turnId: string,
-  ): Promise<{ ok: boolean; error?: string; state?: AppStateSnapshot }>;
+  ): Promise<{
+    ok: boolean;
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
+    error?: string;
+    state?: AppStateSnapshot;
+  }>;
 
   terminalStart(workspacePath: string): Promise<{ running: boolean; buffer: string }>;
   terminalWrite(workspacePath: string, data: string): Promise<void>;

@@ -43,6 +43,7 @@ import {
 } from "./files/LocalFileService";
 import { readWorkspaceRulesFile, writeWorkspaceAgentsMd } from "./files/workspaceRules";
 import { GitService } from "./git/GitService";
+import { WorktreeWriteGate } from "./git/WorktreeWriteGate";
 import { PluginService } from "./plugins/PluginService";
 import { PreviewService } from "./preview/PreviewService";
 import {
@@ -79,6 +80,7 @@ let orchestrator!: AgentOrchestrator;
 let attachmentStore!: AttachmentStore;
 let previewService!: PreviewService;
 let terminalService!: TerminalService;
+let worktreeWriteGate!: WorktreeWriteGate;
 
 if (hasSingleInstanceLock) {
   const customStatePath = customDataDir
@@ -99,8 +101,9 @@ if (hasSingleInstanceLock) {
     attachmentStore,
   });
   gitService = new GitService(customWorktreeDir);
+  worktreeWriteGate = new WorktreeWriteGate();
   pluginService = new PluginService(store, { globalPluginsDir: customPluginsDir });
-  orchestrator = new AgentOrchestrator(store, gitService, pluginService);
+  orchestrator = new AgentOrchestrator(store, gitService, pluginService, worktreeWriteGate);
   previewService = new PreviewService();
   terminalService = new TerminalService();
 }
@@ -713,7 +716,26 @@ function registerIpcHandlers(): void {
           state: buildStateSnapshot(),
         };
       }
+      let removeLease: Awaited<ReturnType<WorktreeWriteGate["tryAcquireForPaths"]>> | undefined;
       try {
+        removeLease = await worktreeWriteGate.tryAcquireForPaths(
+          [thread.worktreePath, workspace.path],
+          {
+            kind: "worktree-remove",
+            label: "移除隔离工作树",
+            threadId,
+            threadTitle: thread.title,
+          },
+        );
+        if (!removeLease.ok) {
+          return {
+            ok: false,
+            code: "worktree_busy" as const,
+            lockHolder: removeLease.holder,
+            error: removeLease.error,
+            state: buildStateSnapshot(),
+          };
+        }
         if (!force) {
           const safety = await gitService.inspectWorktreeSafety(
             workspace.path,
@@ -754,6 +776,9 @@ function registerIpcHandlers(): void {
         }
         return { ...result, state: buildStateSnapshot() };
       } finally {
+        if (removeLease?.ok) {
+          removeLease.lease.release();
+        }
         orchestrator.endThreadMutation(threadId);
       }
     },
@@ -951,13 +976,21 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:retry-turn",
-    async (_event, threadId: string, turnId: string, options?: { rollbackCode?: boolean }) => {
+    async (
+      _event,
+      threadId: string,
+      turnId: string,
+      options?: { rollbackCode?: boolean; onBusy?: "reject" | "wait" },
+    ) => {
       if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
         return { ok: false, error: "重试参数无效。", state: buildStateSnapshot() };
       }
       const safeOptions =
         options && typeof options === "object"
-          ? { rollbackCode: Boolean(options.rollbackCode) }
+          ? {
+              rollbackCode: Boolean(options.rollbackCode),
+              ...(options.onBusy === "wait" ? { onBusy: "wait" as const } : {}),
+            }
           : undefined;
       const result = await orchestrator.retryTurn(threadId, turnId, safeOptions);
       return { ...result, state: buildStateSnapshot() };
@@ -971,7 +1004,7 @@ function registerIpcHandlers(): void {
       threadId: string,
       userTurnId: string,
       newPrompt: string,
-      options?: { rollbackCode?: boolean },
+      options?: { rollbackCode?: boolean; onBusy?: "reject" | "wait" },
     ) => {
       if (
         !isNonEmptyString(threadId) ||
@@ -982,7 +1015,10 @@ function registerIpcHandlers(): void {
       }
       const safeOptions =
         options && typeof options === "object"
-          ? { rollbackCode: Boolean(options.rollbackCode) }
+          ? {
+              rollbackCode: Boolean(options.rollbackCode),
+              ...(options.onBusy === "wait" ? { onBusy: "wait" as const } : {}),
+            }
           : undefined;
       const result = await orchestrator.editAndResendTurn(
         threadId,
@@ -1054,7 +1090,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "orchestrator:continue-group-chat",
-    async (_event, threadId: string, extraRounds?: number) => {
+    async (
+      _event,
+      threadId: string,
+      extraRounds?: number,
+      options?: { onBusy?: "reject" | "wait" },
+    ) => {
       if (!isNonEmptyString(threadId)) {
         return { ok: false, error: "无效的群聊会话 ID。" };
       }
@@ -1062,13 +1103,24 @@ function registerIpcHandlers(): void {
         typeof extraRounds === "number" && Number.isFinite(extraRounds)
           ? Math.floor(extraRounds)
           : undefined;
-      return orchestrator.continueGroupChat(threadId, safeExtraRounds);
+      const safeOptions =
+        options && typeof options === "object" && options.onBusy === "wait"
+          ? { onBusy: "wait" as const }
+          : undefined;
+      return orchestrator.continueGroupChat(threadId, safeExtraRounds, safeOptions);
     },
   );
 
   ipcMain.handle("orchestrator:abort-run", async (_event, threadId: string) => {
     if (!isNonEmptyString(threadId)) return;
     orchestrator.abortThread(threadId);
+  });
+
+  ipcMain.handle("orchestrator:cancel-worktree-waiter", async (_event, waiterId: string) => {
+    if (!isNonEmptyString(waiterId)) {
+      return { ok: false, canceled: false };
+    }
+    return { ok: true, canceled: orchestrator.cancelWorktreeWaiter(waiterId) };
   });
 
   ipcMain.handle(
@@ -1081,6 +1133,7 @@ function registerIpcHandlers(): void {
         overrideParticipantKey?: string;
         overrideEffort?: ReasoningEffort;
         overridePermissionMode?: PermissionMode;
+        onBusy?: "reject" | "wait";
       },
     ) => {
       if (!input || typeof input !== "object" || !isNonEmptyString(input.threadId)) {
@@ -1161,19 +1214,46 @@ function registerIpcHandlers(): void {
     if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
-    return gitService.stageFile(cwd, filePath);
+    const acquired = await worktreeWriteGate.tryAcquireForPaths([cwd], {
+      kind: "git-stage",
+      label: "暂存文件",
+    });
+    if (!acquired.ok) throw new Error(acquired.error);
+    try {
+      return await gitService.stageFile(cwd, filePath);
+    } finally {
+      acquired.lease.release();
+    }
   });
   ipcMain.handle("orchestrator:git-unstage-file", async (_event, cwd: string, filePath: string) => {
     if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
-    return gitService.unstageFile(cwd, filePath);
+    const acquired = await worktreeWriteGate.tryAcquireForPaths([cwd], {
+      kind: "git-stage",
+      label: "取消暂存文件",
+    });
+    if (!acquired.ok) throw new Error(acquired.error);
+    try {
+      return await gitService.unstageFile(cwd, filePath);
+    } finally {
+      acquired.lease.release();
+    }
   });
   ipcMain.handle("orchestrator:git-stage-all", async (_event, cwd: string) => {
     if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
       return { isGitRepo: false, branch: "", ahead: 0, behind: 0, files: [], headSummary: "" };
     }
-    return gitService.stageAll(cwd);
+    const acquired = await worktreeWriteGate.tryAcquireForPaths([cwd], {
+      kind: "git-stage",
+      label: "全部暂存",
+    });
+    if (!acquired.ok) throw new Error(acquired.error);
+    try {
+      return await gitService.stageAll(cwd);
+    } finally {
+      acquired.lease.release();
+    }
   });
   ipcMain.handle(
     "orchestrator:git-commit",
@@ -1181,7 +1261,23 @@ function registerIpcHandlers(): void {
       if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
         return { ok: false, error: "安全限制：仅允许在已添加的工作区目录内执行 Git 提交。" };
       }
-      return gitService.commit(cwd, message, review);
+      const acquired = await worktreeWriteGate.tryAcquireForPaths([cwd], {
+        kind: "git-commit",
+        label: "Git 提交",
+      });
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          code: "worktree_busy" as const,
+          lockHolder: acquired.holder,
+          error: acquired.error,
+        };
+      }
+      try {
+        return await gitService.commit(cwd, message, review);
+      } finally {
+        acquired.lease.release();
+      }
     },
   );
   ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) => {
@@ -1246,13 +1342,26 @@ function registerIpcHandlers(): void {
         return buildStateSnapshot();
       }
       const safeRules = typeof rules === "string" ? rules : "";
-      store.updateWorkspaceRules(workspaceId, safeRules);
       if (syncToAgentsMd) {
         const ws = store.getWorkspace(workspaceId);
         if (ws && fs.existsSync(ws.path)) {
-          writeWorkspaceAgentsMd(ws.path, safeRules);
+          const acquired = await worktreeWriteGate.tryAcquireForPaths([ws.path], {
+            kind: "rules-sync",
+            label: "同步 AGENTS.md",
+          });
+          if (!acquired.ok) {
+            throw new Error(acquired.error);
+          }
+          try {
+            store.updateWorkspaceRules(workspaceId, safeRules);
+            writeWorkspaceAgentsMd(ws.path, safeRules);
+          } finally {
+            acquired.lease.release();
+          }
+          return buildStateSnapshot();
         }
       }
+      store.updateWorkspaceRules(workspaceId, safeRules);
       return buildStateSnapshot();
     },
   );
@@ -1321,7 +1430,28 @@ function registerIpcHandlers(): void {
         error: "安全限制：仅允许在已添加的工作区目录内保存文件。",
       };
     }
-    return writeLocalFile(input);
+    const lockTarget = path.isAbsolute(input.targetPath)
+      ? input.targetPath
+      : input.cwd
+        ? path.resolve(input.cwd, input.targetPath)
+        : input.targetPath;
+    const acquired = await worktreeWriteGate.tryAcquireForPaths([lockTarget], {
+      kind: "file-save",
+      label: "保存文件",
+    });
+    if (!acquired.ok) {
+      return {
+        ok: false,
+        code: "worktree_busy" as const,
+        lockHolder: acquired.holder,
+        error: acquired.error,
+      };
+    }
+    try {
+      return writeLocalFile(input);
+    } finally {
+      acquired.lease.release();
+    }
   });
 
   ipcMain.handle(
