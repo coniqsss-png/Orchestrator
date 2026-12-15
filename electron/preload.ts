@@ -22,8 +22,10 @@ const api: OrchestratorApi = {
   createGroupThread: (input) => ipcRenderer.invoke("orchestrator:create-group-thread", input),
   createWorktreeThread: (workspaceId, branchHint) =>
     ipcRenderer.invoke("orchestrator:create-worktree-thread", workspaceId, branchHint),
-  mergeWorktreeThread: (threadId) =>
-    ipcRenderer.invoke("orchestrator:merge-worktree-thread", threadId),
+  prepareWorktreeMergeReview: (threadId) =>
+    ipcRenderer.invoke("orchestrator:prepare-worktree-merge-review", threadId),
+  mergeWorktreeThread: (threadId, review) =>
+    ipcRenderer.invoke("orchestrator:merge-worktree-thread", threadId, review),
   removeWorktreeThread: (threadId, options) =>
     ipcRenderer.invoke("orchestrator:remove-worktree-thread", threadId, options),
   renameThread: (threadId, title) => ipcRenderer.invoke("orchestrator:rename-thread", threadId, title),
@@ -52,8 +54,10 @@ const api: OrchestratorApi = {
     ipcRenderer.invoke("orchestrator:cancel-worktree-waiter", waiterId),
   confirmPendingRelay: (input) => ipcRenderer.invoke("orchestrator:confirm-pending-relay", input),
   cancelPendingRelay: (threadId) => ipcRenderer.invoke("orchestrator:cancel-pending-relay", threadId),
-  adoptParallelWorktree: (threadId, turnId) =>
-    ipcRenderer.invoke("orchestrator:adopt-parallel-worktree", threadId, turnId),
+  prepareParallelAdoptionReview: (threadId, turnId) =>
+    ipcRenderer.invoke("orchestrator:prepare-parallel-adoption-review", threadId, turnId),
+  adoptParallelWorktree: (threadId, turnId, review) =>
+    ipcRenderer.invoke("orchestrator:adopt-parallel-worktree", threadId, turnId, review),
   discardParallelWorktrees: (threadId, parallelGroupId, options) =>
     ipcRenderer.invoke("orchestrator:discard-parallel-worktrees", threadId, parallelGroupId, options),
 

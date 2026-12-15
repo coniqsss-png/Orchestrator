@@ -29,6 +29,7 @@ import {
   type SlashCommand,
   type StreamEvent,
   type Thread,
+  type WorktreeMergeReviewToken,
   type WorkspaceSearchRequest,
   type WorktreeSafetySummary,
 } from "../shared/types";
@@ -41,6 +42,7 @@ import {
   searchWorkspaceContent,
   writeLocalFile,
 } from "./files/LocalFileService";
+import { expandHome } from "./files/localPathResolver";
 import { readWorkspaceRulesFile, writeWorkspaceAgentsMd } from "./files/workspaceRules";
 import { GitService } from "./git/GitService";
 import { WorktreeWriteGate } from "./git/WorktreeWriteGate";
@@ -520,8 +522,35 @@ function registerIpcHandlers(): void {
       }
       const lockedThreadIds = lockResult.lockedThreadIds;
 
+      let removeLease: Awaited<ReturnType<WorktreeWriteGate["tryAcquireForPaths"]>> | undefined;
       try {
       if (!keepWorktrees) {
+        const worktreeLockPaths = Array.from(
+          new Set(
+            threads.flatMap((item) => [
+              ...collectActiveParallelWorktreePaths(item.turns),
+              ...(item.worktreePath ? [item.worktreePath] : []),
+            ]),
+          ),
+        );
+        if (worktreeLockPaths.length > 0) {
+          if (workspace?.path) {
+            worktreeLockPaths.push(workspace.path);
+          }
+          removeLease = await worktreeWriteGate.tryAcquireForPaths(worktreeLockPaths, {
+            kind: "worktree-remove",
+            label: "移除工作区及关联 Worktree",
+          });
+          if (!removeLease.ok) {
+            return {
+              ok: false,
+              code: "worktree_busy" as const,
+              lockHolder: removeLease.holder,
+              error: removeLease.error,
+              state: buildStateSnapshot(),
+            };
+          }
+        }
         if (!force) {
           const safetyItems: WorktreeSafetySummary[] = [];
           for (const thread of threads) {
@@ -611,6 +640,9 @@ function registerIpcHandlers(): void {
       store.removeWorkspace(workspaceId);
       return { ok: true, state: buildStateSnapshot() };
       } finally {
+        if (removeLease?.ok) {
+          removeLease.lease.release();
+        }
         for (const lockedId of lockedThreadIds) {
           orchestrator.endThreadMutation(lockedId);
         }
@@ -691,13 +723,26 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("orchestrator:merge-worktree-thread", async (_event, threadId: string) => {
-    if (!isNonEmptyString(threadId)) {
-      return { ok: false, error: "当前会话未绑定 Worktree 分支。", state: buildStateSnapshot() };
-    }
-    const result = await orchestrator.mergeWorktreeThread(threadId);
-    return { ...result, state: buildStateSnapshot() };
-  });
+  ipcMain.handle(
+    "orchestrator:prepare-worktree-merge-review",
+    async (_event, threadId: string) => {
+      if (!isNonEmptyString(threadId)) {
+        return { ok: false, status: "error", error: "当前会话未绑定 Worktree 分支。" };
+      }
+      return orchestrator.prepareWorktreeMergeReview(threadId);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:merge-worktree-thread",
+    async (_event, threadId: string, review?: WorktreeMergeReviewToken) => {
+      if (!isNonEmptyString(threadId)) {
+        return { ok: false, error: "当前会话未绑定 Worktree 分支。", state: buildStateSnapshot() };
+      }
+      const result = await orchestrator.mergeWorktreeThread(threadId, review);
+      return { ...result, state: buildStateSnapshot() };
+    },
+  );
 
   ipcMain.handle(
     "orchestrator:remove-worktree-thread",
@@ -845,8 +890,35 @@ function registerIpcHandlers(): void {
           state: buildStateSnapshot(),
         };
       }
+      let removeLease: Awaited<ReturnType<WorktreeWriteGate["tryAcquireForPaths"]>> | undefined;
       try {
       if (thread && !keepWorktrees) {
+        const worktreeLockPaths = Array.from(
+          new Set([
+            ...collectActiveParallelWorktreePaths(thread.turns),
+            ...(thread.worktreePath ? [thread.worktreePath] : []),
+          ]),
+        );
+        if (worktreeLockPaths.length > 0) {
+          if (workspace?.path) {
+            worktreeLockPaths.push(workspace.path);
+          }
+          removeLease = await worktreeWriteGate.tryAcquireForPaths(worktreeLockPaths, {
+            kind: "worktree-remove",
+            label: "删除会话及关联 Worktree",
+            threadId,
+            threadTitle: thread.title,
+          });
+          if (!removeLease.ok) {
+            return {
+              ok: false,
+              code: "worktree_busy" as const,
+              lockHolder: removeLease.holder,
+              error: removeLease.error,
+              state: buildStateSnapshot(),
+            };
+          }
+        }
         if (!force) {
           const safetyItems: WorktreeSafetySummary[] = [];
           const parRisky = await orchestrator.inspectParallelWorktreesSafety(
@@ -932,6 +1004,9 @@ function registerIpcHandlers(): void {
       store.deleteThread(threadId);
       return { ok: true, state: buildStateSnapshot() };
       } finally {
+        if (removeLease?.ok) {
+          removeLease.lease.release();
+        }
         orchestrator.endThreadMutation(threadId);
       }
     },
@@ -1077,6 +1152,19 @@ function registerIpcHandlers(): void {
     if (dialogResult.canceled || !dialogResult.filePath) {
       return { ok: false, canceled: true };
     }
+    const exportDir = path.dirname(dialogResult.filePath);
+    let exportLease: Awaited<ReturnType<WorktreeWriteGate["tryAcquireForPaths"]>> | undefined;
+    if (isAuthorizedWorkspaceDir(exportDir)) {
+      exportLease = await worktreeWriteGate.tryAcquireForPaths([dialogResult.filePath], {
+        kind: "file-save",
+        label: "导出 Markdown",
+        threadId,
+        threadTitle: thread.title,
+      });
+      if (!exportLease.ok) {
+        return { ok: false, error: exportLease.error };
+      }
+    }
     try {
       writeFileAtomically(dialogResult.filePath, markdown);
       return { ok: true, filePath: dialogResult.filePath };
@@ -1085,6 +1173,10 @@ function registerIpcHandlers(): void {
         ok: false,
         error: error instanceof Error ? error.message : "写入 Markdown 文件失败",
       };
+    } finally {
+      if (exportLease?.ok) {
+        exportLease.lease.release();
+      }
     }
   });
 
@@ -1152,8 +1244,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
-    "orchestrator:adopt-parallel-worktree",
+    "orchestrator:prepare-parallel-adoption-review",
     async (_event, threadId: string, turnId: string) => {
+      if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
+        return { ok: false, status: "error", error: "采纳方案参数无效。" };
+      }
+      return orchestrator.prepareParallelAdoptionReview(threadId, turnId);
+    },
+  );
+
+  ipcMain.handle(
+    "orchestrator:adopt-parallel-worktree",
+    async (_event, threadId: string, turnId: string, review?: WorktreeMergeReviewToken) => {
       if (!isNonEmptyString(threadId) || !isNonEmptyString(turnId)) {
         return { ok: false, error: "采纳方案参数无效。" };
       }
@@ -1161,7 +1263,7 @@ function registerIpcHandlers(): void {
         .getThread(threadId)
         ?.turns.find((t) => t.id === turnId)
         ?.parallelWorktree?.path;
-      const result = await orchestrator.adoptParallelWorktree(threadId, turnId);
+      const result = await orchestrator.adoptParallelWorktree(threadId, turnId, review);
       if (result.ok && winnerWtPath) {
         await disposeWorktreeServices([winnerWtPath]);
       }
@@ -1430,12 +1532,19 @@ function registerIpcHandlers(): void {
         error: "安全限制：仅允许在已添加的工作区目录内保存文件。",
       };
     }
-    const lockTarget = path.isAbsolute(input.targetPath)
-      ? input.targetPath
+    const cleanedTarget = expandHome(input.targetPath.trim().replace(/^file:\/\//i, ""));
+    const lockTarget = path.isAbsolute(cleanedTarget)
+      ? path.resolve(cleanedTarget)
       : input.cwd
-        ? path.resolve(input.cwd, input.targetPath)
-        : input.targetPath;
-    const acquired = await worktreeWriteGate.tryAcquireForPaths([lockTarget], {
+        ? path.resolve(input.cwd, cleanedTarget.replace(/^\.\//, ""))
+        : path.resolve(cleanedTarget);
+    const lockPaths = input.cwd
+      ? [
+          input.cwd,
+          ...(isAuthorizedWorkspaceDir(path.dirname(lockTarget)) ? [lockTarget] : []),
+        ]
+      : [lockTarget];
+    const acquired = await worktreeWriteGate.tryAcquireForPaths(lockPaths, {
       kind: "file-save",
       label: "保存文件",
     });
@@ -1612,11 +1721,37 @@ function registerIpcHandlers(): void {
       if (!wsCheck.ok) {
         return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
       }
-      return pluginService.installMarketplacePlugin(
-        input.pluginId,
-        input.scope,
-        wsCheck.workspacePath,
-        isNonEmptyString(input.registryId) ? input.registryId : undefined,
+      const withWorkspacePluginLock = async <T>(
+        label: string,
+        fn: () => Promise<T> | T,
+        onBusy: (error: string) => T,
+      ): Promise<T> => {
+        if (input.scope !== "workspace" || !wsCheck.workspacePath) {
+          return fn();
+        }
+        const acquired = await worktreeWriteGate.tryAcquireForPaths([wsCheck.workspacePath], {
+          kind: "file-save",
+          label,
+        });
+        if (!acquired.ok) {
+          return onBusy(acquired.error);
+        }
+        try {
+          return await fn();
+        } finally {
+          acquired.lease.release();
+        }
+      };
+      return withWorkspacePluginLock(
+        "安装工作区插件",
+        () =>
+          pluginService.installMarketplacePlugin(
+            input.pluginId,
+            input.scope,
+            wsCheck.workspacePath,
+            isNonEmptyString(input.registryId) ? input.registryId : undefined,
+          ),
+        (error) => ({ ok: false, error, snapshot: pluginService.getSnapshot(wsCheck.workspacePath) }),
       );
     },
   );
@@ -1658,6 +1793,24 @@ function registerIpcHandlers(): void {
           snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
         };
       }
+      if (input.scope === "workspace" && wsCheck.workspacePath) {
+        const acquired = await worktreeWriteGate.tryAcquireForPaths([wsCheck.workspacePath], {
+          kind: "file-save",
+          label: "导入工作区插件",
+        });
+        if (!acquired.ok) {
+          return {
+            ok: false,
+            error: acquired.error,
+            snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
+          };
+        }
+        try {
+          return await pluginService.importLocalPlugin(sourceDir, input.scope, wsCheck.workspacePath);
+        } finally {
+          acquired.lease.release();
+        }
+      }
       return pluginService.importLocalPlugin(sourceDir, input.scope, wsCheck.workspacePath);
     },
   );
@@ -1678,6 +1831,30 @@ function registerIpcHandlers(): void {
       );
       if (!wsCheck.ok) {
         return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      if (input.scope === "workspace" && wsCheck.workspacePath) {
+        const acquired = await worktreeWriteGate.tryAcquireForPaths([wsCheck.workspacePath], {
+          kind: "file-save",
+          label: "创建工作区插件",
+        });
+        if (!acquired.ok) {
+          return {
+            ok: false,
+            error: acquired.error,
+            snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
+          };
+        }
+        try {
+          return await pluginService.createLocalPlugin({
+            manifest: input.manifest,
+            files: Array.isArray(input.files) ? input.files : undefined,
+            scope: input.scope,
+            workspacePath: wsCheck.workspacePath,
+            overwrite: Boolean(input.overwrite),
+          });
+        } finally {
+          acquired.lease.release();
+        }
       }
       return pluginService.createLocalPlugin({
         manifest: input.manifest,
@@ -1701,6 +1878,24 @@ function registerIpcHandlers(): void {
       );
       if (!wsCheck.ok) {
         return { ok: false, error: wsCheck.error, snapshot: pluginService.getSnapshot() };
+      }
+      if (input.scope === "workspace" && wsCheck.workspacePath) {
+        const acquired = await worktreeWriteGate.tryAcquireForPaths([wsCheck.workspacePath], {
+          kind: "file-save",
+          label: "卸载工作区插件",
+        });
+        if (!acquired.ok) {
+          return {
+            ok: false,
+            error: acquired.error,
+            snapshot: pluginService.getSnapshot(wsCheck.workspacePath),
+          };
+        }
+        try {
+          return await pluginService.uninstallPlugin(input.pluginId, input.scope, wsCheck.workspacePath);
+        } finally {
+          acquired.lease.release();
+        }
       }
       return pluginService.uninstallPlugin(input.pluginId, input.scope, wsCheck.workspacePath);
     },
@@ -1789,12 +1984,30 @@ function registerIpcHandlers(): void {
       if (!wsCheck.ok) {
         return { ok: false, error: wsCheck.error };
       }
-      const resolved = pluginService.resolveManagedPluginDir({
-        pluginId: isNonEmptyString(input.pluginId) ? input.pluginId : undefined,
-        scope: input.scope,
-        workspacePath: wsCheck.workspacePath,
-        createRootIfMissing: !isNonEmptyString(input.pluginId),
-      });
+      const createRootIfMissing = !isNonEmptyString(input.pluginId);
+      let openDirLease: Awaited<ReturnType<WorktreeWriteGate["tryAcquireForPaths"]>> | undefined;
+      if (createRootIfMissing && input.scope === "workspace" && wsCheck.workspacePath) {
+        openDirLease = await worktreeWriteGate.tryAcquireForPaths([wsCheck.workspacePath], {
+          kind: "file-save",
+          label: "创建工作区插件目录",
+        });
+        if (!openDirLease.ok) {
+          return { ok: false, error: openDirLease.error };
+        }
+      }
+      let resolved: ReturnType<PluginService["resolveManagedPluginDir"]>;
+      try {
+        resolved = pluginService.resolveManagedPluginDir({
+          pluginId: isNonEmptyString(input.pluginId) ? input.pluginId : undefined,
+          scope: input.scope,
+          workspacePath: wsCheck.workspacePath,
+          createRootIfMissing,
+        });
+      } finally {
+        if (openDirLease?.ok) {
+          openDirLease.lease.release();
+        }
+      }
       if (!resolved.ok) {
         return { ok: false, error: resolved.error };
       }

@@ -10,6 +10,9 @@ import type {
   GitCommitReviewToken,
   GitFileChange,
   GitStatusSnapshot,
+  WorktreeMergeReviewBundle,
+  WorktreeMergeReviewToken,
+  WorktreeMergeStaleReason,
   WorktreeSafetySummary,
 } from "../../shared/types";
 
@@ -1314,119 +1317,683 @@ export class GitService {
     }
   }
 
-  async mergeWorktree(
+  private async getTargetWorktreeState(repoCwd: string): Promise<{
+    targetRoot: string;
+    targetGitDir: string;
+    targetCommon: string;
+    targetWorktreeKey: string;
+    targetBranch: string | null;
+    targetShortBranch: string | null;
+    targetHeadSha: string;
+    targetTreeSha: string;
+    inProgressOp: boolean;
+    dirtyPaths: string[];
+  }> {
+    const [targetRoot, targetGitDir, targetCommon, headRes] = await Promise.all([
+      this.gitLocation(repoCwd, "--show-toplevel"),
+      this.gitLocation(repoCwd, "--absolute-git-dir"),
+      this.gitLocation(repoCwd, "--git-common-dir"),
+      runGit(repoCwd, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).catch(() => null),
+    ]);
+    const headLines = headRes
+      ? headRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+    const headSha = headLines[0] ?? "";
+    const rawSymbolic = headLines[1] ?? "";
+    if (!headSha || !isValidGitSha(headSha)) {
+      throw new Error("目标工作区尚无有效提交（HEAD 无效）。");
+    }
+    const symbolicBranch = rawSymbolic.startsWith("refs/heads/") ? rawSymbolic : null;
+    const shortBranch = symbolicBranch ? symbolicBranch.slice("refs/heads/".length) : null;
+    const [treeRes, inProgressChecks, statusRes] = await Promise.all([
+      runGit(targetRoot, ["rev-parse", `${headSha}^{tree}`]),
+      Promise.all(
+        ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].map((ref) =>
+          runGit(targetRoot, ["rev-parse", "--verify", "-q", ref])
+            .then(() => true)
+            .catch(() => false),
+        ),
+      ),
+      runGit(targetRoot, [
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "status",
+        "--ignore-submodules=none",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+      ]),
+    ]);
+    const targetTreeSha = treeRes.stdout.trim();
+    if (!isValidGitSha(targetTreeSha)) {
+      throw new Error("无法解析目标工作区当前 HEAD 对应的树快照。");
+    }
+    const parsedDirty = parsePorcelainStatusZ(statusRes.stdout, "");
+    const dirtyPaths = parsedDirty.files.map((f) => f.path);
+    return {
+      targetRoot,
+      targetGitDir,
+      targetCommon,
+      targetWorktreeKey: `git:${targetGitDir}`,
+      targetBranch: symbolicBranch,
+      targetShortBranch: shortBranch,
+      targetHeadSha: headSha,
+      targetTreeSha,
+      inProgressOp: inProgressChecks.some(Boolean),
+      dirtyPaths,
+    };
+  }
+
+  private async getCandidateWorktreeState(
+    repoCwd: string,
+    branch: string,
+    worktreePath: string | undefined,
+    targetCommon: string,
+    targetGitDir: string,
+  ): Promise<{
+    candidateRoot: string;
+    candidateWorktreeKey: string;
+    candidateHeadSha: string;
+    candidateHeadTreeSha: string;
+    candidateTreeSha: string;
+    candidateDirty: boolean;
+  }> {
+    const { stdout } = await runGit(repoCwd, [
+      "rev-parse",
+      "--verify",
+      `refs/heads/${branch}^{commit}`,
+    ]);
+    const headSha = stdout.trim();
+    if (!isValidGitSha(headSha)) {
+      throw new Error("无法锁定候选分支提交。");
+    }
+    const headTreeRes = await runGit(repoCwd, ["rev-parse", `${headSha}^{tree}`]);
+    const headTreeSha = headTreeRes.stdout.trim();
+    if (!isValidGitSha(headTreeSha)) {
+      throw new Error("无法解析候选分支当前提交树。");
+    }
+    if (!worktreePath) {
+      return {
+        candidateRoot: await this.gitLocation(repoCwd, "--show-toplevel"),
+        candidateWorktreeKey: `branch:${targetCommon}:refs/heads/${branch}`,
+        candidateHeadSha: headSha,
+        candidateHeadTreeSha: headTreeSha,
+        candidateTreeSha: headTreeSha,
+        candidateDirty: false,
+      };
+    }
+
+    const [expectedRoot, sourceRoot, sourceCommon, sourceGitDir, source] = await Promise.all([
+      fs.realpath(worktreePath),
+      this.gitLocation(worktreePath, "--show-toplevel"),
+      this.gitLocation(worktreePath, "--git-common-dir"),
+      this.gitLocation(worktreePath, "--absolute-git-dir"),
+      this.getHeadRef(worktreePath),
+    ]);
+    if (
+      sourceRoot !== expectedRoot ||
+      sourceCommon !== targetCommon ||
+      sourceGitDir === targetGitDir ||
+      source.branch !== branch ||
+      source.headSha !== headSha
+    ) {
+      throw new Error(
+        `候选工作树未检出原分支「${branch}」，或已不属于原仓库。已停止采纳，请先确认工作树与分支。`,
+      );
+    }
+    const candidateTreeSha = await this.captureCheckpointTree(sourceRoot, "");
+    if (!candidateTreeSha || !isValidGitSha(candidateTreeSha)) {
+      throw new Error("无法采集候选工作树的完整不可变快照。");
+    }
+    return {
+      candidateRoot: sourceRoot,
+      candidateWorktreeKey: `git:${sourceGitDir}`,
+      candidateHeadSha: headSha,
+      candidateHeadTreeSha: headTreeSha,
+      candidateTreeSha,
+      candidateDirty: candidateTreeSha !== headTreeSha,
+    };
+  }
+
+  private isValidMergeReviewToken(review: unknown): review is WorktreeMergeReviewToken {
+    if (!review || typeof review !== "object") return false;
+    const r = review as Partial<WorktreeMergeReviewToken>;
+    return (
+      typeof r.candidateWorktreeKey === "string" &&
+      r.candidateWorktreeKey.length > 0 &&
+      typeof r.candidateBranch === "string" &&
+      r.candidateBranch.length > 0 &&
+      typeof r.candidateHeadSha === "string" &&
+      isValidGitSha(r.candidateHeadSha) &&
+      typeof r.candidateTreeSha === "string" &&
+      isValidGitSha(r.candidateTreeSha) &&
+      typeof r.candidateDirty === "boolean" &&
+      typeof r.targetWorktreeKey === "string" &&
+      r.targetWorktreeKey.length > 0 &&
+      (r.targetBranch === null || typeof r.targetBranch === "string") &&
+      typeof r.targetHeadSha === "string" &&
+      isValidGitSha(r.targetHeadSha) &&
+      typeof r.targetTreeSha === "string" &&
+      isValidGitSha(r.targetTreeSha) &&
+      typeof r.mergeBaseSha === "string" &&
+      isValidGitSha(r.mergeBaseSha) &&
+      typeof r.targetAheadCount === "number" &&
+      Number.isFinite(r.targetAheadCount) &&
+      Array.isArray(r.changedPaths) &&
+      r.changedPaths.every((item) => typeof item === "string") &&
+      typeof r.reviewedAt === "string"
+    );
+  }
+
+  private checkExpectedTargetBase(
+    target: { targetShortBranch: string | null; targetHeadSha: string },
+    options?: { expectedBaseBranch?: string; expectedBaseHead?: string },
+  ): string | undefined {
+    if (!options?.expectedBaseBranch && !options?.expectedBaseHead) return undefined;
+    if (options.expectedBaseBranch) {
+      if (target.targetShortBranch !== options.expectedBaseBranch) {
+        return `目标工作区当前分支已切换为「${target.targetShortBranch ?? "分离 HEAD"}」，与生成方案时的原目标分支「${options.expectedBaseBranch}」不一致，已拦截合入。请先切回「${options.expectedBaseBranch}」后再采纳。`;
+      }
+      return undefined;
+    }
+    if (target.targetShortBranch !== null || target.targetHeadSha !== options.expectedBaseHead) {
+      const currentDesc = target.targetShortBranch ?? target.targetHeadSha.slice(0, 8) ?? "未知";
+      return `目标工作区当前 HEAD（${currentDesc}）与生成方案时的原提交（${options.expectedBaseHead?.slice(0, 8)}）不一致，已拦截合入。`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Captures a frozen, zero-mutation merge review bundle binding the candidate worktree's exact
+   * immutable tree snapshot (including uncommitted & untracked files via scratch index) to the
+   * target worktree's exact branch ref and HEAD SHA.
+   */
+  async prepareWorktreeMergeReview(
     repoCwd: string,
     branch: string,
     worktreePath?: string,
     options?: { expectedBaseBranch?: string; expectedBaseHead?: string },
-  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+  ): Promise<WorktreeMergeReviewBundle> {
+    if (!(await this.isValidBranchName(repoCwd, branch))) {
+      return { ok: false, status: "error", error: `无效的 Worktree 分支名称：${branch}` };
+    }
+    try {
+      const target = await this.getTargetWorktreeState(repoCwd);
+      const baseError = this.checkExpectedTargetBase(target, options);
+      const candidate = await this.getCandidateWorktreeState(
+        target.targetRoot,
+        branch,
+        worktreePath,
+        target.targetCommon,
+        target.targetGitDir,
+      );
+
+      const mergeBaseSha = await runGit(target.targetRoot, [
+        "merge-base",
+        target.targetHeadSha,
+        candidate.candidateHeadSha,
+      ])
+        .then((res) => res.stdout.trim())
+        .catch(() => target.targetHeadSha);
+      const safeMergeBase = isValidGitSha(mergeBaseSha) ? mergeBaseSha : target.targetHeadSha;
+      const baseTreeSha = (
+        await runGit(target.targetRoot, ["rev-parse", `${safeMergeBase}^{tree}`])
+      ).stdout.trim();
+      const aheadCountRaw = await runGit(target.targetRoot, [
+        "rev-list",
+        "--count",
+        `${safeMergeBase}..${target.targetHeadSha}`,
+      ])
+        .then((res) => Number(res.stdout.trim()))
+        .catch(() => 0);
+      const targetAheadCount = Number.isFinite(aheadCountRaw) ? Math.max(0, aheadCountRaw) : 0;
+
+      // Derive changed paths and diff from the EXACT immutable (baseTreeSha, candidateTreeSha) pair,
+      // disabling submodule suppression and rename collapsing so nothing is hidden during review.
+      const [namesRes, diffRes] = await Promise.all([
+        runGit(target.targetRoot, [
+          "-c",
+          "core.quotepath=false",
+          "-c",
+          "diff.ignoreSubmodules=none",
+          "diff",
+          "--no-renames",
+          "--ignore-submodules=none",
+          "--name-only",
+          "-z",
+          baseTreeSha,
+          candidate.candidateTreeSha,
+        ]),
+        runGit(target.targetRoot, [
+          "-c",
+          "core.quotepath=false",
+          "-c",
+          "diff.ignoreSubmodules=none",
+          "diff",
+          "--no-renames",
+          "--ignore-submodules=none",
+          baseTreeSha,
+          candidate.candidateTreeSha,
+        ]),
+      ]);
+      const changedPaths = Array.from(new Set(namesRes.stdout.split("\0").filter(Boolean)));
+      const diff =
+        diffRes.stdout.length > MAX_TRACKED_DIFF_CHARS
+          ? `${diffRes.stdout.slice(0, MAX_TRACKED_DIFF_CHARS)}\n\n... [Diff 输出过大，已截断至前 ${MAX_TRACKED_DIFF_CHARS.toLocaleString()} 字符]`
+          : diffRes.stdout;
+
+      const review: WorktreeMergeReviewToken = {
+        candidateWorktreeKey: candidate.candidateWorktreeKey,
+        candidateBranch: branch,
+        candidateHeadSha: candidate.candidateHeadSha,
+        candidateTreeSha: candidate.candidateTreeSha,
+        candidateDirty: candidate.candidateDirty,
+        targetWorktreeKey: target.targetWorktreeKey,
+        targetBranch: target.targetBranch,
+        targetHeadSha: target.targetHeadSha,
+        targetTreeSha: target.targetTreeSha,
+        mergeBaseSha: safeMergeBase,
+        targetAheadCount,
+        changedPaths,
+        reviewedAt: new Date().toISOString(),
+      };
+
+      if (baseError) {
+        return { ok: true, status: "target_branch_mismatch", review, diff, error: baseError };
+      }
+      if (target.inProgressOp) {
+        return {
+          ok: true,
+          status: "target_merge_in_progress",
+          review,
+          diff,
+          error: "目标工作区已有未完成的 Git 合并/变基/拣选操作，请先处理后再采纳。",
+        };
+      }
+      if (target.dirtyPaths.length > 0) {
+        const sample = target.dirtyPaths.slice(0, 5).join("、");
+        const extra = target.dirtyPaths.length > 5 ? ` 等共 ${target.dirtyPaths.length} 项` : "";
+        return {
+          ok: true,
+          status: "target_dirty",
+          review,
+          diff,
+          targetDirtyPaths: target.dirtyPaths,
+          error: `目标工作区存在未提交或未跟踪改动（${sample}${extra}）。请先提交、暂存清理或整理后再合入（系统不会自动 stash 或覆盖）。`,
+        };
+      }
+      return { ok: true, status: "ready", review, diff };
+    } catch (error) {
+      return {
+        ok: false,
+        status: "error",
+        error: `无法生成采纳审阅快照：${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  private async precheckMergeConflicts(
+    targetRoot: string,
+    targetHeadSha: string,
+    sourceCommit: string,
+  ): Promise<{ supported: boolean; conflicted: boolean; conflictPaths: string[] }> {
+    return new Promise((resolve) => {
+      execFile(
+        "git",
+        [
+          "-c",
+          "core.quotepath=false",
+          "merge-tree",
+          "--write-tree",
+          "--no-messages",
+          "--name-only",
+          "-z",
+          targetHeadSha,
+          sourceCommit,
+        ],
+        {
+          cwd: targetRoot,
+          maxBuffer: 4 * 1024 * 1024,
+          timeout: 20_000,
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+        },
+        (error, stdout, stderr) => {
+          if (!error) {
+            resolve({ supported: true, conflicted: false, conflictPaths: [] });
+            return;
+          }
+          const errText = `${stderr ?? ""} ${error.message ?? ""}`;
+          const code = (error as { code?: number | string }).code;
+          if (/unknown option|usage: git merge-tree/i.test(errText) || code !== 1) {
+            resolve({ supported: false, conflicted: false, conflictPaths: [] });
+            return;
+          }
+          const entries = (stdout ?? "").split("\0").filter((entry) => entry.length > 0);
+          const conflictPaths = Array.from(new Set(entries.slice(1)));
+          resolve({ supported: true, conflicted: true, conflictPaths });
+        },
+      );
+    });
+  }
+
+  async mergeWorktree(
+    repoCwd: string,
+    branch: string,
+    worktreePath?: string,
+    options?: {
+      expectedBaseBranch?: string;
+      expectedBaseHead?: string;
+      review?: WorktreeMergeReviewToken;
+    },
+  ): Promise<{
+    ok: boolean;
+    summary?: string;
+    warning?: string;
+    staleReason?: WorktreeMergeStaleReason;
+    conflictPaths?: string[];
+    targetDirtyPaths?: string[];
+    refreshedReview?: WorktreeMergeReviewBundle;
+    error?: string;
+  }> {
     if (!(await this.isValidBranchName(repoCwd, branch))) {
       return { ok: false, error: `无效的 Worktree 分支名称：${branch}` };
     }
-    const readBaseError = async (): Promise<string | undefined> => {
-      if (!options?.expectedBaseBranch && !options?.expectedBaseHead) return;
-      const current = await this.getHeadRef(repoCwd);
-      if (options.expectedBaseBranch) {
-        if (current.branch !== options.expectedBaseBranch) {
-          return `目标工作区当前分支已切换为「${current.branch ?? "分离 HEAD"}」，与生成方案时的原目标分支「${options.expectedBaseBranch}」不一致，已拦截合入。请先切回「${options.expectedBaseBranch}」后再采纳。`;
-        }
-      } else if (current.branch !== null || current.headSha !== options.expectedBaseHead) {
-        const currentDesc = current.branch ?? current.headSha?.slice(0, 8) ?? "未知";
-        return `目标工作区当前 HEAD（${currentDesc}）与生成方案时的原提交（${options.expectedBaseHead?.slice(0, 8)}）不一致，已拦截合入。`;
-      }
-    };
-
-    const initialBaseError = await readBaseError();
-    if (initialBaseError) return { ok: false, error: initialBaseError };
-    const hasMergeInProgress = () =>
-      runGit(repoCwd, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
-        .then(() => true)
-        .catch(() => false);
-    if (await hasMergeInProgress()) {
-      return { ok: false, error: "主工作区已有未完成的 Git 合并，请先处理后再合并 Worktree 分支。" };
+    const review = options?.review;
+    if (!this.isValidMergeReviewToken(review)) {
+      return {
+        ok: false,
+        error: "缺少已冻结的采纳审阅快照令牌，为防止静默合入未审阅改动已拒绝；请先预览 Diff 并确认后再合入。",
+      };
     }
 
-    const readSourceCommit = async (): Promise<string> => {
-      const { stdout } = await runGit(repoCwd, [
-        "rev-parse", "--verify", `refs/heads/${branch}^{commit}`,
-      ]);
-      const headSha = stdout.trim();
-      if (!isValidGitSha(headSha)) throw new Error("无法锁定候选分支提交。");
-      if (!worktreePath) return headSha;
-
-      const [expectedRoot, sourceRoot, sourceCommon, targetCommon, sourceGitDir, targetGitDir, source] =
-        await Promise.all([
-          fs.realpath(worktreePath),
-          this.gitLocation(worktreePath, "--show-toplevel"),
-          this.gitLocation(worktreePath, "--git-common-dir"),
-          this.gitLocation(repoCwd, "--git-common-dir"),
-          this.gitLocation(worktreePath, "--absolute-git-dir"),
-          this.gitLocation(repoCwd, "--absolute-git-dir"),
-          this.getHeadRef(worktreePath),
-        ]);
-      if (
-        sourceRoot !== expectedRoot ||
-        sourceCommon !== targetCommon ||
-        sourceGitDir === targetGitDir ||
-        source.branch !== branch ||
-        source.headSha !== headSha
-      ) {
-        throw new Error(`候选工作树未检出原分支「${branch}」，或已不属于原仓库。已停止采纳，请先确认工作树与分支。`);
-      }
-      return headSha;
-    };
-
-    let sourceCommit: string;
+    let target: Awaited<ReturnType<GitService["getTargetWorktreeState"]>>;
+    let candidate: Awaited<ReturnType<GitService["getCandidateWorktreeState"]>>;
     try {
-      sourceCommit = await readSourceCommit();
-      if (worktreePath) {
-        const status = await runGit(worktreePath, ["status", "--porcelain"]);
-        if (status.stdout.trim().length > 0) {
-          if (await readSourceCommit() !== sourceCommit) {
-            return { ok: false, error: "候选分支提交在采纳前发生变化，请重新检查 Diff 后再试。" };
-          }
-          await runGit(worktreePath, ["add", "-A"]);
-          await runGit(worktreePath, [
-            "commit",
-            "-m",
-            `chore(worktree): checkpoint changes on ${branch}`,
-          ]);
-          sourceCommit = await readSourceCommit();
+      target = await this.getTargetWorktreeState(repoCwd);
+      const baseError = this.checkExpectedTargetBase(target, options);
+      if (baseError) {
+        const refreshedReview = await this.prepareWorktreeMergeReview(
+          repoCwd,
+          branch,
+          worktreePath,
+          options,
+        );
+        return {
+          ok: false,
+          staleReason: "target_branch_changed",
+          refreshedReview,
+          error: baseError,
+        };
+      }
+      if (target.inProgressOp) {
+        return {
+          ok: false,
+          staleReason: "target_merge_in_progress",
+          error: "目标工作区已有未完成的 Git 合并/变基/拣选操作，请先处理后再合并 Worktree 分支。",
+        };
+      }
+      candidate = await this.getCandidateWorktreeState(
+        target.targetRoot,
+        branch,
+        worktreePath,
+        target.targetCommon,
+        target.targetGitDir,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        error: `无法校验候选与目标工作树：${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+
+    if (
+      review.candidateBranch !== branch ||
+      review.candidateWorktreeKey !== candidate.candidateWorktreeKey ||
+      review.candidateHeadSha !== candidate.candidateHeadSha ||
+      review.candidateTreeSha !== candidate.candidateTreeSha
+    ) {
+      const refreshedReview = await this.prepareWorktreeMergeReview(
+        repoCwd,
+        branch,
+        worktreePath,
+        options,
+      );
+      return {
+        ok: false,
+        staleReason: "candidate_changed",
+        refreshedReview,
+        error: "候选分支在审阅后有新的改动，已阻止静默合入。请查看刷新后的 Diff 并重新确认。",
+      };
+    }
+
+    if (
+      review.targetWorktreeKey !== target.targetWorktreeKey ||
+      review.targetBranch !== target.targetBranch
+    ) {
+      const refreshedReview = await this.prepareWorktreeMergeReview(
+        repoCwd,
+        branch,
+        worktreePath,
+        options,
+      );
+      return {
+        ok: false,
+        staleReason: "target_branch_changed",
+        refreshedReview,
+        error: "目标工作区分支在审阅后发生变化，已阻止合入。请基于最新分支重新审阅确认。",
+      };
+    }
+    if (review.targetHeadSha !== target.targetHeadSha) {
+      const refreshedReview = await this.prepareWorktreeMergeReview(
+        repoCwd,
+        branch,
+        worktreePath,
+        options,
+      );
+      return {
+        ok: false,
+        staleReason: "target_advanced",
+        refreshedReview,
+        error: "目标分支在审阅后已前进到新提交，已阻止基于旧基线合入。请查看最新 Diff 并重新确认。",
+      };
+    }
+
+    if (target.dirtyPaths.length > 0) {
+      const sample = target.dirtyPaths.slice(0, 5).join("、");
+      const extra = target.dirtyPaths.length > 5 ? ` 等共 ${target.dirtyPaths.length} 项` : "";
+      const refreshedReview = await this.prepareWorktreeMergeReview(
+        repoCwd,
+        branch,
+        worktreePath,
+        options,
+      );
+      return {
+        ok: false,
+        staleReason: "target_dirty",
+        targetDirtyPaths: target.dirtyPaths,
+        refreshedReview,
+        error: `目标工作区存在未提交改动（${sample}${extra}），请先整理后再合入（系统不会自动 stash 或覆盖）。`,
+      };
+    }
+
+    let sourceCommit = review.candidateHeadSha;
+    const synthesizedFromTree = review.candidateTreeSha !== candidate.candidateHeadTreeSha;
+    if (synthesizedFromTree) {
+      try {
+        const { stdout } = await runGit(candidate.candidateRoot, [
+          "commit-tree",
+          review.candidateTreeSha,
+          "-p",
+          review.candidateHeadSha,
+          "-m",
+          `chore(worktree): checkpoint reviewed changes on ${branch}`,
+        ]);
+        const createdSha = stdout.trim();
+        if (!isValidGitSha(createdSha)) {
+          throw new Error("Git commit-tree 返回了无效的提交哈希。");
         }
+        sourceCommit = createdSha;
+      } catch (error) {
+        return {
+          ok: false,
+          error: `无法封装已审阅的候选快照：${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
+
+    const precheck = await this.precheckMergeConflicts(
+      target.targetRoot,
+      review.targetHeadSha,
+      sourceCommit,
+    );
+    if (precheck.supported && precheck.conflicted) {
+      const sample = precheck.conflictPaths.slice(0, 5).join("、");
+      const extra =
+        precheck.conflictPaths.length > 5 ? ` 等共 ${precheck.conflictPaths.length} 个文件` : "";
+      return {
+        ok: false,
+        staleReason: "merge_conflict",
+        conflictPaths: precheck.conflictPaths,
+        error: `合并存在冲突${sample ? `（${sample}${extra}）` : ""}，已保留候选分支与目标工作区原样；请在隔离工作树中解决冲突后再重新审阅合入。`,
+      };
+    }
+
+    // Narrow the external-Git TOCTOU window by re-verifying target branch/HEAD/cleanliness
+    // immediately before running `git merge --no-ff`.
+    try {
+      const latestTarget = await this.getTargetWorktreeState(repoCwd);
+      if (latestTarget.inProgressOp) {
+        return {
+          ok: false,
+          staleReason: "target_merge_in_progress",
+          error: "目标工作区已有未完成的 Git 合并/变基/拣选操作，请先处理后再合并 Worktree 分支。",
+        };
+      }
+      if (
+        review.targetWorktreeKey !== latestTarget.targetWorktreeKey ||
+        review.targetBranch !== latestTarget.targetBranch
+      ) {
+        const refreshedReview = await this.prepareWorktreeMergeReview(
+          repoCwd,
+          branch,
+          worktreePath,
+          options,
+        );
+        return {
+          ok: false,
+          staleReason: "target_branch_changed",
+          refreshedReview,
+          error: "目标工作区分支在合入前发生变化，已阻止合入。请基于最新分支重新审阅确认。",
+        };
+      }
+      if (review.targetHeadSha !== latestTarget.targetHeadSha) {
+        const refreshedReview = await this.prepareWorktreeMergeReview(
+          repoCwd,
+          branch,
+          worktreePath,
+          options,
+        );
+        return {
+          ok: false,
+          staleReason: "target_advanced",
+          refreshedReview,
+          error: "目标分支在合入前已前进到新提交，已阻止基于旧基线合入。请查看最新 Diff 并重新确认。",
+        };
+      }
+      if (latestTarget.dirtyPaths.length > 0) {
+        const sample = latestTarget.dirtyPaths.slice(0, 5).join("、");
+        const extra =
+          latestTarget.dirtyPaths.length > 5 ? ` 等共 ${latestTarget.dirtyPaths.length} 项` : "";
+        const refreshedReview = await this.prepareWorktreeMergeReview(
+          repoCwd,
+          branch,
+          worktreePath,
+          options,
+        );
+        return {
+          ok: false,
+          staleReason: "target_dirty",
+          targetDirtyPaths: latestTarget.dirtyPaths,
+          refreshedReview,
+          error: `目标工作区存在未提交改动（${sample}${extra}），请先整理后再合入（系统不会自动 stash 或覆盖）。`,
+        };
       }
     } catch (error) {
       return {
         ok: false,
-        error: `无法准备候选分支：${error instanceof Error ? error.message : String(error)}`,
+        error: `合入前复核目标工作树失败：${error instanceof Error ? error.message : String(error)}`,
       };
     }
 
-    const finalBaseError = await readBaseError();
-    if (finalBaseError) return { ok: false, error: finalBaseError };
-    if (await hasMergeInProgress()) {
-      return { ok: false, error: "主工作区已有未完成的 Git 合并，未采纳候选方案。" };
-    }
+    const hasMergeInProgress = () =>
+      runGit(target.targetRoot, ["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .then(() => true)
+        .catch(() => false);
 
     try {
-      // Merge a verified immutable commit rather than resolving a possibly moving branch again.
-      const { stdout } = await runGit(repoCwd, [
+      const { stdout } = await runGit(target.targetRoot, [
         "merge",
         "--no-ff",
         "-m",
         `Merge worktree ${branch}`,
         sourceCommit,
       ]);
-      await runGit(repoCwd, ["merge-base", "--is-ancestor", sourceCommit, "HEAD"]);
+      await runGit(target.targetRoot, ["merge-base", "--is-ancestor", sourceCommit, "HEAD"]);
+
+      let warning: string | undefined;
+      const [postHead, postFirstParent, postBranch] = await Promise.all([
+        runGit(target.targetRoot, ["rev-parse", "--verify", "HEAD"])
+          .then((r) => r.stdout.trim())
+          .catch(() => ""),
+        runGit(target.targetRoot, ["rev-parse", "--verify", "HEAD^1"])
+          .then((r) => r.stdout.trim())
+          .catch(() => ""),
+        this.getSymbolicBranchRef(target.targetRoot),
+      ]);
+      if (
+        (postHead !== review.targetHeadSha && postFirstParent !== review.targetHeadSha) ||
+        postBranch !== review.targetBranch
+      ) {
+        warning =
+          "检测到外部 Git 进程在合入瞬间变更了目标分支或 HEAD，请通过 git log / git status 核对合入结果。";
+      }
+
+      if (synthesizedFromTree) {
+        try {
+          await runGit(target.targetRoot, [
+            "update-ref",
+            `refs/heads/${branch}`,
+            sourceCommit,
+            review.candidateHeadSha,
+          ]);
+          if (worktreePath) {
+            const currentCandBranch = await this.getSymbolicBranchRef(candidate.candidateRoot);
+            if (currentCandBranch === `refs/heads/${branch}`) {
+              await runGit(candidate.candidateRoot, ["read-tree", sourceCommit]);
+            }
+          }
+        } catch {
+          // Merge already succeeded in target; leave candidate ref/worktree untouched if CAS raced.
+        }
+      }
+
       return {
         ok: true,
         summary: stdout.trim().split(/\r?\n/)[0] || `已合并分支 ${branch}`,
+        ...(warning ? { warning } : {}),
       };
     } catch (error) {
       if (await hasMergeInProgress()) {
-        await runGit(repoCwd, ["merge", "--abort"]).catch(() => undefined);
+        await runGit(target.targetRoot, ["merge", "--abort"]).catch(() => undefined);
         return {
           ok: false,
-          error: `合并冲突，已自动中止保护主工作区：${error instanceof Error ? error.message : String(error)}`,
+          staleReason: "merge_conflict",
+          error: `合并冲突，已自动中止并保留主工作区与候选分支原样：${error instanceof Error ? error.message : String(error)}`,
         };
       }
       return {

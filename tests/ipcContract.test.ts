@@ -138,7 +138,7 @@ describe("IPC and StreamEvent preload/main contract (Stage 0)", () => {
     const preloadChannels = Array.from(preloadSigs.keys()).sort();
     const mainChannels = Array.from(mainSigs.keys()).sort();
     expect(preloadChannels).toEqual(mainChannels);
-    expect(preloadChannels.length).toBe(76);
+    expect(preloadChannels.length).toBe(78);
 
     // Every channel's handler parameter count MUST cover the arguments forwarded by preload
     for (const channel of preloadChannels) {

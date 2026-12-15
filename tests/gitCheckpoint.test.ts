@@ -117,15 +117,24 @@ describe("GitService checkpoints, file listing & worktrees", () => {
 
   it("only adopts the recorded candidate branch and keeps edits when that worktree switches", async () => {
     const repo = createTempGitRepo();
-    const scopedGit = new GitService(repo);
+    const wtBase = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-switch-wt-"));
+    tempDirs.push(wtBase);
+    const scopedGit = new GitService(wtBase);
     const candidate = await scopedGit.createWorktree(repo, "review-candidate");
     expect(candidate.ok).toBe(true);
     const cwd = candidate.worktreePath!;
     const branch = candidate.branch!;
 
+    const beforeSwitchReview = await scopedGit.prepareWorktreeMergeReview(repo, branch, cwd, {
+      expectedBaseBranch: "main",
+    });
+    expect(beforeSwitchReview.ok).toBe(true);
     execFileSync("git", ["switch", "-qc", "candidate-notes"], { cwd });
     fs.writeFileSync(path.join(cwd, "review-note.txt"), "new content to review\n");
-    const rejected = await scopedGit.mergeWorktree(repo, branch, cwd, { expectedBaseBranch: "main" });
+    const rejected = await scopedGit.mergeWorktree(repo, branch, cwd, {
+      expectedBaseBranch: "main",
+      review: beforeSwitchReview.review,
+    });
     expect(rejected.ok).toBe(false);
     expect(rejected.error).toContain("候选工作树");
     expect(fs.existsSync(path.join(repo, "review-note.txt"))).toBe(false);
@@ -133,7 +142,14 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(execFileSync("git", ["status", "--short"], { cwd, encoding: "utf8" })).toContain("?? review-note.txt");
 
     execFileSync("git", ["switch", "-q", branch], { cwd });
-    const adopted = await scopedGit.mergeWorktree(repo, branch, cwd, { expectedBaseBranch: "main" });
+    const adoptReview = await scopedGit.prepareWorktreeMergeReview(repo, branch, cwd, {
+      expectedBaseBranch: "main",
+    });
+    expect(adoptReview.ok && adoptReview.status === "ready").toBe(true);
+    const adopted = await scopedGit.mergeWorktree(repo, branch, cwd, {
+      expectedBaseBranch: "main",
+      review: adoptReview.review,
+    });
     expect(adopted.ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, "review-note.txt"), "utf8")).toBe("new content to review\n");
   });
@@ -165,7 +181,11 @@ describe("GitService checkpoints, file listing & worktrees", () => {
       );
       expect(fs.existsSync(path.join(repo, "src", "isolated.ts"))).toBe(false);
 
-      const merged = await git.mergeWorktree(repo, created.branch!, created.worktreePath!);
+      const review = await git.prepareWorktreeMergeReview(repo, created.branch!, created.worktreePath!);
+      expect(review.ok && review.status === "ready").toBe(true);
+      const merged = await git.mergeWorktree(repo, created.branch!, created.worktreePath!, {
+        review: review.review,
+      });
       expect(merged.ok).toBe(true);
       expect(fs.existsSync(path.join(repo, "src", "isolated.ts"))).toBe(true);
     } finally {
@@ -252,7 +272,15 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     const wt = await scopedGit.createWorktree(lifecycleRepo, "sandbox-wt");
     expect(wt.ok).toBe(true);
     fs.writeFileSync(path.join(wt.worktreePath!, "wt-file.ts"), "export const wt = 1;\n", "utf8");
-    const merged = await scopedGit.mergeWorktree(lifecycleRepo, wt.branch!, wt.worktreePath!);
+    const wtReview = await scopedGit.prepareWorktreeMergeReview(
+      lifecycleRepo,
+      wt.branch!,
+      wt.worktreePath!,
+    );
+    expect(wtReview.ok && wtReview.status === "ready").toBe(true);
+    const merged = await scopedGit.mergeWorktree(lifecycleRepo, wt.branch!, wt.worktreePath!, {
+      review: wtReview.review,
+    });
     expect(merged.ok, merged.error).toBe(true);
     expect(fs.existsSync(path.join(lifecycleRepo, "wt-file.ts"))).toBe(true);
     const cleaned = await scopedGit.removeWorktree(lifecycleRepo, wt.worktreePath!, wt.branch!);
@@ -484,8 +512,16 @@ describe("GitService checkpoints, file listing & worktrees", () => {
     expect(preMergeSafety.unmergedCommitCount).toBe(1);
 
     // Merge winner into detached HEAD (advances HEAD past initialHead)
+    const detachedReview = await scopedGit.prepareWorktreeMergeReview(
+      repo,
+      wtMerged.branch!,
+      wtMerged.worktreePath!,
+      { expectedBaseHead: initialHead },
+    );
+    expect(detachedReview.ok && detachedReview.status === "ready").toBe(true);
     const mergeRes = await scopedGit.mergeWorktree(repo, wtMerged.branch!, wtMerged.worktreePath!, {
       expectedBaseHead: initialHead,
+      review: detachedReview.review,
     });
     expect(mergeRes.ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, "winner.txt"), "utf8")).toBe("winner change\n");

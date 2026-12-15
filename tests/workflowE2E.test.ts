@@ -543,7 +543,15 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(diffText).toContain("+  return Math.min(value, max);");
 
     // 4. Human reviews diff and accepts/merges the isolated branch into main, then cleans up worktree
-    const merged = await gitService.mergeWorktree(repo, createdWt.branch!, createdWt.worktreePath!);
+    const flagshipReview = await gitService.prepareWorktreeMergeReview(
+      repo,
+      createdWt.branch!,
+      createdWt.worktreePath!,
+    );
+    expect(flagshipReview.ok && flagshipReview.status === "ready").toBe(true);
+    const merged = await gitService.mergeWorktree(repo, createdWt.branch!, createdWt.worktreePath!, {
+      review: flagshipReview.review,
+    });
     expect(merged.ok).toBe(true);
     const removed = await gitService.removeWorktree(repo, createdWt.worktreePath!, createdWt.branch!);
     expect(removed.ok).toBe(true);
@@ -710,7 +718,9 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(dsDiff).not.toContain("Codex candidate");
 
     // Adopt DeepSeek's winning worktree -> merges & cleans ONLY winner while preserving sibling candidate for safety
-    const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    const dsReview = await orchestrator.prepareParallelAdoptionReview(thread.id, dsWtTurn.id);
+    expect(dsReview.ok && dsReview.status === "ready").toBe(true);
+    const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id, dsReview.review);
     expect(adoptRes.ok).toBe(true);
     expect(adoptRes.remainingCandidates).toBe(1);
 
@@ -968,7 +978,12 @@ describe("End-to-end Orchestrator workflows", () => {
       stdio: "ignore",
     });
 
-    const blockedRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    const blockedReview = await orchestrator.prepareParallelAdoptionReview(thread.id, dsWtTurn.id);
+    const blockedRes = await orchestrator.adoptParallelWorktree(
+      thread.id,
+      dsWtTurn.id,
+      blockedReview.review,
+    );
     expect(blockedRes.ok).toBe(false);
     expect(blockedRes.error).toContain("feature/other-branch");
     expect(blockedRes.error).toContain("main");
@@ -990,7 +1005,13 @@ describe("End-to-end Orchestrator workflows", () => {
 
     // Switching back to the original base branch ("main") allows clean adoption
     execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "ignore" });
-    const adoptedRes = await orchestrator.adoptParallelWorktree(thread.id, dsWtTurn.id);
+    const mainAdoptReview = await orchestrator.prepareParallelAdoptionReview(thread.id, dsWtTurn.id);
+    expect(mainAdoptReview.ok && mainAdoptReview.status === "ready").toBe(true);
+    const adoptedRes = await orchestrator.adoptParallelWorktree(
+      thread.id,
+      dsWtTurn.id,
+      mainAdoptReview.review,
+    );
     expect(adoptedRes.ok).toBe(true);
 
     expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
@@ -1130,13 +1151,22 @@ describe("End-to-end Orchestrator workflows", () => {
     });
 
     execFileSync("git", ["checkout", "feature/wrong-target"], { cwd: repo, stdio: "ignore" });
-    const blockedModernRes = await orchestrator.mergeWorktreeThread(modernWtThread.id);
+    const blockedModernReview = await orchestrator.prepareWorktreeMergeReview(modernWtThread.id);
+    const blockedModernRes = await orchestrator.mergeWorktreeThread(
+      modernWtThread.id,
+      blockedModernReview.review,
+    );
     expect(blockedModernRes.ok).toBe(false);
     expect(blockedModernRes.error).toContain("feature/wrong-target");
     expect(blockedModernRes.error).toContain("main");
 
     execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "ignore" });
-    const okModernRes = await orchestrator.mergeWorktreeThread(modernWtThread.id);
+    const okModernReview = await orchestrator.prepareWorktreeMergeReview(modernWtThread.id);
+    expect(okModernReview.ok && okModernReview.status === "ready").toBe(true);
+    const okModernRes = await orchestrator.mergeWorktreeThread(
+      modernWtThread.id,
+      okModernReview.review,
+    );
     expect(okModernRes.ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain("Modern WT Fix");
   });
@@ -1252,7 +1282,16 @@ describe("End-to-end Orchestrator workflows", () => {
     );
 
     // 3. Completed candidate STILL adopts cleanly while preserving sibling candidates until explicit discard
-    const adoptCompletedRes = await orchestrator.adoptParallelWorktree(thread.id, completedTurn.id);
+    const completedReview = await orchestrator.prepareParallelAdoptionReview(
+      thread.id,
+      completedTurn.id,
+    );
+    expect(completedReview.ok && completedReview.status === "ready").toBe(true);
+    const adoptCompletedRes = await orchestrator.adoptParallelWorktree(
+      thread.id,
+      completedTurn.id,
+      completedReview.review,
+    );
     expect(adoptCompletedRes.ok).toBe(true);
     expect(fs.readFileSync(path.join(repo, "src", "clamp.mjs"), "utf8")).toContain(
       "Completed DeepSeek Fix",
@@ -2548,7 +2587,16 @@ describe("End-to-end Orchestrator workflows", () => {
       finishedAt: "2026-12-14T10:00:02.000Z",
     });
 
-    const adoptRes = await orchestrator.adoptParallelWorktree(thread.id, winnerTurn.id);
+    const detachedAdoptReview = await orchestrator.prepareParallelAdoptionReview(
+      thread.id,
+      winnerTurn.id,
+    );
+    expect(detachedAdoptReview.ok && detachedAdoptReview.status === "ready").toBe(true);
+    const adoptRes = await orchestrator.adoptParallelWorktree(
+      thread.id,
+      winnerTurn.id,
+      detachedAdoptReview.review,
+    );
     expect(adoptRes.ok).toBe(true);
     expect(adoptRes.cleanupWarning).toBeUndefined();
     expect(fs.readFileSync(path.join(repo, "detached-fix.txt"), "utf8")).toBe("fixed!\n");

@@ -527,13 +527,17 @@ export async function spawnStreamingCli(
         });
       }
 
-      const directExited =
-        child.exitCode !== null ||
-        child.signalCode !== null ||
-        exitCode !== null ||
-        exitSignal !== null ||
-        observedExitCode !== null ||
-        observedExitSignal !== null;
+      const directExited = options?.fallbackSettled
+        ? child.exitCode !== null ||
+          child.signalCode !== null ||
+          observedExitCode !== null ||
+          observedExitSignal !== null
+        : child.exitCode !== null ||
+          child.signalCode !== null ||
+          exitCode !== null ||
+          exitSignal !== null ||
+          observedExitCode !== null ||
+          observedExitSignal !== null;
       const shouldCheckGroup = Boolean(child.pid && (aborted || options?.fallbackSettled || !directExited));
       const pgStillAlive =
         shouldCheckGroup && child.pid
@@ -696,11 +700,12 @@ export async function spawnStreamingCli(
           type: "error",
           message: `写入进程标准输入失败 (${spec.command}): ${error instanceof Error ? error.message : String(error)}`,
         });
+        aborted = true;
         killProcessTree("SIGTERM");
         killProcessTree("SIGKILL");
         child.stdout?.destroy();
         child.stderr?.destroy();
-        finish(1);
+        finish(1, null, { fallbackSettled: true });
       }
     }
   });

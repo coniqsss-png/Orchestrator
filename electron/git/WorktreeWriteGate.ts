@@ -36,6 +36,7 @@ export interface WorktreeWriteGateOptions {
 interface InternalLease extends WorktreeWriteLease {
   state: WorktreeLockState;
   survivingPgid?: number;
+  survivingPgids: Set<number>;
   released: boolean;
   pollTimer?: NodeJS.Timeout;
   snapshot(key?: string): WorktreeLockHolder;
@@ -125,6 +126,23 @@ export function formatWorktreeBusyError(holder: WorktreeLockHolder): string {
   return `当前工作树正由 ${actor}${threadPart} 执行写入操作，已拦截并发写入。你可以等待当前任务结束，或新建隔离工作树并行处理。`;
 }
 
+function keysConflict(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.startsWith("dir:") && b.startsWith("dir:")) {
+    const dirA = a.slice(4);
+    const dirB = b.slice(4);
+    const relAB = path.relative(dirA, dirB);
+    if (relAB === "" || (!relAB.startsWith("..") && !path.isAbsolute(relAB))) {
+      return true;
+    }
+    const relBA = path.relative(dirB, dirA);
+    if (relBA === "" || (!relBA.startsWith("..") && !path.isAbsolute(relBA))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Main-process single-writer coordinator keyed by canonical Git worktree identity.
  *
@@ -161,6 +179,29 @@ export class WorktreeWriteGate {
     };
   }
 
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  isProcessGroupAlive(pgid: number): boolean {
+    return this.isProcessGroupAliveFn(pgid);
+  }
+
+  private findConflictingLease(
+    key: string,
+  ): { conflictKey: string; lease: InternalLease } | undefined {
+    const exact = this.activeLeases.get(key);
+    if (exact) return { conflictKey: key, lease: exact };
+    if (key.startsWith("dir:")) {
+      for (const [activeKey, lease] of this.activeLeases.entries()) {
+        if (activeKey.startsWith("dir:") && keysConflict(key, activeKey)) {
+          return { conflictKey: activeKey, lease };
+        }
+      }
+    }
+    return undefined;
+  }
+
   beginShutdown(): void {
     this.shuttingDown = true;
     for (const waiter of this.waiterById.values()) {
@@ -168,6 +209,13 @@ export class WorktreeWriteGate {
     }
     this.waiterById.clear();
     this.waitersByKey.clear();
+    for (const listener of this.changeListeners) {
+      try {
+        listener("");
+      } catch {
+        // ignore listener errors
+      }
+    }
   }
 
   dispose(): void {
@@ -184,7 +232,8 @@ export class WorktreeWriteGate {
   }
 
   getHolder(key: string): WorktreeLockHolder | undefined {
-    return this.activeLeases.get(key)?.snapshot(key);
+    const conflict = this.findConflictingLease(key);
+    return conflict?.lease.snapshot(conflict.conflictKey);
   }
 
   async getHolderForPath(targetPath: string): Promise<WorktreeLockHolder | undefined> {
@@ -227,13 +276,13 @@ export class WorktreeWriteGate {
     }
 
     for (const key of sortedKeys) {
-      const existing = this.activeLeases.get(key);
-      if (existing) {
-        const holder = existing.snapshot(key);
+      const conflict = this.findConflictingLease(key);
+      if (conflict) {
+        const holder = conflict.lease.snapshot(conflict.conflictKey);
         return {
           ok: false,
           holder,
-          conflictKey: key,
+          conflictKey: conflict.conflictKey,
           error: formatWorktreeBusyError(holder),
         };
       }
@@ -247,6 +296,7 @@ export class WorktreeWriteGate {
       leaseId,
       keys: sortedKeys,
       state: "running",
+      survivingPgids: new Set<number>(),
       released: false,
       get holder(): WorktreeLockHolder {
         return this.snapshot(sortedKeys[0]);
@@ -276,7 +326,8 @@ export class WorktreeWriteGate {
       markStuck(survivingPgid?: number): void {
         if (this.released) return;
         this.state = "stuck";
-        if (typeof survivingPgid === "number" && survivingPgid > 0) {
+        if (typeof survivingPgid === "number" && Number.isInteger(survivingPgid) && survivingPgid > 0) {
+          this.survivingPgids.add(survivingPgid);
           this.survivingPgid = survivingPgid;
         }
       },
@@ -326,18 +377,30 @@ export class WorktreeWriteGate {
    */
   releaseWithProcessCheck(
     lease: WorktreeWriteLease,
-    survivingPgid?: number,
+    survivingPgid?: number | readonly number[],
     confirmedExited = true,
   ): boolean {
     if (lease.isReleased()) return true;
     const internal = lease as InternalLease;
-    if (
-      !confirmedExited &&
-      typeof survivingPgid === "number" &&
-      survivingPgid > 0 &&
-      this.isProcessGroupAliveFn(survivingPgid)
-    ) {
-      internal.markStuck(survivingPgid);
+    if (!confirmedExited) {
+      const candidates = Array.isArray(survivingPgid)
+        ? survivingPgid
+        : typeof survivingPgid === "number"
+          ? [survivingPgid]
+          : [];
+      for (const pgid of candidates) {
+        if (Number.isInteger(pgid) && pgid > 0 && this.isProcessGroupAliveFn(pgid)) {
+          internal.markStuck(pgid);
+        }
+      }
+    }
+    for (const pgid of Array.from(internal.survivingPgids)) {
+      if (!this.isProcessGroupAliveFn(pgid)) {
+        internal.survivingPgids.delete(pgid);
+      }
+    }
+    if (internal.survivingPgids.size > 0) {
+      internal.survivingPgid = Array.from(internal.survivingPgids)[0];
       if (!internal.pollTimer) {
         internal.pollTimer = setInterval(() => {
           if (internal.released) {
@@ -347,8 +410,16 @@ export class WorktreeWriteGate {
             }
             return;
           }
-          if (!this.isProcessGroupAliveFn(survivingPgid)) {
+          for (const pgid of Array.from(internal.survivingPgids)) {
+            if (!this.isProcessGroupAliveFn(pgid)) {
+              internal.survivingPgids.delete(pgid);
+            }
+          }
+          if (internal.survivingPgids.size === 0) {
+            internal.survivingPgid = undefined;
             internal.release({ force: true });
+          } else {
+            internal.survivingPgid = Array.from(internal.survivingPgids)[0];
           }
         }, this.stuckPollIntervalMs);
         internal.pollTimer.unref?.();
@@ -375,8 +446,9 @@ export class WorktreeWriteGate {
     const first = this.tryAcquire(keys, meta);
     if (first.ok) return first;
     if (
-      options?.waitOnlyIfHolderKind &&
-      !options.waitOnlyIfHolderKind.includes(first.holder.kind)
+      this.shuttingDown ||
+      (options?.waitOnlyIfHolderKind &&
+        !options.waitOnlyIfHolderKind.includes(first.holder.kind))
     ) {
       return first;
     }
@@ -431,6 +503,9 @@ export class WorktreeWriteGate {
     key: string,
     params: { threadId: string; onReady: () => void | Promise<void> },
   ): { waiterId: string } {
+    if (this.shuttingDown) {
+      return { waiterId: "" };
+    }
     const waiterId = `wtw_${randomUUID().slice(0, 12)}`;
     const waiter: InternalWaiter = {
       waiterId,
@@ -448,13 +523,14 @@ export class WorktreeWriteGate {
     this.waiterById.set(waiterId, waiter);
 
     // Handle the race where the lock freed right between tryAcquire() and enqueueWaiter().
-    if (!this.activeLeases.has(key)) {
+    if (!this.findConflictingLease(key)) {
       queueMicrotask(() => this.notifyKeyReleased(key));
     }
     return { waiterId };
   }
 
   cancelWaiter(waiterId: string): boolean {
+    if (!waiterId) return false;
     const waiter = this.waiterById.get(waiterId);
     if (!waiter || waiter.canceled) return false;
     waiter.canceled = true;
@@ -486,11 +562,11 @@ export class WorktreeWriteGate {
         // ignore listener errors
       }
     }
-    if (this.shuttingDown || this.activeLeases.has(key)) return;
+    if (this.shuttingDown || this.findConflictingLease(key)) return;
     const queue = this.waitersByKey.get(key);
     if (!queue || queue.length === 0) return;
 
-    while (queue.length > 0 && !this.activeLeases.has(key)) {
+    while (queue.length > 0 && !this.findConflictingLease(key)) {
       const next = queue.shift()!;
       this.waiterById.delete(next.waiterId);
       if (queue.length === 0) this.waitersByKey.delete(key);
@@ -501,7 +577,7 @@ export class WorktreeWriteGate {
         .then(() => next.onReady())
         .catch(() => undefined)
         .finally(() => {
-          if (!this.activeLeases.has(key) && (this.waitersByKey.get(key)?.length ?? 0) > 0) {
+          if (!this.findConflictingLease(key) && (this.waitersByKey.get(key)?.length ?? 0) > 0) {
             queueMicrotask(() => this.notifyKeyReleased(key));
           }
         });

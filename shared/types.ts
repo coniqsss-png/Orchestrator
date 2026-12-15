@@ -621,6 +621,47 @@ export interface GitCommitResult {
   error?: string;
 }
 
+export type WorktreeMergeReviewStatus =
+  | "ready"
+  | "target_dirty"
+  | "target_branch_mismatch"
+  | "target_merge_in_progress"
+  | "error";
+
+export type WorktreeMergeStaleReason =
+  | "candidate_changed"
+  | "target_advanced"
+  | "target_branch_changed"
+  | "target_dirty"
+  | "target_merge_in_progress"
+  | "merge_conflict";
+
+export interface WorktreeMergeReviewToken {
+  candidateWorktreeKey: string;
+  candidateBranch: string;
+  candidateHeadSha: string;
+  candidateTreeSha: string;
+  candidateDirty: boolean;
+  targetWorktreeKey: string;
+  /** Canonical symbolic branch ref (e.g. `refs/heads/main`), or `null` when detached HEAD. */
+  targetBranch: string | null;
+  targetHeadSha: string;
+  targetTreeSha: string;
+  mergeBaseSha: string;
+  targetAheadCount: number;
+  changedPaths: string[];
+  reviewedAt: string;
+}
+
+export interface WorktreeMergeReviewBundle {
+  ok: boolean;
+  status: WorktreeMergeReviewStatus;
+  review?: WorktreeMergeReviewToken;
+  diff?: string;
+  targetDirtyPaths?: string[];
+  error?: string;
+}
+
 export interface WorktreeSafetySummary {
   worktreePath: string;
   branch?: string;
@@ -822,6 +863,8 @@ export interface OrchestratorApi {
     ok: boolean;
     requiresForce?: boolean;
     safetyItems?: WorktreeSafetySummary[];
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
     state: AppStateSnapshot;
   }>;
@@ -836,13 +879,20 @@ export interface OrchestratorApi {
     workspaceId: string,
     branchHint?: string,
   ): Promise<{ ok: boolean; state?: AppStateSnapshot; thread?: Thread; error?: string }>;
+  prepareWorktreeMergeReview(threadId: string): Promise<WorktreeMergeReviewBundle>;
   mergeWorktreeThread(
     threadId: string,
+    review?: WorktreeMergeReviewToken,
   ): Promise<{
     ok: boolean;
     summary?: string;
+    warning?: string;
     code?: "worktree_busy";
     lockHolder?: WorktreeLockHolder;
+    staleReason?: WorktreeMergeStaleReason;
+    conflictPaths?: string[];
+    targetDirtyPaths?: string[];
+    refreshedReview?: WorktreeMergeReviewBundle;
     error?: string;
     state: AppStateSnapshot;
   }>;
@@ -889,6 +939,8 @@ export interface OrchestratorApi {
     ok: boolean;
     requiresForce?: boolean;
     safetyItems?: WorktreeSafetySummary[];
+    code?: "worktree_busy";
+    lockHolder?: WorktreeLockHolder;
     error?: string;
     state: AppStateSnapshot;
   }>;
@@ -975,16 +1027,26 @@ export interface OrchestratorApi {
     error?: string;
   }>;
   cancelPendingRelay(threadId: string): Promise<AppStateSnapshot>;
+  prepareParallelAdoptionReview(
+    threadId: string,
+    turnId: string,
+  ): Promise<WorktreeMergeReviewBundle>;
   adoptParallelWorktree(
     threadId: string,
     turnId: string,
+    review?: WorktreeMergeReviewToken,
   ): Promise<{
     ok: boolean;
     summary?: string;
+    warning?: string;
     remainingCandidates?: number;
     cleanupWarning?: string;
     code?: "worktree_busy";
     lockHolder?: WorktreeLockHolder;
+    staleReason?: WorktreeMergeStaleReason;
+    conflictPaths?: string[];
+    targetDirtyPaths?: string[];
+    refreshedReview?: WorktreeMergeReviewBundle;
     error?: string;
     state?: AppStateSnapshot;
   }>;

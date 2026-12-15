@@ -478,4 +478,399 @@ describe("WorktreeWriteGate & cross-session single-writer coordination (PR 1)", 
     await doneB;
     gate.dispose();
   });
+
+  it("blocks overlapping non-Git ancestor/descendant dir keys, keeps siblings separate, and wakes waiters on shutdown", async () => {
+    const base = fs.realpathSync(makeTempDir("orch-gate-dir-"));
+    const proj = path.join(base, "proj");
+    const proj2 = path.join(base, "proj2");
+    fs.mkdirSync(path.join(proj, "src"), { recursive: true });
+    fs.mkdirSync(proj2, { recursive: true });
+
+    const gate = new WorktreeWriteGate();
+    const rootLease = await gate.tryAcquireForPaths([proj], { kind: "agent-run", label: "root" });
+    expect(rootLease.ok).toBe(true);
+
+    // Descendant must collide; sibling with shared prefix must NOT collide
+    const childAttempt = await gate.tryAcquireForPaths([path.join(proj, "src", "a.ts")], {
+      kind: "file-save",
+      label: "child",
+    });
+    expect(childAttempt.ok).toBe(false);
+    const siblingAttempt = await gate.tryAcquireForPaths([proj2], {
+      kind: "file-save",
+      label: "sibling",
+    });
+    expect(siblingAttempt.ok).toBe(true);
+    if (siblingAttempt.ok) siblingAttempt.lease.release();
+
+    // acquireWhenFreeForPaths must return promptly when beginShutdown() fires
+    const startedAt = Date.now();
+    const waitPromise = gate.acquireWhenFreeForPaths(
+      [proj],
+      { kind: "merge", label: "m" },
+      { timeoutMs: 5_000, waitOnlyIfHolderKind: ["agent-run"] },
+    );
+    setTimeout(() => gate.beginShutdown(), 20);
+    const waitRes = await waitPromise;
+    expect(waitRes.ok).toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(1_500);
+    expect(gate.enqueueWaiter(`dir:${proj}`, { threadId: "t", onReady: () => {} }).waiterId).toBe("");
+    gate.dispose();
+  });
+
+  it("tracks multiple surviving PGIDs until all exit and clears plan-mode surviving PGIDs so they never poison edit runs", async () => {
+    const alivePgids = new Set<number>([101, 202, 303]);
+    const gate = new WorktreeWriteGate({
+      isProcessGroupAlive: (pgid) => alivePgids.has(pgid),
+      stuckPollIntervalMs: 15,
+    });
+    const leaseRes = gate.tryAcquire(["git:/repo/multi"], { kind: "agent-run", label: "multi" });
+    expect(leaseRes.ok).toBe(true);
+    if (leaseRes.ok) {
+      expect(gate.releaseWithProcessCheck(leaseRes.lease, [101, 202], false)).toBe(false);
+      expect(gate.getHolder("git:/repo/multi")?.state).toBe("stuck");
+      // First exits, second still alive -> MUST remain stuck
+      alivePgids.delete(101);
+      await new Promise((r) => setTimeout(r, 45));
+      expect(gate.getHolder("git:/repo/multi")?.state).toBe("stuck");
+      // Second exits -> releases automatically
+      alivePgids.delete(202);
+      await waitUntil(() => gate.getHolder("git:/repo/multi") === undefined);
+    }
+
+    // Plan-mode surviving PGID (303, still alive) must NOT poison a later clean edit-mode run
+    const repo = createTempGitRepo();
+    const store = new LocalStore(path.join(makeTempDir("orch-gate-pgid-"), "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-gate-pgid-wt-")), undefined, gate);
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = makeDetections();
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        input.emit({ type: "text_replace", text: "ok" });
+        if (input.permissionMode === "plan") {
+          return { exitCode: 0, aborted: false, commandPreview: "codex", processExitedConfirmed: false, survivingPgid: 303 };
+        }
+        return { exitCode: 0, aborted: false, commandPreview: "codex", processExitedConfirmed: true };
+      },
+    };
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+
+    const donePlan = waitForTurnFinished(orchestrator, thread.id);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "p", agentId: "codex", model: "gpt-5", permissionMode: "plan" })).ok).toBe(true);
+    await donePlan;
+
+    const doneEdit = waitForTurnFinished(orchestrator, thread.id);
+    expect((await orchestrator.sendMessage({ threadId: thread.id, prompt: "e", agentId: "codex", model: "gpt-5", permissionMode: "edit" })).ok).toBe(true);
+    await doneEdit;
+    expect(gate.listHolders()).toHaveLength(0);
+    gate.dispose();
+  });
+
+  it("releases group edit steer lease when loop exits mid-acquire and deduplicates concurrent edit steers", async () => {
+    const repo = createTempGitRepo();
+    const gate = new WorktreeWriteGate();
+    const store = new LocalStore(path.join(makeTempDir("orch-gate-steer-"), "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-gate-steer-wt-")), undefined, gate);
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = makeDetections();
+    let blocked1 = false;
+    let releasePlanTurn!: () => void;
+    let planTurnStarted!: () => void;
+    const planStartedPromise = new Promise<void>((r) => { planTurnStarted = r; });
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        if (input.permissionMode === "plan" && !blocked1) {
+          blocked1 = true;
+          planTurnStarted();
+          await new Promise<void>((r) => { releasePlanTurn = r; });
+        }
+        input.emit({ type: "text_replace", text: "好的，收到。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const ws = store.addWorkspace(repo);
+    const group = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "G",
+      permissionMode: "plan",
+      groupMode: "round-robin",
+      groupMaxRounds: 1,
+      members: [{ id: "m1", handle: "Codex/GPT-5", role: "engineer", agentId: "codex", model: "gpt-5" }],
+    });
+
+    const done1 = waitForTurnFinished(orchestrator, group.id);
+    expect((await orchestrator.sendMessage({ threadId: group.id, prompt: "hello", permissionMode: "plan" })).ok).toBe(true);
+    await planStartedPromise;
+
+    // Stall steer's resolveKey, finish the plan loop first, then release resolveKey
+    let releaseResolve!: () => void;
+    const resolveBarrier = new Promise<void>((r) => { releaseResolve = r; });
+    const steerGate = new WorktreeWriteGate({
+      resolveKey: async (cwd) => {
+        await resolveBarrier;
+        return resolveWorktreeKey(cwd);
+      },
+    });
+    (orchestrator as unknown as { writeGate: WorktreeWriteGate }).writeGate = steerGate;
+
+    const steerPromise = orchestrator.sendMessage({
+      threadId: group.id,
+      prompt: "switch to edit",
+      permissionMode: "edit",
+    });
+    releasePlanTurn();
+    await done1;
+    releaseResolve();
+    const steerRes = await steerPromise;
+    expect(steerRes.ok).toBe(false);
+    expect(steerGate.listHolders()).toHaveLength(0);
+
+    // Concurrent edit steers while a new plan loop stays active MUST both succeed without self-conflict
+    let blocked2 = false;
+    let sawEditWave = false;
+    let releasePlan2!: () => void;
+    let plan2Started!: () => void;
+    const plan2Promise = new Promise<void>((r) => { plan2Started = r; });
+    internals.adapters.codex.runTurn = async (input) => {
+      if (input.permissionMode === "plan" && !blocked2) {
+        blocked2 = true;
+        plan2Started();
+        await new Promise<void>((r) => { releasePlan2 = r; });
+      }
+      if (input.permissionMode === "edit") {
+        sawEditWave = true;
+      }
+      input.emit({ type: "text_replace", text: "done" });
+      return { exitCode: 0, aborted: false, commandPreview: "codex" };
+    };
+    const done2 = waitForTurnFinished(orchestrator, group.id);
+    expect((await orchestrator.sendMessage({ threadId: group.id, prompt: "hi2", permissionMode: "plan" })).ok).toBe(true);
+    await plan2Promise;
+
+    let releaseResolve2!: () => void;
+    const barrier2 = new Promise<void>((r) => { releaseResolve2 = r; });
+    const steerGate2 = new WorktreeWriteGate({
+      resolveKey: async (cwd) => {
+        await barrier2;
+        return resolveWorktreeKey(cwd);
+      },
+    });
+    (orchestrator as unknown as { writeGate: WorktreeWriteGate }).writeGate = steerGate2;
+    const s1 = orchestrator.sendMessage({ threadId: group.id, prompt: "edit1", permissionMode: "edit" });
+    const s2 = orchestrator.sendMessage({ threadId: group.id, prompt: "edit2", permissionMode: "edit" });
+    releaseResolve2();
+    const [sr1, sr2] = await Promise.all([s1, s2]);
+    expect(sr1.ok, sr1.error).toBe(true);
+    expect(sr2.ok, sr2.error).toBe(true);
+    releasePlan2();
+    await done2;
+    expect(sawEditWave).toBe(true);
+    expect(steerGate2.listHolders()).toHaveLength(0);
+    gate.dispose();
+    steerGate.dispose();
+    steerGate2.dispose();
+  });
+
+  it("guards continueGroupChat with pendingMutatingThreads so concurrent send/continue cannot spawn two loops", async () => {
+    const repo = createTempGitRepo();
+    let releaseResolve!: () => void;
+    const barrier = new Promise<void>((r) => { releaseResolve = r; });
+    const gate = new WorktreeWriteGate({
+      resolveKey: async (cwd) => {
+        await barrier;
+        return resolveWorktreeKey(cwd);
+      },
+    });
+    const store = new LocalStore(path.join(makeTempDir("orch-gate-cont-"), "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-gate-cont-wt-")), undefined, gate);
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = makeDetections();
+    let runCount = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        runCount += 1;
+        input.emit({ type: "text_replace", text: "reply" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const ws = store.addWorkspace(repo);
+    const group = store.createGroupThread({
+      workspaceId: ws.id,
+      title: "G2",
+      permissionMode: "edit",
+      groupMode: "broadcast",
+      groupMaxRounds: 1,
+      members: [{ id: "m1", handle: "Codex/GPT-5", role: "engineer", agentId: "codex", model: "gpt-5" }],
+    });
+
+    const done = waitForTurnFinished(orchestrator, group.id);
+    const p1 = orchestrator.continueGroupChat(group.id, 1);
+    const p2 = orchestrator.continueGroupChat(group.id, 1);
+    const p3 = orchestrator.sendMessage({ threadId: group.id, prompt: "race", permissionMode: "edit" });
+    releaseResolve();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1.ok, r1.error).toBe(true);
+    expect(r2.ok).toBe(false);
+    expect(r3.ok).toBe(false);
+    await done;
+    expect(runCount).toBe(1);
+    expect(gate.listHolders()).toHaveLength(0);
+    gate.dispose();
+  });
+
+  it("handles onBusy='wait' when the conflicting holder frees right before enqueueWaiter without failing pendingMutatingThreads", async () => {
+    const repo = createTempGitRepo();
+    const gate = new WorktreeWriteGate();
+    const store = new LocalStore(path.join(makeTempDir("orch-gate-gap-"), "state.json"));
+    const orchestrator = new AgentOrchestrator(store, new GitService(makeTempDir("orch-gate-gap-wt-")), undefined, gate);
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = makeDetections();
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        input.emit({ type: "text_replace", text: "ran-after-gap" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+
+    const holder = await gate.tryAcquireForPaths([repo], { kind: "agent-run", label: "holder" });
+    expect(holder.ok).toBe(true);
+    const origEnqueue = gate.enqueueWaiter.bind(gate);
+    gate.enqueueWaiter = (key, params) => {
+      // Simulate holder releasing in the exact microtask gap between tryAcquire() and enqueueWaiter()
+      if (holder.ok) holder.lease.release();
+      return origEnqueue(key, params);
+    };
+
+    const done = waitForTurnFinished(orchestrator, thread.id);
+    const res = await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "wait-gap",
+      agentId: "codex",
+      model: "gpt-5",
+      permissionMode: "edit",
+      onBusy: "wait",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.queued).toBe(true);
+    await done;
+    expect(store.getThread(thread.id)!.turns.some((t) => t.content === "ran-after-gap")).toBe(true);
+    gate.dispose();
+  });
+
+  it("gates writable compactThreadParticipant and plan-mode retryTurn discarded candidate cleanup", async () => {
+    const repo = createTempGitRepo();
+    const wtBase = makeTempDir("orch-gate-comp-wt-");
+    const git = new GitService(wtBase);
+    const gate = new WorktreeWriteGate();
+    const store = new LocalStore(path.join(makeTempDir("orch-gate-comp-"), "state.json"));
+    const orchestrator = new AgentOrchestrator(store, git, undefined, gate);
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = makeDetections();
+    let compactCalls = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input) => {
+        if (input.sessionId) {
+          compactCalls += 1;
+        }
+        input.emit({ type: "session", sessionId: "sess-1" });
+        input.emit({ type: "text_replace", text: "ok" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const ws = store.addWorkspace(repo);
+    const thread = store.createThread(ws.id, "codex");
+    const done1 = waitForTurnFinished(orchestrator, thread.id);
+    await orchestrator.sendMessage({
+      threadId: thread.id,
+      prompt: "seed session",
+      agentId: "codex",
+      model: "gpt-5",
+      permissionMode: "edit",
+    });
+    await done1;
+
+    // Hold write lock on repo -> compactThreadParticipant in edit mode MUST be blocked without calling adapter
+    const repoLock = await gate.tryAcquireForPaths([repo], { kind: "agent-run", label: "busy" });
+    expect(repoLock.ok).toBe(true);
+    const compactRes = await orchestrator.compactThreadParticipant(thread.id, "codex");
+    expect(compactRes.ok).toBe(false);
+    expect(compactCalls).toBe(0);
+    if (repoLock.ok) repoLock.lease.release();
+
+    // Plan-mode retryTurn with an active discarded parallel worktree MUST lock the candidate worktree
+    const cand = await git.createWorktree(repo, "cand-retry");
+    expect(cand.ok).toBe(true);
+    const planThread = store.createThread(ws.id, "codex");
+    store.updateThreadSettings(planThread.id, { permissionMode: "plan" });
+    store.appendTurn(planThread.id, {
+      id: "u_retry",
+      role: "user",
+      content: "compare",
+      status: "completed",
+      startedAt: "2026-12-15T00:00:00Z",
+      finishedAt: "2026-12-15T00:00:00Z",
+    });
+    store.appendTurn(planThread.id, {
+      id: "a_retry",
+      role: "assistant",
+      agentId: "codex",
+      parallelWorktree: {
+        path: cand.worktreePath!,
+        branch: cand.branch!,
+        baseCwd: repo,
+        baseBranch: "main",
+        status: "active",
+      },
+      content: "draft",
+      status: "completed",
+      startedAt: "2026-12-15T00:00:01Z",
+      finishedAt: "2026-12-15T00:00:02Z",
+    });
+    const candLock = await gate.tryAcquireForPaths([cand.worktreePath!], { kind: "agent-run", label: "cand-busy" });
+    expect(candLock.ok).toBe(true);
+    const retryRes = await orchestrator.retryTurn(planThread.id, "u_retry", { rollbackCode: false });
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.code).toBe("worktree_busy");
+    expect(fs.existsSync(cand.worktreePath!)).toBe(true);
+    if (candLock.ok) candLock.lease.release();
+    gate.dispose();
+  });
 });

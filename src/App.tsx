@@ -51,6 +51,8 @@ import {
   type Thread,
   type Turn,
   type WorktreeLockHolder,
+  type WorktreeMergeReviewBundle,
+  type WorktreeMergeReviewToken,
   type Workspace,
 } from "../shared/types";
 import type {
@@ -95,6 +97,7 @@ import {
 } from "./lib/worktreeDialog";
 import { GroupChatModal } from "./components/GroupChatModal";
 import { WorktreeBusyBanner } from "./components/WorktreeBusyBanner";
+import { WorktreeMergeReviewDialog } from "./components/WorktreeMergeReviewDialog";
 import type { FileLinkClickPayload } from "./components/MarkdownBlock";
 import { MessageTurn } from "./components/MessageTurn";
 import { ModelLogoAvatar, ModelLogoIcon } from "./components/ModelLogo";
@@ -172,6 +175,21 @@ export function App() {
   const [repoSearchFocusTick, setRepoSearchFocusTick] = useState(0);
   const [gitSummary, setGitSummary] = useState<GitStatusSnapshot | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [mergeReviewDialog, setMergeReviewDialog] = useState<{
+    open: boolean;
+    kind: "parallel" | "thread";
+    threadId: string;
+    turnId?: string;
+    title: string;
+    loading: boolean;
+    submitting: boolean;
+    bundle: WorktreeMergeReviewBundle | null;
+    staleNotice: string | null;
+    conflictPaths: string[] | null;
+    error: string | null;
+  } | null>(null);
+  const mergeReviewSeqRef = useRef(0);
+  const mergeReviewSubmittingRef = useRef(false);
   const [worktreeBusy, setWorktreeBusy] = useState<{
     threadId: string;
     workspaceId: string;
@@ -1057,6 +1075,153 @@ export function App() {
     [dispatchDraftReplace],
   );
 
+  const openWorktreeMergeReview = useCallback(
+    async (params: { kind: "parallel" | "thread"; threadId: string; turnId?: string; title: string }) => {
+      if (!api) return;
+      const seq = ++mergeReviewSeqRef.current;
+      mergeReviewSubmittingRef.current = false;
+      setBannerMessage(null);
+      setMergeReviewDialog({
+        open: true,
+        kind: params.kind,
+        threadId: params.threadId,
+        turnId: params.turnId,
+        title: params.title,
+        loading: true,
+        submitting: false,
+        bundle: null,
+        staleNotice: null,
+        conflictPaths: null,
+        error: null,
+      });
+      try {
+        const bundle =
+          params.kind === "parallel" && params.turnId
+            ? await api.prepareParallelAdoptionReview(params.threadId, params.turnId)
+            : await api.prepareWorktreeMergeReview(params.threadId);
+        if (mergeReviewSeqRef.current !== seq) return;
+        setMergeReviewDialog((prev) =>
+          prev && prev.open
+            ? {
+                ...prev,
+                loading: false,
+                bundle,
+                error: !bundle.ok ? (bundle.error ?? "无法生成审阅快照。") : null,
+              }
+            : prev,
+        );
+      } catch (error) {
+        if (mergeReviewSeqRef.current !== seq) return;
+        setMergeReviewDialog((prev) =>
+          prev && prev.open
+            ? {
+                ...prev,
+                loading: false,
+                error: getErrorMessage(error, "生成采纳审阅快照失败。"),
+              }
+            : prev,
+        );
+      }
+    },
+    [api],
+  );
+
+  const handleConfirmWorktreeMergeReview = useCallback(
+    async (review: WorktreeMergeReviewToken) => {
+      if (
+        mergeReviewSubmittingRef.current ||
+        !api ||
+        !mergeReviewDialog ||
+        mergeReviewDialog.loading ||
+        mergeReviewDialog.submitting
+      ) {
+        return;
+      }
+      mergeReviewSubmittingRef.current = true;
+      const seq = ++mergeReviewSeqRef.current;
+      const current = mergeReviewDialog;
+      const matchesCurrent = (prev: typeof mergeReviewDialog | null): prev is typeof current =>
+        Boolean(
+          prev &&
+            prev.open &&
+            prev.kind === current.kind &&
+            prev.threadId === current.threadId &&
+            prev.turnId === current.turnId,
+        );
+      setMergeReviewDialog((prev) =>
+        matchesCurrent(prev) ? { ...prev!, submitting: true, error: null, conflictPaths: null } : prev,
+      );
+      try {
+        const res =
+          current.kind === "parallel" && current.turnId
+            ? await api.adoptParallelWorktree(current.threadId, current.turnId, review)
+            : await api.mergeWorktreeThread(current.threadId, review);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          if (mergeReviewSeqRef.current !== seq) return;
+          if (res.refreshedReview) {
+            setMergeReviewDialog((prev) =>
+              matchesCurrent(prev)
+                ? {
+                    ...prev!,
+                    submitting: false,
+                    bundle: res.refreshedReview!,
+                    staleNotice: res.error ?? "仓库状态在审阅后发生变化，已刷新 Diff，请重新确认。",
+                    conflictPaths: res.conflictPaths ?? null,
+                    error: null,
+                  }
+                : prev,
+            );
+            setGitRefreshTick((tick) => tick + 1);
+            return;
+          }
+          setMergeReviewDialog((prev) =>
+            matchesCurrent(prev)
+              ? {
+                  ...prev!,
+                  submitting: false,
+                  conflictPaths: res.conflictPaths ?? null,
+                  error: res.error ?? "合入分支失败。",
+                }
+              : prev,
+          );
+          return;
+        }
+        if (mergeReviewSeqRef.current === seq) {
+          setMergeReviewDialog((prev) => (matchesCurrent(prev) ? null : prev));
+        }
+        if (res.state) {
+          pruneOrphanedWorkspaceState(res.state);
+        }
+        setGitRefreshTick((tick) => tick + 1);
+        const msgParts = [
+          res.summary ?? "已成功合入已审阅的分支改动。",
+          res.warning,
+          "cleanupWarning" in res ? res.cleanupWarning : undefined,
+        ].filter(Boolean);
+        setBannerMessage(msgParts.join(" "));
+      } catch (error) {
+        if (mergeReviewSeqRef.current !== seq) return;
+        setMergeReviewDialog((prev) =>
+          matchesCurrent(prev)
+            ? {
+                ...prev!,
+                submitting: false,
+                error: getErrorMessage(error, "合入分支失败。"),
+              }
+            : prev,
+        );
+      } finally {
+        if (mergeReviewSeqRef.current === seq) {
+          mergeReviewSubmittingRef.current = false;
+        }
+      }
+    },
+    [api, mergeReviewDialog, pruneOrphanedWorkspaceState],
+  );
+
   const handleAdoptParallelWorktree = useCallback(
     async (turnId: string, explicitThreadId?: string) => {
       const targetThreadId = resolveWorktreeTargetThreadId(
@@ -1064,30 +1229,18 @@ export function App() {
         activeThreadRef.current?.id,
       );
       if (!api || !targetThreadId) return;
-      setBannerMessage(null);
-      try {
-        const res = await api.adoptParallelWorktree(targetThreadId, turnId);
-        if (res.state) {
-          setState(res.state);
-        }
-        if (!res.ok) {
-          setBannerMessage(res.error ?? "合入胜出方案分支失败。");
-          return;
-        }
-        if (res.state) {
-          pruneOrphanedWorkspaceState(res.state);
-        }
-        setGitRefreshTick((tick) => tick + 1);
-        const msgParts = [
-          res.summary ?? "已采纳并合入胜出方案的代码改动。",
-          res.cleanupWarning,
-        ].filter(Boolean);
-        setBannerMessage(msgParts.join(" "));
-      } catch (error) {
-        setBannerMessage(getErrorMessage(error, "合入胜出方案分支失败。"));
-      }
+      const matchedTurn = stateRef.current?.threads
+        .find((t) => t.id === targetThreadId)
+        ?.turns.find((t) => t.id === turnId);
+      const label = matchedTurn?.memberHandle ? `采纳 @${matchedTurn.memberHandle} 的方案` : "采纳并行对比方案";
+      await openWorktreeMergeReview({
+        kind: "parallel",
+        threadId: targetThreadId,
+        turnId,
+        title: label,
+      });
     },
-    [api, pruneOrphanedWorkspaceState],
+    [api, openWorktreeMergeReview],
   );
 
   const handleDiscardParallelWorktrees = useCallback(
@@ -2049,22 +2202,17 @@ export function App() {
         activeThreadRef.current?.id,
       );
       if (!api || !targetThreadId) return;
-      setBannerMessage(null);
-      try {
-        const res = await api.mergeWorktreeThread(targetThreadId);
-        setState(res.state);
-        setGitRefreshTick((tick) => tick + 1);
-        if (!res.ok) {
-          setBannerMessage(res.error ?? "合并 Worktree 失败");
-        } else {
-          pruneOrphanedWorkspaceState(res.state);
-          setBannerMessage(res.summary ?? "已成功将 Worktree 分支合并回主分支。");
-        }
-      } catch (error) {
-        setBannerMessage(getErrorMessage(error, "合并 Worktree 失败。"));
-      }
+      const matchedThread = stateRef.current?.threads.find((t) => t.id === targetThreadId);
+      const label = matchedThread?.worktreeBranch
+        ? `合并 Worktree 分支 ${matchedThread.worktreeBranch}`
+        : "合并 Worktree 分支";
+      await openWorktreeMergeReview({
+        kind: "thread",
+        threadId: targetThreadId,
+        title: label,
+      });
     },
-    [api, pruneOrphanedWorkspaceState],
+    [api, openWorktreeMergeReview],
   );
 
   const handleRemoveWorktree = useCallback(
@@ -3578,6 +3726,33 @@ export function App() {
         onAddWorkspace={handlePickAndAddWorkspace}
         onCreate={handleCreateGroupThread}
         onUpdate={handleUpdateGroupThread}
+      />
+
+      <WorktreeMergeReviewDialog
+        open={Boolean(mergeReviewDialog?.open)}
+        title={mergeReviewDialog?.title ?? "采纳审阅"}
+        loading={Boolean(mergeReviewDialog?.loading)}
+        submitting={Boolean(mergeReviewDialog?.submitting)}
+        bundle={mergeReviewDialog?.bundle ?? null}
+        staleNotice={mergeReviewDialog?.staleNotice}
+        conflictPaths={mergeReviewDialog?.conflictPaths}
+        error={mergeReviewDialog?.error}
+        onRefresh={() => {
+          if (mergeReviewDialog) {
+            void openWorktreeMergeReview({
+              kind: mergeReviewDialog.kind,
+              threadId: mergeReviewDialog.threadId,
+              turnId: mergeReviewDialog.turnId,
+              title: mergeReviewDialog.title,
+            });
+          }
+        }}
+        onConfirm={(review) => void handleConfirmWorktreeMergeReview(review)}
+        onClose={() => {
+          mergeReviewSubmittingRef.current = false;
+          mergeReviewSeqRef.current += 1;
+          setMergeReviewDialog(null);
+        }}
       />
 
       {worktreeDialogPresence.mounted && renderedWorktreeDialog && (
