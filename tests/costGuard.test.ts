@@ -491,7 +491,14 @@ describe("Cost Guard usage telemetry & context compaction", () => {
         if (attempts === 1) {
           input.emit({
             type: "tool_call",
-            toolCall: { id: "old_tc", name: "read_file", summary: "README.md", status: "done" },
+            toolCall: {
+              id: "old_tc",
+              name: "read_file",
+              summary: "README.md",
+              status: "done",
+              origin: "builtin",
+              readOnlyVerified: true,
+            },
           });
           input.emit({ type: "usage", usage: { inputTokens: 280_000, outputTokens: 10, totalTokens: 280_010 } });
           input.emit({ type: "error", message: "context_length_exceeded" });

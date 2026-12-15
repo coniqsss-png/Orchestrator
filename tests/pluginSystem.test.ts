@@ -2530,6 +2530,7 @@ describe("PluginService scan, security containment, local import, marketplace & 
         gitDir: path.join(wsDir, ".git"),
         branch: "main",
         headSha: "b".repeat(40),
+        scopePrefix: "",
       }),
       computeCheckpointStats: async () => ({
         changedFiles: 0,

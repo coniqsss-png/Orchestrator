@@ -61,7 +61,8 @@ const api: OrchestratorApi = {
   stageFile: (cwd, filePath) => ipcRenderer.invoke("orchestrator:git-stage-file", cwd, filePath),
   unstageFile: (cwd, filePath) => ipcRenderer.invoke("orchestrator:git-unstage-file", cwd, filePath),
   stageAll: (cwd) => ipcRenderer.invoke("orchestrator:git-stage-all", cwd),
-  commitGit: (cwd, message) => ipcRenderer.invoke("orchestrator:git-commit", cwd, message),
+  commitGit: (cwd, message, review) =>
+    ipcRenderer.invoke("orchestrator:git-commit", cwd, message, review),
   listWorkspaceFiles: (cwd) => ipcRenderer.invoke("orchestrator:list-workspace-files", cwd),
   getCheckpointDiff: (cwd, beforeTree, afterTree) =>
     ipcRenderer.invoke("orchestrator:get-checkpoint-diff", cwd, beforeTree, afterTree),

@@ -27,6 +27,10 @@ export type NormalizedAgentEvent =
   | { type: "thinking_delta"; text: string }
   | { type: "tool_call"; toolCall: ToolCallItem }
   | { type: "usage"; usage: UsageStats }
+  | {
+      type: "stream_incomplete";
+      reason: "line_truncated" | "json_parse_failed" | "plain_text_stream";
+    }
   | { type: "raw"; stream: "stdout" | "stderr"; raw: string }
   | { type: "error"; message: string };
 

@@ -273,6 +273,8 @@ export interface CheckpointOrigin {
   gitDir: string;
   branch: string | null;
   headSha: string;
+  /** Repo-relative scope prefix (`""` for repo root, `"app/"` for a subdir). Omitted only on legacy checkpoints, which are inspect-only. */
+  scopePrefix?: string;
 }
 
 export interface TurnCheckpoint {
@@ -376,6 +378,8 @@ export interface AppPreferences {
   staleCacheMinutes: number;
 }
 
+export type ToolCallOrigin = "builtin" | "mcp" | "shell" | "unknown";
+
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -383,6 +387,10 @@ export interface ToolCallItem {
   input?: string;
   output?: string;
   status: "running" | "done" | "error";
+  /** Verified origin category populated by stream parsers (`builtin`, `mcp`, `shell`, `unknown`). */
+  origin?: ToolCallOrigin;
+  /** Positively verified side-effect-free built-in tool flag; missing or false fails closed for auto-retry. */
+  readOnlyVerified?: boolean;
 }
 
 export type UsageScope = "request" | "turn-cumulative" | "session-cumulative";
@@ -466,6 +474,8 @@ export interface Turn {
   thinking?: string;
   toolCalls?: ToolCallItem[];
   checkpoint?: TurnCheckpoint;
+  /** True when a non-exempt turn failed to capture its pre-run checkpoint snapshot (distinct from exempt turns). */
+  checkpointCaptureFailed?: boolean;
   rawEvents?: RawEventEntry[];
   status: "running" | "completed" | "aborted" | "error";
   error?: string;
@@ -547,6 +557,19 @@ export interface GitFileChange {
   untracked: boolean;
 }
 
+export interface GitCommitReviewToken {
+  worktreeRoot: string;
+  /** Symbolic HEAD branch ref (e.g. `"refs/heads/main"`), or `null` when HEAD is detached. */
+  branch: string | null;
+  headSha: string;
+  /** Immutable tree SHA of `HEAD` (or Git empty tree on unborn HEAD) paired with `indexTreeSha`. */
+  baseTreeSha: string;
+  indexTreeSha: string;
+  scopePrefix: string;
+  stagedPaths: string[];
+  outsideStagedPaths: string[];
+}
+
 export interface GitStatusSnapshot {
   isGitRepo: boolean;
   branch: string;
@@ -554,6 +577,9 @@ export interface GitStatusSnapshot {
   behind: number;
   files: GitFileChange[];
   headSummary: string;
+  commitReview?: GitCommitReviewToken;
+  /** Staged diff scoped to this directory generated from the exact immutable `(baseTreeSha, indexTreeSha)` pair in `commitReview`. */
+  commitStagedDiff?: string;
   error?: string;
 }
 
@@ -561,6 +587,7 @@ export interface GitCommitResult {
   ok: boolean;
   hash?: string;
   summary?: string;
+  warning?: string;
   error?: string;
 }
 
@@ -879,7 +906,7 @@ export interface OrchestratorApi {
   stageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot>;
   unstageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot>;
   stageAll(cwd: string): Promise<GitStatusSnapshot>;
-  commitGit(cwd: string, message: string): Promise<GitCommitResult>;
+  commitGit(cwd: string, message: string, review?: GitCommitReviewToken): Promise<GitCommitResult>;
   listWorkspaceFiles(cwd: string): Promise<string[]>;
   getCheckpointDiff(cwd: string, beforeTree: string, afterTree?: string): Promise<string>;
   rollbackToCheckpoint(

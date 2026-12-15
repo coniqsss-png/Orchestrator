@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DOOM_LOOP_CONSECUTIVE_ERROR_LIMIT,
   DOOM_LOOP_REPEATED_CALL_LIMIT,
+  evaluateOverflowAutoRetryEligibility,
   formatTokensCompact,
   isContextOverflowError,
   isStrictlyReadOnlyToolCall,
@@ -162,11 +163,188 @@ describe("costGuard pure helpers & TurnCostGuard (B39)", () => {
     expect(formatTokensCompact(12_400)).toBe("12K");
     expect(formatTokensCompact(1_550_000)).toBe("1.6M");
 
-    expect(isStrictlyReadOnlyToolCall({ id: "1", name: "read_file", status: "done" })).toBe(true);
-    expect(isStrictlyReadOnlyToolCall({ id: "2", name: "grep_search", status: "done" })).toBe(true);
-    expect(isStrictlyReadOnlyToolCall({ id: "3", name: "bash", status: "done" })).toBe(false);
-    expect(isStrictlyReadOnlyToolCall({ id: "4", name: "edit_file", status: "done" })).toBe(false);
-    expect(isStrictlyReadOnlyToolCall({ id: "5", name: "  ", status: "done" })).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "1",
+        name: "read_file",
+        status: "done",
+        origin: "builtin",
+        readOnlyVerified: true,
+      }),
+    ).toBe(true);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "2",
+        name: "grep_search",
+        status: "done",
+        origin: "builtin",
+        readOnlyVerified: true,
+      }),
+    ).toBe(true);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "2b",
+        name: "search",
+        status: "done",
+        origin: "builtin",
+        readOnlyVerified: true,
+      }),
+    ).toBe(true);
+    // Missing origin / MCP / unknown / unverified flags ALWAYS fail closed even for read-only-looking names (A2)
+    expect(isStrictlyReadOnlyToolCall({ id: "m1", name: "read_file", status: "done" })).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "m2",
+        name: "search",
+        status: "done",
+        origin: "mcp",
+        readOnlyVerified: false,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "m3",
+        name: "search",
+        status: "done",
+        origin: "mcp",
+        readOnlyVerified: true,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "m4",
+        name: "search",
+        status: "done",
+        origin: "unknown",
+        readOnlyVerified: false,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "3",
+        name: "bash",
+        status: "done",
+        origin: "shell",
+        readOnlyVerified: false,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "4",
+        name: "edit_file",
+        status: "done",
+        origin: "builtin",
+        readOnlyVerified: false,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictlyReadOnlyToolCall({
+        id: "5",
+        name: "  ",
+        status: "done",
+        origin: "builtin",
+        readOnlyVerified: true,
+      }),
+    ).toBe(false);
+
+    // Centralized overflow auto-retry eligibility gate (A2)
+    const baseOrigin = {
+      worktreeRoot: "/repo",
+      gitDir: "/repo/.git",
+      branch: "main",
+      headSha: "a".repeat(40),
+      scopePrefix: "app/",
+    };
+    const baseInput = {
+      isNativeResume: true,
+      aborted: false,
+      isOverflowError: true,
+      beforeTree: "b".repeat(40),
+      origin: baseOrigin,
+      midTree: "b".repeat(40),
+      midOrigin: { ...baseOrigin },
+      toolCalls: [
+        {
+          id: "ro1",
+          name: "web_search",
+          status: "done" as const,
+          origin: "builtin" as const,
+          readOnlyVerified: true,
+        },
+      ],
+    };
+    expect(evaluateOverflowAutoRetryEligibility(baseInput)).toEqual({
+      allowed: true,
+      blockingTools: [],
+    });
+    expect(
+      evaluateOverflowAutoRetryEligibility({ ...baseInput, isNativeResume: false }).reason,
+    ).toBe("not-native-resume");
+    expect(evaluateOverflowAutoRetryEligibility({ ...baseInput, aborted: true }).reason).toBe(
+      "aborted",
+    );
+    expect(
+      evaluateOverflowAutoRetryEligibility({
+        ...baseInput,
+        origin: { ...baseOrigin, scopePrefix: undefined },
+      }).reason,
+    ).toBe("snapshot-uncertain");
+    expect(
+      evaluateOverflowAutoRetryEligibility({
+        ...baseInput,
+        midOrigin: { ...baseOrigin, branch: "feature" },
+      }).reason,
+    ).toBe("origin-changed");
+    expect(
+      evaluateOverflowAutoRetryEligibility({ ...baseInput, midTree: "c".repeat(40) }).reason,
+    ).toBe("files-modified");
+    expect(
+      evaluateOverflowAutoRetryEligibility({
+        ...baseInput,
+        toolCalls: [
+          {
+            id: "mcp1",
+            name: "search",
+            status: "done",
+            origin: "mcp",
+            readOnlyVerified: false,
+          },
+        ],
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "unsafe-tool-call",
+      blockingTools: ["search"],
+    });
+    expect(
+      evaluateOverflowAutoRetryEligibility({
+        ...baseInput,
+        toolCalls: [
+          {
+            id: "inc1",
+            name: "web_search",
+            status: "running",
+            origin: "builtin",
+            readOnlyVerified: true,
+          },
+        ],
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "incomplete-tool-call",
+      blockingTools: ["web_search"],
+    });
+    expect(
+      evaluateOverflowAutoRetryEligibility({
+        ...baseInput,
+        toolCalls: [],
+        toolRecordComplete: false,
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "incomplete-tool-record",
+      blockingTools: [],
+    });
 
     expect(isContextOverflowError("context_length_exceeded")).toBe(true);
     expect(isContextOverflowError("错误：上下文长度超限")).toBe(true);

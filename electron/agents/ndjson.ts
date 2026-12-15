@@ -1,5 +1,198 @@
-import type { AgentId, ToolCallItem, UsageStats } from "../../shared/types";
+import type { AgentId, ToolCallItem, ToolCallOrigin, UsageStats } from "../../shared/types";
 import type { NormalizedAgentEvent } from "./types";
+
+const MCP_TOOL_NAME_RE = /^(?:mcp(?:__|:|\.)|call_mcp_tool$|mcp_tool|list_resources$|read_resource$)/i;
+const SHELL_TOOL_NAME_RE =
+  /^(?:bash|sh|zsh|shell|cmd|powershell|exec|run_command|command_execution|execute_command|terminal|local_shell)$/i;
+const CODEX_UNKNOWN_TOOL_ITEM_RE =
+  /(?:tool|call|exec|shell|command|patch|edit|write|run|browser|computer)/i;
+const VERIFIED_BUILTIN_READ_ONLY_BY_AGENT: Partial<Record<AgentId, ReadonlySet<string>>> = {
+  codex: new Set(["web_search"]),
+  "claude-code": new Set([
+    "read",
+    "grep",
+    "glob",
+    "ls",
+    "websearch",
+    "read_file",
+    "grep_search",
+    "list_dir",
+    "find_by_name",
+    "view_file",
+  ]),
+  qoder: new Set([
+    "read",
+    "grep",
+    "glob",
+    "ls",
+    "websearch",
+    "read_file",
+    "grep_search",
+    "list_dir",
+    "find_by_name",
+    "view_file",
+  ]),
+  opencode: new Set(["read", "glob", "grep", "list", "websearch"]),
+  antigravity: new Set([
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "search_web",
+  ]),
+};
+const KNOWN_BUILTIN_WRITE_NAMES = new Set([
+  "edit",
+  "write",
+  "multiedit",
+  "notebookedit",
+  "todowrite",
+  "write_file",
+  "edit_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "patch",
+  "file_change",
+]);
+
+const BUILTIN_SOURCE_LABELS = new Set(["builtin", "built-in", "internal", "native", "core"]);
+
+function inspectExternalToolHints(
+  ...records: Array<JsonRecord | undefined>
+): { isMcp: boolean; explicitExternal: boolean; explicitNonReadOnly: boolean } {
+  let isMcp = false;
+  let explicitExternal = false;
+  let explicitNonReadOnly = false;
+
+  const inspectRecord = (rec: JsonRecord | undefined, depth = 0): void => {
+    if (!rec || depth > 2) return;
+    if (
+      rec.server !== undefined ||
+      rec.server_name !== undefined ||
+      rec.serverName !== undefined ||
+      rec.mcp_server !== undefined ||
+      rec.mcpServer !== undefined ||
+      rec.mcp_server_name !== undefined ||
+      rec.mcp_name !== undefined ||
+      rec.mcpName !== undefined ||
+      rec.is_mcp === true ||
+      rec.isMcp === true ||
+      rec.mcp === true
+    ) {
+      isMcp = true;
+    }
+    if (
+      rec.external === true ||
+      rec.is_external === true ||
+      rec.isExternal === true ||
+      rec.custom === true ||
+      rec.is_custom === true ||
+      rec.isCustom === true ||
+      asString(rec.plugin) !== undefined ||
+      asString(rec.plugin_id) !== undefined ||
+      asString(rec.pluginId) !== undefined ||
+      asString(rec.extension) !== undefined ||
+      asString(rec.namespace) !== undefined
+    ) {
+      explicitExternal = true;
+    }
+    if (
+      rec.read_only === false ||
+      rec.readOnly === false ||
+      rec.readOnlyHint === false ||
+      rec.destructiveHint === true ||
+      rec.sideEffects === true ||
+      rec.side_effects === true
+    ) {
+      explicitNonReadOnly = true;
+    }
+
+    const sourceFields = [
+      rec.origin,
+      rec.tool_origin,
+      rec.toolOrigin,
+      rec.source,
+      rec.tool_source,
+      rec.toolSource,
+      rec.provider,
+      rec.tool_type,
+      rec.toolType,
+      rec.category,
+    ];
+    for (const raw of sourceFields) {
+      const val = asString(raw)?.trim().toLowerCase();
+      if (!val) continue;
+      if (val.includes("mcp")) {
+        isMcp = true;
+      } else if (!BUILTIN_SOURCE_LABELS.has(val)) {
+        explicitExternal = true;
+      }
+    }
+
+    const kindVal = asString(rec.kind)?.trim().toLowerCase();
+    if (kindVal && kindVal.includes("mcp")) {
+      isMcp = true;
+    } else if (
+      kindVal &&
+      (kindVal.includes("external") || kindVal.includes("plugin") || kindVal.includes("remote"))
+    ) {
+      explicitExternal = true;
+    }
+
+    if (isRecord(rec.metadata)) inspectRecord(rec.metadata, depth + 1);
+    if (isRecord(rec.annotations)) inspectRecord(rec.annotations, depth + 1);
+  };
+
+  for (const rec of records) {
+    inspectRecord(rec, 0);
+  }
+  return { isMcp, explicitExternal, explicitNonReadOnly };
+}
+
+function classifyToolCallOrigin(
+  agentId: AgentId | undefined,
+  toolName: string,
+  hints?: {
+    isMcp?: boolean;
+    explicitExternal?: boolean;
+    explicitNonReadOnly?: boolean;
+    isShell?: boolean;
+    trustedProtocolBuiltin?: boolean;
+  },
+): { origin: ToolCallOrigin; readOnlyVerified: boolean } {
+  const normalized = toolName.trim().toLowerCase();
+  // Explicit external / MCP markers ALWAYS take precedence over built-in name matching.
+  if (hints?.isMcp || MCP_TOOL_NAME_RE.test(normalized)) {
+    return { origin: "mcp", readOnlyVerified: false };
+  }
+  if (hints?.explicitExternal) {
+    return { origin: "unknown", readOnlyVerified: false };
+  }
+  if (hints?.isShell || SHELL_TOOL_NAME_RE.test(normalized)) {
+    return { origin: "shell", readOnlyVerified: false };
+  }
+  if (hints?.explicitNonReadOnly) {
+    return { origin: "unknown", readOnlyVerified: false };
+  }
+  if (KNOWN_BUILTIN_WRITE_NAMES.has(normalized)) {
+    return { origin: "builtin", readOnlyVerified: false };
+  }
+  if (
+    hints?.trustedProtocolBuiltin &&
+    agentId &&
+    !normalized.includes(":") &&
+    !normalized.includes("__") &&
+    VERIFIED_BUILTIN_READ_ONLY_BY_AGENT[agentId]?.has(normalized)
+  ) {
+    return { origin: "builtin", readOnlyVerified: true };
+  }
+  return { origin: "unknown", readOnlyVerified: false };
+}
 
 /**
  * Maximum UTF-8 byte length buffered for a single newline-delimited line before
@@ -70,12 +263,13 @@ function computeBoundedUtf8Slice(
 export class LineBuffer {
   private remainder = "";
   private remainderBytes = 0;
-  private readonly onLine: (line: string) => void;
+  private inTruncatedLine = false;
+  private readonly onLine: (line: string, meta?: { truncated?: boolean }) => void;
   private readonly preserveEmptyLines: boolean;
   private readonly maxLineBytes: number;
 
   constructor(
-    onLine: (line: string) => void,
+    onLine: (line: string, meta?: { truncated?: boolean }) => void,
     options?: LineBufferOptions,
   ) {
     this.onLine = onLine;
@@ -97,7 +291,9 @@ export class LineBuffer {
     this.remainder = lines.pop() ?? "";
     this.remainderBytes = this.remainder.length > 0 ? Buffer.byteLength(this.remainder, "utf8") : 0;
     for (const line of lines) {
-      this.emitCompletedLine(line);
+      const wasTruncated = this.inTruncatedLine;
+      this.inTruncatedLine = false;
+      this.emitCompletedLine(line, wasTruncated);
     }
     this.flushOversizedRemainder();
   }
@@ -105,32 +301,34 @@ export class LineBuffer {
   flush(): void {
     if (this.remainder.length > 0) {
       const last = this.remainder;
+      const wasTruncated = this.inTruncatedLine;
       this.remainder = "";
       this.remainderBytes = 0;
-      this.emitBoundedChunks(last);
+      this.inTruncatedLine = false;
+      this.emitBoundedChunks(last, wasTruncated);
     }
   }
 
-  private emitCompletedLine(line: string): void {
+  private emitCompletedLine(line: string, wasTruncated = false): void {
     if (line.length === 0) {
       if (this.preserveEmptyLines) {
-        this.onLine(line);
+        this.onLine(line, wasTruncated ? { truncated: true } : undefined);
       }
       return;
     }
-    this.emitBoundedChunks(line);
+    this.emitBoundedChunks(line, wasTruncated);
   }
 
-  private emitBoundedChunks(text: string): void {
+  private emitBoundedChunks(text: string, alreadyTruncated = false): void {
     // Fast path: every UTF-16 code unit encodes to at most 3 UTF-8 bytes.
     if (text.length * 3 <= this.maxLineBytes || Buffer.byteLength(text, "utf8") <= this.maxLineBytes) {
-      this.onLine(text);
+      this.onLine(text, alreadyTruncated ? { truncated: true } : undefined);
       return;
     }
     let offset = 0;
     while (offset < text.length) {
       const { end } = computeBoundedUtf8Slice(text, offset, this.maxLineBytes);
-      this.onLine(text.slice(offset, end));
+      this.onLine(text.slice(offset, end), { truncated: true });
       offset = end;
     }
   }
@@ -155,7 +353,8 @@ export class LineBuffer {
         const piece = raw.slice(offset, end);
         offset = end;
         remainingBytes -= bytes;
-        this.onLine(piece);
+        this.inTruncatedLine = true;
+        this.onLine(piece, { truncated: true });
       }
     } finally {
       this.remainder = offset > 0 ? raw.slice(offset) : raw;
@@ -182,6 +381,15 @@ interface AgentStreamState {
 
 const PLAIN_TEXT_STREAM_AGENTS = new Set<AgentId>(["devin"]);
 export const MULTI_LINE_JSON_AGENTS: ReadonlySet<AgentId> = new Set<AgentId>(["zcode"]);
+
+/**
+ * Returns true only for CLI adapters whose stdout emits structured JSON tool telemetry.
+ * Plain-text CLIs (e.g. `devin --print`) do not stream tool executions on stdout and
+ * MUST fail closed for overflow auto-retry.
+ */
+export function agentSupportsStructuredToolStream(agentId: AgentId): boolean {
+  return !PLAIN_TEXT_STREAM_AGENTS.has(agentId);
+}
 
 function createStreamState(): AgentStreamState {
   return {
@@ -241,7 +449,7 @@ export class AgentStdoutParser {
       options?.maxMultiLineJsonBytes,
       DEFAULT_MAX_MULTILINE_JSON_BYTES,
     );
-    this.lineBuffer = new LineBuffer((line) => this.handleLine(line), {
+    this.lineBuffer = new LineBuffer((line, meta) => this.handleLine(line, meta), {
       preserveEmptyLines: this.isPlainTextAgent,
       maxLineBytes: options?.maxLineBytes,
     });
@@ -256,8 +464,18 @@ export class AgentStdoutParser {
     if (this.jsonLines.length > 0) {
       const raw = this.jsonLines.join("\n");
       this.resetJsonBuffer();
-      const events = normalizeAgentPayload(this.agentId, raw, this.streamState);
-      this.onEvents(events, raw);
+      const parsed = tryParseJsonRecord(raw.trim());
+      if (parsed) {
+        this.onEvents(normalizeParsedRecord(this.agentId, parsed, this.streamState), raw);
+      } else {
+        this.onEvents(
+          [
+            { type: "stream_incomplete", reason: "json_parse_failed" },
+            { type: "text_delta", text: `${raw}\n` },
+          ],
+          raw,
+        );
+      }
     }
   }
 
@@ -270,11 +488,17 @@ export class AgentStdoutParser {
     this.escaping = false;
   }
 
-  private flushJsonBufferAsText(): void {
+  private flushJsonBufferAsText(reason: "line_truncated" | "json_parse_failed" = "json_parse_failed"): void {
     if (this.jsonLines.length === 0) return;
     const combined = this.jsonLines.join("\n");
     this.resetJsonBuffer();
-    this.onEvents([{ type: "text_delta", text: `${combined}\n` }], combined);
+    this.onEvents(
+      [
+        { type: "stream_incomplete", reason },
+        { type: "text_delta", text: `${combined}\n` },
+      ],
+      combined,
+    );
   }
 
   private lastBufferedNonWhitespaceChar(): string | undefined {
@@ -323,13 +547,25 @@ export class AgentStdoutParser {
     // Anything else (e.g. `{ warning: unclosed`) can never become valid multi-line JSON.
     const afterOpen = trimmed.slice(1).trimStart();
     if (afterOpen.length > 0 && !afterOpen.startsWith('"')) {
-      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      this.onEvents(
+        [
+          { type: "stream_incomplete", reason: "json_parse_failed" },
+          { type: "text_delta", text: `${line}\n` },
+        ],
+        line,
+      );
       return;
     }
 
     const lineBytes = Buffer.byteLength(line, "utf8");
     if (lineBytes > this.maxMultiLineJsonBytes) {
-      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      this.onEvents(
+        [
+          { type: "stream_incomplete", reason: "line_truncated" },
+          { type: "text_delta", text: `${line}\n` },
+        ],
+        line,
+      );
       return;
     }
 
@@ -342,13 +578,33 @@ export class AgentStdoutParser {
     this.advanceBraces(line);
     if (this.braceDepth <= 0 || this.inString) {
       this.resetJsonBuffer();
-      this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      this.onEvents(
+        [
+          { type: "stream_incomplete", reason: "json_parse_failed" },
+          { type: "text_delta", text: `${line}\n` },
+        ],
+        line,
+      );
     }
   }
 
-  private handleLine(line: string): void {
+  private handleLine(line: string, meta?: { truncated?: boolean }): void {
     if (this.isPlainTextAgent) {
       this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
+      return;
+    }
+
+    if (meta?.truncated) {
+      if (this.jsonLines.length > 0) {
+        this.flushJsonBufferAsText("line_truncated");
+      }
+      this.onEvents(
+        [
+          { type: "stream_incomplete", reason: "line_truncated" },
+          { type: "text_delta", text: `${line}\n` },
+        ],
+        line,
+      );
       return;
     }
 
@@ -361,7 +617,7 @@ export class AgentStdoutParser {
           !isUnindentedBrace &&
           (this.bracketDepth > 0 || this.lastBufferedNonWhitespaceChar() === ":");
         if (!canContinueWithObjectValue) {
-          this.flushJsonBufferAsText();
+          this.flushJsonBufferAsText("json_parse_failed");
           this.onEvents(
             normalizeParsedRecord(this.agentId, standaloneRecord, this.streamState),
             line,
@@ -375,14 +631,14 @@ export class AgentStdoutParser {
       ) {
         // A column-0 `{` cannot legally continue a non-array JSON object unless it follows `:`.
         // Flush the stuck partial buffer and treat the new line as a fresh event/object start.
-        this.flushJsonBufferAsText();
+        this.flushJsonBufferAsText("json_parse_failed");
         this.handleLine(line);
         return;
       }
 
       const nextBytes = this.jsonBufferBytes + 1 + Buffer.byteLength(line, "utf8");
       if (nextBytes > this.maxMultiLineJsonBytes) {
-        this.flushJsonBufferAsText();
+        this.flushJsonBufferAsText("line_truncated");
         this.handleLine(line);
         return;
       }
@@ -393,14 +649,24 @@ export class AgentStdoutParser {
       if (this.inString) {
         // RFC 8259 JSON strings cannot contain unescaped newlines; bail out to plain text
         // so an unclosed quote never blocks live streaming for the rest of the turn.
-        this.flushJsonBufferAsText();
+        this.flushJsonBufferAsText("json_parse_failed");
         return;
       }
       if (this.braceDepth <= 0) {
         const combined = this.jsonLines.join("\n");
         this.resetJsonBuffer();
-        const events = normalizeAgentPayload(this.agentId, combined, this.streamState);
-        this.onEvents(events, combined);
+        const parsed = tryParseJsonRecord(combined.trim());
+        if (parsed) {
+          this.onEvents(normalizeParsedRecord(this.agentId, parsed, this.streamState), combined);
+        } else {
+          this.onEvents(
+            [
+              { type: "stream_incomplete", reason: "json_parse_failed" },
+              { type: "text_delta", text: `${combined}\n` },
+            ],
+            combined,
+          );
+        }
       }
       return;
     }
@@ -418,6 +684,14 @@ export class AgentStdoutParser {
         this.startMultiLineJsonBuffer(line, trimmed);
         return;
       }
+      this.onEvents(
+        [
+          { type: "stream_incomplete", reason: "json_parse_failed" },
+          { type: "text_delta", text: `${line}\n` },
+        ],
+        line,
+      );
+      return;
     }
 
     this.onEvents([{ type: "text_delta", text: `${line}\n` }], line);
@@ -717,6 +991,8 @@ function normalizeCodexEvent(
           input: command,
           output,
           status,
+          origin: "shell",
+          readOnlyVerified: false,
         },
       });
       return events;
@@ -737,6 +1013,8 @@ function normalizeCodexEvent(
           summary: paths.length > 0 ? paths.join(", ") : "文件变更",
           output: formatToolPayload(changes),
           status: type === "item.completed" ? (failed ? "error" : "done") : "running",
+          origin: "builtin",
+          readOnlyVerified: false,
         },
       });
       return events;
@@ -747,6 +1025,14 @@ function normalizeCodexEvent(
       const itemStatus = (asString(item.status) ?? "").toLowerCase();
       const failed = itemStatus === "failed" || itemStatus === "error" || item.error !== undefined;
       const rawOut = item.result !== undefined ? item.result : item.error;
+      const extHints = inspectExternalToolHints(item);
+      const isMcpCall = itemType === "mcp_tool_call" || extHints.isMcp;
+      const origin: ToolCallOrigin = isMcpCall
+        ? "mcp"
+        : extHints.explicitExternal || extHints.explicitNonReadOnly
+          ? "unknown"
+          : "builtin";
+      const readOnlyVerified = origin === "builtin";
       events.push({
         type: "tool_call",
         toolCall: {
@@ -756,6 +1042,42 @@ function normalizeCodexEvent(
           input: formatToolPayload(item.arguments),
           output: formatToolPayload(rawOut),
           status: type === "item.completed" ? (failed ? "error" : "done") : "running",
+          origin,
+          readOnlyVerified,
+        },
+      });
+      return events;
+    }
+
+    if (itemType && CODEX_UNKNOWN_TOOL_ITEM_RE.test(itemType)) {
+      if (type === "item.completed" && streamState) {
+        streamState.toolSteps += 1;
+      }
+      const toolName = asString(item.tool) ?? asString(item.name) ?? itemType;
+      const itemStatus = (asString(item.status) ?? "").toLowerCase();
+      const failed = itemStatus === "failed" || itemStatus === "error" || item.error !== undefined;
+      const rawOut = item.result !== undefined ? item.result : item.output ?? item.error;
+      const extHints = inspectExternalToolHints(item);
+      const classification = classifyToolCallOrigin("codex", toolName, {
+        isMcp: itemType.toLowerCase().includes("mcp") || extHints.isMcp,
+        explicitExternal: extHints.explicitExternal,
+        explicitNonReadOnly: extHints.explicitNonReadOnly,
+        isShell:
+          itemType.toLowerCase().includes("shell") ||
+          itemType.toLowerCase().includes("command") ||
+          itemType.toLowerCase().includes("exec"),
+        trustedProtocolBuiltin: false,
+      });
+      events.push({
+        type: "tool_call",
+        toolCall: {
+          id: itemId,
+          name: toolName,
+          summary: asString(item.command) ?? asString(item.server) ?? toolName,
+          input: formatToolPayload(item.arguments ?? item.input ?? item.command),
+          output: formatToolPayload(rawOut),
+          status: type === "item.completed" ? (failed ? "error" : "done") : "running",
+          ...classification,
         },
       });
       return events;
@@ -904,6 +1226,15 @@ function normalizeGenericJsonEvent(
       asString(payload.path) ??
       (typeof rawInput === "string" ? rawInput : undefined);
 
+    const extHints = inspectExternalToolHints(payload, record);
+    const classification = classifyToolCallOrigin(agentId, name, {
+      isMcp: rawType.includes("mcp") || extHints.isMcp,
+      explicitExternal: extHints.explicitExternal,
+      explicitNonReadOnly: extHints.explicitNonReadOnly,
+      isShell: rawType.includes("command") || rawType.includes("exec"),
+      trustedProtocolBuiltin: false,
+    });
+
     events.push({
       type: "tool_call",
       toolCall: {
@@ -913,6 +1244,7 @@ function normalizeGenericJsonEvent(
         input: formatToolPayload(rawInput),
         output: formatToolPayload(rawOutput),
         status: isErr ? "error" : isEnd ? "done" : "running",
+        ...classification,
       },
     });
     return events;
@@ -1027,6 +1359,7 @@ function normalizeClaudeStyleEvent(
   if (
     type !== "system" &&
     type !== "stream_event" &&
+    type !== "content_block_start" &&
     type !== "assistant" &&
     type !== "user" &&
     type !== "result"
@@ -1046,9 +1379,72 @@ function normalizeClaudeStyleEvent(
     return events;
   }
 
+  if (type === "content_block_start" && isRecord(record.content_block)) {
+    const block = record.content_block;
+    const blockType = (asString(block.type) ?? "").toLowerCase();
+    if (
+      blockType === "tool_use" ||
+      blockType === "mcp_tool_use" ||
+      blockType === "server_tool_use"
+    ) {
+      const id = asString(block.id) ?? nextSyntheticId("tool", options.streamState);
+      const name = asString(block.name) ?? "tool";
+      const extHints = inspectExternalToolHints(block, record);
+      const classification = classifyToolCallOrigin(options.agentId, name, {
+        isMcp: blockType === "mcp_tool_use" || extHints.isMcp,
+        explicitExternal: blockType === "server_tool_use" || extHints.explicitExternal,
+        explicitNonReadOnly: extHints.explicitNonReadOnly,
+        trustedProtocolBuiltin: true,
+      });
+      events.push({
+        type: "tool_call",
+        toolCall: {
+          id,
+          name,
+          summary: summarizeToolParams(block.input) ?? name,
+          input: formatToolPayload(block.input),
+          status: "running",
+          ...classification,
+        },
+      });
+    }
+    return events;
+  }
+
   if (type === "stream_event" && isRecord(record.event)) {
     const inner = record.event;
     const innerType = asString(inner.type) ?? "";
+    if (innerType === "content_block_start" && isRecord(inner.content_block)) {
+      const block = inner.content_block;
+      const blockType = (asString(block.type) ?? "").toLowerCase();
+      if (
+        blockType === "tool_use" ||
+        blockType === "mcp_tool_use" ||
+        blockType === "server_tool_use"
+      ) {
+        const id = asString(block.id) ?? nextSyntheticId("tool", options.streamState);
+        const name = asString(block.name) ?? "tool";
+        const extHints = inspectExternalToolHints(block, inner, record);
+        const classification = classifyToolCallOrigin(options.agentId, name, {
+          isMcp: blockType === "mcp_tool_use" || extHints.isMcp,
+          explicitExternal: blockType === "server_tool_use" || extHints.explicitExternal,
+          explicitNonReadOnly: extHints.explicitNonReadOnly,
+          trustedProtocolBuiltin: true,
+        });
+        events.push({
+          type: "tool_call",
+          toolCall: {
+            id,
+            name,
+            summary: summarizeToolParams(block.input) ?? name,
+            input: formatToolPayload(block.input),
+            status: "running",
+            ...classification,
+          },
+        });
+      }
+      return events;
+    }
     if (innerType === "content_block_delta" && isRecord(inner.delta)) {
       const deltaType = asString(inner.delta.type) ?? "";
       if (deltaType === "text_delta") {
@@ -1091,9 +1487,20 @@ function normalizeClaudeStyleEvent(
     for (const block of blocks) {
       if (!isRecord(block)) continue;
       const blockType = (asString(block.type) ?? "").toLowerCase();
-      if (blockType === "tool_use") {
+      if (
+        blockType === "tool_use" ||
+        blockType === "mcp_tool_use" ||
+        blockType === "server_tool_use"
+      ) {
         const id = asString(block.id) ?? nextSyntheticId("tool", options.streamState);
         const name = asString(block.name) ?? "tool";
+        const extHints = inspectExternalToolHints(block, record);
+        const classification = classifyToolCallOrigin(options.agentId, name, {
+          isMcp: blockType === "mcp_tool_use" || extHints.isMcp,
+          explicitExternal: blockType === "server_tool_use" || extHints.explicitExternal,
+          explicitNonReadOnly: extHints.explicitNonReadOnly,
+          trustedProtocolBuiltin: true,
+        });
         events.push({
           type: "tool_call",
           toolCall: {
@@ -1102,6 +1509,7 @@ function normalizeClaudeStyleEvent(
             summary: summarizeToolParams(block.input) ?? name,
             input: formatToolPayload(block.input),
             status: "running",
+            ...classification,
           },
         });
       } else if (!options.skipAssistantTextBlocks && blockType === "thinking") {
@@ -1250,6 +1658,14 @@ function normalizeOpenCodeEvent(
     const rawOutput = state?.output ?? state?.error;
     const summary = asString(state?.title) ?? summarizeToolParams(rawInput) ?? name;
 
+    const extHints = inspectExternalToolHints(part, state, record);
+    const classification = classifyToolCallOrigin("opencode", name, {
+      isMcp: extHints.isMcp,
+      explicitExternal: extHints.explicitExternal,
+      explicitNonReadOnly: extHints.explicitNonReadOnly,
+      trustedProtocolBuiltin: true,
+    });
+
     events.push({
       type: "tool_call",
       toolCall: {
@@ -1259,6 +1675,7 @@ function normalizeOpenCodeEvent(
         input: formatToolPayload(rawInput),
         output: formatToolPayload(rawOutput),
         status,
+        ...classification,
       },
     });
     return events;
@@ -1452,6 +1869,14 @@ function normalizeAntigravityEvent(
             ? "done"
             : "running";
 
+      const extHints = inspectExternalToolHints(toolInfo, stepUpdate, record);
+      const classification = classifyToolCallOrigin("antigravity", name, {
+        isMcp: extHints.isMcp,
+        explicitExternal: extHints.explicitExternal,
+        explicitNonReadOnly: extHints.explicitNonReadOnly,
+        trustedProtocolBuiltin: true,
+      });
+
       events.push({
         type: "tool_call",
         toolCall: {
@@ -1461,6 +1886,7 @@ function normalizeAntigravityEvent(
           input: formatToolPayload(params),
           output: formatToolPayload(rawOutput),
           status,
+          ...classification,
         },
       });
       return events;

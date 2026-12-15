@@ -20,6 +20,8 @@ import {
   AGENT_DESCRIPTORS,
   AGENT_ORDER,
   type AgentId,
+  type GitCommitResult,
+  type GitCommitReviewToken,
   type GitFileChange,
   type GitStatusSnapshot,
   type Thread,
@@ -72,13 +74,219 @@ export function consumeGitPanelRefreshDecision(options: {
   return { shouldReload: true, nextPendingSelfSignals: options.pendingSelfSignals };
 }
 
-interface GitPanelProps {
+export interface GitCommitGuardState {
+  stagedCount: number;
+  stagedPaths: string[];
+  outsideStagedPaths: string[];
+  canCommit: boolean;
+  blockReason: string | null;
+}
+
+/**
+ * Evaluates whether the current Git status snapshot can safely be committed from
+ * this workspace scope, surfacing explicit warnings whenever outside-scope staged
+ * files exist or the review token is absent.
+ */
+export function resolveGitCommitGuard(status: GitStatusSnapshot | null): GitCommitGuardState {
+  if (!status || !status.isGitRepo) {
+    return {
+      stagedCount: 0,
+      stagedPaths: [],
+      outsideStagedPaths: [],
+      canCommit: false,
+      blockReason: null,
+    };
+  }
+  const inScopeStagedFiles = status.files.filter((file) => file.staged).map((file) => file.path);
+  const review = status.commitReview;
+  const outsideStagedPaths = review?.outsideStagedPaths ?? [];
+  const stagedPaths = review?.stagedPaths ?? inScopeStagedFiles;
+  const stagedCount = review ? review.stagedPaths.length : inScopeStagedFiles.length;
+
+  if (outsideStagedPaths.length > 0) {
+    const preview = outsideStagedPaths.slice(0, 3).join("、");
+    const extra = outsideStagedPaths.length > 3 ? ` 等共 ${outsideStagedPaths.length} 项` : "";
+    return {
+      stagedCount,
+      stagedPaths,
+      outsideStagedPaths,
+      canCommit: false,
+      blockReason: `目录外已有已暂存文件（${preview}${extra}），直接提交会一并纳入提交。请先在仓库根目录取消暂存或处理后刷新。`,
+    };
+  }
+  if (!review) {
+    return {
+      stagedCount,
+      stagedPaths,
+      outsideStagedPaths: [],
+      canCommit: false,
+      blockReason:
+        stagedCount > 0
+          ? "缺少暂存审阅快照（可能存在未解决冲突或旧版状态），请点击刷新并重新审阅后再提交。"
+          : null,
+    };
+  }
+  return {
+    stagedCount,
+    stagedPaths,
+    outsideStagedPaths: [],
+    canCommit: stagedCount > 0,
+    blockReason: null,
+  };
+}
+
+export interface DisplayedCommitReview {
+  key: string;
+  token: GitCommitReviewToken;
+  diff: string;
+}
+
+export function buildCommitReviewKey(review: GitCommitReviewToken | undefined): string {
+  if (!review) return "";
+  return JSON.stringify([
+    review.worktreeRoot,
+    review.branch,
+    review.headSha,
+    review.baseTreeSha,
+    review.indexTreeSha,
+    review.scopePrefix,
+    review.stagedPaths,
+    review.outsideStagedPaths,
+  ]);
+}
+
+function buildInitialDisplayedCommitReview(
+  initialStatus: GitStatusSnapshot | null | undefined,
+  initialStagedCommitDiff: string,
+): DisplayedCommitReview | null {
+  if (!initialStatus?.isGitRepo || !initialStatus.commitReview) return null;
+  const guard = resolveGitCommitGuard(initialStatus);
+  if (!guard.canCommit) return null;
+  const diff =
+    typeof initialStatus.commitStagedDiff === "string"
+      ? initialStatus.commitStagedDiff
+      : initialStagedCommitDiff;
+  if (typeof initialStatus.commitStagedDiff !== "string" && !initialStagedCommitDiff) {
+    return null;
+  }
+  return {
+    key: buildCommitReviewKey(initialStatus.commitReview),
+    token: initialStatus.commitReview,
+    diff,
+  };
+}
+
+export async function executeGitPanelCommit(params: {
+  cwd: string;
+  message: string;
+  status: GitStatusSnapshot | null;
+  displayedReview?: DisplayedCommitReview | null;
+  isReviewLoading?: boolean;
+  reviewError?: string | null;
+  commitGit: (
+    cwd: string,
+    message: string,
+    review?: GitCommitReviewToken,
+  ) => Promise<GitCommitResult>;
+}): Promise<{
+  ok: boolean;
+  shouldReloadStatus: boolean;
+  feedback: { kind: "success" | "warning" | "error"; text: string };
+}> {
+  const trimmed = params.message.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      shouldReloadStatus: false,
+      feedback: { kind: "error", text: "提交信息不能为空。" },
+    };
+  }
+  if (params.isReviewLoading) {
+    return {
+      ok: false,
+      shouldReloadStatus: false,
+      feedback: { kind: "error", text: "暂存差异仍在加载中，请等待预览同步完成后再提交。" },
+    };
+  }
+  if (params.reviewError) {
+    return {
+      ok: false,
+      shouldReloadStatus: false,
+      feedback: {
+        kind: "error",
+        text: `暂存差异加载失败，已拒绝提交，请刷新重审：${params.reviewError}`,
+      },
+    };
+  }
+  const guard = resolveGitCommitGuard(params.status);
+  if (!guard.canCommit || !params.status?.commitReview) {
+    return {
+      ok: false,
+      shouldReloadStatus: false,
+      feedback: {
+        kind: "error",
+        text: guard.blockReason ?? "请先暂存当前目录改动并刷新审阅后再提交。",
+      },
+    };
+  }
+  const currentKey = buildCommitReviewKey(params.status.commitReview);
+  const resolvedDisplayed: DisplayedCommitReview | null =
+    params.displayedReview !== undefined
+      ? params.displayedReview
+      : typeof params.status.commitStagedDiff === "string"
+        ? {
+            key: currentKey,
+            token: params.status.commitReview,
+            diff: params.status.commitStagedDiff,
+          }
+        : null;
+  if (!resolvedDisplayed || !currentKey || resolvedDisplayed.key !== currentKey) {
+    return {
+      ok: false,
+      shouldReloadStatus: false,
+      feedback: {
+        kind: "error",
+        text: "当前展示的暂存差异预览与最新仓库状态不一致，已拒绝提交，请等待刷新或重新审阅。",
+      },
+    };
+  }
+  const result = await params.commitGit(params.cwd, trimmed, resolvedDisplayed.token);
+  if (result.ok) {
+    return {
+      ok: true,
+      shouldReloadStatus: true,
+      feedback: result.warning
+        ? {
+            kind: "warning",
+            text: `${result.hash ? `已提交 ${result.hash}：` : ""}${result.warning}`,
+          }
+        : {
+            kind: "success",
+            text: `已提交 ${result.hash ?? ""}`.trim(),
+          },
+    };
+  }
+  return {
+    ok: false,
+    shouldReloadStatus: true,
+    feedback: {
+      kind: "error",
+      text: formatGitError(result.error, "提交失败"),
+    },
+  };
+}
+
+export interface GitPanelProps {
   workspace: Workspace;
   thread: Thread;
   effectiveCwd?: string;
   refreshSignal: number;
   embedded?: boolean;
   active?: boolean;
+  /** Optional initial status snapshot (primarily for deterministic SSR/panel tests). */
+  initialStatus?: GitStatusSnapshot | null;
+  /** Optional initial staged commit diff preview paired with `initialStatus`. */
+  initialStagedCommitDiff?: string;
   onClearSession: (agentId: AgentId, memberId?: string) => Promise<void>;
   onQuoteDiff?: (prompt: string) => void;
   onOpenFile?: (filePath: string) => void;
@@ -94,6 +302,8 @@ export const GitPanel = memo(function GitPanel({
   refreshSignal,
   embedded = false,
   active = true,
+  initialStatus = null,
+  initialStagedCommitDiff = "",
   onClearSession,
   onQuoteDiff,
   onOpenFile,
@@ -101,16 +311,22 @@ export const GitPanel = memo(function GitPanel({
   onMergeWorktree,
   onRemoveWorktree,
 }: GitPanelProps) {
-  const [status, setStatus] = useState<GitStatusSnapshot | null>(null);
+  const [status, setStatus] = useState<GitStatusSnapshot | null>(initialStatus);
   const [loading, setLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState<{ path: string; staged: boolean } | null>(null);
+  const [reviewingStagedCommit, setReviewingStagedCommit] = useState(false);
+  const [displayedCommitReview, setDisplayedCommitReview] = useState<DisplayedCommitReview | null>(() =>
+    buildInitialDisplayedCommitReview(initialStatus, initialStagedCommitDiff),
+  );
+  const [loadingStagedCommitDiff, setLoadingStagedCommitDiff] = useState(false);
+  const [stagedCommitDiffError, setStagedCommitDiffError] = useState<string | null>(null);
   const [diffText, setDiffText] = useState("");
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [committing, setCommitting] = useState(false);
   const [commitFeedback, setCommitFeedback] = useState<{
-    kind: "success" | "error";
+    kind: "success" | "warning" | "error";
     text: string;
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -125,14 +341,21 @@ export const GitPanel = memo(function GitPanel({
   const threadIdRef = useRef(thread.id);
   const activeRef = useRef(active);
   const selectedFileRef = useRef(selectedFile);
+  const reviewingStagedCommitRef = useRef(reviewingStagedCommit);
   const statusSeqRef = useRef(0);
   const diffSeqRef = useRef(0);
+  const stagedDiffSeqRef = useRef(0);
   const stagingSeqRef = useRef(0);
   const commitSeqRef = useRef(0);
   const worktreeSeqRef = useRef(0);
+  const loadingRef = useRef(false);
+  const loadingDiffRef = useRef(false);
+  const loadingStagedCommitDiffRef = useRef(false);
   const stagingBusyRef = useRef(false);
   const committingRef = useRef(false);
   const worktreeBusyRef = useRef(false);
+  const displayedCommitReviewRef = useRef<DisplayedCommitReview | null>(displayedCommitReview);
+  const stagedCommitDiffErrorRef = useRef<string | null>(stagedCommitDiffError);
   const clearingSessionKeysRef = useRef<Set<string>>(new Set());
   const clearSessionEpochRef = useRef(0);
   const needsRefreshRef = useRef(false);
@@ -146,6 +369,12 @@ export const GitPanel = memo(function GitPanel({
   threadIdRef.current = thread.id;
   activeRef.current = active;
   selectedFileRef.current = selectedFile;
+  reviewingStagedCommitRef.current = reviewingStagedCommit;
+  loadingRef.current = loading;
+  loadingDiffRef.current = loadingDiff;
+  loadingStagedCommitDiffRef.current = loadingStagedCommitDiff;
+  displayedCommitReviewRef.current = displayedCommitReview;
+  stagedCommitDiffErrorRef.current = stagedCommitDiffError;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -153,6 +382,7 @@ export const GitPanel = memo(function GitPanel({
       mountedRef.current = false;
       statusSeqRef.current += 1;
       diffSeqRef.current += 1;
+      stagedDiffSeqRef.current += 1;
       stagingSeqRef.current += 1;
       commitSeqRef.current += 1;
       clearSessionEpochRef.current += 1;
@@ -221,13 +451,19 @@ export const GitPanel = memo(function GitPanel({
   );
 
   const fetchDiff = useCallback(
-    async (targetCwd: string, filePath: string, staged: boolean, clearExisting: boolean) => {
+    async (
+      targetCwd: string,
+      filePath: string | undefined,
+      staged: boolean,
+      clearExisting: boolean,
+    ) => {
       if (!api) return;
       const seq = ++diffSeqRef.current;
       if (clearExisting) {
         setDiffText("");
         setSelectedRange(null);
       }
+      loadingDiffRef.current = true;
       setLoadingDiff(true);
       try {
         const nextDiff = await api.getGitDiff(targetCwd, filePath, staged);
@@ -243,6 +479,7 @@ export const GitPanel = memo(function GitPanel({
         setActionError(formatGitError(error, "读取 Diff 失败"));
       } finally {
         if (mountedRef.current && diffSeqRef.current === seq) {
+          loadingDiffRef.current = false;
           setLoadingDiff(false);
         }
       }
@@ -252,12 +489,37 @@ export const GitPanel = memo(function GitPanel({
 
   const reconcileSelectionWithStatus = useCallback(
     (next: GitStatusSnapshot, targetCwd: string) => {
+      if (reviewingStagedCommitRef.current) {
+        const guard = resolveGitCommitGuard(next);
+        if (!next.isGitRepo || guard.stagedCount === 0) {
+          diffSeqRef.current += 1;
+          reviewingStagedCommitRef.current = false;
+          loadingDiffRef.current = false;
+          setReviewingStagedCommit(false);
+          setDiffText("");
+          setSelectedRange(null);
+          setLoadingDiff(false);
+          return;
+        }
+        if (typeof next.commitStagedDiff === "string") {
+          diffSeqRef.current += 1;
+          loadingDiffRef.current = false;
+          setDiffText(next.commitStagedDiff);
+          setSelectedRange(null);
+          setLoadingDiff(false);
+          return;
+        }
+        void fetchDiff(targetCwd, undefined, true, true);
+        return;
+      }
+
       const current = selectedFileRef.current;
       if (!current) return;
 
       if (!next.isGitRepo) {
         diffSeqRef.current += 1;
         selectedFileRef.current = null;
+        loadingDiffRef.current = false;
         setSelectedFile(null);
         setDiffText("");
         setSelectedRange(null);
@@ -269,6 +531,7 @@ export const GitPanel = memo(function GitPanel({
       if (!match) {
         diffSeqRef.current += 1;
         selectedFileRef.current = null;
+        loadingDiffRef.current = false;
         setSelectedFile(null);
         setDiffText("");
         setSelectedRange(null);
@@ -299,6 +562,7 @@ export const GitPanel = memo(function GitPanel({
     if (!api || !cwd) return;
     const targetCwd = cwd;
     const seq = ++statusSeqRef.current;
+    loadingRef.current = true;
     setLoading(true);
     try {
       const next = await api.getGitStatus(targetCwd);
@@ -312,9 +576,15 @@ export const GitPanel = memo(function GitPanel({
       if (!mountedRef.current || statusSeqRef.current !== seq || cwdRef.current !== targetCwd) {
         return;
       }
-      setActionError(formatGitError(error, "获取 Git 状态失败"));
+      const errMsg = formatGitError(error, "获取 Git 状态失败");
+      displayedCommitReviewRef.current = null;
+      stagedCommitDiffErrorRef.current = errMsg;
+      setDisplayedCommitReview(null);
+      setStagedCommitDiffError(errMsg);
+      setActionError(errMsg);
     } finally {
       if (mountedRef.current && statusSeqRef.current === seq) {
+        loadingRef.current = false;
         setLoading(false);
       }
     }
@@ -341,12 +611,22 @@ export const GitPanel = memo(function GitPanel({
     if (cwdChanged) {
       statusSeqRef.current += 1;
       diffSeqRef.current += 1;
+      stagedDiffSeqRef.current += 1;
       stagingSeqRef.current += 1;
       commitSeqRef.current += 1;
       selectedFileRef.current = null;
+      reviewingStagedCommitRef.current = false;
+      displayedCommitReviewRef.current = null;
+      stagedCommitDiffErrorRef.current = null;
+      loadingStagedCommitDiffRef.current = false;
       setStatus(null);
       setSelectedFile(null);
+      setReviewingStagedCommit(false);
+      setDisplayedCommitReview(null);
+      setStagedCommitDiffError(null);
+      setLoadingStagedCommitDiff(false);
       setDiffText("");
+      loadingDiffRef.current = false;
       setLoadingDiff(false);
       setSelectedRange(null);
       setCommitMessage("");
@@ -408,6 +688,8 @@ export const GitPanel = memo(function GitPanel({
   const handleSelectFile = (file: GitFileChange) => {
     if (!api) return;
     setActionError(null);
+    reviewingStagedCommitRef.current = false;
+    setReviewingStagedCommit(false);
     const useStaged = file.staged && !file.unstaged;
     const isSameSelection =
       selectedFileRef.current?.path === file.path && selectedFileRef.current?.staged === useStaged;
@@ -416,6 +698,36 @@ export const GitPanel = memo(function GitPanel({
     setSelectedFile(nextSel);
     setSelectedRange(null);
     void fetchDiff(cwd, file.path, useStaged, !isSameSelection);
+  };
+
+  const handleReviewStagedCommitDiff = () => {
+    if (!api) return;
+    setActionError(null);
+    selectedFileRef.current = null;
+    setSelectedFile(null);
+    reviewingStagedCommitRef.current = true;
+    setReviewingStagedCommit(true);
+    setSelectedRange(null);
+    const activeReview = status?.commitReview;
+    if (
+      displayedCommitReview &&
+      activeReview &&
+      displayedCommitReview.key === buildCommitReviewKey(activeReview)
+    ) {
+      diffSeqRef.current += 1;
+      loadingDiffRef.current = false;
+      setLoadingDiff(false);
+      setDiffText(displayedCommitReview.diff);
+      return;
+    }
+    if (typeof status?.commitStagedDiff === "string") {
+      diffSeqRef.current += 1;
+      loadingDiffRef.current = false;
+      setLoadingDiff(false);
+      setDiffText(status.commitStagedDiff);
+      return;
+    }
+    void fetchDiff(cwd, undefined, true, true);
   };
 
   const handleSwitchSelectedSide = (nextStaged: boolean) => {
@@ -495,9 +807,134 @@ export const GitPanel = memo(function GitPanel({
     }
   };
 
+  const commitGuard = useMemo(() => resolveGitCommitGuard(status), [status]);
+  const currentReviewKey = useMemo(
+    () => buildCommitReviewKey(status?.commitReview),
+    [status?.commitReview],
+  );
+
+  // Bind the displayed staged commit preview strictly to the full immutable review key
+  // (worktreeRoot, branch, headSha, baseTreeSha, indexTreeSha, scopePrefix, stagedPaths).
+  // Any HEAD/branch/index/scope change immediately invalidates stale previews.
+  useEffect(() => {
+    if (
+      !status?.isGitRepo ||
+      !status.commitReview ||
+      commitGuard.stagedCount === 0 ||
+      commitGuard.outsideStagedPaths.length > 0
+    ) {
+      stagedDiffSeqRef.current += 1;
+      displayedCommitReviewRef.current = null;
+      stagedCommitDiffErrorRef.current = null;
+      loadingStagedCommitDiffRef.current = false;
+      setDisplayedCommitReview(null);
+      setStagedCommitDiffError(null);
+      setLoadingStagedCommitDiff(false);
+      return;
+    }
+
+    const targetReview = status.commitReview;
+    const targetKey = currentReviewKey;
+
+    if (typeof status.commitStagedDiff === "string") {
+      stagedDiffSeqRef.current += 1;
+      const nextDisplayed: DisplayedCommitReview = {
+        key: targetKey,
+        token: targetReview,
+        diff: status.commitStagedDiff,
+      };
+      displayedCommitReviewRef.current = nextDisplayed;
+      stagedCommitDiffErrorRef.current = null;
+      loadingStagedCommitDiffRef.current = false;
+      setDisplayedCommitReview(nextDisplayed);
+      setStagedCommitDiffError(null);
+      setLoadingStagedCommitDiff(false);
+      return;
+    }
+
+    if (!api || !cwd) return;
+
+    // Invalidate any stale preview immediately before fetching the new snapshot diff
+    const targetCwd = cwd;
+    const seq = ++stagedDiffSeqRef.current;
+    displayedCommitReviewRef.current = null;
+    stagedCommitDiffErrorRef.current = null;
+    loadingStagedCommitDiffRef.current = true;
+    setDisplayedCommitReview(null);
+    setStagedCommitDiffError(null);
+    setLoadingStagedCommitDiff(true);
+
+    const diffPromise =
+      targetReview.baseTreeSha && targetReview.indexTreeSha && typeof api.getCheckpointDiff === "function"
+        ? api.getCheckpointDiff(targetCwd, targetReview.baseTreeSha, targetReview.indexTreeSha)
+        : api.getGitDiff(targetCwd, undefined, true);
+
+    void diffPromise
+      .then((nextDiff) => {
+        if (!mountedRef.current || stagedDiffSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+          return;
+        }
+        const nextDisplayed: DisplayedCommitReview = {
+          key: targetKey,
+          token: targetReview,
+          diff: nextDiff,
+        };
+        displayedCommitReviewRef.current = nextDisplayed;
+        stagedCommitDiffErrorRef.current = null;
+        setDisplayedCommitReview(nextDisplayed);
+        setStagedCommitDiffError(null);
+      })
+      .catch((error) => {
+        if (!mountedRef.current || stagedDiffSeqRef.current !== seq || cwdRef.current !== targetCwd) {
+          return;
+        }
+        const errMsg = formatGitError(error, "加载即将提交的暂存差异失败");
+        displayedCommitReviewRef.current = null;
+        stagedCommitDiffErrorRef.current = errMsg;
+        setDisplayedCommitReview(null);
+        setStagedCommitDiffError(errMsg);
+      })
+      .finally(() => {
+        if (mountedRef.current && stagedDiffSeqRef.current === seq) {
+          loadingStagedCommitDiffRef.current = false;
+          setLoadingStagedCommitDiff(false);
+        }
+      });
+  }, [
+    api,
+    cwd,
+    status?.isGitRepo,
+    status?.commitReview,
+    status?.commitStagedDiff,
+    commitGuard.stagedCount,
+    commitGuard.outsideStagedPaths.length,
+    currentReviewKey,
+  ]);
+
+  const displayedReviewMatches = Boolean(
+    displayedCommitReview && currentReviewKey && displayedCommitReview.key === currentReviewKey,
+  );
+  const isReviewBusy =
+    loading ||
+    stagingBusy ||
+    loadingStagedCommitDiff ||
+    (reviewingStagedCommit && loadingDiff);
+  const canCommitNow = Boolean(
+    commitGuard.canCommit &&
+      !committing &&
+      !isReviewBusy &&
+      !stagedCommitDiffError &&
+      displayedReviewMatches,
+  );
+
   const handleCommit = async () => {
     const trimmed = commitMessage.trim();
     if (!api || !trimmed || committingRef.current) return;
+    const liveReviewBusy =
+      loadingRef.current ||
+      stagingBusyRef.current ||
+      loadingStagedCommitDiffRef.current ||
+      (reviewingStagedCommitRef.current && loadingDiffRef.current);
     const targetCwd = cwd;
     const commitSeq = ++commitSeqRef.current;
     committingRef.current = true;
@@ -505,23 +942,27 @@ export const GitPanel = memo(function GitPanel({
     setCommitFeedback(null);
     setActionError(null);
     try {
-      const result = await api.commitGit(targetCwd, trimmed);
+      const outcome = await executeGitPanelCommit({
+        cwd: targetCwd,
+        message: trimmed,
+        status,
+        displayedReview: displayedCommitReviewRef.current,
+        isReviewLoading: liveReviewBusy,
+        reviewError: stagedCommitDiffErrorRef.current,
+        commitGit: api.commitGit,
+      });
       if (!mountedRef.current || cwdRef.current !== targetCwd || commitSeqRef.current !== commitSeq) {
         return;
       }
-      if (result.ok) {
+      if (outcome.ok) {
         setCommitMessage("");
-        setCommitFeedback({
-          kind: "success",
-          text: `已提交 ${result.hash ?? ""}`.trim(),
-        });
+      }
+      setCommitFeedback(outcome.feedback);
+      if (outcome.shouldReloadStatus) {
         await loadStatus();
+      }
+      if (outcome.ok) {
         notifyParentGitChanged();
-      } else {
-        setCommitFeedback({
-          kind: "error",
-          text: formatGitError(result.error, "提交失败"),
-        });
       }
     } catch (error) {
       if (mountedRef.current && cwdRef.current === targetCwd && commitSeqRef.current === commitSeq) {
@@ -570,16 +1011,20 @@ export const GitPanel = memo(function GitPanel({
   };
 
   const handleQuoteCurrentDiff = () => {
-    if (!onQuoteDiff || !selectedFile || !diffText) return;
+    if (!onQuoteDiff || !diffText) return;
+    const label = selectedFile
+      ? `#${selectedFile.path}`
+      : reviewingStagedCommit
+        ? "即将提交的暂存改动"
+        : "";
+    if (!label) return;
     const snippet = selectedRange
       ? visibleDiffLines.slice(selectedRange.start, selectedRange.end + 1).join("\n")
       : diffText.slice(0, 3000);
     onQuoteDiff(
-      `关于 #${selectedFile.path} 的以下改动：\n\`\`\`diff\n${snippet}\n\`\`\`\n请帮我检查并调整：`,
+      `关于 ${label} 的以下改动：\n\`\`\`diff\n${snippet}\n\`\`\`\n请帮我检查并调整：`,
     );
   };
-
-  const hasStagedFiles = Boolean(status?.files.some((file) => file.staged));
 
   const body = (
     <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
@@ -864,7 +1309,10 @@ export const GitPanel = memo(function GitPanel({
                           : "border-zinc-200/70 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50/60 hover:text-zinc-900",
                       )}
                     >
-                      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" title={file.path}>
+                      <span
+                        className="min-w-0 flex-1 truncate whitespace-pre font-mono text-[11.5px]"
+                        title={file.path}
+                      >
                         {file.path}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
@@ -902,14 +1350,19 @@ export const GitPanel = memo(function GitPanel({
             )}
           </div>
 
-          {selectedFile && (
+          {(selectedFile || reviewingStagedCommit) && (
             <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white shadow-card">
               <div className="flex items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/60 px-3 py-1.5 text-[11px] text-zinc-700">
-                <span className="min-w-0 truncate font-mono" title={selectedFile.path}>
-                  {selectedFile.path}
+                <span
+                  className="min-w-0 truncate whitespace-pre font-mono"
+                  title={selectedFile ? selectedFile.path : "即将提交的全部暂存差异"}
+                >
+                  {selectedFile
+                    ? selectedFile.path
+                    : `即将提交的暂存差异（${commitGuard.stagedCount} 个文件）`}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {onOpenFile && (
+                  {selectedFile && onOpenFile && (
                     <button
                       type="button"
                       onClick={() => onOpenFile(selectedFile.path)}
@@ -935,7 +1388,7 @@ export const GitPanel = memo(function GitPanel({
                       </span>
                     </button>
                   )}
-                  {selectedFileMeta?.staged && selectedFileMeta?.unstaged ? (
+                  {selectedFile && selectedFileMeta?.staged && selectedFileMeta?.unstaged ? (
                     <div className="inline-flex items-center rounded-md bg-zinc-200/60 p-0.5 text-[10px]">
                       <button
                         type="button"
@@ -964,7 +1417,7 @@ export const GitPanel = memo(function GitPanel({
                     </div>
                   ) : (
                     <span className="text-[10px] text-zinc-400">
-                      {selectedFile.staged ? "已暂存" : "工作区"}
+                      {reviewingStagedCommit || selectedFile?.staged ? "已暂存" : "工作区"}
                     </span>
                   )}
                 </div>
@@ -1020,6 +1473,69 @@ export const GitPanel = memo(function GitPanel({
           )}
 
           <div className="space-y-2 rounded-xl border border-zinc-200/80 bg-white p-3 shadow-card">
+            {commitGuard.blockReason && (
+              <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/80 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800">
+                <div className="flex min-w-0 items-start gap-1.5">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span className="break-words">{commitGuard.blockReason}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void loadStatus()}
+                  className="shrink-0 rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-800 transition hover:bg-amber-100/60 disabled:opacity-45"
+                >
+                  刷新
+                </button>
+              </div>
+            )}
+            {commitGuard.stagedCount > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-zinc-200/70 bg-zinc-50/70 p-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-600">
+                  <span className="font-medium">
+                    即将提交的暂存改动（{commitGuard.stagedCount} 个文件）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleReviewStagedCommitDiff}
+                    className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-brand-600 transition hover:bg-brand-50 hover:text-brand-700"
+                  >
+                    {reviewingStagedCommit ? "刷新全量差异" : "展开完整差异"}
+                  </button>
+                </div>
+                {commitGuard.stagedPaths.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {commitGuard.stagedPaths.slice(0, 8).map((stagedPath) => (
+                      <span
+                        key={stagedPath}
+                        className="rounded bg-white px-1.5 py-0.5 whitespace-pre font-mono text-[10px] text-zinc-700 ring-1 ring-inset ring-zinc-200/80"
+                      >
+                        {stagedPath}
+                      </span>
+                    ))}
+                    {commitGuard.stagedPaths.length > 8 && (
+                      <span className="px-1 py-0.5 text-[10px] text-zinc-400">
+                        +{commitGuard.stagedPaths.length - 8} 项
+                      </span>
+                    )}
+                  </div>
+                )}
+                {isReviewBusy ? (
+                  <div className="flex items-center gap-1 text-[10.5px] text-zinc-400">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>正在同步即将提交的暂存差异…</span>
+                  </div>
+                ) : stagedCommitDiffError ? (
+                  <div className="rounded-md border border-rose-200/80 bg-rose-50/70 px-2 py-1.5 text-[10.5px] text-rose-700">
+                    暂存差异加载失败，已暂停提交：{stagedCommitDiffError}
+                  </div>
+                ) : displayedReviewMatches && displayedCommitReview?.diff ? (
+                  <pre className="max-h-36 overflow-auto rounded-md border border-zinc-200/70 bg-white px-2 py-1.5 font-mono text-[10.5px] leading-relaxed text-zinc-700 whitespace-pre">
+                    {displayedCommitReview.diff.split(/\r?\n/).slice(0, 80).join("\n")}
+                  </pre>
+                ) : null}
+              </div>
+            )}
             <input
               type="text"
               value={commitMessage}
@@ -1030,7 +1546,11 @@ export const GitPanel = memo(function GitPanel({
               }}
               onKeyDown={(event) => {
                 if (isImeComposing(event)) return;
-                if (event.key === "Enter" && hasStagedFiles && commitMessage.trim() && !committing) {
+                if (
+                  event.key === "Enter" &&
+                  canCommitNow &&
+                  commitMessage.trim()
+                ) {
                   event.preventDefault();
                   void handleCommit();
                 }
@@ -1045,16 +1565,18 @@ export const GitPanel = memo(function GitPanel({
                   "min-w-0 flex-1 text-[11px]",
                   commitFeedback?.kind === "error"
                     ? "break-words text-rose-600"
-                    : commitFeedback?.kind === "success"
-                      ? "truncate text-emerald-700"
-                      : "truncate text-zinc-500",
+                    : commitFeedback?.kind === "warning"
+                      ? "break-words text-amber-700"
+                      : commitFeedback?.kind === "success"
+                        ? "truncate text-emerald-700"
+                        : "truncate text-zinc-500",
                 )}
               >
                 {commitFeedback?.text ?? ""}
               </span>
               <button
                 type="button"
-                disabled={committing || !hasStagedFiles || !commitMessage.trim()}
+                disabled={!canCommitNow || !commitMessage.trim()}
                 onClick={() => void handleCommit()}
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-medium text-white shadow-card transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
               >

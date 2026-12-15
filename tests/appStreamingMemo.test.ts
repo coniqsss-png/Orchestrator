@@ -133,6 +133,7 @@ describe("App streaming memo & group reply preview cache (F23)", () => {
           gitDir: "/repo/.git",
           branch: "main",
           headSha: "head1",
+          scopePrefix: "",
         },
         beforeTree: "aaa",
         afterTree: "bbb",
@@ -183,6 +184,7 @@ describe("App streaming memo & group reply preview cache (F23)", () => {
           gitDir: "/repo/.git",
           branch: "main",
           headSha: "head2",
+          scopePrefix: "",
         },
         beforeTree: "bbb",
         afterTree: "ccc",
@@ -196,6 +198,31 @@ describe("App streaming memo & group reply preview cache (F23)", () => {
     expect([
       ...computeTurnsWithSubsequentCodeChangesFromSignature(buildCodeChangesSignature(doneTurns)),
     ]).toEqual(["u2", "a2", "u1", "a1"]);
+
+    // Legacy checkpoint without scopePrefix is NOT treated as rollbackable code change (A1)
+    const legacyTurn = makeTurn({
+      id: "a_legacy",
+      role: "assistant",
+      status: "completed",
+      checkpoint: {
+        origin: {
+          worktreeRoot: "/repo",
+          gitDir: "/repo/.git",
+          branch: "main",
+          headSha: "head0",
+        },
+        beforeTree: "000",
+        afterTree: "111",
+        changedFiles: 1,
+        insertions: 1,
+        deletions: 0,
+      },
+    });
+    expect([
+      ...computeTurnsWithSubsequentCodeChangesFromSignature(
+        buildCodeChangesSignature([u1, legacyTurn]),
+      ),
+    ]).toEqual([]);
   });
 });
 

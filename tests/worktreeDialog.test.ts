@@ -179,7 +179,24 @@ describe("worktree confirm dialog target resolution", () => {
       gitDir: "/repo/.git",
       branch: "main",
       headSha: "abc123",
+      scopePrefix: "",
     };
+
+    // Legacy checkpoint with origin but missing scopePrefix is inspect-only (A1)
+    expect(
+      resolveCheckpointRollbackView(
+        {
+          origin: {
+            worktreeRoot: "/repo",
+            gitDir: "/repo/.git",
+            branch: "main",
+            headSha: "abc123",
+          },
+          afterTree: "tree-after",
+        },
+        { hasRollbackHandler: true, disabledActions: false },
+      ),
+    ).toMatchObject({ kind: "readonly", label: "仅查看（旧版无范围）" });
 
     expect(
       resolveCheckpointRollbackView(

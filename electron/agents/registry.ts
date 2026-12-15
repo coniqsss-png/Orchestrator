@@ -55,15 +55,16 @@ import { AntigravityAdapter } from "./antigravityAdapter";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter";
 import { CodexAdapter } from "./codexAdapter";
 import {
+  evaluateOverflowAutoRetryEligibility,
   formatTokensCompact,
   isContextOverflowError,
-  isStrictlyReadOnlyToolCall,
   resolveAutoCompactCeiling,
   STALE_CACHE_MIN_CONTEXT_TOKENS,
   TurnCostGuard,
 } from "./costGuard";
 import { DeepSeekHarnessAdapter } from "./deepseekHarnessAdapter";
 import { DevinAdapter } from "./devinAdapter";
+import { agentSupportsStructuredToolStream } from "./ndjson";
 import {
   mergeIncomingUsage,
   type AuxiliaryUsageOverhead,
@@ -958,9 +959,12 @@ export class AgentOrchestrator {
       return undefined;
     }
 
+    const isCheckpointExempt = Boolean(skipCheckpoint || parallelWorktree);
     const { beforeTree, origin } = skipCheckpoint
       ? { beforeTree: null, origin: undefined }
       : await this.captureTurnCheckpoint(cwd);
+    const checkpointCaptureFailed =
+      !isCheckpointExempt && Boolean(this.gitService) && (!beforeTree || !origin);
 
     if (signal.aborted) {
       return undefined;
@@ -1012,6 +1016,7 @@ export class AgentOrchestrator {
             },
           }
         : {}),
+      ...(checkpointCaptureFailed ? { checkpointCaptureFailed: true } : {}),
       startedAt: now,
     };
     this.store.appendTurn(threadId, assistantTurn);
@@ -1055,12 +1060,14 @@ export class AgentOrchestrator {
     };
 
     let guardReason: string | null = null;
+    let toolStreamIncompleteReason: string | undefined;
     const turnCostGuard = new TurnCostGuard();
     let hasPendingDeltaBroadcast = false;
     let deltaBroadcastTimer: NodeJS.Timeout | undefined;
 
     const resetTurnTracking = () => {
       guardReason = null;
+      toolStreamIncompleteReason = undefined;
       turnCostGuard.reset();
       sawRequestScopeUsage = false;
       latestSessionSnapshot = undefined;
@@ -1122,6 +1129,10 @@ export class AgentOrchestrator {
         // eliminates megabytes of dead state.json bloat and avoids structuredClone churn.
         return;
       }
+      if (event.type === "stream_incomplete") {
+        toolStreamIncompleteReason = event.reason;
+        return;
+      }
       if (event.type === "text_delta") {
         turnCostGuard.observeTextDelta(event.text);
       }
@@ -1158,16 +1169,42 @@ export class AgentOrchestrator {
               const list = turn.toolCalls ?? [];
               const idx = list.findIndex((item) => item.id === event.toolCall.id);
               if (idx >= 0) {
+                const prev = list[idx];
+                const incoming = event.toolCall;
+                // Strictly monotonic fail-closed origin/read-only merge:
+                // - A pure `tool_result` frame omitting `origin` preserves a prior verified `builtin` tool_use.
+                // - Once a call was recorded without verified `builtin` origin, a later frame for the same ID
+                //   can NEVER upgrade it to `builtin / readOnlyVerified: true`.
+                const prevVerifiedBuiltin =
+                  prev.origin === "builtin" && prev.readOnlyVerified === true;
+                const incomingIsPureResult =
+                  incoming.origin === undefined && incoming.readOnlyVerified === undefined;
+                const mergedOrigin =
+                  incomingIsPureResult
+                    ? prev.origin
+                    : prev.origin && prev.origin !== "builtin"
+                      ? prev.origin
+                      : incoming.origin ?? prev.origin;
+                const mergedReadOnly =
+                  incomingIsPureResult
+                    ? prev.readOnlyVerified
+                    : prevVerifiedBuiltin &&
+                        mergedOrigin === "builtin" &&
+                        incoming.readOnlyVerified !== false
+                      ? true
+                      : false;
                 const merged: ToolCallItem = {
-                  ...list[idx],
-                  ...event.toolCall,
+                  ...prev,
+                  ...incoming,
                   name:
-                    event.toolCall.name === "tool_result" && list[idx].name
-                      ? list[idx].name
-                      : event.toolCall.name,
-                  input: event.toolCall.input ?? list[idx].input,
-                  output: event.toolCall.output ?? list[idx].output,
-                  summary: event.toolCall.summary ?? list[idx].summary,
+                    incoming.name === "tool_result" && prev.name
+                      ? prev.name
+                      : incoming.name,
+                  ...(mergedOrigin !== undefined ? { origin: mergedOrigin } : {}),
+                  ...(mergedReadOnly !== undefined ? { readOnlyVerified: mergedReadOnly } : {}),
+                  input: incoming.input ?? prev.input,
+                  output: incoming.output ?? prev.output,
+                  summary: incoming.summary ?? prev.summary,
                 };
                 list[idx] = merged;
                 mergedToolCall = merged;
@@ -1323,48 +1360,45 @@ export class AgentOrchestrator {
       if (existingSessionId && !result.aborted && !turnAbortController.signal.aborted) {
         const snapshotThread = this.store.getThread(threadId);
         const snapshotTurn = snapshotThread?.turns.find((t) => t.id === assistantTurnId);
+        const isTerminalFailure =
+          result.exitCode !== 0 ||
+          (Boolean(snapshotTurn?.error) && !(snapshotTurn?.content ?? "").trim());
         const combinedErr = `${snapshotTurn?.error ?? ""}\n${
           result.exitCode !== 0 ? snapshotTurn?.content ?? "" : ""
         }`;
-        if (this.isContextOverflowError(combinedErr)) {
+        if (isTerminalFailure && this.isContextOverflowError(combinedErr)) {
           flushDeltaBroadcast();
 
-          let hasModifiedFiles = false;
-          let modifiedFileCount = 0;
-          let treeCheckUncertain = false;
-          if (!beforeTree || !origin || !this.gitService) {
-            // Fail-closed: if we could not capture both pre-run Git tree AND origin
-            // (worktreeRoot/gitDir/branch/HEAD), we cannot prove the workspace and HEAD were untouched.
-            treeCheckUncertain = true;
-          } else {
-            const [midTree, midOrigin] = await Promise.all([
-              this.gitService.captureCheckpointTree(cwd),
-              this.gitService.getCheckpointOrigin(cwd),
+          let midTree: string | null = null;
+          let midOrigin: CheckpointOrigin | undefined;
+          if (beforeTree && origin && this.gitService) {
+            [midTree, midOrigin] = await Promise.all([
+              this.gitService.captureCheckpointTree(cwd).catch(() => null),
+              this.gitService.getCheckpointOrigin(cwd).catch(() => undefined),
             ]);
-            if (!midTree || !midOrigin) {
-              treeCheckUncertain = true;
-            } else {
-              if (!sameCheckpointOrigin(origin, midOrigin)) {
-                hasModifiedFiles = true;
-              }
-              if (midTree !== beforeTree) {
-                hasModifiedFiles = true;
-                const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
-                modifiedFileCount = midStats.changedFiles;
-              }
-            }
           }
 
-          // Independently check ALL executed tools against the strict read-only allowlist
-          // (even when the Git working tree is unchanged, a shell/MCP/unknown command may have
-          // caused external side effects outside the repo).
-          const nonReadOnlyTools = (snapshotTurn?.toolCalls ?? []).filter(
-            (tc) => !isStrictlyReadOnlyToolCall(tc),
-          );
-          const mayHaveSideEffects =
-            hasModifiedFiles || treeCheckUncertain || nonReadOnlyTools.length > 0;
+          const retryDecision = evaluateOverflowAutoRetryEligibility({
+            isNativeResume: Boolean(existingSessionId),
+            aborted: Boolean(result.aborted || turnAbortController.signal.aborted),
+            isOverflowError: true,
+            beforeTree,
+            origin,
+            midTree,
+            midOrigin,
+            toolCalls: snapshotTurn?.toolCalls,
+            toolRecordComplete:
+              agentSupportsStructuredToolStream(participant.agentId) &&
+              !toolStreamIncompleteReason,
+          });
 
-          if (mayHaveSideEffects) {
+          if (!retryDecision.allowed) {
+            let modifiedFileCount = 0;
+            if (retryDecision.reason === "files-modified" && beforeTree && midTree && this.gitService) {
+              const midStats = await this.gitService.computeCheckpointStats(cwd, beforeTree, midTree);
+              modifiedFileCount = midStats.changedFiles;
+            }
+
             const digest = buildCompactContextDigest(snapshotThread?.turns ?? [], 10_000);
             if (!ephemeralSession) {
               this.store.compactThreadSession(
@@ -1376,17 +1410,19 @@ export class AgentOrchestrator {
             }
             overflowPausedAfterEdits = true;
             overflowPauseDigest = digest || undefined;
-            const toolSummary = Array.from(new Set(nonReadOnlyTools.map((tc) => tc.name)))
-              .slice(0, 3)
-              .join(" / ");
+            const toolSummary = retryDecision.blockingTools.slice(0, 3).join(" / ");
             overflowPauseMessage =
-              modifiedFileCount > 0
+              retryDecision.reason === "files-modified" && modifiedFileCount > 0
                 ? `原会话已触达模型上下文上限；本轮已修改 ${modifiedFileCount} 个工作区文件（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。`
-                : hasModifiedFiles
-                  ? "原会话已触达模型上下文上限；检测到工作区状态已发生变化（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。"
-                  : treeCheckUncertain
-                    ? "原会话已触达模型上下文上限；未能获取完整的工作区 Git 快照以确认是否无改动，为避免重复执行副作用操作未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
-                    : `原会话已触达模型上下文上限；本轮已执行可能产生副作用的命令或工具（${toolSummary || "非只读工具"}），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。`;
+                : retryDecision.reason === "files-modified" || retryDecision.reason === "origin-changed"
+                  ? "原会话已触达模型上下文上限；检测到工作区或分支状态已发生变化（所有改动均已保留），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前改动后直接发送「继续」即可在干净窗口续接。"
+                  : retryDecision.reason === "snapshot-uncertain"
+                    ? "原会话已触达模型上下文上限；未能获取完整的工作区 Git 快照与范围信息以确认无改动，为避免重复执行副作用操作未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
+                    : retryDecision.reason === "incomplete-tool-record"
+                      ? "原会话已触达模型上下文上限；本轮工具调用记录不完整（输出截断、解析失败或当前 CLI 不提供结构化工具流），无法确认是否产生副作用，已暂停且未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。"
+                      : retryDecision.reason === "incomplete-tool-call"
+                        ? `原会话已触达模型上下文上限；存在未完成或缺少结束结果的工具调用（${toolSummary || "未完成调用"}），无法确认是否产生副作用，已暂停且未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。`
+                        : `原会话已触达模型上下文上限；本轮已执行非内置只读或来源未验证的命令/工具（${toolSummary || "非只读工具"}），为避免重复执行未自动重跑。已归档旧会话并准备好工程摘要，请确认当前状态后直接发送「继续」即可在干净窗口续接。`;
           } else {
             // Preserve failed attempt's consumption in auxiliary overhead WITHOUT mixing it into active contextTokens
             if (snapshotTurn?.usage) {
@@ -1697,6 +1733,12 @@ export class AgentOrchestrator {
     ) {
       return { ok: false, error: "该轮没有可安全回滚的检查点；可以查看 Diff 或在原工作树手动处理。" };
     }
+    if (typeof checkpoint.origin.scopePrefix !== "string") {
+      return {
+        ok: false,
+        error: "旧检查点未记录目录范围，无法确认可安全恢复的范围；可以查看 Diff 或在原工作树手动处理。",
+      };
+    }
     const resolved = resolveThreadExecutionCwd(thread, workspace.path);
     if (!resolved.ok) return { ok: false, error: resolved.error };
 
@@ -1707,10 +1749,37 @@ export class AgentOrchestrator {
         expectedCurrentTree: checkpoint.afterTree,
       });
       if (!result.ok) return result;
-      this.store.updateTurn(threadId, turnId, (current) => {
-        if (current.checkpoint) current.checkpoint.rolledBackAt = new Date().toISOString();
-      });
-      return { ok: true };
+      try {
+        const updated = this.store.updateTurn(threadId, turnId, (current) => {
+          if (current.checkpoint) current.checkpoint.rolledBackAt = new Date().toISOString();
+        });
+        if (!updated) {
+          throw new Error("回滚目标轮次已不存在，无法写入回滚标记。");
+        }
+        this.broadcast({ type: "turn-updated", threadId, turn: updated });
+        return { ok: true };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const reverted = await this.gitService
+          .rollbackToTree(resolved.cwd, checkpoint.afterTree, {
+            origin: checkpoint.origin,
+            expectedCurrentTree: checkpoint.beforeTree,
+          })
+          .catch((compError: unknown) => ({
+            ok: false,
+            error: compError instanceof Error ? compError.message : String(compError),
+          }));
+        if (!reverted.ok) {
+          return {
+            ok: false,
+            error: `保存回滚标记失败，且检测到工作区已有新的改动或状态变化，为避免覆盖较新编辑已保留当前文件，请检查工作区：${reason}${reverted.error ? `（补偿校验：${reverted.error}）` : ""}`,
+          };
+        }
+        return {
+          ok: false,
+          error: `保存回滚标记失败，已安全恢复回滚前的文件状态：${reason}`,
+        };
+      }
     } finally {
       this.pendingMutatingThreads.delete(threadId);
     }
@@ -4806,23 +4875,59 @@ export class AgentOrchestrator {
       }
 
       if (rerun?.rollbackCode) {
-        const checkpoints = discardedTurns.flatMap((turn): TurnCheckpoint[] => {
+        const nonParallelAssistantTurns = discardedTurns.filter(
+          (turn) => turn.role === "assistant" && !turn.parallelWorktree,
+        );
+        const hasMissingStartCheckpoint = nonParallelAssistantTurns.some(
+          (turn) =>
+            turn.checkpointCaptureFailed === true ||
+            (!turn.checkpoint &&
+              !turn.parallelGroupId &&
+              turn.permissionMode !== "plan"),
+        );
+        if (hasMissingStartCheckpoint) {
+          return {
+            ok: false,
+            error:
+              "待替换的历史中存在缺少开始检查点快照的可写轮次，无法安全回滚到目标轮次前，未回滚或替换历史。可取消勾选回滚，仅重发消息。",
+          };
+        }
+        const unrolledNonParallelCheckpoints = discardedTurns.flatMap((turn): TurnCheckpoint[] => {
           const cp = turn.checkpoint;
-          return !turn.parallelWorktree && cp && !cp.rolledBackAt &&
-            (cp.changedFiles > 0 || (cp.afterTree && cp.beforeTree !== cp.afterTree))
-            ? [cp]
-            : [];
+          return !turn.parallelWorktree && cp && !cp.rolledBackAt ? [cp] : [];
         });
-        if (checkpoints.length > 0) {
-          const first = checkpoints[0];
-          const last = checkpoints[checkpoints.length - 1];
-          if (!this.gitService || !first.origin || !last.afterTree || checkpoints.some((cp, index) =>
-            !cp.origin || !cp.afterTree || !sameCheckpointOrigin(first.origin!, cp.origin) ||
-            (index > 0 && checkpoints[index - 1].afterTree !== cp.beforeTree),
-          )) {
+        const hasIncompleteCheckpoint = unrolledNonParallelCheckpoints.some(
+          (cp) => !cp.afterTree || !cp.origin || typeof cp.origin.scopePrefix !== "string",
+        );
+        const changedCheckpoints = unrolledNonParallelCheckpoints.filter(
+          (cp) => cp.changedFiles > 0 || (cp.afterTree && cp.beforeTree !== cp.afterTree),
+        );
+        if (hasIncompleteCheckpoint) {
+          return {
+            ok: false,
+            error:
+              "后续检查点缺少结束快照或目录范围信息，无法确认可安全回滚的范围，未回滚或替换历史。可取消勾选回滚，仅重发消息。",
+          };
+        }
+        if (changedCheckpoints.length > 0) {
+          const first = unrolledNonParallelCheckpoints[0];
+          const last = unrolledNonParallelCheckpoints[unrolledNonParallelCheckpoints.length - 1];
+          if (
+            !this.gitService ||
+            !first?.origin ||
+            !last?.afterTree ||
+            unrolledNonParallelCheckpoints.some(
+              (cp, index) =>
+                !cp.origin ||
+                !cp.afterTree ||
+                !sameCheckpointOrigin(first.origin!, cp.origin) ||
+                (index > 0 && unrolledNonParallelCheckpoints[index - 1].afterTree !== cp.beforeTree),
+            )
+          ) {
             return {
               ok: false,
-              error: "后续检查点来源不明、不连续或已换分支，未回滚或替换历史。可取消勾选回滚，仅重发消息。",
+              error:
+                "后续检查点来源不明、不连续或目录范围/分支已变化，未回滚或替换历史。可取消勾选回滚，仅重发消息。",
             };
           }
           restore = { origin: first.origin, beforeTree: first.beforeTree, afterTree: last.afterTree };

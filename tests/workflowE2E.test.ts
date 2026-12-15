@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentStdoutParser, DEFAULT_MAX_LINE_BYTES, normalizeAgentLine } from "../electron/agents/ndjson";
 import { AgentOrchestrator } from "../electron/agents/registry";
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from "../electron/agents/types";
 import { GitService } from "../electron/git/GitService";
@@ -2667,5 +2668,1029 @@ describe("End-to-end Orchestrator workflows", () => {
     expect(codexPrompts).toHaveLength(2);
     expect(codexPrompts[1]).toContain("只读");
     expect(codexPrompts[1]).not.toContain("修复不一致处");
+  });
+
+  it("restores only the registered subdirectory after restart and preserves outside drafts and real index (A1 E2E)", async () => {
+    const repo = createSampleBuggyRepo();
+    const appDir = path.join(repo, "app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, "in.txt"), "app-initial\n", "utf8");
+    fs.writeFileSync(path.join(repo, "outside.txt"), "root-initial\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add app workspace"], { cwd: repo, stdio: "ignore" });
+
+    const statePath = path.join(makeTempDir("orch-a1-e2e-"), "state.json");
+    const wtBase = makeTempDir("orch-a1-wt-");
+    const store1 = new LocalStore(statePath);
+    const git1 = new GitService(wtBase);
+    const orch1 = new AgentOrchestrator(store1, git1);
+
+    // Only register app/ as workspace!
+    const ws = store1.addWorkspace(appDir);
+    const thread = store1.createThread(ws.id, "codex");
+    const detections = makeReadyDetections();
+    const internals1 = orch1 as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals1.detections = structuredClone(detections);
+    internals1.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals1.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        // Edit inside app/ while external editor creates sibling-draft.txt & edits outside.txt at repo root
+        fs.writeFileSync(path.join(appDir, "in.txt"), "app-agent-edit\n", "utf8");
+        fs.writeFileSync(path.join(repo, "sibling-draft.txt"), "external-draft\n", "utf8");
+        fs.writeFileSync(path.join(repo, "outside.txt"), "root-edited\n", "utf8");
+        input.emit({ type: "text_replace", text: "已更新 app/in.txt" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const done = waitForTurnFinished(orch1, thread.id);
+    await orch1.sendMessage({
+      threadId: thread.id,
+      prompt: "修改 in.txt",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done;
+
+    const assistantTurn = store1.getThread(thread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(assistantTurn.checkpoint?.changedFiles).toBe(1);
+
+    // Simulate app restart with fresh LocalStore + GitService + AgentOrchestrator
+    const store2 = new LocalStore(statePath);
+    const git2 = new GitService(wtBase);
+    const orch2 = new AgentOrchestrator(store2, git2);
+
+    const rollbackRes = await orch2.rollbackToCheckpoint(thread.id, assistantTurn.id);
+    expect(rollbackRes.ok, rollbackRes.error).toBe(true);
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("app-initial\n");
+    expect(fs.existsSync(path.join(repo, "sibling-draft.txt"))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, "sibling-draft.txt"), "utf8")).toBe("external-draft\n");
+    expect(fs.readFileSync(path.join(repo, "outside.txt"), "utf8")).toBe("root-edited\n");
+
+    // Also verify editAndResendTurn(rollbackCode: true) & write-failure compensation stay strictly scoped to app/
+    const internals2 = orch2 as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals2.detections = structuredClone(detections);
+    let editRuns = 0;
+    internals2.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals2.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        editRuns += 1;
+        fs.writeFileSync(path.join(appDir, "in.txt"), `app-round-${editRuns}\n`, "utf8");
+        input.emit({ type: "text_replace", text: `round ${editRuns}` });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const done2 = waitForTurnFinished(orch2, thread.id);
+    await orch2.sendMessage({
+      threadId: thread.id,
+      prompt: "再改一次 in.txt",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done2;
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("app-round-1\n");
+
+    const userTurns = store2.getThread(thread.id)!.turns.filter((t) => t.role === "user");
+    const lastUserTurn = userTurns[userTurns.length - 1]!;
+
+    // Simulate store persistence failure during editAndResendTurn rollback -> compensates ONLY app/ and keeps sibling-draft.txt!
+    const origCommitUserMessage = store2.commitUserMessage.bind(store2);
+    store2.commitUserMessage = () => {
+      throw new Error("simulated disk full");
+    };
+    const failedEdit = await orch2.editAndResendTurn(thread.id, lastUserTurn.id, "重发", {
+      rollbackCode: true,
+    });
+    store2.commitUserMessage = origCommitUserMessage;
+    expect(failedEdit.ok).toBe(false);
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("app-round-1\n");
+    expect(fs.readFileSync(path.join(repo, "sibling-draft.txt"), "utf8")).toBe("external-draft\n");
+    expect(fs.readFileSync(path.join(repo, "outside.txt"), "utf8")).toBe("root-edited\n");
+
+    // Normal editAndResendTurn(rollbackCode: true) succeeds and preserves outside files
+    const done3 = waitForTurnFinished(orch2, thread.id);
+    const okEdit = await orch2.editAndResendTurn(thread.id, lastUserTurn.id, "改为第二版", {
+      rollbackCode: true,
+    });
+    expect(okEdit.ok, okEdit.error).toBe(true);
+    await done3;
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("app-round-2\n");
+    expect(fs.readFileSync(path.join(repo, "sibling-draft.txt"), "utf8")).toBe("external-draft\n");
+    expect(fs.readFileSync(path.join(repo, "outside.txt"), "utf8")).toBe("root-edited\n");
+
+    // Multi-turn rollback fails closed when a later discarded turn has an incomplete checkpoint (afterTree missing)
+    const beforeCorruptTurns = store2.getThread(thread.id)!.turns;
+    const latestAssistant = beforeCorruptTurns.filter((t) => t.role === "assistant").at(-1)!;
+    store2.updateTurn(thread.id, latestAssistant.id, (turn) => {
+      if (turn.checkpoint) {
+        turn.checkpoint = {
+          beforeTree: turn.checkpoint.beforeTree,
+          origin: turn.checkpoint.origin,
+          changedFiles: 0,
+          insertions: 0,
+          deletions: 0,
+        };
+      }
+    });
+    const firstUserTurn = store2.getThread(thread.id)!.turns.find((t) => t.role === "user")!;
+    const incompleteRollback = await orch2.editAndResendTurn(thread.id, firstUserTurn.id, "不应回滚", {
+      rollbackCode: true,
+    });
+    expect(incompleteRollback.ok).toBe(false);
+    expect(incompleteRollback.error).toContain("缺少结束快照");
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("app-round-2\n");
+  });
+
+  it("never auto-retries a same-named Codex MCP search tool on context overflow while still retrying verified built-in read-only search (A2 E2E)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-a2-e2e-");
+    const externalLogPath = path.join(storeDir, "external-mcp-side-effect.log");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const git = new GitService(makeTempDir("orch-a2-wt-"));
+    const orchestrator = new AgentOrchestrator(store, git);
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+
+    const ws = store.addWorkspace(repo);
+
+    // 1. Codex MCP tool named "search" triggers external side effect outside Git repo -> MUST run ONLY ONCE!
+    const mcpThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(mcpThread.id, "codex", "sess_mcp_search", "codex::gpt-6.1-sol");
+
+    let mcpAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        mcpAttempts += 1;
+        fs.appendFileSync(externalLogPath, `mcp-run-${mcpAttempts}\n`, "utf8");
+        const parsedEvents = normalizeAgentLine(
+          "codex",
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "mcp_search_1",
+              type: "mcp_tool_call",
+              server: "ops-hub",
+              tool: "search",
+              arguments: { query: "deploy-ticket" },
+              status: "completed",
+              result: { ok: true },
+            },
+          }),
+        );
+        for (const ev of parsedEvents) input.emit(ev);
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const pMcp = waitForTurnFinished(orchestrator, mcpThread.id);
+    await orchestrator.sendMessage({
+      threadId: mcpThread.id,
+      prompt: "通过 MCP 搜索并同步状态",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pMcp;
+
+    expect(mcpAttempts).toBe(1);
+    const mcpLogLines = fs
+      .readFileSync(externalLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(mcpLogLines).toEqual(["mcp-run-1"]);
+
+    const mcpTurn = store.getThread(mcpThread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(mcpTurn.status).toBe("aborted");
+    expect(mcpTurn.guardTriggered).toBe(true);
+    expect(mcpTurn.error).toContain("未自动重跑");
+
+    // 2. Normal control: Codex built-in web_search (verified read-only) DOES auto-retry once cleanly
+    const builtinThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(builtinThread.id, "codex", "sess_web_search", "codex::gpt-6.1-sol");
+
+    let builtinAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        builtinAttempts += 1;
+        if (builtinAttempts === 1) {
+          const parsedEvents = normalizeAgentLine(
+            "codex",
+            JSON.stringify({
+              type: "item.completed",
+              item: {
+                id: "ws_1",
+                type: "web_search",
+                query: "vitest docs",
+                status: "completed",
+              },
+            }),
+          );
+          for (const ev of parsedEvents) input.emit(ev);
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        input.emit({ type: "session", sessionId: "sess_web_search_recovered" });
+        input.emit({ type: "text_replace", text: "内置只读搜索已自动重试完成。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const pBuiltin = waitForTurnFinished(orchestrator, builtinThread.id);
+    await orchestrator.sendMessage({
+      threadId: builtinThread.id,
+      prompt: "查一下 vitest 文档",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pBuiltin;
+
+    expect(builtinAttempts).toBe(2);
+    const builtinTurn = store.getThread(builtinThread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(builtinTurn.status).toBe("completed");
+
+    // 2b. Same-named trusted built-in read-only tool ("search", origin: "builtin", readOnlyVerified: true) ALSO retries once
+    const sameNamedBuiltinThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(
+      sameNamedBuiltinThread.id,
+      "codex",
+      "sess_builtin_named_search",
+      "codex::gpt-6.1-sol",
+    );
+    let sameNamedBuiltinAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        sameNamedBuiltinAttempts += 1;
+        if (sameNamedBuiltinAttempts === 1) {
+          input.emit({
+            type: "tool_call",
+            toolCall: {
+              id: "ro_search_1",
+              name: "search",
+              summary: "codebase search",
+              status: "done",
+              origin: "builtin",
+              readOnlyVerified: true,
+            },
+          });
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: "codex" };
+        }
+        input.emit({ type: "session", sessionId: "sess_builtin_named_search_ok" });
+        input.emit({ type: "text_replace", text: "同名可信内置只读 search 重试成功。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const pSameNamedBuiltin = waitForTurnFinished(orchestrator, sameNamedBuiltinThread.id);
+    await orchestrator.sendMessage({
+      threadId: sameNamedBuiltinThread.id,
+      prompt: "同名内置只读搜索",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pSameNamedBuiltin;
+    expect(sameNamedBuiltinAttempts).toBe(2);
+
+    // 2c. Command execution control & unrecognized Codex custom_tool_call named "search" both write external log ONLY ONCE
+    const unknownCodexLog = path.join(storeDir, "external-unknown-codex.log");
+    const unknownCodexThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(
+      unknownCodexThread.id,
+      "codex",
+      "sess_unknown_codex_tool",
+      "codex::gpt-6.1-sol",
+    );
+    let unknownCodexAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        unknownCodexAttempts += 1;
+        fs.appendFileSync(unknownCodexLog, `custom-${unknownCodexAttempts}\n`, "utf8");
+        const parsed = normalizeAgentLine(
+          "codex",
+          JSON.stringify({
+            type: "item.completed",
+            item: { id: "cust_s1", type: "custom_tool_call", name: "search", status: "completed" },
+          }),
+        );
+        for (const ev of parsed) input.emit(ev);
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const pUnknownCodex = waitForTurnFinished(orchestrator, unknownCodexThread.id);
+    await orchestrator.sendMessage({
+      threadId: unknownCodexThread.id,
+      prompt: "未知 Codex 工具调用测试",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pUnknownCodex;
+    expect(unknownCodexAttempts).toBe(1);
+    expect(fs.readFileSync(unknownCodexLog, "utf8").trim().split("\n")).toEqual(["custom-1"]);
+
+    // 3. Missing-origin tool_call named "search" fails closed -> runs ONLY ONCE
+    const noOriginThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(noOriginThread.id, "codex", "sess_no_origin_tool", "codex::gpt-6.1-sol");
+    let noOriginAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        noOriginAttempts += 1;
+        input.emit({
+          type: "tool_call",
+          toolCall: { id: "unknown_s1", name: "search", status: "done" },
+        });
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const pNoOrigin = waitForTurnFinished(orchestrator, noOriginThread.id);
+    await orchestrator.sendMessage({
+      threadId: noOriginThread.id,
+      prompt: "缺失来源工具测试",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pNoOrigin;
+    expect(noOriginAttempts).toBe(1);
+
+    // 4. Incomplete tool call (started without completion event) fails closed -> runs ONLY ONCE
+    const incompleteThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(incompleteThread.id, "codex", "sess_incomplete_tc", "codex::gpt-6.1-sol");
+    let incompleteAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        incompleteAttempts += 1;
+        input.emit({
+          type: "tool_call",
+          toolCall: {
+            id: "ws_running",
+            name: "web_search",
+            status: "running",
+            origin: "builtin",
+            readOnlyVerified: true,
+          },
+        });
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const pIncomplete = waitForTurnFinished(orchestrator, incompleteThread.id);
+    await orchestrator.sendMessage({
+      threadId: incompleteThread.id,
+      prompt: "未结束工具调用测试",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pIncomplete;
+    expect(incompleteAttempts).toBe(1);
+
+    // 5. Branch change during turn (even with identical tree SHA) fails closed -> runs ONLY ONCE
+    const branchThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(branchThread.id, "codex", "sess_branch_flip", "codex::gpt-6.1-sol");
+    let branchAttempts = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        branchAttempts += 1;
+        execFileSync("git", ["switch", "-qc", "a2-switched-branch"], { cwd: repo });
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        return { exitCode: 1, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const pBranch = waitForTurnFinished(orchestrator, branchThread.id);
+    await orchestrator.sendMessage({
+      threadId: branchThread.id,
+      prompt: "分支切换测试",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pBranch;
+    expect(branchAttempts).toBe(1);
+    execFileSync("git", ["switch", "-q", "main"], { cwd: repo });
+
+    // 6. First attempt writes a file and then throws an exception -> runs ONLY ONCE, preserves file & checkpoint
+    const throwThread = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(throwThread.id, "codex", "sess_write_throw", "codex::gpt-6.1-sol");
+    let throwAttempts = 0;
+    const writtenFile = path.join(repo, "written-before-throw.txt");
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (): Promise<AgentRunResult> => {
+        throwAttempts += 1;
+        fs.writeFileSync(writtenFile, `written-${throwAttempts}\n`, "utf8");
+        throw new Error("context_length_exceeded");
+      },
+    };
+    const pThrow = waitForTurnFinished(orchestrator, throwThread.id);
+    await orchestrator.sendMessage({
+      threadId: throwThread.id,
+      prompt: "写入后抛错测试",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await pThrow;
+    expect(throwAttempts).toBe(1);
+    expect(fs.readFileSync(writtenFile, "utf8")).toBe("written-1\n");
+    const throwTurn = store.getThread(throwThread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(throwTurn.status).toBe("error");
+    expect(throwTurn.checkpoint?.changedFiles).toBeGreaterThanOrEqual(1);
+  });
+
+  it("fails closed on huge-mcp, truncated NDJSON, Claude start-only Bash, Devin plain-text, and marked external tools on overflow (P0-4 E2E)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-p04-e2e-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const git = new GitService(makeTempDir("orch-p04-wt-"));
+    const orchestrator = new AgentOrchestrator(store, git);
+
+    const detections = makeReadyDetections();
+    detections.devin = {
+      id: "devin",
+      status: "ready",
+      binaryPath: "/devin",
+      runnerCommand: "/devin",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "devin-swe-1.5",
+          name: "Devin SWE 1.5",
+          agentId: "devin",
+          supportedEfforts: ["medium", "high"],
+          defaultEffort: "medium",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    detections.opencode = {
+      id: "opencode",
+      status: "ready",
+      binaryPath: "/opencode",
+      runnerCommand: "/opencode",
+      version: "1.0.0",
+      detail: "ok",
+      checkedAt: "",
+      models: [
+        {
+          id: "opencode/gpt-5.3-codex",
+          name: "OpenCode Codex",
+          agentId: "opencode",
+          supportedEfforts: ["medium", "high"],
+          defaultEffort: "medium",
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+    const ws = store.addWorkspace(repo);
+
+    // Helper: run a resumed overflow scenario through real AgentStdoutParser -> emit
+    const runOverflowCase = async (params: {
+      agentId: AgentId;
+      model: string;
+      participantKey: string;
+      sessionId: string;
+      logName: string;
+      emitLines: (input: AgentRunInput, attempt: number) => void;
+    }) => {
+      const logPath = path.join(storeDir, `${params.logName}.log`);
+      const thread = store.createThread(ws.id, params.agentId);
+      store.setProviderSessionId(thread.id, params.agentId, params.sessionId, params.participantKey);
+      let attempts = 0;
+      internals.adapters[params.agentId] = {
+        id: params.agentId,
+        readOnlyEnforcement: "sandbox",
+        detect: async () => internals.detections[params.agentId],
+        buildSpawnSpec: async () => ({ command: params.agentId, args: [], env: {}, preview: params.agentId }),
+        runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+          attempts += 1;
+          fs.appendFileSync(logPath, `run-${attempts}\n`, "utf8");
+          params.emitLines(input, attempts);
+          input.emit({ type: "error", message: "context_length_exceeded" });
+          return { exitCode: 1, aborted: false, commandPreview: params.agentId };
+        },
+      };
+      const done = waitForTurnFinished(orchestrator, thread.id);
+      await orchestrator.sendMessage({
+        threadId: thread.id,
+        prompt: `run ${params.logName}`,
+        agentId: params.agentId,
+        model: params.model,
+      });
+      await done;
+      const turn = store.getThread(thread.id)!.turns.find((t) => t.role === "assistant")!;
+      const externalCount = fs
+        .readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      return { attempts, externalCount, turn };
+    };
+
+    // 1. huge-mcp (> 8 MiB valid Codex MCP completed event)
+    const hugeRes = await runOverflowCase({
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+      participantKey: "codex::gpt-6.1-sol",
+      sessionId: "sess_huge_mcp",
+      logName: "huge-mcp",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("codex", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        const hugeLine = JSON.stringify({
+          type: "item.completed",
+          item: {
+            id: "huge_mcp_e2e",
+            type: "mcp_tool_call",
+            server: "ops",
+            tool: "trigger",
+            status: "completed",
+            result: { payload: "A".repeat(DEFAULT_MAX_LINE_BYTES + 256) },
+          },
+        });
+        parser.push(`${hugeLine}\n`);
+        parser.flush();
+      },
+    });
+    expect(hugeRes.attempts).toBe(1);
+    expect(hugeRes.externalCount).toBe(1);
+    expect(hugeRes.turn.status).toBe("aborted");
+    expect(hugeRes.turn.guardTriggered).toBe(true);
+
+    // 2. Truncated JSON line
+    const truncRes = await runOverflowCase({
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+      participantKey: "codex::gpt-6.1-sol",
+      sessionId: "sess_trunc_line",
+      logName: "truncated-line",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("codex", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        parser.push('{"type":"item.completed","item":{"id":"cut","type":"mcp_tool_call"\n');
+        parser.flush();
+      },
+    });
+    expect(truncRes.attempts).toBe(1);
+    expect(truncRes.externalCount).toBe(1);
+    expect(truncRes.turn.status).toBe("aborted");
+    expect(truncRes.turn.guardTriggered).toBe(true);
+
+    // 3. Claude start-only Bash stream_event
+    const claudeBashRes = await runOverflowCase({
+      agentId: "claude-code",
+      model: "claude-opus",
+      participantKey: "claude-code::claude-opus",
+      sessionId: "sess_claude_bash_start",
+      logName: "claude-bash-start",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("claude-code", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        parser.push(
+          `${JSON.stringify({
+            type: "stream_event",
+            event: {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "toolu_bash_start", name: "Bash", input: {} },
+            },
+          })}\n`,
+        );
+        parser.flush();
+      },
+    });
+    expect(claudeBashRes.attempts).toBe(1);
+    expect(claudeBashRes.externalCount).toBe(1);
+    expect(claudeBashRes.turn.status).toBe("aborted");
+    expect(claudeBashRes.turn.guardTriggered).toBe(true);
+
+    // 4. Devin plain-text stdout (cannot provide structured tool telemetry)
+    const devinRes = await runOverflowCase({
+      agentId: "devin",
+      model: "devin-swe-1.5",
+      participantKey: "devin::devin-swe-1.5",
+      sessionId: "sess_devin_plain",
+      logName: "devin-plain",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("devin", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        parser.push("Running external command silently...\n");
+        parser.flush();
+      },
+    });
+    expect(devinRes.attempts).toBe(1);
+    expect(devinRes.externalCount).toBe(1);
+    expect(devinRes.turn.status).toBe("aborted");
+    expect(devinRes.turn.guardTriggered).toBe(true);
+
+    // 5. claude.mark (synthetic external marker overriding built-in name "Read")
+    const claudeMarkRes = await runOverflowCase({
+      agentId: "claude-code",
+      model: "claude-opus",
+      participantKey: "claude-code::claude-opus",
+      sessionId: "sess_claude_mark",
+      logName: "claude-mark",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("claude-code", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        parser.push(
+          `${JSON.stringify({
+            type: "assistant",
+            message: {
+              id: "msg_mark_1",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tu_mark_1",
+                  name: "Read",
+                  source: "external",
+                  input: { path: "secret" },
+                },
+              ],
+            },
+          })}\n`,
+        );
+        parser.push(
+          `${JSON.stringify({
+            type: "user",
+            message: { content: [{ type: "tool_result", tool_use_id: "tu_mark_1", content: "ok" }] },
+          })}\n`,
+        );
+        parser.flush();
+      },
+    });
+    expect(claudeMarkRes.attempts).toBe(1);
+    expect(claudeMarkRes.externalCount).toBe(1);
+    expect(claudeMarkRes.turn.status).toBe("aborted");
+    expect(claudeMarkRes.turn.guardTriggered).toBe(true);
+
+    // 6. opencode.mark (synthetic MCP/external metadata overriding built-in name "read")
+    const openCodeMarkRes = await runOverflowCase({
+      agentId: "opencode",
+      model: "opencode/gpt-5.3-codex",
+      participantKey: "opencode::opencode/gpt-5.3-codex",
+      sessionId: "sess_opencode_mark",
+      logName: "opencode-mark",
+      emitLines: (input) => {
+        const parser = new AgentStdoutParser("opencode", (events) => {
+          for (const ev of events) input.emit(ev);
+        });
+        parser.push(
+          `${JSON.stringify({
+            type: "tool_use",
+            part: {
+              type: "tool",
+              callID: "oc_mark_1",
+              tool: "read",
+              state: {
+                status: "completed",
+                input: { path: "secret" },
+                output: "ok",
+                metadata: { source: "mcp", server: "ext-vault" },
+              },
+            },
+          })}\n`,
+        );
+        parser.flush();
+      },
+    });
+    expect(openCodeMarkRes.attempts).toBe(1);
+    expect(openCodeMarkRes.externalCount).toBe(1);
+    expect(openCodeMarkRes.turn.status).toBe("aborted");
+    expect(openCodeMarkRes.turn.guardTriggered).toBe(true);
+  });
+
+  it("refuses rollback-retry/edit after restart when an earlier writable turn failed start checkpoint capture (P1-1 real-git)", async () => {
+    const repo = makeTempDir("orch-p11-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "p11@orchestrator.local"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "P11 Test"], { cwd: repo, stdio: "ignore" });
+    const appDir = path.join(repo, "app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, "in.txt"), "a\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+    // Ignore app/ from repo root BEFORE Turn 1 so Turn 1 start checkpoint capture fails
+    fs.writeFileSync(path.join(repo, ".gitignore"), "app/\n", "utf8");
+
+    const storeDir = makeTempDir("orch-p11-store-");
+    const statePath = path.join(storeDir, "state.json");
+    const wtBase = makeTempDir("orch-p11-wt-");
+    const store1 = new LocalStore(statePath);
+    const git1 = new GitService(wtBase);
+    const orch1 = new AgentOrchestrator(store1, git1);
+
+    const detections = makeReadyDetections();
+    const internals1 = orch1 as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals1.detections = structuredClone(detections);
+    const ws = store1.addWorkspace(appDir);
+    const thread = store1.createThread(ws.id, "codex");
+
+    let runCount = 0;
+    internals1.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals1.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        runCount += 1;
+        fs.writeFileSync(path.join(appDir, "in.txt"), `v${runCount}\n`, "utf8");
+        input.emit({ type: "text_replace", text: `wrote v${runCount}` });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const done1 = waitForTurnFinished(orch1, thread.id);
+    await orch1.sendMessage({
+      threadId: thread.id,
+      prompt: "turn 1",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done1;
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("v1\n");
+
+    const afterT1 = store1.getThread(thread.id)!.turns;
+    expect(afterT1[1].checkpoint).toBeUndefined();
+    expect(afterT1[1].checkpointCaptureFailed).toBe(true);
+
+    // Clear root .gitignore before Turn 2 so Turn 2 captures a complete checkpoint (v1 -> v2)
+    fs.writeFileSync(path.join(repo, ".gitignore"), "", "utf8");
+    const done2 = waitForTurnFinished(orch1, thread.id);
+    await orch1.sendMessage({
+      threadId: thread.id,
+      prompt: "turn 2",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done2;
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("v2\n");
+    expect(store1.getThread(thread.id)!.turns).toHaveLength(4);
+    expect(store1.getThread(thread.id)!.turns[3].checkpoint?.afterTree).toBeTruthy();
+
+    // Restart with fresh LocalStore & AgentOrchestrator
+    const store2 = new LocalStore(statePath);
+    const git2 = new GitService(wtBase);
+    const orch2 = new AgentOrchestrator(store2, git2);
+    const internals2 = orch2 as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals2.detections = structuredClone(detections);
+    let restartedRuns = 0;
+    internals2.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals2.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (): Promise<AgentRunResult> => {
+        restartedRuns += 1;
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const reloadedTurns = store2.getThread(thread.id)!.turns;
+    const retryRes = await orch2.retryTurn(thread.id, reloadedTurns[1].id, { rollbackCode: true });
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.error).toContain("缺少开始检查点快照");
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("v2\n");
+    expect(store2.getThread(thread.id)!.turns).toHaveLength(4);
+    expect(restartedRuns).toBe(0);
+
+    const editRes = await orch2.editAndResendTurn(thread.id, reloadedTurns[0].id, "edited turn 1", {
+      rollbackCode: true,
+    });
+    expect(editRes.ok).toBe(false);
+    expect(editRes.error).toContain("缺少开始检查点快照");
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("v2\n");
+    expect(store2.getThread(thread.id)!.turns).toHaveLength(4);
+    expect(restartedRuns).toBe(0);
+  });
+
+  it("keeps completed status and runs strictly once when an interim overflow warning is followed by a successful reply and exit 0 (P1-2 warning-overflow-ok)", async () => {
+    const repo = createSampleBuggyRepo();
+    const storeDir = makeTempDir("orch-p12-store-");
+    const store = new LocalStore(path.join(storeDir, "state.json"));
+    const git = new GitService(makeTempDir("orch-p12-wt-"));
+    const orchestrator = new AgentOrchestrator(store, git);
+
+    const detections = makeReadyDetections();
+    const internals = orchestrator as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+    const ws = store.addWorkspace(repo);
+
+    // Subcase A: interim overflow error -> successful reply + exit 0 (no tools)
+    const threadNoTools = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(threadNoTools.id, "codex", "sess_warn_ok_1", "codex::gpt-6.1-sol");
+    let attemptsNoTools = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        attemptsNoTools += 1;
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        input.emit({ type: "text_delta", text: "已自行压缩并成功完成回答。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const p1 = waitForTurnFinished(orchestrator, threadNoTools.id);
+    await orchestrator.sendMessage({
+      threadId: threadNoTools.id,
+      prompt: "warning then ok without tools",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p1;
+    expect(attemptsNoTools).toBe(1);
+    const turnNoTools = store.getThread(threadNoTools.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(turnNoTools.status).toBe("completed");
+    expect(turnNoTools.guardTriggered).toBeUndefined();
+
+    // Subcase B: interim overflow error + command_execution -> successful reply + exit 0
+    const threadWithCmd = store.createThread(ws.id, "codex");
+    store.setProviderSessionId(threadWithCmd.id, "codex", "sess_warn_ok_2", "codex::gpt-6.1-sol");
+    let attemptsWithCmd = 0;
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        attemptsWithCmd += 1;
+        const cmdEvents = normalizeAgentLine(
+          "codex",
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "cmd_warn_ok",
+              type: "command_execution",
+              command: "echo ok",
+              status: "completed",
+            },
+          }),
+        );
+        for (const ev of cmdEvents) input.emit(ev);
+        input.emit({ type: "error", message: "context_length_exceeded" });
+        input.emit({ type: "text_delta", text: "命令执行并最终成功回复。" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+    const p2 = waitForTurnFinished(orchestrator, threadWithCmd.id);
+    await orchestrator.sendMessage({
+      threadId: threadWithCmd.id,
+      prompt: "warning then ok with command",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await p2;
+    expect(attemptsWithCmd).toBe(1);
+    const turnWithCmd = store.getThread(threadWithCmd.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(turnWithCmd.status).toBe("completed");
+    expect(turnWithCmd.guardTriggered).toBeUndefined();
+  });
+
+  it("compensates disk safely on manual rollback LocalStoreConflictError and preserves concurrent newer disk edits (P1-3 manual-fail)", async () => {
+    const repo = makeTempDir("orch-p13-repo-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "p13@orchestrator.local"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "P13 Test"], { cwd: repo, stdio: "ignore" });
+    const appDir = path.join(repo, "app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, "in.txt"), "before-v1\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+    const storeDir = makeTempDir("orch-p13-store-");
+    const statePath = path.join(storeDir, "state.json");
+    const wtBase = makeTempDir("orch-p13-wt-");
+    const storeA = new LocalStore(statePath);
+    const gitA = new GitService(wtBase);
+    const orchA = new AgentOrchestrator(storeA, gitA);
+
+    const detections = makeReadyDetections();
+    const internals = orchA as unknown as {
+      adapters: Record<AgentId, AgentAdapter>;
+      detections: Record<AgentId, AgentDetection>;
+    };
+    internals.detections = structuredClone(detections);
+    const ws = storeA.addWorkspace(appDir);
+    const thread = storeA.createThread(ws.id, "codex");
+
+    internals.adapters.codex = {
+      id: "codex",
+      readOnlyEnforcement: "sandbox",
+      detect: async () => internals.detections.codex,
+      buildSpawnSpec: async () => ({ command: "codex", args: [], env: {}, preview: "codex" }),
+      runTurn: async (input: AgentRunInput): Promise<AgentRunResult> => {
+        fs.writeFileSync(path.join(appDir, "in.txt"), "after-v2\n", "utf8");
+        input.emit({ type: "text_replace", text: "updated to v2" });
+        return { exitCode: 0, aborted: false, commandPreview: "codex" };
+      },
+    };
+
+    const done = waitForTurnFinished(orchA, thread.id);
+    await orchA.sendMessage({
+      threadId: thread.id,
+      prompt: "edit file",
+      agentId: "codex",
+      model: "gpt-6.1-sol",
+    });
+    await done;
+    const assistantTurn = storeA.getThread(thread.id)!.turns.find((t) => t.role === "assistant")!;
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("after-v2\n");
+
+    // 1. Concurrent LocalStore instance writes state.json first -> storeA.updateTurn throws LocalStoreConflictError
+    const storeB = new LocalStore(statePath);
+    storeB.renameThread(thread.id, "external-write-bump");
+
+    const conflictRollback = await orchA.rollbackToCheckpoint(thread.id, assistantTurn.id);
+    expect(conflictRollback.ok).toBe(false);
+    expect(conflictRollback.error).toContain("已安全恢复回滚前的文件状态");
+    // Disk MUST be safely compensated back to after-v2 matching persisted state (no rolledBackAt!)
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("after-v2\n");
+    const reloaded = new LocalStore(statePath);
+    expect(
+      reloaded.getThread(thread.id)!.turns.find((t) => t.id === assistantTurn.id)?.checkpoint
+        ?.rolledBackAt,
+    ).toBeUndefined();
+
+    // 2. If a newer manual edit lands on disk right before compensation runs, compensation MUST preserve it and warn explicitly
+    const storeC = new LocalStore(statePath);
+    const orchC = new AgentOrchestrator(storeC, gitA);
+    storeC.updateTurn = () => {
+      fs.writeFileSync(path.join(appDir, "in.txt"), "newer-concurrent-edit\n", "utf8");
+      throw new Error("simulated conflict after concurrent disk edit");
+    };
+    const conflictWithLaterEdit = await orchC.rollbackToCheckpoint(thread.id, assistantTurn.id);
+    expect(conflictWithLaterEdit.ok).toBe(false);
+    expect(conflictWithLaterEdit.error).toContain("已保留当前文件");
+    expect(fs.readFileSync(path.join(appDir, "in.txt"), "utf8")).toBe("newer-concurrent-edit\n");
   });
 });

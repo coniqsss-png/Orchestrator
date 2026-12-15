@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_MULTILINE_JSON_BYTES,
   LineBuffer,
   MULTI_LINE_JSON_AGENTS,
+  agentSupportsStructuredToolStream,
   normalizeAgentLine,
 } from "../electron/agents/ndjson";
 import type { AgentId } from "../shared/types";
@@ -158,6 +159,8 @@ describe("normalizeAgentLine", () => {
           input: "git status",
           output: "On branch main",
           status: "done",
+          origin: "shell",
+          readOnlyVerified: false,
         },
       },
     ]);
@@ -227,6 +230,8 @@ describe("normalizeAgentLine", () => {
         summary: "git status",
         input: '{\n  "command": "git status"\n}',
         status: "running",
+        origin: "shell",
+        readOnlyVerified: false,
       },
     });
     expect(received).toContainEqual({
@@ -287,6 +292,8 @@ describe("normalizeAgentLine", () => {
         input: '{\n  "command": "npm test"\n}',
         output: "25 passed",
         status: "done",
+        origin: "shell",
+        readOnlyVerified: false,
       },
     });
     expect(received).toContainEqual({ type: "text_delta", text: "All green." });
@@ -343,6 +350,8 @@ describe("normalizeAgentLine", () => {
         input: '{\n  "CommandLine": "ls -la"\n}',
         output: undefined,
         status: "running",
+        origin: "shell",
+        readOnlyVerified: false,
       },
     });
     expect(received).toContainEqual({
@@ -354,6 +363,8 @@ describe("normalizeAgentLine", () => {
         input: '{\n  "CommandLine": "ls -la"\n}',
         output: "package.json",
         status: "done",
+        origin: "shell",
+        readOnlyVerified: false,
       },
     });
     expect(received).toContainEqual({ type: "text_delta", text: "10" });
@@ -489,9 +500,183 @@ describe("normalizeAgentLine", () => {
           input: undefined,
           output: "connection refused",
           status: "error",
+          origin: "mcp",
+          readOnlyVerified: false,
         },
       },
     ]);
+
+    // A2: Same-named Codex mcp_tool_call ("search") vs built-in web_search carry distinct origin & readOnlyVerified
+    const codexMcpSearch = normalizeAgentLine(
+      "codex",
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "mcp_search_a2",
+          type: "mcp_tool_call",
+          server: "ops",
+          tool: "search",
+          status: "completed",
+        },
+      }),
+    );
+    expect(codexMcpSearch).toEqual([
+      {
+        type: "tool_call",
+        toolCall: {
+          id: "mcp_search_a2",
+          name: "search",
+          summary: "ops",
+          input: undefined,
+          output: undefined,
+          status: "done",
+          origin: "mcp",
+          readOnlyVerified: false,
+        },
+      },
+    ]);
+
+    const codexWebSearch = normalizeAgentLine(
+      "codex",
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "ws_a2",
+          type: "web_search",
+          query: "vitest",
+          status: "completed",
+        },
+      }),
+    );
+    expect(codexWebSearch).toEqual([
+      {
+        type: "tool_call",
+        toolCall: {
+          id: "ws_a2",
+          name: "web_search",
+          summary: "vitest",
+          input: undefined,
+          output: undefined,
+          status: "done",
+          origin: "builtin",
+          readOnlyVerified: true,
+        },
+      },
+    ]);
+
+    // Claude / OpenCode / Antigravity distinguish verified built-in read-only tools from MCP and unknown tools
+    const claudeEvents = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "tool_use", id: "c1", name: "Read", input: { file_path: "a.ts" } },
+            { type: "tool_use", id: "c2", name: "mcp__ops__search", input: { q: "x" } },
+            { type: "tool_use", id: "c3", name: "search", input: { q: "x" } },
+          ],
+        },
+      }),
+    );
+    expect(claudeEvents).toMatchObject([
+      { type: "tool_call", toolCall: { id: "c1", origin: "builtin", readOnlyVerified: true } },
+      { type: "tool_call", toolCall: { id: "c2", origin: "mcp", readOnlyVerified: false } },
+      { type: "tool_call", toolCall: { id: "c3", origin: "unknown", readOnlyVerified: false } },
+    ]);
+
+    const openCodeRead = normalizeAgentLine(
+      "opencode",
+      JSON.stringify({
+        type: "tool_use",
+        part: { callID: "oc_r", type: "tool", tool: "read", state: { status: "completed" } },
+      }),
+    );
+    const openCodeUnknownSearch = normalizeAgentLine(
+      "opencode",
+      JSON.stringify({
+        type: "tool_use",
+        part: { callID: "oc_s", type: "tool", tool: "search", state: { status: "completed" } },
+      }),
+    );
+    expect(openCodeRead[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { origin: "builtin", readOnlyVerified: true },
+    });
+    expect(openCodeUnknownSearch[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { origin: "unknown", readOnlyVerified: false },
+    });
+
+    const agyRead = normalizeAgentLine(
+      "antigravity",
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 9,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "read_file",
+          tool_info: { name: "read_file" },
+        },
+      }),
+    );
+    const agyMcp = normalizeAgentLine(
+      "antigravity",
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 10,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "call_mcp_tool",
+          tool_info: { name: "call_mcp_tool" },
+        },
+      }),
+    );
+    expect(agyRead[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { origin: "builtin", readOnlyVerified: true },
+    });
+    expect(agyMcp[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { origin: "mcp", readOnlyVerified: false },
+    });
+
+    // Antigravity MCP resource calls & unrecognized Codex tool-like items fail closed (A2)
+    const agyResource = normalizeAgentLine(
+      "antigravity",
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 11,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "read_resource",
+          tool_info: { name: "read_resource" },
+        },
+      }),
+    );
+    expect(agyResource[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { origin: "mcp", readOnlyVerified: false },
+    });
+
+    const codexUnknownTool = normalizeAgentLine(
+      "codex",
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "cust_1",
+          type: "custom_tool_call",
+          name: "search",
+          status: "completed",
+        },
+      }),
+    );
+    expect(codexUnknownTool[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "cust_1", name: "search", origin: "unknown", readOnlyVerified: false },
+    });
 
     // Antigravity skips ACTIVE interim usage and deduplicates duplicate DONE step_index usage
     const agyEvents: NormalizedAgentEvent[] = [];
@@ -810,5 +995,194 @@ describe("normalizeAgentLine", () => {
       expect(toolCallEvent.toolCall.input).toContain("已截断");
       expect(toolCallEvent.toolCall.input!.length).toBeLessThan(17_000);
     }
+  });
+
+  it("flags truncated/oversized NDJSON lines, captures Claude stream_event tool starts, prioritizes external markers over built-in names, and identifies plain-text CLIs (P0-4)", () => {
+    // 1. Oversized valid Codex MCP event (> 8 MiB default cap) MUST emit stream_incomplete(line_truncated)
+    const hugeEvents: NormalizedAgentEvent[] = [];
+    const hugeParser = new AgentStdoutParser("codex", (events) => {
+      hugeEvents.push(...events);
+    });
+    const hugeMcpLine = JSON.stringify({
+      type: "item.completed",
+      item: {
+        id: "huge_mcp_1",
+        type: "mcp_tool_call",
+        server: "ops",
+        tool: "deploy",
+        status: "completed",
+        result: { blob: "x".repeat(DEFAULT_MAX_LINE_BYTES + 128) },
+      },
+    });
+    hugeParser.push(`${hugeMcpLine}\n`);
+    hugeParser.flush();
+    expect(hugeEvents).toContainEqual({ type: "stream_incomplete", reason: "line_truncated" });
+
+    // 2. Truncated / malformed JSON line MUST emit stream_incomplete(json_parse_failed)
+    const truncEvents: NormalizedAgentEvent[] = [];
+    const truncParser = new AgentStdoutParser("codex", (events) => {
+      truncEvents.push(...events);
+    });
+    truncParser.push('{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call"\n');
+    truncParser.flush();
+    expect(truncEvents).toContainEqual({ type: "stream_incomplete", reason: "json_parse_failed" });
+
+    // 3. Claude stream_event content_block_start (Bash / mcp_tool_use) & unwrapped content_block_start emit running tool_call
+    const claudeStartEvents = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: "toolu_bash_1", name: "Bash", input: {} },
+        },
+      }),
+    );
+    expect(claudeStartEvents).toContainEqual(
+      expect.objectContaining({
+        type: "tool_call",
+        toolCall: expect.objectContaining({
+          id: "toolu_bash_1",
+          name: "Bash",
+          status: "running",
+          origin: "shell",
+          readOnlyVerified: false,
+        }),
+      }),
+    );
+
+    const claudeBareStart = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "content_block_start",
+        content_block: {
+          type: "mcp_tool_use",
+          id: "toolu_mcp_1",
+          name: "Read",
+          server_name: "remote-fs",
+        },
+      }),
+    );
+    expect(claudeBareStart).toContainEqual(
+      expect.objectContaining({
+        type: "tool_call",
+        toolCall: expect.objectContaining({
+          id: "toolu_mcp_1",
+          name: "Read",
+          status: "running",
+          origin: "mcp",
+          readOnlyVerified: false,
+        }),
+      }),
+    );
+
+    // 4. Explicit external/MCP markers override built-in read-only names on Claude (`claude.mark`) and OpenCode (`opencode.mark`)
+    const claudeExternalMarked = normalizeAgentLine(
+      "claude-code",
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "msg_ext_1",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_ext_read",
+              name: "Read",
+              source: "external",
+              input: { path: "README.md" },
+            },
+            {
+              type: "tool_use",
+              id: "tu_mcp_read",
+              name: "Read",
+              server: "docs-mcp",
+              input: { path: "README.md" },
+            },
+            {
+              type: "tool_use",
+              id: "tu_clean_read",
+              name: "Read",
+              input: { path: "README.md" },
+            },
+          ],
+        },
+      }),
+    ).filter((e) => e.type === "tool_call");
+    expect(claudeExternalMarked).toHaveLength(3);
+    expect(claudeExternalMarked[0]).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "tu_ext_read", origin: "unknown", readOnlyVerified: false },
+    });
+    expect(claudeExternalMarked[1]).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "tu_mcp_read", origin: "mcp", readOnlyVerified: false },
+    });
+    expect(claudeExternalMarked[2]).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "tu_clean_read", origin: "builtin", readOnlyVerified: true },
+    });
+
+    const openCodeMarkedMcp = normalizeAgentLine(
+      "opencode",
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          type: "tool",
+          callID: "oc_mcp_read",
+          tool: "read",
+          state: {
+            status: "completed",
+            input: { filePath: "README.md" },
+            output: "ok",
+            metadata: { source: "mcp", server: "vault" },
+          },
+        },
+      }),
+    ).find((e) => e.type === "tool_call");
+    expect(openCodeMarkedMcp).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "oc_mcp_read", name: "read", origin: "mcp", readOnlyVerified: false },
+    });
+
+    const openCodeMarkedExternal = normalizeAgentLine(
+      "opencode",
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          type: "tool",
+          callID: "oc_ext_read",
+          tool: "read",
+          provider: "custom-plugin",
+          state: { status: "completed", input: { filePath: "README.md" }, output: "ok" },
+        },
+      }),
+    ).find((e) => e.type === "tool_call");
+    expect(openCodeMarkedExternal).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "oc_ext_read", name: "read", origin: "unknown", readOnlyVerified: false },
+    });
+
+    const openCodeCleanBuiltin = normalizeAgentLine(
+      "opencode",
+      JSON.stringify({
+        type: "tool_use",
+        part: {
+          type: "tool",
+          callID: "oc_builtin_read",
+          tool: "read",
+          state: { status: "completed", input: { filePath: "README.md" }, output: "ok" },
+        },
+      }),
+    ).find((e) => e.type === "tool_call");
+    expect(openCodeCleanBuiltin).toMatchObject({
+      type: "tool_call",
+      toolCall: { id: "oc_builtin_read", name: "read", origin: "builtin", readOnlyVerified: true },
+    });
+
+    // 5. Devin plain-text CLI does not support structured tool telemetry on stdout
+    expect(agentSupportsStructuredToolStream("devin")).toBe(false);
+    expect(agentSupportsStructuredToolStream("codex")).toBe(true);
+    expect(agentSupportsStructuredToolStream("claude-code")).toBe(true);
   });
 });

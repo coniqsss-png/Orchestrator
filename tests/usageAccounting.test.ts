@@ -902,11 +902,25 @@ describe("Scoped usage accounting, safe compaction & cache coverage regressions"
         if (roAttempts === 1) {
           input.emit({
             type: "tool_call",
-            toolCall: { id: "tc_ro_1", name: "read_file", summary: "src/app.ts", status: "done" },
+            toolCall: {
+              id: "tc_ro_1",
+              name: "read_file",
+              summary: "src/app.ts",
+              status: "done",
+              origin: "builtin",
+              readOnlyVerified: true,
+            },
           });
           input.emit({
             type: "tool_call",
-            toolCall: { id: "tc_ro_2", name: "grep_search", summary: "version", status: "done" },
+            toolCall: {
+              id: "tc_ro_2",
+              name: "grep_search",
+              summary: "version",
+              status: "done",
+              origin: "builtin",
+              readOnlyVerified: true,
+            },
           });
           input.emit({ type: "error", message: "prompt is too long: context_length_exceeded" });
           return { exitCode: 1, aborted: false, commandPreview: "codex" };

@@ -123,6 +123,13 @@ export function resolveCheckpointRollbackView(
       title: "未记录检查点的工作树与分支，只能查看差异",
     };
   }
+  if (typeof checkpoint.origin.scopePrefix !== "string") {
+    return {
+      kind: "readonly",
+      label: "仅查看（旧版无范围）",
+      title: "旧检查点未记录目录范围，无法安全校验可恢复范围，仅支持查看差异",
+    };
+  }
   if (!checkpoint.afterTree) {
     return {
       kind: "readonly",

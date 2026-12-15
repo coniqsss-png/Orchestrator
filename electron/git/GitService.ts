@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type {
   CheckpointOrigin,
   GitCommitResult,
+  GitCommitReviewToken,
   GitFileChange,
   GitStatusSnapshot,
   WorktreeSafetySummary,
@@ -28,15 +29,59 @@ function isPathStrictlyInside(targetPath: string, rootDir: string): boolean {
   return normTarget.startsWith(prefix);
 }
 
+function stripTrailingNewline(value: string): string {
+  return value.replace(/\r?\n$/, "");
+}
+
+function normalizeScopePrefix(raw: string): string {
+  const stripped = stripTrailingNewline(raw);
+  // Preserve literal backslashes on POSIX (e.g. macOS directory literally named `pkg\demo`).
+  const slashNormalized =
+    process.platform === "win32" ? stripped.replace(/\\/g, "/") : stripped;
+  const cleaned = slashNormalized.replace(/^\/+/, "");
+  if (!cleaned) return "";
+  return cleaned.endsWith("/") ? cleaned : `${cleaned}/`;
+}
+
+function toLiteralGitPathspec(relPath: string): string {
+  return `:(literal)${relPath}`;
+}
+
+function isValidCommitReviewToken(review: unknown): review is GitCommitReviewToken {
+  if (!review || typeof review !== "object") return false;
+  const candidate = review as Partial<GitCommitReviewToken>;
+  return (
+    typeof candidate.worktreeRoot === "string" &&
+    candidate.worktreeRoot.length > 0 &&
+    (candidate.branch === null ||
+      (typeof candidate.branch === "string" && candidate.branch.length > 0)) &&
+    typeof candidate.headSha === "string" &&
+    (candidate.headSha === "" || isValidGitSha(candidate.headSha)) &&
+    typeof candidate.baseTreeSha === "string" &&
+    isValidGitSha(candidate.baseTreeSha) &&
+    typeof candidate.indexTreeSha === "string" &&
+    isValidGitSha(candidate.indexTreeSha) &&
+    typeof candidate.scopePrefix === "string" &&
+    Array.isArray(candidate.stagedPaths) &&
+    Array.isArray(candidate.outsideStagedPaths)
+  );
+}
+
 function resolveWorkspaceGitPath(cwd: string, filePath: string): string | null {
   if (typeof filePath !== "string") return null;
-  const trimmed = filePath.trim();
-  if (!trimmed || trimmed.includes("\0") || path.isAbsolute(trimmed)) return null;
+  if (
+    filePath.length === 0 ||
+    filePath.includes("\0") ||
+    /[\r\n]/.test(filePath) ||
+    path.isAbsolute(filePath)
+  ) {
+    return null;
+  }
   const resolvedRoot = path.resolve(cwd);
-  const resolvedTarget = path.resolve(resolvedRoot, trimmed);
+  const resolvedTarget = path.resolve(resolvedRoot, filePath);
   if (!isPathStrictlyInside(resolvedTarget, resolvedRoot)) return null;
   const rel = path.relative(resolvedRoot, resolvedTarget).split(path.sep).join("/");
-  return rel || null;
+  return rel.length > 0 ? rel : null;
 }
 
 function isMaxBufferError(error: unknown): boolean {
@@ -48,10 +93,14 @@ function isMaxBufferError(error: unknown): boolean {
 }
 
 export function sameCheckpointOrigin(a: CheckpointOrigin, b: CheckpointOrigin): boolean {
+  if (typeof a.scopePrefix !== "string" || typeof b.scopePrefix !== "string") {
+    return false;
+  }
   return a.worktreeRoot === b.worktreeRoot &&
     a.gitDir === b.gitDir &&
     a.branch === b.branch &&
-    a.headSha === b.headSha;
+    a.headSha === b.headSha &&
+    a.scopePrefix === b.scopePrefix;
 }
 
 async function runGit(
@@ -71,6 +120,62 @@ async function runGit(
     },
   });
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+async function runGitWithStdin(
+  cwd: string,
+  args: string[],
+  stdinText: string,
+  extraEnv?: Record<string, string>,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_TERMINAL_PROMPT: "0",
+        ...(extraEnv ?? {}),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGTERM");
+      reject(new Error("git 命令执行超时"));
+    }, 25_000);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(new Error(stderr.trim() || `git exited with code ${code ?? "null"}`));
+      }
+    });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdinText, "utf8");
+  });
 }
 
 function parseBranchHeader(line: string): { branch: string; ahead: number; behind: number } {
@@ -105,9 +210,7 @@ function parsePorcelainStatusZ(
   let ahead = 0;
   let behind = 0;
   const files: GitFileChange[] = [];
-  const normalizedPrefix = repoPrefix
-    ? repoPrefix.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/?$/, "/")
-    : "";
+  const normalizedPrefix = normalizeScopePrefix(repoPrefix);
 
   for (let i = 0; i < records.length; i += 1) {
     const record = records[i];
@@ -222,11 +325,169 @@ async function resolveSafeManagedWorktreeRemovalTarget(
 
 export class GitService {
   private readonly worktreeBaseDir: string;
+  private readonly worktreeLocks = new Map<string, Promise<void>>();
 
   constructor(worktreeBaseDir?: string) {
     this.worktreeBaseDir = worktreeBaseDir
       ? path.resolve(worktreeBaseDir)
       : path.join(os.homedir(), ".orchestrator", "worktrees");
+  }
+
+  /** Serializes in-app index/worktree mutations targeting the same Git worktree. */
+  private async withWorktreeIndexLock<T>(cwd: string, task: () => Promise<T>): Promise<T> {
+    const lockKey = await this.gitLocation(cwd, "--show-toplevel").catch(() => path.resolve(cwd));
+    const prev = this.worktreeLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => current);
+    this.worktreeLocks.set(lockKey, tail);
+
+    await prev.catch(() => undefined);
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.worktreeLocks.get(lockKey) === tail) {
+        this.worktreeLocks.delete(lockKey);
+      }
+    }
+  }
+
+  private async resolveVerifiedScopedDirectory(
+    cwd: string,
+  ): Promise<{ repoRoot: string; realCwd: string; scopePrefix: string } | null> {
+    try {
+      const [repoRoot, realCwd, prefixRes] = await Promise.all([
+        this.gitLocation(cwd, "--show-toplevel"),
+        fs.realpath(cwd),
+        runGit(cwd, ["rev-parse", "--show-prefix"]),
+      ]);
+      const scopePrefix = normalizeScopePrefix(prefixRes.stdout);
+      if (!scopePrefix) {
+        return realCwd === repoRoot ? { repoRoot, realCwd, scopePrefix: "" } : null;
+      }
+      const relDir = scopePrefix.slice(0, -1);
+      const candidateDir = path.join(repoRoot, relDir);
+      const realCandidate = await fs.realpath(candidateDir).catch(() => null);
+      if (!realCandidate || realCandidate !== realCwd) {
+        return null;
+      }
+      if (process.platform !== "win32") {
+        const actualRel = path.relative(repoRoot, realCwd);
+        if (actualRel !== relDir) {
+          return null;
+        }
+      }
+      return { repoRoot, realCwd, scopePrefix };
+    } catch {
+      return null;
+    }
+  }
+
+  private async getSymbolicBranchRef(cwd: string): Promise<string | null> {
+    try {
+      const { stdout } = await runGit(cwd, ["symbolic-ref", "-q", "HEAD"]);
+      const ref = stripTrailingNewline(stdout).trim();
+      return ref || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async getEmptyTreeSha(repoRoot: string): Promise<string> {
+    const { stdout } = await runGit(repoRoot, ["hash-object", "-t", "tree", "/dev/null"]);
+    return stdout.trim();
+  }
+
+  private async computeCommitReview(
+    cwd: string,
+  ): Promise<{ review: GitCommitReviewToken; stagedDiff: string } | undefined> {
+    try {
+      const verified = await this.resolveVerifiedScopedDirectory(cwd);
+      if (!verified) return undefined;
+
+      const [branch, headSha, indexTreeRes] = await Promise.all([
+        this.getSymbolicBranchRef(cwd),
+        runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"])
+          .then((res) => res.stdout.trim())
+          .catch(() => ""),
+        runGit(verified.repoRoot, ["write-tree"]),
+      ]);
+      const indexTreeSha = indexTreeRes.stdout.trim();
+      if (!isValidGitSha(indexTreeSha)) return undefined;
+
+      const baseTreeSha = headSha
+        ? (await runGit(verified.repoRoot, ["rev-parse", `${headSha}^{tree}`])).stdout.trim()
+        : await this.getEmptyTreeSha(verified.repoRoot);
+      if (!isValidGitSha(baseTreeSha)) return undefined;
+
+      // Derive staged paths and staged diff from the EXACT SAME immutable (baseTreeSha, indexTreeSha)
+      // pair, ignoring `diff.ignoreSubmodules=all` and rename detection so cross-scope renames and
+      // outside gitlink updates are never hidden.
+      const stagedNamesRes = await runGit(verified.repoRoot, [
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--name-only",
+        "-z",
+        baseTreeSha,
+        indexTreeSha,
+      ]);
+
+      const allStaged = Array.from(new Set(stagedNamesRes.stdout.split("\0").filter(Boolean)));
+      const stagedPaths: string[] = [];
+      const outsideStagedPaths: string[] = [];
+      for (const repoPath of allStaged) {
+        if (!verified.scopePrefix || repoPath.startsWith(verified.scopePrefix)) {
+          stagedPaths.push(repoPath);
+        } else {
+          outsideStagedPaths.push(repoPath);
+        }
+      }
+
+      let stagedDiff = "";
+      if (stagedPaths.length > 0) {
+        const diffArgs = [
+          "-c",
+          "core.quotepath=false",
+          "-c",
+          "diff.ignoreSubmodules=none",
+          "diff",
+          "--no-renames",
+          "--ignore-submodules=none",
+          baseTreeSha,
+          indexTreeSha,
+          ...(verified.scopePrefix ? ["--", toLiteralGitPathspec(verified.scopePrefix)] : []),
+        ];
+        const diffRes = await runGit(verified.repoRoot, diffArgs);
+        stagedDiff =
+          diffRes.stdout.length > MAX_TRACKED_DIFF_CHARS
+            ? `${diffRes.stdout.slice(0, MAX_TRACKED_DIFF_CHARS)}\n\n... [Diff 输出过大，已截断至前 ${MAX_TRACKED_DIFF_CHARS.toLocaleString()} 字符]`
+            : diffRes.stdout;
+      }
+
+      return {
+        review: {
+          worktreeRoot: verified.repoRoot,
+          branch,
+          headSha,
+          baseTreeSha,
+          indexTreeSha,
+          scopePrefix: verified.scopePrefix,
+          stagedPaths,
+          outsideStagedPaths,
+        },
+        stagedDiff,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   private async isValidBranchName(cwd: string, branch: string): Promise<boolean> {
@@ -255,13 +516,16 @@ export class GitService {
     }
   }
 
-  async getStatus(cwd: string): Promise<GitStatusSnapshot> {
+  private async getStatusUnlocked(cwd: string): Promise<GitStatusSnapshot> {
     try {
-      const [statusRes, headSummary, repoPrefix] = await Promise.all([
+      const [statusRes, headSummary, repoPrefix, commitBundle] = await Promise.all([
         runGit(cwd, [
           "-c",
           "core.quotepath=false",
+          "-c",
+          "diff.ignoreSubmodules=none",
           "status",
+          "--ignore-submodules=none",
           "--porcelain=v1",
           "-b",
           "-z",
@@ -273,14 +537,21 @@ export class GitService {
           .then((log) => log.stdout.trim())
           .catch(() => "尚无提交记录"),
         runGit(cwd, ["rev-parse", "--show-prefix"])
-          .then((res) => res.stdout.trim())
+          .then((res) => normalizeScopePrefix(res.stdout))
           .catch(() => ""),
+        this.computeCommitReview(cwd),
       ]);
       const parsed = parsePorcelainStatusZ(statusRes.stdout, repoPrefix);
       return {
         isGitRepo: true,
         ...parsed,
         headSummary,
+        ...(commitBundle
+          ? {
+              commitReview: commitBundle.review,
+              commitStagedDiff: commitBundle.stagedDiff,
+            }
+          : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -306,10 +577,14 @@ export class GitService {
     }
   }
 
+  async getStatus(cwd: string): Promise<GitStatusSnapshot> {
+    return this.withWorktreeIndexLock(cwd, () => this.getStatusUnlocked(cwd));
+  }
+
   async getDiff(cwd: string, filePath?: string, staged = false): Promise<string> {
     try {
-      const args = ["-c", "core.quotepath=false", "diff"];
-      if (staged) args.push("--cached");
+      const args = ["-c", "core.quotepath=false", "-c", "diff.ignoreSubmodules=none", "diff", "--ignore-submodules=none"];
+      if (staged) args.push("--cached", "--no-renames");
       let safeRelPath: string | undefined;
       if (filePath !== undefined && filePath !== "") {
         const resolved = resolveWorkspaceGitPath(cwd, filePath);
@@ -317,7 +592,7 @@ export class GitService {
           return "安全限制：文件路径无效或超出当前工作区范围。";
         }
         safeRelPath = resolved;
-        args.push("--", safeRelPath);
+        args.push("--", toLiteralGitPathspec(safeRelPath));
       } else {
         args.push("--", ".");
       }
@@ -330,7 +605,12 @@ export class GitService {
       }
 
       if (safeRelPath && !staged) {
-        const isTracked = await runGit(cwd, ["ls-files", "--error-unmatch", "--", safeRelPath])
+        const isTracked = await runGit(cwd, [
+          "ls-files",
+          "--error-unmatch",
+          "--",
+          toLiteralGitPathspec(safeRelPath),
+        ])
           .then(() => true)
           .catch(() => false);
         if (!isTracked) {
@@ -408,96 +688,199 @@ export class GitService {
   }
 
   async stageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot> {
-    if (typeof filePath !== "string" || !filePath.trim()) {
+    if (typeof filePath !== "string" || filePath.length === 0) {
       return this.getStatus(cwd);
     }
     const safeRelPath = resolveWorkspaceGitPath(cwd, filePath);
     if (!safeRelPath) {
       throw new Error("安全限制：文件路径无效或超出当前工作区范围。");
     }
-    await runGit(cwd, ["add", "--", safeRelPath]);
-    return this.getStatus(cwd);
+    return this.withWorktreeIndexLock(cwd, async () => {
+      await runGit(cwd, ["add", "--", toLiteralGitPathspec(safeRelPath)]);
+      return this.getStatusUnlocked(cwd);
+    });
   }
 
   async unstageFile(cwd: string, filePath: string): Promise<GitStatusSnapshot> {
-    if (typeof filePath !== "string" || !filePath.trim()) {
+    if (typeof filePath !== "string" || filePath.length === 0) {
       return this.getStatus(cwd);
     }
     const safeRelPath = resolveWorkspaceGitPath(cwd, filePath);
     if (!safeRelPath) {
       throw new Error("安全限制：文件路径无效或超出当前工作区范围。");
     }
-    try {
-      await runGit(cwd, ["reset", "HEAD", "--", safeRelPath]);
-    } catch (resetError) {
-      // Only fall back to `git rm --cached` when HEAD is genuinely unborn (no commits yet).
-      // On a repository with commits, transient errors like `.git/index.lock` must NEVER
-      // stage a tracked file deletion (`D`).
-      const hasHead = await runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"])
-        .then(() => true)
-        .catch(() => false);
-      if (!hasHead) {
-        await runGit(cwd, ["rm", "--cached", "--ignore-unmatch", "--", safeRelPath]);
-      } else {
-        throw resetError;
+    const literalPath = toLiteralGitPathspec(safeRelPath);
+    return this.withWorktreeIndexLock(cwd, async () => {
+      try {
+        await runGit(cwd, ["reset", "HEAD", "--", literalPath]);
+      } catch (resetError) {
+        // Only fall back to `git rm --cached` when HEAD is genuinely unborn (no commits yet).
+        // On a repository with commits, transient errors like `.git/index.lock` must NEVER
+        // stage a tracked file deletion (`D`).
+        const hasHead = await runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"])
+          .then(() => true)
+          .catch(() => false);
+        if (!hasHead) {
+          await runGit(cwd, ["rm", "--cached", "--ignore-unmatch", "--", literalPath]);
+        } else {
+          throw resetError;
+        }
       }
-    }
-    return this.getStatus(cwd);
+      return this.getStatusUnlocked(cwd);
+    });
   }
 
   async stageAll(cwd: string): Promise<GitStatusSnapshot> {
-    await runGit(cwd, ["add", "-A", "--", "."]);
-    return this.getStatus(cwd);
+    return this.withWorktreeIndexLock(cwd, async () => {
+      await runGit(cwd, ["add", "-A", "--", "."]);
+      return this.getStatusUnlocked(cwd);
+    });
   }
 
-  async commit(cwd: string, message: string): Promise<GitCommitResult> {
+  async commit(
+    cwd: string,
+    message: string,
+    review?: GitCommitReviewToken,
+  ): Promise<GitCommitResult> {
     const trimmed = typeof message === "string" ? message.trim() : "";
     if (!trimmed) {
       return { ok: false, error: "提交信息不能为空。" };
     }
-    try {
-      const { stdout } = await runGit(cwd, ["commit", "-m", trimmed]);
-      const hashResult = await runGit(cwd, ["rev-parse", "--short", "HEAD"]);
-      return {
-        ok: true,
-        hash: hashResult.stdout.trim(),
-        summary: stdout.trim().split(/\r?\n/)[0] ?? "已提交",
-      };
-    } catch (error) {
+    if (!isValidCommitReviewToken(review)) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          "缺少暂存审阅快照信息，为避免提交内容与审阅范围不一致已阻止提交；请刷新 Git 面板重新审阅后再提交。",
       };
     }
+    return this.withWorktreeIndexLock(cwd, async () => {
+      try {
+        const currentBundle = await this.computeCommitReview(cwd);
+        if (!currentBundle) {
+          return {
+            ok: false,
+            error: "无法读取当前仓库的暂存区快照（可能存在未解决冲突、目录前缀异常或非 Git 仓库），已阻止提交。",
+          };
+        }
+        const current = currentBundle.review;
+        if (review.outsideStagedPaths.length > 0 || current.outsideStagedPaths.length > 0) {
+          const outsideList =
+            current.outsideStagedPaths.length > 0
+              ? current.outsideStagedPaths
+              : review.outsideStagedPaths;
+          const sample = outsideList.slice(0, 5).join("、");
+          const suffix =
+            outsideList.length > 5
+              ? ` 等共 ${outsideList.length} 项`
+              : "";
+          return {
+            ok: false,
+            error: `检测到当前目录范围外存在已暂存文件（${sample}${suffix}），直接提交会将其一并提交。请先在仓库根目录取消暂存或处理目录外文件，再刷新重新审阅提交。`,
+          };
+        }
+        if (
+          review.worktreeRoot !== current.worktreeRoot ||
+          review.branch !== current.branch ||
+          review.headSha !== current.headSha ||
+          review.baseTreeSha !== current.baseTreeSha ||
+          review.indexTreeSha !== current.indexTreeSha ||
+          review.scopePrefix !== current.scopePrefix
+        ) {
+          return {
+            ok: false,
+            error:
+              "暂存区、分支引用、HEAD 或目录范围在审阅后已发生变化，已阻止提交；请刷新 Git 面板重新审阅即将提交的暂存差异后再提交。",
+          };
+        }
+        if (current.stagedPaths.length === 0) {
+          return { ok: false, error: "当前目录没有已暂存的改动可提交。" };
+        }
+
+        const { stdout } = await runGit(current.worktreeRoot, ["commit", "-m", trimmed]);
+        const [hashResult, committedTreeResult] = await Promise.all([
+          runGit(current.worktreeRoot, ["rev-parse", "--short", "HEAD"]),
+          runGit(current.worktreeRoot, ["rev-parse", "HEAD^{tree}"]),
+        ]);
+        const committedTree = committedTreeResult.stdout.trim();
+        const warning =
+          !isValidGitSha(committedTree) || committedTree !== review.indexTreeSha
+            ? "警告：检测到外部 Git 并发修改，实际提交树与审阅时的暂存快照不一致，请立即核对最新提交 Diff（已保留本次提交，未自动重提或改写历史）。"
+            : undefined;
+        return {
+          ok: true,
+          hash: hashResult.stdout.trim(),
+          summary: stdout.trim().split(/\r?\n/)[0] ?? "已提交",
+          ...(warning ? { warning } : {}),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    });
   }
 
   /**
-   * Captures the entire working tree (tracked edits + untracked non-ignored files) as a Git tree SHA
-   * using a temporary GIT_INDEX_FILE so the repository's real staging area is never mutated.
+   * Captures the authorized directory's working tree (tracked edits + untracked non-ignored files)
+   * as a scoped Git tree SHA using temporary GIT_INDEX_FILE files so the repository's real staging
+   * area is never mutated and files outside a subdirectory workspace are never captured or restored.
    */
-  async captureCheckpointTree(cwd: string): Promise<string | null> {
+  async captureCheckpointTree(cwd: string, explicitScopePrefix?: string): Promise<string | null> {
     if (!(await this.isGitRepo(cwd))) return null;
-    const tempIndex = path.join(os.tmpdir(), `orchestrator-idx-${randomUUID()}`);
+    const workIndex = path.join(os.tmpdir(), `orchestrator-idx-${randomUUID()}`);
+    const scopedIndex = path.join(os.tmpdir(), `orchestrator-scoped-idx-${randomUUID()}`);
     try {
-      const { stdout: gitIndexRel } = await runGit(cwd, ["rev-parse", "--git-path", "index"]);
-      const realIndex = path.resolve(cwd, gitIndexRel.trim());
+      const [verified, gitIndexRelRes] = await Promise.all([
+        this.resolveVerifiedScopedDirectory(cwd),
+        runGit(cwd, ["rev-parse", "--git-path", "index"]),
+      ]);
+      if (!verified) return null;
+      const { repoRoot, scopePrefix } = verified;
+      if (
+        explicitScopePrefix !== undefined &&
+        normalizeScopePrefix(explicitScopePrefix) !== scopePrefix
+      ) {
+        return null;
+      }
+      const realIndex = path.resolve(cwd, stripTrailingNewline(gitIndexRelRes.stdout));
       const realStat = await fs.stat(realIndex).catch(() => null);
       if (realStat) {
-        await fs.copyFile(realIndex, tempIndex).catch(() => undefined);
+        await fs.copyFile(realIndex, workIndex).catch(() => undefined);
         // Preserve the original index mtime so Git's racy-git check still catches same-second,
         // same-size in-place edits instead of trusting a freshly-timestamped copy of the index.
-        await fs.utimes(tempIndex, realStat.atime, realStat.mtime).catch(() => undefined);
+        await fs.utimes(workIndex, realStat.atime, realStat.mtime).catch(() => undefined);
       }
 
-      const env = { GIT_INDEX_FILE: tempIndex };
-      await runGit(cwd, ["add", "-A"], env);
-      const { stdout } = await runGit(cwd, ["write-tree"], env);
+      const workEnv = { GIT_INDEX_FILE: workIndex };
+      if (!scopePrefix) {
+        await runGit(repoRoot, ["add", "-A", "--", "."], workEnv);
+        const { stdout } = await runGit(repoRoot, ["write-tree"], workEnv);
+        const treeSha = stdout.trim();
+        return isValidGitSha(treeSha) ? treeSha : null;
+      }
+
+      const scopePathspec = toLiteralGitPathspec(scopePrefix);
+      await runGit(repoRoot, ["add", "-A", "--", scopePathspec], workEnv);
+      const { stdout: stageEntries } = await runGit(
+        repoRoot,
+        ["ls-files", "--stage", "-z", "--", scopePathspec],
+        workEnv,
+      );
+      const scopedEnv = { GIT_INDEX_FILE: scopedIndex };
+      if (stageEntries.length > 0) {
+        await runGitWithStdin(repoRoot, ["update-index", "-z", "--index-info"], stageEntries, scopedEnv);
+      }
+      const { stdout } = await runGit(repoRoot, ["write-tree"], scopedEnv);
       const treeSha = stdout.trim();
       return isValidGitSha(treeSha) ? treeSha : null;
     } catch {
       return null;
     } finally {
-      await fs.rm(tempIndex, { force: true }).catch(() => undefined);
+      await Promise.all([
+        fs.rm(workIndex, { force: true }).catch(() => undefined),
+        fs.rm(scopedIndex, { force: true }).catch(() => undefined),
+      ]);
     }
   }
 
@@ -510,28 +893,39 @@ export class GitService {
       return { changedFiles: 0, insertions: 0, deletions: 0, changedPaths: [] };
     }
     try {
-      const { stdout } = await runGit(cwd, [
+      const verified = await this.resolveVerifiedScopedDirectory(cwd);
+      if (!verified) {
+        return { changedFiles: 0, insertions: 0, deletions: 0, changedPaths: [] };
+      }
+      const { repoRoot, scopePrefix } = verified;
+      const diffArgs = [
         "-c",
         "core.quotepath=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
         "diff",
         "--numstat",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
         beforeTree,
         afterTree,
         "--",
-      ]);
+        ...(scopePrefix ? [toLiteralGitPathspec(scopePrefix)] : []),
+      ];
+      const { stdout } = await runGit(repoRoot, diffArgs);
       let changedFiles = 0;
       let insertions = 0;
       let deletions = 0;
       const changedPaths: string[] = [];
-      for (const line of stdout.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const parts = trimmed.split("\t");
+      for (const record of stdout.split("\0")) {
+        if (!record) continue;
+        const parts = record.split("\t");
         if (parts.length < 3) continue;
         changedFiles += 1;
         const add = Number(parts[0]);
         const del = Number(parts[1]);
-        const filePath = parts.slice(2).join("\t").trim();
+        const filePath = parts.slice(2).join("\t");
         if (Number.isFinite(add)) insertions += add;
         if (Number.isFinite(del)) deletions += del;
         if (filePath && changedPaths.length < 25) {
@@ -554,16 +948,25 @@ export class GitService {
       return "无法读取检查点 Diff: 无效的目标 Tree SHA。";
     }
     try {
-      const targetAfter = afterTree ?? (await this.captureCheckpointTree(cwd));
+      const verified = await this.resolveVerifiedScopedDirectory(cwd);
+      if (!verified) {
+        return "无法读取检查点 Diff: 无法确认所选目录与 Git 前缀一一对应。";
+      }
+      const { repoRoot, scopePrefix } = verified;
+      const targetAfter = afterTree ?? (await this.captureCheckpointTree(cwd, scopePrefix));
       if (!targetAfter || targetAfter === beforeTree) return "";
-      const { stdout } = await runGit(cwd, [
+      const diffArgs = [
         "-c",
         "core.quotepath=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
         "diff",
+        "--ignore-submodules=none",
         beforeTree,
         targetAfter,
-        "--",
-      ]);
+        ...(scopePrefix ? ["--", toLiteralGitPathspec(scopePrefix)] : []),
+      ];
+      const { stdout } = await runGit(repoRoot, diffArgs);
       return stdout.length > 200_000
         ? `${stdout.slice(0, 200_000)}\n\n... (Diff 过长已截断)`
         : stdout;
@@ -577,21 +980,121 @@ export class GitService {
     kind: "--show-toplevel" | "--absolute-git-dir" | "--git-common-dir",
   ): Promise<string> {
     const { stdout } = await runGit(cwd, ["rev-parse", kind]);
-    return fs.realpath(path.resolve(cwd, stdout.replace(/\r?\n$/, "")));
+    return fs.realpath(path.resolve(cwd, stripTrailingNewline(stdout)));
   }
 
   async getCheckpointOrigin(cwd: string): Promise<CheckpointOrigin | undefined> {
     try {
-      const [worktreeRoot, gitDir, head] = await Promise.all([
-        this.gitLocation(cwd, "--show-toplevel"),
+      const [verified, gitDir, head] = await Promise.all([
+        this.resolveVerifiedScopedDirectory(cwd),
         this.gitLocation(cwd, "--absolute-git-dir"),
         this.getHeadRef(cwd),
       ]);
-      if (!head.headSha || !isValidGitSha(head.headSha)) return undefined;
-      return { worktreeRoot, gitDir, branch: head.branch, headSha: head.headSha };
+      if (!verified || !head.headSha || !isValidGitSha(head.headSha)) return undefined;
+      return {
+        worktreeRoot: verified.repoRoot,
+        gitDir,
+        branch: head.branch,
+        headSha: head.headSha,
+        scopePrefix: verified.scopePrefix,
+      };
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Detects real disk files/symlinks that are NOT captured in `currentTree` (e.g. drafts newly added
+   * to `.gitignore`) at any path that restoring `targetTree` would overwrite, while still allowing
+   * clean tracked `file -> directory` replacements where every file inside the directory is captured.
+   */
+  private async findUncapturedRestoreConflicts(
+    repoRoot: string,
+    currentTree: string,
+    targetTree: string,
+    restorePathspec: string,
+  ): Promise<string[]> {
+    const [capturedRes, addedRes] = await Promise.all([
+      runGit(repoRoot, [
+        "-c",
+        "core.quotepath=false",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        currentTree,
+        "--",
+        restorePathspec,
+      ]),
+      runGit(repoRoot, [
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--diff-filter=A",
+        "--name-only",
+        "-z",
+        currentTree,
+        targetTree,
+        "--",
+        restorePathspec,
+      ]),
+    ]);
+    const capturedSet = new Set(capturedRes.stdout.split("\0").filter(Boolean));
+    const addedPaths = addedRes.stdout.split("\0").filter(Boolean);
+    const conflicts: string[] = [];
+
+    const hasUncapturedDescendant = async (dirRel: string): Promise<string | null> => {
+      const absDir = path.join(repoRoot, dirRel);
+      const entries = await fs.readdir(absDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.name === ".git") continue;
+        const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          const nested = await hasUncapturedDescendant(childRel);
+          if (nested) return nested;
+        } else if (!capturedSet.has(childRel)) {
+          return childRel;
+        }
+      }
+      return null;
+    };
+
+    for (const relPath of addedPaths) {
+      // Check non-directory ancestor blocking creation of relPath
+      const segments = relPath.split("/");
+      let ancestorConflict = false;
+      for (let i = 1; i < segments.length; i += 1) {
+        const ancestorRel = segments.slice(0, i).join("/");
+        const ancestorStat = await fs.lstat(path.join(repoRoot, ancestorRel)).catch(() => null);
+        if (ancestorStat && !ancestorStat.isDirectory() && !capturedSet.has(ancestorRel)) {
+          conflicts.push(ancestorRel);
+          ancestorConflict = true;
+          break;
+        }
+      }
+      if (ancestorConflict) continue;
+
+      const absTarget = path.join(repoRoot, relPath);
+      const targetStat = await fs.lstat(absTarget).catch(() => null);
+      if (!targetStat) continue;
+
+      if (targetStat.isDirectory()) {
+        const uncapturedInside = await hasUncapturedDescendant(relPath);
+        if (uncapturedInside) {
+          conflicts.push(uncapturedInside);
+        }
+      } else {
+        // File or symlink exists on disk and is absent from `currentTree` (e.g. newly gitignored draft)
+        conflicts.push(relPath);
+      }
+      if (conflicts.length >= 5) break;
+    }
+
+    return conflicts;
   }
 
   async rollbackToTree(
@@ -602,42 +1105,87 @@ export class GitService {
     if (!isValidGitSha(targetTree)) {
       return { ok: false, error: "无效的检查点 Tree SHA，已拒绝回滚。" };
     }
-    const tempIndex = path.join(os.tmpdir(), `orchestrator-restore-${randomUUID()}`);
-    const env = { GIT_INDEX_FILE: tempIndex };
-    try {
-      const repoRoot = await this.gitLocation(cwd, "--show-toplevel");
-      const type = await runGit(repoRoot, ["cat-file", "-t", targetTree]).catch(() => null);
-      if (type?.stdout.trim() !== "tree") {
-        return { ok: false, error: "目标检查点快照无效或已被 Git 回收，无法回滚。" };
-      }
-      const currentTree = await this.captureCheckpointTree(repoRoot);
-      if (!currentTree || (guard && currentTree !== guard.expectedCurrentTree)) {
-        return {
-          ok: false,
-          error: "当前文件与检查点记录不一致，可能还有新的或未纳入本轮的改动。未回滚，请先查看 Diff。",
-        };
-      }
-      if (guard) {
-        const origin = await this.getCheckpointOrigin(repoRoot);
-        if (!origin || !sameCheckpointOrigin(origin, guard.origin)) {
-          return { ok: false, error: "当前工作树、分支或 HEAD 与检查点来源不同，已拒绝回滚。" };
-        }
-      }
-      if (currentTree === targetTree) return { ok: true };
-
-      // A scratch index tracks the current snapshot, including files added by the turn.
-      // Unlike reset, restore with this index does not clear the user's actual staging area.
-      await runGit(repoRoot, ["read-tree", currentTree], env);
-      await runGit(repoRoot, ["restore", `--source=${targetTree}`, "--worktree", "--", "."], env);
-      return { ok: true };
-    } catch (error) {
+    if (guard && typeof guard.origin.scopePrefix !== "string") {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: "旧检查点缺少目录范围信息，无法确认可安全恢复的范围，已拒绝回滚。",
       };
-    } finally {
-      await fs.rm(tempIndex, { force: true }).catch(() => undefined);
     }
+    return this.withWorktreeIndexLock(cwd, async () => {
+      const tempIndex = path.join(os.tmpdir(), `orchestrator-restore-${randomUUID()}`);
+      const env = { GIT_INDEX_FILE: tempIndex };
+      try {
+        const verified = await this.resolveVerifiedScopedDirectory(cwd);
+        if (!verified) {
+          return {
+            ok: false,
+            error: "无法核验所选目录与 Git 前缀一一对应，已拒绝回滚。",
+          };
+        }
+        const { repoRoot, scopePrefix: liveScopePrefix } = verified;
+        const type = await runGit(repoRoot, ["cat-file", "-t", targetTree]).catch(() => null);
+        if (type?.stdout.trim() !== "tree") {
+          return { ok: false, error: "目标检查点快照无效或已被 Git 回收，无法回滚。" };
+        }
+        if (guard) {
+          const origin = await this.getCheckpointOrigin(cwd);
+          if (!origin || !sameCheckpointOrigin(origin, guard.origin)) {
+            return { ok: false, error: "当前工作树、分支、HEAD 或目录范围与检查点来源不同，已拒绝回滚。" };
+          }
+        }
+        const effectiveScopePrefix = guard ? guard.origin.scopePrefix! : liveScopePrefix;
+        const currentTree = await this.captureCheckpointTree(cwd, effectiveScopePrefix);
+        if (!currentTree || (guard && currentTree !== guard.expectedCurrentTree)) {
+          return {
+            ok: false,
+            error: "当前文件与检查点记录不一致，可能还有新的或未纳入本轮的改动。未回滚，请先查看 Diff。",
+          };
+        }
+        if (currentTree === targetTree) return { ok: true };
+
+        const restorePathspec = effectiveScopePrefix
+          ? toLiteralGitPathspec(effectiveScopePrefix)
+          : ".";
+
+        // Guard against overwriting disk files absent from `currentTree` (e.g. a draft that became
+        // gitignored during the turn and was later edited on disk).
+        const uncapturedConflicts = await this.findUncapturedRestoreConflicts(
+          repoRoot,
+          currentTree,
+          targetTree,
+          restorePathspec,
+        );
+        if (uncapturedConflicts.length > 0) {
+          const sample = uncapturedConflicts.slice(0, 3).join("、");
+          return {
+            ok: false,
+            error: `检测到工作区存在未被当前 Git 快照收录的实际磁盘文件（${sample}），回滚将会覆盖该文件；已拒绝回滚并保留现场，请手工核对后再处理。`,
+          };
+        }
+
+        // A scratch index tracks the scoped current snapshot, including files added by the turn.
+        // Unlike reset, restore with this index + scoped literal pathspec never touches files
+        // outside the authorized directory and preserves the user's real staging area.
+        await runGit(repoRoot, ["read-tree", currentTree], env);
+        await runGit(
+          repoRoot,
+          ["restore", `--source=${targetTree}`, "--worktree", "--", restorePathspec],
+          env,
+        );
+        if (effectiveScopePrefix) {
+          // Ensure a subdirectory workspace root remains present if all files inside were deleted.
+          await fs.mkdir(cwd, { recursive: true }).catch(() => undefined);
+        }
+        return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        await fs.rm(tempIndex, { force: true }).catch(() => undefined);
+      }
+    });
   }
 
   async listWorkspaceFiles(cwd: string): Promise<string[]> {

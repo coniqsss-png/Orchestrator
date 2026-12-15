@@ -682,6 +682,7 @@ export const MessageTurn = memo(function MessageTurn({
     if (
       !onRollbackCheckpoint ||
       !turn.checkpoint?.origin ||
+      typeof turn.checkpoint.origin.scopePrefix !== "string" ||
       !turn.checkpoint.afterTree ||
       rollingBack ||
       disabledActions ||
@@ -939,7 +940,9 @@ export const MessageTurn = memo(function MessageTurn({
             if (rollbackView.kind === "can-rollback") {
               return confirmingRollback ? (
                 <div className="animate-pop-in flex items-center gap-1">
-                  <span className="text-[11px] text-zinc-500">恢复到此轮前？</span>
+                  <span className="text-[11px] text-zinc-500">
+                    仅恢复当前目录范围，请核对下方差异后确认？
+                  </span>
                   <button
                     type="button"
                     disabled={rollingBack}
@@ -959,8 +962,11 @@ export const MessageTurn = memo(function MessageTurn({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setConfirmingRollback(true)}
-                  title="一键将工作区恢复到本轮模型修改之前的状态"
+                  onClick={() => {
+                    setConfirmingRollback(true);
+                    void loadCheckpointDiffIfNeeded();
+                  }}
+                  title="仅恢复当前授权目录范围到此轮模型修改之前的状态，请先核对下方差异"
                   className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950"
                 >
                   <Undo2 className="h-3 w-3" />

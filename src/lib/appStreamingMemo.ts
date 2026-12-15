@@ -487,6 +487,7 @@ export function buildCodeChangesSignature(turns: readonly Turn[] | undefined): s
     const hasChange: 0 | 1 =
       !turn.parallelWorktree &&
       Boolean(cp?.origin) &&
+      typeof cp?.origin?.scopePrefix === "string" &&
       Boolean(cp?.afterTree) &&
       (cp?.changedFiles ?? 0) > 0 &&
       !cp?.rolledBackAt

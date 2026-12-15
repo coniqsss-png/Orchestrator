@@ -25,6 +25,7 @@
     "tests/contextIndicator.test.ts",
     "tests/errorBoundary.test.ts",
     "tests/gitPanel.test.ts",
+    "tests/gitPanelAsync.test.ts",
     "tests/groupChatModal.test.ts",
     "tests/markdownBlock.test.ts",
     "tests/mindMapLayout.test.ts",

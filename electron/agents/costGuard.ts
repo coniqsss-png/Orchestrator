@@ -1,4 +1,10 @@
-import type { AgentId, AppPreferences, ToolCallItem, UsageStats } from "../../shared/types";
+import type {
+  AgentId,
+  AppPreferences,
+  CheckpointOrigin,
+  ToolCallItem,
+  UsageStats,
+} from "../../shared/types";
 import { computeEffectiveBillableTokens } from "../../shared/usage";
 
 export const STALE_CACHE_MIN_CONTEXT_TOKENS = 40_000;
@@ -7,11 +13,13 @@ export const DOOM_LOOP_REPEATED_CALL_LIMIT = 6;
 
 /**
  * Strict allowlist of pure read-only inspection tools.
- * Any tool outside this allowlist (shell/bash/command_execution/write/edit/mcp/unknown)
- * may cause side effects outside Git (or on disk) and MUST block automatic full-turn retries.
+ * Even when a tool name matches this allowlist, it MUST ALSO carry
+ * `origin: "builtin"` and `readOnlyVerified: true` from the stream parser;
+ * MCP tools, shell tools, unknown-origin tools, and incomplete tool calls
+ * ALWAYS fail closed and block automatic full-turn retries.
  */
 const STRICT_READ_ONLY_TOOL_NAME_RE =
-  /^(?:read|read_file|view|view_file|view_file_outline|view_code_item|cat|ls|list|list_dir|list_files|list_resources|read_resource|find|find_files|find_by_name|glob|grep|grep_search|search|search_files|ripgrep|rg|web_search|get_file|get_diagnostics|diagnostics|todo_read|todoread)$/i;
+  /^(?:read|read_file|view|view_file|view_file_outline|view_code_item|cat|ls|list|list_dir|list_files|find|find_files|find_by_name|glob|grep|grep_search|search|search_files|search_web|ripgrep|rg|web_search|websearch|get_file|get_diagnostics|diagnostics|todo_read|todoread)$/i;
 
 const CONTEXT_OVERFLOW_ERROR_RE =
   /(?:context_length_exceeded|maximum context length|prompt is too long|input.*too long|context window.*exceeded|exceeds the model's maximum context|token limit exceeded|请求过长|上下文长度超限)/i;
@@ -27,9 +35,116 @@ export function formatTokensCompact(value: number): string {
 }
 
 export function isStrictlyReadOnlyToolCall(toolCall: ToolCallItem): boolean {
+  if (toolCall.origin !== "builtin" || toolCall.readOnlyVerified !== true) {
+    return false;
+  }
   const normalized = toolCall.name.trim().toLowerCase();
   if (!normalized) return false;
   return STRICT_READ_ONLY_TOOL_NAME_RE.test(normalized);
+}
+
+export type OverflowAutoRetryDenyReason =
+  | "not-native-resume"
+  | "aborted"
+  | "not-overflow"
+  | "snapshot-uncertain"
+  | "origin-changed"
+  | "files-modified"
+  | "incomplete-tool-record"
+  | "incomplete-tool-call"
+  | "unsafe-tool-call";
+
+export interface OverflowAutoRetryInput {
+  isNativeResume: boolean;
+  aborted: boolean;
+  isOverflowError: boolean;
+  /** False when the CLI stream cannot guarantee complete tool records (e.g. truncated/unparseable JSON lines or plain-text CLIs like Devin). */
+  toolRecordComplete?: boolean;
+  beforeTree: string | null | undefined;
+  origin: CheckpointOrigin | undefined;
+  midTree: string | null | undefined;
+  midOrigin: CheckpointOrigin | undefined;
+  toolCalls: readonly ToolCallItem[] | undefined;
+}
+
+export interface OverflowAutoRetryDecision {
+  allowed: boolean;
+  reason?: OverflowAutoRetryDenyReason;
+  blockingTools: string[];
+}
+
+function hasMatchingScopedOrigin(
+  before: CheckpointOrigin | undefined,
+  after: CheckpointOrigin | undefined,
+): boolean {
+  if (!before || !after) return false;
+  if (typeof before.scopePrefix !== "string" || typeof after.scopePrefix !== "string") {
+    return false;
+  }
+  return (
+    before.worktreeRoot === after.worktreeRoot &&
+    before.gitDir === after.gitDir &&
+    before.branch === after.branch &&
+    before.headSha === after.headSha &&
+    before.scopePrefix === after.scopePrefix
+  );
+}
+
+/**
+ * Centralized fail-closed gate deciding whether a native-resumed turn that hit a
+ * context-overflow error may automatically retry once in a fresh compacted window.
+ */
+export function evaluateOverflowAutoRetryEligibility(
+  input: OverflowAutoRetryInput,
+): OverflowAutoRetryDecision {
+  if (!input.isNativeResume) {
+    return { allowed: false, reason: "not-native-resume", blockingTools: [] };
+  }
+  if (input.aborted) {
+    return { allowed: false, reason: "aborted", blockingTools: [] };
+  }
+  if (!input.isOverflowError) {
+    return { allowed: false, reason: "not-overflow", blockingTools: [] };
+  }
+  if (
+    !input.beforeTree ||
+    !input.midTree ||
+    !input.origin ||
+    !input.midOrigin ||
+    typeof input.origin.scopePrefix !== "string" ||
+    typeof input.midOrigin.scopePrefix !== "string"
+  ) {
+    return { allowed: false, reason: "snapshot-uncertain", blockingTools: [] };
+  }
+  if (!hasMatchingScopedOrigin(input.origin, input.midOrigin)) {
+    return { allowed: false, reason: "origin-changed", blockingTools: [] };
+  }
+  if (input.beforeTree !== input.midTree) {
+    return { allowed: false, reason: "files-modified", blockingTools: [] };
+  }
+  if (input.toolRecordComplete === false) {
+    return { allowed: false, reason: "incomplete-tool-record", blockingTools: [] };
+  }
+
+  const calls = input.toolCalls ?? [];
+  const unsafeTools = calls.filter((tc) => !isStrictlyReadOnlyToolCall(tc));
+  if (unsafeTools.length > 0) {
+    return {
+      allowed: false,
+      reason: "unsafe-tool-call",
+      blockingTools: Array.from(new Set(unsafeTools.map((tc) => tc.name).filter(Boolean))),
+    };
+  }
+  const incompleteTools = calls.filter((tc) => tc.status !== "done");
+  if (incompleteTools.length > 0) {
+    return {
+      allowed: false,
+      reason: "incomplete-tool-call",
+      blockingTools: Array.from(new Set(incompleteTools.map((tc) => tc.name).filter(Boolean))),
+    };
+  }
+
+  return { allowed: true, blockingTools: [] };
 }
 
 export function isContextOverflowError(text?: string): boolean {

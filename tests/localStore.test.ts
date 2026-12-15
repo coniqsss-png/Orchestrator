@@ -1206,6 +1206,7 @@ describe("LocalStore", () => {
         gitDir: path.join(repoDir, ".git"),
         branch: "main",
         headSha: "a".repeat(40),
+        scopePrefix: "",
       }),
       computeCheckpointStats: async () => ({
         changedFiles: 0,

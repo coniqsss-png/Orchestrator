@@ -13,6 +13,7 @@ import {
   type CreateLocalPluginInput,
   type ExportPluginBundleInput,
   type ExportPluginBundleResult,
+  type GitCommitReviewToken,
   type LocalFileOpenRequest,
   type LocalFileRequest,
   type LocalFileWriteRequest,
@@ -1174,12 +1175,15 @@ function registerIpcHandlers(): void {
     }
     return gitService.stageAll(cwd);
   });
-  ipcMain.handle("orchestrator:git-commit", async (_event, cwd: string, message: string) => {
-    if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
-      return { ok: false, error: "安全限制：仅允许在已添加的工作区目录内执行 Git 提交。" };
-    }
-    return gitService.commit(cwd, message);
-  });
+  ipcMain.handle(
+    "orchestrator:git-commit",
+    async (_event, cwd: string, message: string, review?: GitCommitReviewToken) => {
+      if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) {
+        return { ok: false, error: "安全限制：仅允许在已添加的工作区目录内执行 Git 提交。" };
+      }
+      return gitService.commit(cwd, message, review);
+    },
+  );
   ipcMain.handle("orchestrator:list-workspace-files", async (_event, cwd: string) => {
     if (!isNonEmptyString(cwd) || !isAuthorizedWorkspaceDir(cwd)) return [];
     return gitService.listWorkspaceFiles(cwd);
